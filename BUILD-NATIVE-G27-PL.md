@@ -1,0 +1,93 @@
+# GT6 — wydzielona natywna obsługa G29 jako wirtualnego G27
+
+Gałąź: feature/native-g27-engine-only. Baza portu ff3d77241, pinned
+ps3recomp 4e8f3ca87. Jedyna nowa łatka runtime to
+0091-native-g27-integrated-hle-and-polling.patch: odpowiednik łatki 0109
+z gałęzi feature/native-g27-rsx-integrated, BEZ niezwiązanych zmian
+renderera 0091–0108. Standardowy SDL2, wspólne blokowanie wejścia,
+próbkowanie G29 co najmniej 8 ms (maks. 125 Hz), QPC i kolejka raportów
+USB w interwałach 2/8 ms. Bez DLL proxy i sygnatur konkretnego EXE.
+
+Motor FFB jest domyślnie wyłączony. Pełny Windows build i fizyczny test
+nowej integracji nadal oczekują. Zachowane starsze testy 0.7.8 nie są
+dowodem działania nowego EXE.
+
+## Sprawdzenie źródeł bez danych gry
+
+Na czystym checkout z submodułem:
+
+~~~sh
+python3 tools/apply_native_g27_patches.py
+make -C gt6-native-g27 test
+make -C gt6-native-g27 integration-test
+~~~
+
+Pierwsze polecenie sprawdza pin i czystość runtime, po czym aplikuje
+standardowe patche 0001–0090 i natywny G27 0091. Integration-test uruchamia
+rzeczywisty allocator z przypiętego runtime; pozostałe testy wykorzystują
+shim SDL/PPU. Zestaw nie zastępuje testu na Windows.
+
+## Kompilacja na Windows
+
+W PowerShell:
+```powershell
+git clone --recursive --branch feature/native-g27-engine-only https://github.com/Xorinaes/Project-Grand-Tourer-Advanced.git GT6-wheel
+cd GT6-wheel
+python tools/apply_native_g27_patches.py
+python -m pip install -r ps3recomp/requirements.txt
+```
+
+Przenieś z własnego działającego drzewa kompilacji tej samej wersji GT6 BCES01893 1.22 katalogi game, recompiled, prx_src oraz opcjonalne spu_jobs, spu_policy, spu_audio i out. Jeżeli nie masz wygenerowanych źródeł, wykonaj sekcje 2–4 BUILD.md (własny EMAIN.ELF i firmware libsre.prx, lift PPU/SPU). Rozpakuj oficjalny SDL2 VC devel 2.32.10 do third_party/SDL2 (include/ i lib/x64/SDL2.lib). Visual Studio 2022 z C++ i clang-cl, CMake, Ninja.
+
+```powershell
+.\build_release.bat
+.\build_launcher.bat
+```
+
+W CMakeCache.txt sprawdź GT6_NATIVE_G27_COMPLETE_HLE:BOOL=ON. Wynik build-release/GT6Recomp.exe wraz z oryginalną SDL2.dll z SDL2 VC devel; skopiuj oba do kopii działającego katalogu gry z zachowaniem jego pozostałych plików, zrób backup dotychczasowego EXE i SDL2.dll. Usuń z katalogu testowego proxy SDL2 i SDL2_orig.dll jeśli zostały po modzie. Upewnij się, że SDL2.dll jest standardowym plikiem z pakietu devel.
+
+GitHub Actions wykonuje testy źródeł bez danych gry. Pełny build potrzebuje
+własnych plików EMAIN/libsre i wygenerowanych modułów, dlatego wykonuje go
+lokalny komputer zgodnie z BUILD.md. Używaj identycznego zestawu
+wygenerowanych modułów w porównaniu. Żadnych plików gry ani oryginalnego
+SDL2.dll nie należy dodawać do PR.
+
+## Jeden zbiorczy test
+
+1. Ta sama trasa, auto, liczba rywali, kamera kokpitu, ustawienia grafiki i dźwięku. Zachowaj 60–90 s pomiaru bazowego starego działającego portu bez proxy, jeśli nie masz już porównywalnego wyniku.
+2. Podłącz G29 w trybie PS3, przed startem zwolnij wszystkie pedały, sprawdź G HUB i zakres 900°. W cmd w katalogu kopii gry:
+
+```bat
+set GT6_NATIVE_G27=1
+set GT6_NATIVE_G27_TRACE=1
+set GT6_NATIVE_G27_GAIN=30
+set GT6_NATIVE_G27_TORQUE=
+GT6Recomp.exe > native-g27-off.log 2>&1
+```
+
+3. Przed jazdą sprawdź skręt, gaz, hamulec, sprzęgło, H-shifter i reverse, łopatki, przyciski, wykrycie natywnego G27. Log powinien zawierać virtual G27 LV2 active, physical G29 attached, MUTED i wartości wejść. Przejedź 60–90 s, odnotuj stutter/audio. Zapisz PresentMon CSV (proces GT6Recomp.exe), jeśli dostępny.
+4. Tylko jeśli wejścia działają i motor jest wyłączony, zakończ proces i uruchom drugi raz z jawnie potwierdzonym FFB:
+
+```bat
+set GT6_NATIVE_G27=1
+set GT6_NATIVE_G27_TRACE=1
+set GT6_NATIVE_G27_GAIN=10
+set GT6_NATIVE_G27_TORQUE=EXPERIMENTAL
+GT6Recomp.exe > native-g27-ffb.log 2>&1
+```
+
+Sprawdź małą siłę, kierunek, opór, powrót, pełny zakres oraz neutralizację przy wyjściu i odłączeniu. W razie nieprawidłowej siły natychmiast wyjdź z gry i odłącz zasilanie kierownicy. Po potwierdzeniu można użyć 30%. Zapisz log i jeden krótki przejazd takim samym samochodem i trasą. Nie trzeba testować każdego patcha osobno.
+
+Porównaj medianę frametime, p95/p99, widoczne przycięcia i trzaski
+przy tej samej wersji renderera. W razie regresji w drugim przejeździe
+wyłącz motor przez GT6_NATIVE_G27_TORQUE= (pozostawiając natywny input).
+Osobny przejazd z GT6_NATIVE_G27=0 służy wyłącznie kontroli kosztu
+całego natywnego toru wejścia; może przywrócić istniejący wheel-as-pad.
+Nie zmieniaj kilku przełączników naraz.
+
+## Status
+
+16 testów rdzenia, USB cadence i integracja rzeczywistego sys_memory
+przechodzą offline. Brak pełnego Windows builda, bezpośredniego pomiaru
+blokad SDL, realnego FFB i potwierdzenia naprawy stutteringu/audio.
+Przed aktualizacją PR #40 wymagane są przynajmniej build i test z G29.

@@ -1,0 +1,152 @@
+/* SPDX-License-Identifier: MIT */
+#include "ffb_pump.h"
+#include <string.h>
+
+static void force_zero(Gt6FfbPump *p)
+{
+    if (!p) return;
+    if (p->stop && p->active) p->stop(p->context);
+    p->active = 0;
+    p->last_level = 0;
+    p->last_force = 0.f;
+    p->has_tick = 0;
+    p->last_send_ms = 0;
+}
+
+void gt6_ffb_pump_init(Gt6FfbPump *p, void *context,
+                       Gt6FfbPumpSend send, Gt6FfbPumpStop stop)
+{
+    if (!p) return;
+    memset(p, 0, sizeof *p);
+    p->context = context;
+    p->send = send;
+    p->stop = stop;
+    p->polarity = 1;
+    p->max_force = .20f;
+    p->slew_per_16ms = .03f;
+    p->hold_ms = GT6_PUMP_HOLD_MS;
+}
+
+int gt6_ffb_pump_configure(Gt6FfbPump *p, float maximum,
+                           uint32_t duration_ms, float slew_per_16ms)
+{
+    if (!p || p->enabled || !(maximum > 0.f && maximum <= .50f) ||
+        duration_ms < 50 || duration_ms > GT6_PUMP_MAX_HOLD_MS ||
+        !(slew_per_16ms >= .01f && slew_per_16ms <= .10f)) return -1;
+    p->max_force = maximum;
+    p->native_mode = 0;
+    p->hold_ms = duration_ms;
+    p->slew_per_16ms = slew_per_16ms;
+    return 0;
+}
+
+int gt6_ffb_pump_configure_native(Gt6FfbPump *p, float maximum)
+{
+    if (!p || p->enabled || !(maximum >= 0.f && maximum <= 1.f)) return -1;
+    p->native_mode = 1;
+    p->max_force = maximum;
+    p->hold_ms = GT6_PUMP_INFINITE_MS;
+    p->slew_per_16ms = 0.f;
+    return 0;
+}
+
+void gt6_ffb_pump_emergency_stop(Gt6FfbPump *p, Gt6Ffb *decoder)
+{
+    if (decoder) gt6_ffb_enable(decoder, 0);
+    if (!p) return;
+    p->enabled = 0;
+    force_zero(p);
+}
+
+void gt6_ffb_pump_reset_fault(Gt6FfbPump *p)
+{
+    if (p && !p->enabled) p->faulted = 0;
+}
+
+int gt6_ffb_pump_enable(Gt6FfbPump *p, Gt6Ffb *decoder, int enable)
+{
+    if (!p || !decoder) return GT6_PUMP_FAULT;
+    if (!enable) {
+        gt6_ffb_pump_emergency_stop(p, decoder);
+        return p->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
+    }
+    if (!p->send || !p->stop || p->faulted) {
+        gt6_ffb_pump_emergency_stop(p, decoder);
+        return GT6_PUMP_FAULT;
+    }
+    force_zero(p);
+    if (p->faulted) {
+        gt6_ffb_pump_emergency_stop(p, decoder);
+        return GT6_PUMP_FAULT;
+    }
+    p->enabled = 1;
+    gt6_ffb_enable(decoder, 0);
+    gt6_ffb_enable(decoder, 1); /* Require a fresh guest report. */
+    return GT6_PUMP_IDLE;
+}
+
+int gt6_ffb_pump_tick(Gt6FfbPump *p, Gt6Ffb *decoder,
+                      float position, float velocity, uint64_t now_ms)
+{
+    if (!p || !decoder) return GT6_PUMP_FAULT;
+    if (!p->enabled || p->faulted || !decoder->enabled ||
+        !decoder->received || now_ms < decoder->last_report_ms ||
+        (decoder->watchdog_ms &&
+         now_ms - decoder->last_report_ms > decoder->watchdog_ms) ||
+        (!p->native_mode && !(position > -0.85f && position < 0.85f)) ||
+        (p->has_tick && now_ms < p->last_tick_ms)) {
+        force_zero(p);           /* Watchdog is immediate, never smoothed. */
+        return p->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
+    }
+    float desired = gt6_ffb_force(decoder, position, velocity, now_ms);
+    /* Invalid values must not reach the motor. Full native output is
+     * permitted; the legacy diagnostic path retains its separate ceiling. */
+    if (!(desired >= -1.f && desired <= 1.f)) desired = 0.f;
+    if (p->polarity < 0) desired = -desired;
+    /* Respect the configured per-backend ceiling, independent of the
+     * decoder gain. */
+    if (desired > p->max_force) desired = p->max_force;
+    if (desired < -p->max_force) desired = -p->max_force;
+    if (desired == 0.f) {
+        force_zero(p);
+        return p->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
+    }
+
+    if (!p->native_mode) {
+        /* Legacy diagnostic profile: rate-limit large steps. */
+        uint64_t dt = p->has_tick ? now_ms - p->last_tick_ms : 16;
+        if (dt > 32) dt = 32;
+        float step = p->slew_per_16ms * ((float)dt / 16.f);
+        if (step < .003f) step = .003f;
+        if (desired > p->last_force + step) desired = p->last_force + step;
+        if (desired < p->last_force - step) desired = p->last_force - step;
+    }
+    const int16_t level = (int16_t)(desired * 32767.f);
+    if (!level) {
+        force_zero(p);
+        return p->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
+    }
+    p->last_tick_ms = now_ms;
+    p->has_tick = 1;
+    /* Native indefinite effects do not need periodic reactivation. */
+    if (level == p->last_level && p->active &&
+        (p->native_mode || now_ms - p->last_send_ms < 40)) return GT6_PUMP_IDLE;
+
+    if (p->send(p->context, level, p->hold_ms) != 0) {
+        /* Fail closed and latch the error; no automatic motor re-arm. */
+        p->faulted = 1;
+        p->enabled = 0;
+        if (p->stop) p->stop(p->context);
+        p->active = 0;
+        p->last_level = 0;
+        p->last_force = 0.f;
+        p->has_tick = 0;
+        gt6_ffb_enable(decoder, 0);
+        return GT6_PUMP_FAULT;
+    }
+    p->active = 1;
+    p->last_level = level;
+    p->last_force = desired;
+    p->last_send_ms = now_ms;
+    return GT6_PUMP_SENT;
+}

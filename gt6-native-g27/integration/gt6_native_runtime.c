@@ -1,0 +1,540 @@
+/* SPDX-License-Identifier: MIT
+ * GT6-only host binding for virtual G27 USB (no RPCS3 code).
+ * Real motor torque is disabled unless separately confirmed by environment.
+ */
+#include "gt6_native_runtime.h"
+#include "gt6_hle_registration.h"
+#include "lv2_usb_sync.h"
+#include "perf_metrics.h"
+#include "lv2_syscall_table.h"
+#include "ppu_memory.h"
+#include <stdlib.h>
+#include <string.h>
+#include <stdio.h>
+#include <time.h>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <pthread.h>
+#endif
+#include <stdatomic.h>
+
+extern uint32_t ppu_vm_size;
+
+static Gt6UsbSync *s_usb;
+static Gt6FfbPump s_pump;
+static Gt6G29Motion s_motion;
+static int s_attached;
+static uint64_t s_last_log_ms;
+static uint64_t s_last_guest_ffb_ms;
+#ifdef GT6_NATIVE_G27_HLE_ABI_COMPLETE
+/* Allocated through ps3recomp's tracked sys_memory allocator (patch 0081).
+ * Never hardcode an EA or commit outside the memory manager. */
+static uint32_t s_guest_descriptors_page;
+extern uint32_t gt6_native_guest_alloc_descriptor_page(void);
+static int native_usb_callback_worker_start(void);
+/* cellPad's existing SDL/PadRig owner implements this entry point (0082).
+ * The native worker calls it on a steady host clock, not from the renderer. */
+extern void gt6_native_g27_host_tick(void);
+static int native_input_worker_start(void);
+#endif
+
+static uint64_t host_now_ms(void)
+{
+#ifdef _WIN32
+    return gt6_perf_ms_clock();
+#else
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+#endif
+}
+
+static int env_equals(const char *key, const char *value)
+{
+    const char *env = getenv(key);
+    return env && strcmp(env, value) == 0;
+}
+
+/* The motor stays OFF unless GT6_NATIVE_G27_TORQUE=EXPERIMENTAL.
+ * This is a configurable gain, not a hard clamp on native game physics. */
+static float native_motor_gain(void)
+{
+    const char *raw = getenv("GT6_NATIVE_G27_GAIN");
+    if (!raw || !*raw) return .30f; /* preserve the tested v0.7.8 gain */
+    char *end = NULL;
+    const long percent = strtol(raw, &end, 10);
+    if (end == raw || *end || percent < 0 || percent > 100) {
+        fprintf(stderr, "[gt6-native-usb] invalid GT6_NATIVE_G27_GAIN; using 30%%\n");
+        return .30f;
+    }
+    return (float)percent / 100.f;
+}
+
+int gt6_native_g27_enabled(void)
+{
+    return s_usb != NULL && env_equals("GT6_NATIVE_G27", "1");
+}
+
+int gt6_native_g27_torque_requested(void)
+{
+    return gt6_native_g27_enabled() &&
+           env_equals("GT6_NATIVE_G27_TORQUE", "EXPERIMENTAL");
+}
+
+/* The runtime reserves a broad guest virtual space; checking only its size
+ * does NOT establish that each page is committed and accessible. */
+static int guest_access(uint32_t ea, size_t count, int for_write)
+{
+    if (!count) return 1;
+    if (!vm_base || ea < 0x10000u || (uint64_t)ea + count > UINT32_MAX ||
+        (ppu_vm_size && (uint64_t)ea + count > ppu_vm_size)) return 0;
+#ifdef _WIN32
+    const uintptr_t end = (uintptr_t)(vm_base + ea) + count;
+    uintptr_t cursor = (uintptr_t)(vm_base + ea);
+    if (end <= cursor) return 0;
+    while (cursor < end) {
+        MEMORY_BASIC_INFORMATION mem;
+        if (!VirtualQuery((const void*)cursor, &mem, sizeof mem) ||
+            mem.State != MEM_COMMIT || (mem.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
+        const DWORD access = mem.Protect & 0xffu;
+        const int writable = access == PAGE_READWRITE || access == PAGE_WRITECOPY ||
+                             access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY;
+        const int readable = writable || access == PAGE_READONLY || access == PAGE_EXECUTE_READ;
+        if ((for_write && !writable) || (!for_write && !readable)) return 0;
+        const uintptr_t next = (uintptr_t)mem.BaseAddress + mem.RegionSize;
+        if (next <= cursor) return 0;
+        cursor = next;
+    }
+    return 1;
+#else
+    (void)for_write;
+    /* This adapter is for a Windows GT6 build. No unverified POSIX guest
+     * memory mapping may silently pass as accessible. */
+    return 0;
+#endif
+}
+
+static int guest_read(void *ctx, uint32_t ea, void *dst, size_t count)
+{
+    (void)ctx;
+    if (!guest_access(ea, count, 0)) return -1;
+    if (count) memcpy(dst, vm_base + ea, count);
+    return 0;
+}
+
+static int guest_write(void *ctx, uint32_t ea, const void *src, size_t count)
+{
+    (void)ctx;
+    if (!guest_access(ea, count, 1)) return -1;
+    if (count) vm_memcpy_to(ea, src, count); /* guest/SPU coherence */
+    return 0;
+}
+
+#ifdef GT6_NATIVE_G27_HLE_ABI_COMPLETE
+/* Use the same late-Init recovery as the tested 0.7.8 HLE DLL. GT6 can
+ * RegisterExtraLdd before ever calling Init; both paths must allocate the
+ * stable guest descriptors and start the PPU callback worker atomically
+ * with session setup. This function runs under Gt6UsbSync's mutex. */
+static uint32_t prepare_guest_usb_session(void *unused)
+{
+    (void)unused;
+    if (!s_guest_descriptors_page)
+        s_guest_descriptors_page = gt6_native_guest_alloc_descriptor_page();
+    if (!s_guest_descriptors_page || !native_usb_callback_worker_start())
+        return 0;
+    return s_guest_descriptors_page;
+}
+#endif
+
+static int64_t native_dispatch(ppu_context *ctx, uint32_t number)
+{
+    if (!s_usb) return (int64_t)(int32_t)0x80010002u;
+    const Gt6UsbAbiResult result = gt6_usb_sync_call(s_usb, number,
+        ctx->gpr, host_now_ms(), 1 /* #540 waits on real event */);
+    uint32_t guest_status = 0x80010002u;
+    if (!gt6_usb_abi_guest_result(result, &guest_status)) {
+        fprintf(stderr, "[gt6-native-usb] unhandled/invalid syscall %u result=%d wait=%u\n",
+                number, result.value, (unsigned)result.must_wait);
+    }
+    if (env_equals("GT6_NATIVE_G27_TRACE", "1") &&
+        (number != 540 || result.value < 0)) {
+        static unsigned trace_count;
+        if (trace_count++ < 500) {
+            fprintf(stderr, "[gt6-native-usb] #%u r3=%08X result=%08X\n",
+                    number, (unsigned)ctx->gpr[3], guest_status);
+        }
+    }
+    return (int64_t)(int32_t)guest_status;
+}
+
+int32_t gt6_native_g27_hle_dispatch(Gt6HleUsbOp op, const uint64_t args[8])
+{
+#ifndef GT6_NATIVE_G27_HLE_ABI_COMPLETE
+    /* The upstream cellUsbd stubs have wrong guest ABI prototypes and omit
+     * the game's import NIDs for InterruptTransfer, ScanStaticDescriptor and
+     * RegisterExtraLdd. A partial bridge must NEVER silently claim success. */
+    (void)op;
+    (void)args;
+    return (int32_t)0x80110001u;
+#else
+    if (!s_usb || !gt6_native_g27_enabled() || !args)
+        return (int32_t)0x80110001u; /* cellUsbd not initialized */
+    const int32_t result = gt6_usb_sync_hle_call_prepared(s_usb, op, args,
+                              host_now_ms(), prepare_guest_usb_session, NULL);
+    if (env_equals("GT6_NATIVE_G27_TRACE", "1")) {
+        static unsigned counts[GT6_HLE_USB_OP_COUNT];
+        if ((unsigned)op < sizeof counts / sizeof counts[0] &&
+            counts[op]++ < 32)
+            fprintf(stderr, "[gt6-native-usb/hle] op=%u arg0=%08X arg1=%08X "
+                            "arg2=%08X result=%08X\n",
+                    (unsigned)op, (unsigned)args[0], (unsigned)args[1],
+                    (unsigned)args[2], (unsigned)result);
+    }
+    return result;
+#endif
+}
+
+#ifdef GT6_NATIVE_G27_HLE_ABI_COMPLETE
+/* Guest USB transfers and joystick input are independent jobs. A render
+ * stall or a guest callback waiting on the RSX must not freeze G29 axes.
+ * Keep SDL ownership in the existing pad backend, guarded by pad_lock_try(). */
+static atomic_int s_input_worker_stop;
+#ifdef _WIN32
+static HANDLE s_input_worker_handle;
+static DWORD s_input_worker_id;
+static DWORD WINAPI native_input_worker_entry(LPVOID unused)
+#else
+static pthread_t s_input_worker_thread;
+static int s_input_worker_started;
+static void *native_input_worker_entry(void *unused)
+#endif
+{
+    (void)unused;
+    while (!atomic_load_explicit(&s_input_worker_stop, memory_order_acquire)) {
+        gt6_native_g27_host_tick();
+#ifdef _WIN32
+        Sleep(4);
+#else
+        struct timespec interval = {0, 4000000L};
+        (void)nanosleep(&interval, NULL);
+#endif
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static void native_input_worker_shutdown(void)
+{
+    atomic_store_explicit(&s_input_worker_stop, 1, memory_order_release);
+#ifdef _WIN32
+    if (!s_input_worker_handle) return;
+    if (GetCurrentThreadId() != s_input_worker_id)
+        (void)WaitForSingleObject(s_input_worker_handle, 2000);
+    CloseHandle(s_input_worker_handle);
+    s_input_worker_handle = NULL;
+#else
+    if (!s_input_worker_started) return;
+    if (!pthread_equal(pthread_self(), s_input_worker_thread))
+        (void)pthread_join(s_input_worker_thread, NULL);
+    s_input_worker_started = 0;
+#endif
+}
+
+static int native_input_worker_start(void)
+{
+    static int exit_hook_registered;
+#ifdef _WIN32
+    if (s_input_worker_handle) return 1;
+#else
+    if (s_input_worker_started) return 1;
+#endif
+    atomic_store_explicit(&s_input_worker_stop, 0, memory_order_release);
+#ifdef _WIN32
+    s_input_worker_handle = CreateThread(NULL, 0, native_input_worker_entry,
+                                         NULL, 0, &s_input_worker_id);
+    if (!s_input_worker_handle) return 0;
+#else
+    if (pthread_create(&s_input_worker_thread, NULL,
+                       native_input_worker_entry, NULL) != 0) return 0;
+    s_input_worker_started = 1;
+#endif
+    if (!exit_hook_registered) {
+        if (atexit(native_input_worker_shutdown) != 0) {
+            native_input_worker_shutdown();
+            return 0;
+        }
+        exit_hook_registered = 1;
+    }
+    fprintf(stderr, "[gt6-native-usb] independent 4-ms SDL wheel sampler started\n");
+    return 1;
+}
+
+/* Exported by the GT6-only, verified pinned-source patch 0080. Unlike raw
+ * ppu_guest_call(), this returns 0 if OPD was invalid or not registered. */
+extern int gt6_ppu_guest_call_checked(uint32_t opd, const uint64_t args[8],
+                                      uint64_t *result_r3);
+
+static int native_invoke_usb_guest(void *opaque, uint32_t opd,
+                                   uint32_t device_id, int32_t *guest_result)
+{
+    (void)opaque;
+    if (!guest_result) return 0;
+    const uint64_t args[8] = { device_id, 0, 0, 0, 0, 0, 0, 0 };
+    uint64_t r3 = 0;
+    if (!gt6_ppu_guest_call_checked(opd, args, &r3)) {
+        fprintf(stderr, "[gt6-native-usb] LDD PPU callback rejected: "
+                        "unregistered/unreadable OPD=%08X\n", opd);
+        return 0;
+    }
+    *guest_result = (int32_t)(uint32_t)r3;
+    if (env_equals("GT6_NATIVE_G27_TRACE", "1")) {
+        static unsigned log_n;
+        if (log_n++ < 32)
+            fprintf(stderr, "[gt6-native-usb] LDD callback OPD=%08X "
+                            "device=%08X guest_r3=%08X\n",
+                    opd, device_id, (uint32_t)r3);
+    }
+    return 1;
+}
+
+unsigned gt6_native_g27_hle_pump_ppu_callbacks(unsigned max_jobs)
+{
+    if (!s_usb || !gt6_native_g27_enabled()) return 0;
+    /* Invoked by the dedicated USB worker. The pinned PPU runtime supports
+     * guest callbacks on independent host threads, allocating their own
+     * guest callback stack and scratch PPU context. No SDL thread is used. */
+    return gt6_usb_sync_hle_pump_callbacks(s_usb, native_invoke_usb_guest,
+                                            NULL, max_jobs);
+}
+
+static int native_invoke_usb_done(void *opaque, uint32_t opd,
+                                   int32_t result, int32_t count,
+                                   uint32_t guest_arg)
+{
+    (void)opaque;
+    const uint64_t args[8] = { (uint32_t)result, (uint32_t)count,
+                               guest_arg, 0, 0, 0, 0, 0 };
+    uint64_t ignored_r3 = 0;
+    /* The PPU callback is void(result,count,arg); r3 is intentionally ignored.
+     * An unregistered OPD does not count as a delivered completion. */
+    const int invoked = gt6_ppu_guest_call_checked(opd, args, &ignored_r3);
+    if (!invoked)
+        fprintf(stderr, "[gt6-native-usb] USB DoneCallback rejected: "
+                        "unregistered/unreadable OPD=%08X\n", opd);
+    else if (env_equals("GT6_NATIVE_G27_TRACE", "1")) {
+        static unsigned log_n;
+        if (log_n++ < 32)
+            fprintf(stderr, "[gt6-native-usb] DoneCallback OPD=%08X "
+                            "result=%08X bytes=%d arg=%08X\n",
+                    opd, (uint32_t)result, count, guest_arg);
+    }
+    return invoked;
+}
+
+unsigned gt6_native_g27_hle_pump_ppu_done(unsigned max_jobs)
+{
+    if (!s_usb || !gt6_native_g27_enabled()) return 0;
+    /* Transfer completion callbacks run asynchronously on the same dedicated
+     * host USB worker, never inside the submitting HLE function or SDL poll. */
+    return gt6_usb_sync_hle_pump_done(s_usb, native_invoke_usb_done,
+                                       NULL, max_jobs);
+}
+
+/* The native port already invokes recompiled guest callbacks from independent
+ * host threads (ppu_loader.cpp, ppu_cb_stack_sp and guest_call). Reuse that
+ * facility; never borrow the SDL polling thread or hold the USB bus mutex
+ * while executing guest instructions. */
+#ifdef _WIN32
+static HANDLE s_usb_worker_handle;
+static DWORD s_usb_worker_id;
+static DWORD WINAPI native_usb_worker_entry(LPVOID unused)
+#else
+static pthread_t s_usb_worker_thread;
+static int s_usb_worker_started;
+static void *native_usb_worker_entry(void *unused)
+#endif
+{
+    (void)unused;
+    while (gt6_usb_sync_hle_wait_work(s_usb)) {
+        /* Each pump has a finite budget. A new iteration waits if no jobs
+         * remain; incoming LDD registrations, transfers and USB hotplug wake
+         * the condition variable without timed polling. */
+        (void)gt6_native_g27_hle_pump_ppu_callbacks(4);
+        (void)gt6_native_g27_hle_pump_ppu_done(GT6_HLE_DONE_CAPACITY);
+    }
+#ifdef _WIN32
+    return 0;
+#else
+    return NULL;
+#endif
+}
+
+static void native_usb_worker_shutdown(void)
+{
+#ifdef _WIN32
+    if (!s_usb_worker_handle) return;
+#else
+    if (!s_usb_worker_started) return;
+#endif
+    if (s_usb) gt6_usb_sync_shutdown(s_usb);
+#ifdef _WIN32
+    if (GetCurrentThreadId() != s_usb_worker_id)
+        (void)WaitForSingleObject(s_usb_worker_handle, 2000);
+    CloseHandle(s_usb_worker_handle);
+    s_usb_worker_handle = NULL;
+#else
+    if (!pthread_equal(pthread_self(), s_usb_worker_thread))
+        (void)pthread_join(s_usb_worker_thread, NULL);
+    s_usb_worker_started = 0;
+#endif
+}
+
+static int native_usb_callback_worker_start(void)
+{
+    static int exit_hook_registered;
+#ifdef _WIN32
+    if (s_usb_worker_handle) return 1;
+    s_usb_worker_handle = CreateThread(NULL, 0, native_usb_worker_entry,
+                                       NULL, 0, &s_usb_worker_id);
+    if (!s_usb_worker_handle) return 0;
+#else
+    if (s_usb_worker_started) return 1;
+    if (pthread_create(&s_usb_worker_thread, NULL,
+                       native_usb_worker_entry, NULL) != 0) return 0;
+    s_usb_worker_started = 1;
+#endif
+    if (!exit_hook_registered) {
+        if (atexit(native_usb_worker_shutdown) != 0) {
+            native_usb_worker_shutdown();
+            return 0;
+        }
+        exit_hook_registered = 1;
+    }
+    fprintf(stderr, "[gt6-native-usb] asynchronous PPU USB callback worker started; "
+                    "SDL motor still gated separately\n");
+    return 1;
+}
+#endif
+
+#define USB_HANDLER(n) static int64_t native_##n(ppu_context *ctx) { return native_dispatch(ctx, n); }
+USB_HANDLER(530)
+USB_HANDLER(531)
+USB_HANDLER(532)
+USB_HANDLER(533)
+USB_HANDLER(534)
+USB_HANDLER(537)
+USB_HANDLER(538)
+USB_HANDLER(539)
+USB_HANDLER(540)
+USB_HANDLER(543)
+USB_HANDLER(545)
+USB_HANDLER(559)
+#undef USB_HANDLER
+
+void gt6_native_g27_register_syscalls(lv2_syscall_table *tbl)
+{
+    if (!tbl || !env_equals("GT6_NATIVE_G27", "1")) return;
+#ifndef GT6_NATIVE_G27_HLE_ABI_COMPLETE
+    /* Do not consume the G29 as a pad-bypassed 'native wheel' in a binary
+     * that cannot announce it through the game's real cellUsbd imports. */
+    fprintf(stderr, "[gt6-native-usb] GT6_NATIVE_G27 requested, but native "
+                    "cellUsbd HLE was not built; leaving original input "
+                    "and USB handlers unchanged\n");
+    return;
+#else
+    if (!s_usb) {
+        gt6_perf_init();
+        s_usb = gt6_usb_sync_create_with_guest_io(UINT32_MAX, NULL, guest_read, guest_write);
+    }
+    if (!s_usb) {
+        fprintf(stderr, "[gt6-native-usb] bridge init FAILED; existing handlers left intact\n");
+        return;
+    }
+    if (!native_input_worker_start()) {
+        fprintf(stderr, "[gt6-native-usb] input sampler start FAILED; native USB not registered\n");
+        gt6_usb_sync_destroy(s_usb);
+        s_usb = NULL;
+        return;
+    }
+#define REG(n) lv2_syscall_register(tbl, n, native_##n)
+    REG(530); REG(531); REG(532); REG(533); REG(534);
+    REG(537); REG(538); REG(539); REG(540);
+    REG(543); REG(545); REG(559);
+#undef REG
+    /* Only registers when the entire HLE ABI is explicitly compiled in.
+     * Normal builds remain untouched: no unsafe partial cellUsbd handlers. */
+    gt6_hle_register_handlers();
+    fprintf(stderr, "[gt6-native-usb] virtual G27 LV2 active (046d:c29b); motor torque %s\n",
+            gt6_native_g27_torque_requested() ? "opt-in requested" : "DISABLED");
+#endif
+}
+
+void gt6_native_g27_attach(void *motor_ctx, Gt6FfbPumpSend send,
+                           Gt6FfbPumpStop stop)
+{
+    if (!gt6_native_g27_enabled() || s_attached) return;
+    gt6_g29_motion_init(&s_motion);
+    gt6_ffb_pump_init(&s_pump, motor_ctx, send, stop);
+    const float gain = native_motor_gain();
+    gt6_usb_sync_ffb_set_gain(s_usb, gain);
+    gt6_usb_sync_ffb_set_watchdog(s_usb, 0);
+    (void)gt6_ffb_pump_configure_native(&s_pump, gain);
+    if (env_equals("GT6_NATIVE_G27_INVERT", "1")) s_pump.polarity = -1;
+    (void)gt6_usb_sync_connect_motor(s_usb, &s_pump,
+                                     gt6_native_g27_torque_requested() && send && stop);
+    s_attached = 1;
+    fprintf(stderr, "[gt6-native-usb] physical G29 attached; pad mapping bypassed; FFB %s; gain=%d%%; invert=%d\n",
+            s_pump.enabled ? "ARMED (guest reports only)" : "MUTED",
+            (int)(gain * 100.f + .5f), s_pump.polarity < 0);
+}
+
+void gt6_native_g27_poll(const Gt6G29RawInput *raw, uint64_t now_ms)
+{
+    if (!s_attached || !raw || !s_usb) return;
+    Gt6G27Input g27;
+    gt6_g29_to_g27(raw, &g27);
+    gt6_usb_sync_set_input(s_usb, &g27);
+    gt6_g29_motion_update(&s_motion, raw->steer, now_ms);
+    if (env_equals("GT6_NATIVE_G27_TRACE", "1")) {
+        const uint64_t report = gt6_usb_sync_last_ffb_report_ms(s_usb);
+        if (report && report != s_last_guest_ffb_ms) {
+            static unsigned reports;
+            if (reports++ < 32 || (reports % 128u) == 0)
+                fprintf(stderr, "[gt6-native-usb] FFB FROM GUEST #%u at %llu ms; motor %s\n",
+                        reports, (unsigned long long)report,
+                        s_pump.enabled ? "armed" : "muted");
+            s_last_guest_ffb_ms = report;
+        }
+    }
+    if (s_pump.enabled) {
+        const int status = gt6_usb_sync_ffb_tick(s_usb, &s_pump,
+                          s_motion.position, s_motion.velocity, now_ms);
+        if (status == GT6_PUMP_FAULT) {
+            fprintf(stderr, "[gt6-native-usb] motor output FAULT: latched OFF\n");
+        }
+    }
+    if (env_equals("GT6_NATIVE_G27_TRACE", "1") &&
+        (!s_last_log_ms || now_ms - s_last_log_ms >= 3000)) {
+        fprintf(stderr, "[gt6-native-usb] input steer=%u throttle=%u brake=%u clutch=%u\n",
+                (unsigned)g27.steering, (unsigned)g27.throttle,
+                (unsigned)g27.brake, (unsigned)g27.clutch);
+        s_last_log_ms = now_ms;
+    }
+}
+
+void gt6_native_g27_detach(void)
+{
+    if (!s_attached || !s_usb) return;
+    (void)gt6_usb_sync_ffb_enable(s_usb, &s_pump, 0);
+    gt6_usb_sync_set_connected(s_usb, 0);
+    s_attached = 0;
+    s_last_guest_ffb_ms = 0;
+    gt6_g29_motion_init(&s_motion);
+    fprintf(stderr, "[gt6-native-usb] G29 detached: motor STOP + USB detach\n");
+}
