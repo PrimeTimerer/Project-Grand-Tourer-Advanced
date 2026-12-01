@@ -19,13 +19,20 @@ Na czystym checkout z submodułem:
 ~~~sh
 python3 tools/apply_native_g27_patches.py
 make -C gt6-native-g27 test
+make -C gt6-native-g27 source-integration-check
 make -C gt6-native-g27 integration-test
 ~~~
 
 Pierwsze polecenie sprawdza pin i czystość runtime, po czym aplikuje
 standardowe patche 0001–0090 i natywny G27 0091. Integration-test uruchamia
 rzeczywisty allocator z przypiętego runtime; pozostałe testy wykorzystują
-shim SDL/PPU. Zestaw nie zastępuje testu na Windows.
+shim SDL/PPU. `source-integration-check` kompiluje samą składnię prawdziwego
+host bindingu i rejestracji HLE z nagłówkami przypiętego ps3recomp; nie
+zastępuje linkowania ani pełnej kompilacji na Windows.
+CI dodatkowo pobiera wyłącznie oficjalny kod źródłowy SDL 2.32.10
+(commit `5d249570...`) i wykonuje `source-sdl-check`: kompilację składni
+prawdziwego `cellPad.c` oraz `sdl_ffb_backend.c` względem oryginalnych
+nagłówków SDL, a nie testowego shimu.
 
 ## Kompilacja na Windows
 

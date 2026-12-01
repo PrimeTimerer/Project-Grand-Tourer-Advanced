@@ -54,6 +54,12 @@ branch. The renderer patches from that branch are deliberately excluded.
 - USB changed/unchanged cadence model: check in CI.
 - Actual patched sys_memory allocator, including guest range accounting
   and avoiding an overlapping game allocation: PASS.
+- Compile-only real integration/gt6_native_runtime.c and HLE registration
+  against pinned ps3recomp runtime headers on Linux: PASS. This does not
+  check the Windows-only branch or build the generated executable.
+- Compile-only real patched cellPad.c and SDL FFB backend with unmodified
+  upstream SDL2 release-2.32.10 headers: PASS (Linux SDL backend). CI pins
+  the exact source SHA. This does not substitute for Windows hardware tests.
 - Windows full build, SDL/USB lock latency, physical FFB, p95/p99 frametime
   and audio crackling: **NOT TESTED**. See BUILD-NATIVE-G27-PL.md.
 

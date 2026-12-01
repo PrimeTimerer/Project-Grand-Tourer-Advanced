@@ -3,7 +3,7 @@ CXX ?= c++
 CFLAGS ?= -std=c11 -O2 -g -Wall -Wextra -Wpedantic
 CXXFLAGS ?= -std=c++17 -O2 -g -Wall -Wextra -Wpedantic
 
-.PHONY: test integration-test clean
+.PHONY: test integration-test source-integration-check source-sdl-check clean
 
 test: tests/test_pad_ldd tests/test_ffb_core tests/test_vusb_g27 tests/test_wheel_bus tests/test_lv2_usb_bridge tests/test_lv2_usb_sparse tests/test_lv2_usb_abi tests/test_lv2_usb_sync tests/test_hle_usb_bridge tests/test_ffb_pump tests/test_sdl_ffb_backend tests/test_usb_to_motor tests/test_g29_input tests/test_hle_nid_trace tests/test_hle_registration_inert tests/test_hle_registration_abi
 	./tests/test_pad_ldd
@@ -23,10 +23,37 @@ test: tests/test_pad_ldd tests/test_ffb_core tests/test_vusb_g27 tests/test_whee
 	./tests/test_hle_registration_inert
 	./tests/test_hle_registration_abi
 
+# The USB host binding and HLE registration are otherwise absent from the
+# mock-driven tests. Compile their actual source with the pinned ps3recomp
+# headers to catch API and include drift without needing game-generated code.
+# This is a POSIX syntax smoke check, NOT a Windows link/build validation.
+source-integration-check:
+	$(CC) $(CFLAGS) -Werror=implicit-function-declaration -D_GNU_SOURCE \
+		-DGT6_NATIVE_G27_INTEGRATION=1 -DGT6_NATIVE_G27_HLE_ABI_COMPLETE=1 \
+		-DGT6_USB_COALESCE=1 -DGT6_USB_QPC_CLOCK=1 \
+		-I../ps3recomp/include -I../ps3recomp/runtime/ppu \
+		-I../ps3recomp/runtime/syscalls -I. -Iintegration -fsyntax-only \
+		integration/gt6_native_runtime.c integration/gt6_hle_registration.c
+
+# SDL2_HEADERS_ROOT points to a directory containing SDL2/SDL.h. Use official
+# SDL2 headers here, not the much smaller fake SDL tests header. This tests
+# both the patched real cellPad integration and real FFB type declarations.
+# It is a Linux syntax check, not a Windows compiler or link test.
+source-sdl-check:
+	@test -f "$(SDL2_HEADERS_ROOT)/SDL2/SDL.h" || \
+		{ echo "Set SDL2_HEADERS_ROOT to an include root with SDL2/SDL.h"; exit 1; }
+	$(CC) $(CFLAGS) -Werror=implicit-function-declaration \
+		-D_GNU_SOURCE -DPS3RECOMP_PAD_USE_SDL2=1 \
+		-DGT6_NATIVE_G27_INTEGRATION=1 -DGT6_USB_QPC_CLOCK=1 \
+		-I"$(SDL2_HEADERS_ROOT)" -I../ps3recomp/include \
+		-I../ps3recomp/runtime/ppu -I../ps3recomp/runtime/syscalls \
+		-I. -Iintegration -fsyntax-only ../ps3recomp/libs/input/cellPad.c \
+		sdl_ffb_backend.c
+
 # Tests actual patched ps3recomp allocator code, not just the model. This
 # requires running tools/apply_native_g27_patches.py first on a clean submodule.
 # The fixture uses mmap/MAP_NORESERVE and is intended for Linux CI.
-integration-test: tests/test_guest_descriptor_allocator_integration
+integration-test: source-integration-check tests/test_guest_descriptor_allocator_integration
 	./tests/test_guest_descriptor_allocator_integration
 
 tests/test_guest_descriptor_allocator_integration: tests/test_guest_descriptor_allocator.c ../ps3recomp/runtime/syscalls/sys_memory.c
