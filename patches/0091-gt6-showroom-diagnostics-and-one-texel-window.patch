@@ -1,0 +1,304 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 20333ab..133e50e 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5979,6 +5979,28 @@ static int ld_seq_feedback_on(void)
+     if (on < 0) { const char* e = getenv("LD_SEQ_FEEDBACK"); on = (e && *e == '0') ? 0 : 1; }
+     return on;
+ }
++/* [GT6 0190] (public issue #28, the car-selection showroom flickers) A tiny texture (at most 2x2 texels) that starts at
++ * a registered display buffer's address, drawn while the render target IS that display buffer's surface. Gran Turismo 6
++ * binds a 1x1 dummy cube (fmt 0x85, pitch 0) at VRAM 0x0 = display buffer 0 in the showroom. Frames rendered into
++ * display buffers 1 and 2 read it from guest memory (no surface can stand in for a pitch-0 cube), but frames rendered
++ * into display buffer 0 took the "reads its own render target" branch below and got the target's own top-left texel:
++ * another value in every third frame, so the whole showroom changed brightness (hidden run rr1 at 2560x1440: background
++ * 96.5 in display-0 frames against 174.7). Now those read guest memory as the other two do. LD_DUMMY_AT_DISPLAY=0 = as
++ * before. */
++static int ld_dummy_at_display_target(u32 target, const rsx_dsp_texture* t)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_DUMMY_AT_DISPLAY"); on = !(e && *e == '0'); }
++    if (!on || t->width > 2u || t->height > 2u) return 0;
++    const surface_t* s = &g.surfaces[target];
++    if (s->location != t->location || s->offset != t->offset) return 0;
++    for (u32 k = 0; k < 8u; k++) {
++        const display_buffer_t* d = &g.display_buffers[k];
++        if (d->valid && d->location == s->location && d->offset == s->offset && s->gw >= d->width && s->gh >= d->height)
++            return 1;
++    }
++    return 0;
++}
+ /* A post-effect can read a subrect of its current render target through a
+  * different guest offset. A separate surface at that offset can be leftover
+  * from an older pass. Use the current target when it wrote newer, fully
+@@ -6022,6 +6044,39 @@ static int surface_window(u32 si, const rsx_dsp_texture* t, int dbg)
+ {
+     return surface_window_at(si, t, dbg, 0, 0);
+ }
++/* [GT6 0190] (public issue #28) A TINY texture (one texel, 2D) that resolves to a render surface larger than itself reads that
++ * surface's top-left texels, as on the console (a 1x1 texture at VRAM 0x0 is one texel of display buffer 0). Gran Turismo 6
++ * binds such a dummy where a material has no texture of its own; it is declared swizzled with pitch 0, so surface_window
++ * refused it (not linear, pitch != the surface's) and the WHOLE surface was bound: the scene then sampled the whole picture of
++ * display buffer 0 at the shader's own coordinates, and its lighting followed whichever picture the surface held (period 3).
++ * Here the same texel layout is read through the surface's own pitch. -1 = no window (other texel size, float surface, an
++ * exact-size 1x1 surface, no window texture): the caller decodes guest memory instead of binding the whole surface.
++ * OFF by default (LD_TINY_TEX_WINDOW=1 = on): run rr4 bound the dummies this way ("tiny-window") but the showroom's
++ * display-0 frames stayed darker (background 84.6 against 110.4), so this is not the flicker's cause. Open: with it on, a
++ * one-texel texture of another texel size whose target shares its address (the shadow pass's 0x94 dummy at 0x0) falls into
++ * the self-feedback copy below instead of the guest decode. */
++static int ld_tiny_tex_window_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_TINY_TEX_WINDOW"); on = e && *e == '1'; }
++    return on;
++}
++static int ld_tiny_tex_for_surface(u32 si, const rsx_dsp_texture* t)
++{
++    /* one texel only: for 1x1 the console's read (the texel at the address) and a window of the surface's top-left texel
++     * are the same whatever the texture's layout; a swizzled 2x2 would read the row's first four pixels instead */
++    if (!ld_tiny_tex_window_on() || t->dimension != 2u || t->cubemap || t->width != 1u || t->height != 1u)
++        return 0;
++    const surface_t* s = &g.surfaces[si];
++    return s->tex && s->pitch && (s->gw > t->width || s->gh > t->height);   /* not the exact-size alias of a tiny surface */
++}
++static int surface_tiny_window(u32 si, const rsx_dsp_texture* t, int dbg)
++{
++    rsx_dsp_texture w = *t;
++    w.format |= TEX_FMT_LINEAR;
++    w.pitch = g.surfaces[si].pitch;
++    return surface_window_at(si, &w, dbg, 0, 0);
++}
+ static int surface_window_at(u32 si, const rsx_dsp_texture* t, int dbg, u32 ox, u32 oy)
+ {
+     surface_t* s = &g.surfaces[si];
+@@ -9592,6 +9647,61 @@ static int g_ld_ap_refused;             /* the pipeline workers did not take the
+ static struct { int on; u32 vs_len, ps_len; u64 vs_hash, ps_hash; } g_ld_bp_hint;
+ static struct { unsigned long long started, finished, sync_final, skipped_draws, immediate, refused;
+                 u32 max_frames, report_frame; } g_ld_ap;
++/* LD_SHOWROOM_DIAG=1 (diagnostic only, public issue #28 "car selection flickers"): one line per presented frame - the
++ * blend constants the frame's draws used (the first 8), how many draws the async PSO path left out in it, the flipped
++ * display buffer, the target and the first bytes of guest VRAM 0x0 (a 1x1 dummy cube at offset 0 reads them). */
++static struct { u32 n; float first[8][3]; unsigned long long skipped_at; } g_ld_sr;
++/* LD_SHOWROOM_BINDS=1 (diagnostic only, issue #28): the texture binds of the draws of a frame that read an address inside
++ * a display buffer or that were not resolved by the plain guest decode, with the path each one took. The lines of a frame
++ * are kept here and printed at its present, for the first 2 frames of each display buffer from frame
++ * LD_SHOWROOM_BINDS_FROM (default 3000); identical lines are printed once (first draw index), 4000 lines at most.
++ * Nothing but this text depends on it. */
++#define LD_SB_BUF (1u << 20)
++static char g_ld_sb_buf[LD_SB_BUF];
++static u32 g_ld_sb_len, g_ld_sb_lines, g_ld_sb_total, g_ld_sb_draw, g_ld_sb_done[8], g_ld_sb_seen[256], g_ld_sb_nseen;
++static const char ld_sb_guest[] = "guest";
++static int ld_sb_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_SHOWROOM_BINDS"); on = e && *e == '1'; }
++    return on;
++}
++static u32 ld_sb_from(void)
++{
++    static long v = -1;
++    if (v < 0) { const char* e = getenv("LD_SHOWROOM_BINDS_FROM"); v = (e && *e) ? atol(e) : 3000; if (v < 0) v = 0; }
++    return (u32)v;
++}
++static void ld_sb_note(u32 target, u32 u, const rsx_dsp_texture* t, const char* path, int found, u32 slot)
++{
++    if (!ld_sb_on() || g_ld_frames < ld_sb_from() || g_ld_sb_total >= 4000u || g_ld_sb_lines >= 1500u ||
++        g_ld_sb_len + 600u > LD_SB_BUF || target >= g.n_surfaces) return;
++    int at_display = 0, tgt_display = -1;
++    for (u32 k = 0; k < 8u; k++) {
++        const display_buffer_t* d = &g.display_buffers[k];
++        if (!d->valid || d->location != t->location) continue;
++        if (t->offset >= d->offset && (unsigned long long)t->offset < (unsigned long long)d->offset + (unsigned long long)d->pitch * d->height)
++            at_display = 1;
++    }
++    for (u32 k = 0; k < 8u; k++) {
++        const display_buffer_t* d = &g.display_buffers[k];
++        if (d->valid && d->location == g.surfaces[target].location && d->offset == g.surfaces[target].offset) tgt_display = (int)k;
++    }
++    if (!at_display && path == ld_sb_guest && slot != SRV_WHITE) return;
++    const surface_t* ts = &g.surfaces[target];
++    u32 key = (t->offset * 2654435761u) ^ (t->width << 7) ^ (t->height << 17) ^ (t->format << 3) ^ (u << 27) ^ (target * 40503u) ^
++              ((u32)(found + 2) << 11) ^ (slot * 2246822519u) ^ (t->cubemap ? 0x55u : 0u);
++    for (const char* c = path; *c; c++) key = key * 31u + (u32)(unsigned char)*c;
++    for (u32 i = 0; i < g_ld_sb_nseen; i++) if (g_ld_sb_seen[i] == key) return;
++    if (g_ld_sb_nseen < 256u) g_ld_sb_seen[g_ld_sb_nseen++] = key;
++    const int n = snprintf(g_ld_sb_buf + g_ld_sb_len, LD_SB_BUF - g_ld_sb_len,
++        "[showroom-binds]   draw %u tgt %u (%u:0x%X %ux%u host %ux%u%s, display %d) unit %u tex %u:0x%X %ux%u fmt=0x%02X %s pitch=%u%s "
++        "path=%s found=%d slot=%u\n",
++        g_ld_sb_draw, target, ts->location, ts->offset, ts->gw, ts->gh, ts->w, ts->h, ld_upscaled(ts) ? " upscaled" : "", tgt_display,
++        u, t->location, t->offset, t->width, t->height, t->format, t->cubemap ? "cube" : (t->dimension == 3u ? "3D" : "2D"), t->pitch,
++        ld_dummy_at_display_target(target, t) ? " [dummy-at-display-target]" : "", path, found, slot);
++    if (n > 0 && (u32)n < LD_SB_BUF - g_ld_sb_len) { g_ld_sb_len += (u32)n; g_ld_sb_lines++; }
++}
+ static int ld_ap_on(void)
+ {
+     static int on = -1;
+@@ -16048,6 +16158,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+           }
+       } }
+     g_ld_fb_bound_n = 0;
++    if (ld_sb_on()) g_ld_sb_draw++;
+     for (u32 u = 0; u < SRV_TABLE_SIZE; u++) {
+         rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
+         /* LD_PS1_BUF0=1 -- DIAGNOSTIC, not a fix. Force a 24-bit PS1 VRAM
+@@ -16069,6 +16180,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         int fw_at = -1;
+         u32 fb_x, fb_y;
+         texture_mask |= 1u << u;
++        const char* sb_path = ld_sb_guest; int sb_found = -1;   /* LD_SHOWROOM_BINDS */
+         smp_slots[u] = sampler_slot(&t, sampler_key(&t));
+         /* Pick WHICH surface at this offset to sample.
+          *
+@@ -16120,6 +16232,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+               (g.surfaces[target].fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u) == tb_want;
+           sampled = ld_fragment_surface_find(&t, target, tb_want, by_fmt, self_exact);
+           if (sampled >= 0 && !ld_surface_alias_ok((u32)sampled, &t)) sampled = -1;   /* [GT6 0045] */
++          sb_found = sampled;
+           /* LD_ALIAS_PICK=<hex offset> (diagnostic): which surface a texture at that address reads, a line whenever
+            * a unit's answer changes - with every surface at the address, its last draw and its guard state. */
+           { static long pick_at = -2; static u32 pick_said; static int last_pick[16];
+@@ -16233,14 +16346,19 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         /* ...unless a surface IS the cube's memory: then the cube is filled from it on the GPU (surface_cube_window). */
+         if (t.cubemap && ld_surface_mirror_max() && ld_cube_window_on()) {
+             const int cw = surface_cube_window(&t);
+-            if (cw >= 0) { slots[u] = (u32)cw; g_ld_bind_surf++; continue; }
++            if (cw >= 0) { slots[u] = (u32)cw; g_ld_bind_surf++; ld_sb_note(target, u, &t, "cube-window", sb_found, slots[u]); continue; }
+         }
+         /* ... or its six faces are six surfaces ([GT6 0149]: the cars' light maps) */
+         if (t.cubemap) {
+             const int cf = surface_cube_faces(&t, target);
+-            if (cf >= 0) { slots[u] = (u32)cf; g_ld_bind_surf++; g_ld_light_units |= 1u << u; continue; }
++            if (cf >= 0) { slots[u] = (u32)cf; g_ld_bind_surf++; g_ld_light_units |= 1u << u; ld_sb_note(target, u, &t, "cube-faces", sb_found, slots[u]); continue; }
++        }
++        if (sampled >= 0 && t.cubemap && ld_surface_mirror_max()) { sampled = -1; sb_path = "cube-surface-refused"; }
++        if (sampled >= 0 && ld_tiny_tex_for_surface((u32)sampled, &t)) {      /* [issue #28] a tiny texture is a texel, not the picture */
++            const int tw = surface_tiny_window((u32)sampled, &t, 0);
++            if (tw >= 0) { slots[u] = (u32)tw; g_ld_bind_surf++; ld_sb_note(target, u, &t, "tiny-window", sampled, slots[u]); continue; }
++            sampled = -1; sb_path = "tiny-guest";
+         }
+-        if (sampled >= 0 && t.cubemap && ld_surface_mirror_max()) sampled = -1;
+         if (sampled < 0 && LD_DIAG_ENABLED("LD_ALIAS_DBG")) {
+             static u32 n_dbg = 0;
+             if (PS3_LOG_FIRST(n_dbg, 24)) {
+@@ -16263,8 +16381,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+              * LD_FEEDBACK_WINDOW=0 = the whole copy, as before. */
+             static int fbw = -1;
+             if (fbw < 0) { const char* e = getenv("LD_FEEDBACK_WINDOW"); fbw = (e && *e == '0') ? 0 : 1; }
+-            const int fw = fbw ? surface_window(target, &t, LD_DIAG_ENABLED("LD_ALIAS_DBG")) : -1;
++            int fw = fbw ? surface_window(target, &t, LD_DIAG_ENABLED("LD_ALIAS_DBG")) : -1;
++            if (fw < 0 && ld_tiny_tex_for_surface(target, &t)) fw = surface_tiny_window(target, &t, 0);   /* [issue #28] */
+             slots[u] = fw >= 0 ? (u32)fw : surface_feedback_srv(target);
++            sb_path = fw >= 0 ? "self-feedback-window" : "self-feedback-copy";
+             g_ld_bind_surf++;
+             if (g_ld_fb_bound_n < 4) {
+                 g_ld_fb_bound[g_ld_fb_bound_n].si = target;
+@@ -16276,6 +16396,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             /* The texture is the target's own memory from some row on (see ld_seq_feedback_on).
+              * GT6 motion blur also reads the lower half of an FP16 atlas: 0x2590000 = 0x22C0000 + 8192*360. */
+             slots[u] = (u32)fw_at;
++            sb_path = "feedback-subrect";
+             g_ld_bind_surf++;
+             if (g_ld_fb_bound_n < 4) {
+                 g_ld_fb_bound[g_ld_fb_bound_n].si = target;
+@@ -16310,9 +16431,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             }
+             {   /* a smaller texture reads the surface's top-left samples, texel for sample */
+                 const int sw = surface_window((u32)sampled, &t, alias_dbg);
+-                if (sw >= 0) { slots[u] = (u32)sw; g_ld_bind_surf++; continue; }
++                if (sw >= 0) { slots[u] = (u32)sw; g_ld_bind_surf++; ld_sb_note(target, u, &t, "surface-window", sampled, slots[u]); continue; }
+             }
+             slots[u] = SRV_SURFACE_BASE + sampled;
++            sb_path = "surface";
+             g_ld_bind_surf++;
+             int seen = 0;
+             for (u32 k = 0; k < n_surf_used; k++) if (surf_used[k] == (u32)sampled) seen = 1;
+@@ -16391,6 +16513,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                 /* (the snapshot, or its top-left part for a smaller texture read with normalised coordinates) */
+                 ID3D12Resource* const zres = zdepth_window((u32)sampled_depth, &t);
+                 slots[u] = SRV_ZDEPTH_BASE + sampled_depth;
++                sb_path = "zdepth";
+                 if (ld_typed_textures_on()) {
+                     /* Each unit can view the same depth resource with a different
+                      * crossbar. The GPU table captures this CPU descriptor before
+@@ -16409,12 +16532,15 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                     zdepth_used[n_zdepth_used++] = (u32)sampled_depth;
+             } else if (zs_slot) {
+                 slots[u] = zs_slot;
++                sb_path = "zstencil";
+                 g_ld_bind_surf++;
+             } else {
+                 slots[u] = texture_srv_slot(&t);
+                 if (slots[u] == SRV_WHITE) g_ld_bind_white++; else g_ld_bind_real++;
++                if (sb_path == ld_sb_guest && slots[u] == SRV_WHITE) sb_path = "guest-white";
+             }
+         }
++        ld_sb_note(target, u, &t, sb_path, sb_found, slots[u]);
+     }
+ 
+     if (g_ld_light_units) {                            /* (tests: LD_LIGHT_DIAG, see surface_cube_faces) */
+@@ -16741,6 +16867,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+               for (int q = 0; q < 4; q++) if (!(c[q] == c[q])) c[q] = 0.0f;       /* (a half NaN) */
+               if (rgb_alpha && !rgb_colour) c[0] = c[1] = c[2] = c[3];
+               g_ld_blend_const.draws++;
++              if (g_ld_sr.n < 8u) { g_ld_sr.first[g_ld_sr.n][0] = c[0]; g_ld_sr.first[g_ld_sr.n][1] = c[1]; g_ld_sr.first[g_ld_sr.n][2] = c[2]; }
++              g_ld_sr.n++;
+               if (rgb_alpha && rgb_colour) g_ld_blend_const.mixed++;
+               { static u32 told, told_float;
+                 const int fl = sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16;
+@@ -16888,10 +17016,15 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             z->ux = tux; z->uy = tuy;
+         } else if ((depth_state.depth_test || depth_state.stencil_enable) && (zux != tux || zuy != tuy)) {
+             static u32 said;    /* a test against pixels of another scale: not resampled (would need a copy) */
+-            if (PS3_LOG_FIRST(said, 12))
+-                fprintf(stderr, "[upscale] draw into target %u %ux%u (scale %.3f) tests %s of zeta %u:0x%X held at scale %.3f, frame %u\n",
++            static u64 n_mis; static u32 mis_first, mis_last;   /* issue #30: how long and how often, not only the first 12 */
++            if (!n_mis++) mis_first = g_ld_frames;
++            mis_last = g_ld_frames;
++            if (PS3_LOG_FIRST(said, 12) || (n_mis % 2000u) == 0u)
++                fprintf(stderr, "[upscale] draw into target %u %ux%u (scale %.3f) tests %s of zeta %u:0x%X held at scale %.3f, frame %u "
++                                "(such draws %llu, frames %u..%u; this one: depth write %d, depth test %d, stencil %d)\n",
+                         target, g.surfaces[target].gw, g.surfaces[target].gh, tux, depth_state.stencil_enable ? "stencil" : "depth",
+-                        z->location, z->offset, zux, g_ld_frames);
++                        z->location, z->offset, zux, g_ld_frames, (unsigned long long)n_mis, mis_first, mis_last,
++                        (int)depth_state.depth_write, (int)depth_state.depth_test, (int)depth_state.stencil_enable);
+         }
+     }
+     g_ld_stats.groups_executed++;
+@@ -19275,6 +19408,37 @@ void rsx_live_draw_present(u32 buffer_id)
+     { static unsigned long long packets_at_last_frame = 0;
+       g_ld_last_frame_draws = (u32)(g_ld_stats.packets_seen - packets_at_last_frame);
+       packets_at_last_frame = g_ld_stats.packets_seen; }
++    if (ld_sb_on()) {      /* LD_SHOWROOM_BINDS: the frame's lines go out for the first 2 frames of each display buffer */
++        if (g_ld_sb_len && buffer_id < 8u && g_ld_sb_done[buffer_id] < 2u && g_ld_sb_total < 4000u) {
++            g_ld_sb_done[buffer_id]++;
++            fprintf(stderr, "[showroom-binds] ---- frame %u display %u (frame %u of this display buffer), %u draws; surfaces at 0:0x0:",
++                    g_ld_frames, buffer_id, g_ld_sb_done[buffer_id], g_ld_sb_draw);
++            for (u32 i = 0; i < g.n_surfaces; i++)
++                if (g.surfaces[i].location == 0u && g.surfaces[i].offset == 0u)
++                    fprintf(stderr, " [%u] %ux%u host %ux%u colour=%d fmt=%d drawn=%u%s;", i, g.surfaces[i].gw, g.surfaces[i].gh,
++                            g.surfaces[i].w, g.surfaces[i].h, ld_surface_has_colour(&g.surfaces[i]), (int)g.surfaces[i].fmt,
++                            (unsigned)g.surfaces[i].last_draw_generation, g.surfaces[i].guard_dead ? " dead" : "");
++            fprintf(stderr, "\n");
++            g_ld_sb_buf[g_ld_sb_len] = 0;
++            fputs(g_ld_sb_buf, stderr);
++            g_ld_sb_total += g_ld_sb_lines;
++        }
++        g_ld_sb_len = 0; g_ld_sb_lines = 0; g_ld_sb_draw = 0; g_ld_sb_nseen = 0;
++    }
++    { static int sr_on = -1;      /* LD_SHOWROOM_DIAG=1 (issue #28): the frame's blend constants, left-out draws, VRAM 0x0 */
++      if (sr_on < 0) { const char* e = getenv("LD_SHOWROOM_DIAG"); sr_on = e && *e == '1'; }
++      if (sr_on) {
++          const u8* z0 = guest_ptr(0, 0, 4);
++          char seq[200]; int at = 0; seq[0] = 0;
++          for (u32 k = 0; k < g_ld_sr.n && k < 8u && at < (int)sizeof seq - 32; k++)
++              at += snprintf(seq + at, sizeof seq - (size_t)at, " %.3f/%.3f/%.3f", g_ld_sr.first[k][0], g_ld_sr.first[k][1], g_ld_sr.first[k][2]);
++          const int tv = target < MAX_SURFACES;
++          fprintf(stderr, "[showroom-diag] frame %u display %u target %d (%u:0x%X %ux%u) draws %u blend-const draws %u:%s | async-pso left out %llu | guest 0x0 = %02X%02X%02X%02X\n",
++                  g_ld_frames, buffer_id, tv ? (int)target : -1, tv ? g.surfaces[target].location : 0u, tv ? g.surfaces[target].offset : 0u,
++                  tv ? g.surfaces[target].gw : 0u, tv ? g.surfaces[target].gh : 0u, g_ld_last_frame_draws, g_ld_sr.n, seq,
++                  g_ld_ap.skipped_draws - g_ld_sr.skipped_at, z0 ? z0[0] : 0, z0 ? z0[1] : 0, z0 ? z0[2] : 0, z0 ? z0[3] : 0);
++      }
++      g_ld_sr.n = 0; g_ld_sr.skipped_at = g_ld_ap.skipped_draws; }
+     g_ld_frames++;
+     ld_ap_pump();
+     ld_surface_guard_report();

@@ -1,0 +1,732 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 0908336..c8461fe 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -235,7 +235,9 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define SRV_ZDEPTH_VIEW_BASE (SRV_ZS_VIEW_BASE + MAX_SURFACES * LD_ZS_VIEWS)
+ /* One temporary CPU view per fragment unit, copied into each draw's GPU table. */
+ #define SRV_VERTEX_PULL (SRV_ZDEPTH_VIEW_BASE + 16)
+-#define SRV_CPU_HEAP_SLOTS (SRV_VERTEX_PULL + 1)
++/* [GT6 0192] one opaque-black texel: what a cleared display buffer's first texel holds (see ld_null_tex_at_display) */
++#define SRV_BLACK_OPAQUE (SRV_VERTEX_PULL + 1)
++#define SRV_CPU_HEAP_SLOTS (SRV_VERTEX_PULL + 2)
+ #define SRV_TABLE_SIZE   16
+ /* 8192 since [GT6 0134] (it was 4096): a draw takes one or two tables and one block of each constant ring, and a dense
+  * race start has more than 4,096 of them in a frame - then the ring is full in the middle of the frame and the draw
+@@ -474,6 +476,7 @@ typedef struct {
+     ID3D12DescriptorHeap*      srv_heap;
+     u32                        srv_step, srv_ring_used;
+     ID3D12Resource*            white_tex;
++    ID3D12Resource*            black_tex;      /* [GT6 0192] SRV_BLACK_OPAQUE */
+     texcache_t                 textures[MAX_TEXTURES];
+     struct {
+         u32 active, report_frame;
+@@ -1856,6 +1859,18 @@ static const u8* guest_ptr(u32 location, u32 offset, u32 min_bytes)
+ }
+ static u64 fnv1a(const void* data, u32 n, u64 h);
+ static u64 ld_dump_surface_ppm(const char* path, const surface_t* surface);
++/* LD_SHOWROOM_STEPS (issue #28 diagnostic), defined after ld_sb_note */
++static int  ld_ss_on(void);
++static int  ld_ss_decide(void);
++static void ld_ss_pre_draw(u32 target);
++static void ld_ss_post_draw(u32 target, const D3D12_RECT* sc);
++static void ld_ss_note_take(u32 bi);
++static void ld_ss_note_upload(u32 bi, u32 target, int stage);
++static void ld_ss_note_copy(const char* kind, u32 sl, u32 sa, u32 sp, u32 dl, u32 da, u32 dp, u32 sw, u32 sh, u32 w, u32 h, int r);
++static void ld_ss_present_note(u32 target, u32 buffer_id);
++static void ld_ss_present_end(u32 buffer_id);
++static void ld_ss_watch(const char* what);
++static void ld_ss_note_clear(u32 target, u32 mask, u32 color_target, u32 argb, int colour_done, const D3D12_RECT* rect);
+ static u64 live_legacy_pso_key(void);
+ static void ld_vertex_diag_emit(const char* reason, int dump_surface);
+ 
+@@ -6069,6 +6084,35 @@ static int ld_tiny_tex_for_surface(u32 si, const rsx_dsp_texture* t)
+     const surface_t* s = &g.surfaces[si];
+     return s->tex && s->pitch && (s->gw > t->width || s->gh > t->height);   /* not the exact-size alias of a tiny surface */
+ }
++/* [GT6 0192] (public issue #28, the car selection screen's flicker) A one-texel 2D texture at the first byte of a display
++ * buffer is the title's null texture. Gran Turismo 6 binds texture address 0 (1x1, swizzled, pitch 0) where a material
++ * has none - VRAM 0x0 is display buffer 0 - and clears the NEXT display buffer to opaque black (0xFF000000) at the
++ * start of every frame (runs rr10: frame N clears buffer N+1 before anything else). In the frame that clears buffer 0,
++ * the showroom's scene pass - its first draw is the background - read that black texel; in the other two frames it read
++ * the corner of the last picture (about 41 grey): the scene drawn in every third frame came out about 30 % darker
++ * (rr9: 145 against 204 right after that first draw, every later draw keeping the ratio), and so did each picture of
++ * display buffer 0. The cleared texel is the one value the console is known to hold there, since the clear is the
++ * title's own; the console's picture is taken not to flicker, so its corner reads the same where it matters, and the
++ * texture is that opaque-black texel in every frame. LD_NULL_TEX_BLACK=0 = the surface, as before. */
++static int ld_null_tex_black_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_NULL_TEX_BLACK"); on = (e && *e == '0') ? 0 : 1; }
++    return on;
++}
++static int ld_null_tex_at_display(u32 si, const rsx_dsp_texture* t)
++{
++    if (!g.black_tex || t->dimension != 2u || t->cubemap || t->width != 1u || t->height != 1u || !ld_null_tex_black_on())
++        return 0;
++    const surface_t* s = &g.surfaces[si];
++    for (u32 k = 0; k < 8u; k++) {
++        const display_buffer_t* d = &g.display_buffers[k];
++        if (d->valid && d->location == t->location && d->offset == t->offset && s->location == t->location &&
++            s->offset == t->offset)
++            return 1;
++    }
++    return 0;
++}
+ static int surface_tiny_window(u32 si, const rsx_dsp_texture* t, int dbg)
+ {
+     rsx_dsp_texture w = *t;
+@@ -6393,6 +6437,7 @@ static void ld_surface_take_guest_writes(u32 target)
+           if (seen_frame[bi] != g_ld_frames) { seen_frame[bi] = g_ld_frames;
+               rsx_live_draw_picture_log("first draw into display buffer %u this frame: written since the last upload %ld bytes in %ld writes",
+                                         bi, (long)g_ld_guest_bytes[bi], (long)g_ld_guest_puts[bi]); } }
++        if (ld_ss_on()) ld_ss_note_take(bi);      /* LD_SHOWROOM_STEPS */
+         if (!g_ld_guest_dirty[bi]) return;
+         /* A picture that is still being written is let finish before it is taken. The title's writers (GT6: five
+          * SPU jobs, a row at a time) are slower here than on the console, and the stream's own wait does not
+@@ -6416,11 +6461,13 @@ static void ld_surface_take_guest_writes(u32 target)
+         if (InterlockedExchange(&g_ld_guest_dirty[bi], 0) == 0) return;
+         rsx_live_draw_picture_log("upload display buffer %u: %ld bytes in %ld writes", bi,
+                                   (long)InterlockedExchange(&g_ld_guest_bytes[bi], 0), (long)InterlockedExchange(&g_ld_guest_puts[bi], 0));
++        if (ld_ss_on()) ld_ss_note_upload(bi, target, 1);      /* LD_SHOWROOM_STEPS */
+         const u32 w = d->width, h = d->height;
+         const u8* srcp = guest_ptr(d->location, d->offset, d->pitch * h);
+         if (!srcp || !ld_surface_upload(s, srcp, d->pitch, w, h)) return;
+         if (ld_upscaled(s)) ld_surface_stretch_top_left(target, w, h);   /* [GT6 0102] the guest's picture, host size */
+         ld_surface_note_write(target, LD_SURFACE_WRITE_COPY);
++        if (ld_ss_on()) ld_ss_note_upload(bi, target, 2);      /* LD_SHOWROOM_STEPS */
+         { static u32 said = 0;
+           if (PS3_LOG_FIRST(said, 4))
+               fprintf(stderr, "[live-draw] display buffer %u: the picture the title wrote into guest memory "
+@@ -6519,6 +6566,7 @@ static void ld_mirror_gpu_copy(surface_t* p, surface_t* q, u32 sx, u32 sy, u32 q
+     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     LDL_ResourceBarrier(2, b);
+     g_ld_mirror_gpu_copies++;
++    if (ld_ss_on()) ld_ss_watch("mirror GPU copy");      /* LD_SHOWROOM_STEPS */
+ }
+ static int ld_mirror_peer(const surface_t* s, const surface_t* o, u32 maxpx)
+ {
+@@ -7164,6 +7212,7 @@ static int ld_blit_download_async(const surface_t* s, u32 sx, u32 sy, u32 w, u32
+ int rsx_live_draw_blit(u32 src_loc, u32 src_abs, u32 src_pitch,
+                        u32 dst_loc, u32 dst_abs, u32 dst_pitch, u32 w, u32 h)
+ {
++    if (ld_ss_on()) ld_ss_decide();      /* LD_SHOWROOM_STEPS: the frame's first event reads its start state before the copy */
+     int r = ld_blit_gpu(src_loc, src_abs, src_pitch, dst_loc, dst_abs, dst_pitch, w, h);
+     /* LD_BLIT_DOWNLOAD: the copy went into main memory, where only CPU/SPU code can be the reader. */
+     if (r == 1 && dst_loc == 1u && ld_blit_download_on()) {
+@@ -7210,6 +7259,7 @@ int rsx_live_draw_blit(u32 src_loc, u32 src_abs, u32 src_pitch,
+           }
+           n++;
+       } }
++    if (ld_ss_on()) ld_ss_note_copy("blit", src_loc, src_abs, src_pitch, dst_loc, dst_abs, dst_pitch, w, h, w, h, r);
+     return r;
+ }
+ 
+@@ -7662,9 +7712,9 @@ static int ld_copy_guest_rect(u32 si, u32 sx, u32 sy, u32 di, u32 dx, u32 dy, u3
+     return 1;
+ }
+ 
+-int rsx_live_draw_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds, u32 dt,
+-                               u32 dst_loc, u32 dst_abs, u32 dst_pitch,
+-                               u32 out_x, u32 out_y, u32 out_w, u32 out_h)
++static int ld_resolve_blit_impl(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds, u32 dt,
++                                u32 dst_loc, u32 dst_abs, u32 dst_pitch,
++                                u32 out_x, u32 out_y, u32 out_w, u32 out_h)
+ {
+     if (!g.ready || !src_pitch || !dst_pitch || !ds || !dt) return 0;
+     /* Uneven or fractional factors cannot be a copy; they are drawn. */
+@@ -7762,6 +7812,20 @@ int rsx_live_draw_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds,
+     return 1;
+ }
+ 
++/* LD_SHOWROOM_STEPS: the resolve itself is ld_resolve_blit_impl; this wrapper only looks at it. */
++int rsx_live_draw_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds, u32 dt,
++                               u32 dst_loc, u32 dst_abs, u32 dst_pitch,
++                               u32 out_x, u32 out_y, u32 out_w, u32 out_h)
++{
++    if (ld_ss_on()) ld_ss_decide();
++    const int rr = ld_resolve_blit_impl(src_loc, src_abs, src_pitch, ds, dt, dst_loc, dst_abs, dst_pitch, out_x, out_y, out_w, out_h);
++    if (ld_ss_on())
++        ld_ss_note_copy("resolve", src_loc, src_abs, src_pitch, dst_loc, dst_abs, dst_pitch,
++                        (u32)((double)out_w * (double)ds / 1048576.0 + 0.5), (u32)((double)out_h * (double)dt / 1048576.0 + 0.5),
++                        out_w, out_h, rr);
++    return rr;
++}
++
+ void rsx_live_draw_note_resolve(u32 src_loc, u32 src_abs, u32 dst_loc, u32 dst_abs)
+ {
+     if (!g.ready) return;
+@@ -9701,6 +9765,494 @@ static void ld_sb_note(u32 target, u32 u, const rsx_dsp_texture* t, const char*
+         ld_dummy_at_display_target(target, t) ? " [dummy-at-display-target]" : "", path, found, slot);
+     if (n > 0 && (u32)n < LD_SB_BUF - g_ld_sb_len) { g_ld_sb_len += (u32)n; g_ld_sb_lines++; }
+ }
++/* LD_SHOWROOM_STEPS=1 (diagnostic only, issue #28): for the first 2 frames rendered into EACH display buffer (from frame
++ * LD_SHOWROOM_STEPS_FROM, default 3000) the mean RGB of chosen regions after chosen steps, so that a display-0 frame and a
++ * display-1 frame can be compared step by step. Lines are kept per frame and printed at its present as
++ * "[showroom-steps]". Which display buffer a frame goes to is not known before its end, so it is PREDICTED as the next
++ * valid buffer after the one flipped last; the header line says predicted and actual. Reading a GPU region is one
++ * synchronous readback (ld_flush); at most LD_SS_READS per frame, 3000 lines in all. Nothing but this text depends on it.
++ *   LD_SHOWROOM_STEPS_SCRATCH  guest offset of the scratch surface (default 0x2560000)
++ *   LD_SHOWROOM_STEPS_SCENE    guest offset of the scene surface   (default 0x1F00000) */
++#define LD_SS_BUF   (1u << 20)
++#define LD_SS_MAX   20000u
++#define LD_SS_READS 120u      /* per frame; LD_SHOWROOM_STEPS_READS overrides */
++typedef struct { double r, g, b; u32 n; int pts[9]; } ld_ss_st;
++static char g_ld_ss_buf[LD_SS_BUF];
++static u32 g_ld_ss_len, g_ld_ss_lines, g_ld_ss_total, g_ld_ss_draw, g_ld_ss_reads, g_ld_ss_copies, g_ld_ss_take_mask;
++static u32 g_ld_ss_done[8], g_ld_ss_frame_no;
++static int g_ld_ss_decided, g_ld_ss_active, g_ld_ss_first_disp, g_ld_ss_pred = -1, g_ld_ss_last = -1;
++extern float cellAvconfExt_display_gamma(void);
++static int ld_ss_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_SHOWROOM_STEPS"); on = e && *e == '1'; }
++    return on;
++}
++static u32 ld_ss_from(void)
++{
++    static long v = -1;
++    if (v < 0) { const char* e = getenv("LD_SHOWROOM_STEPS_FROM"); v = (e && *e) ? atol(e) : 3000; if (v < 0) v = 0; }
++    return (u32)v;
++}
++static u32 ld_ss_env_hex(const char* name, u32 def)
++{
++    const char* e = getenv(name);
++    return (e && *e) ? (u32)strtoul(e, NULL, 0) : def;
++}
++static u32 ld_ss_scratch_off(void)
++{
++    static int have = 0; static u32 v;
++    if (!have) { v = ld_ss_env_hex("LD_SHOWROOM_STEPS_SCRATCH", 0x2560000u); have = 1; }
++    return v;
++}
++static u32 ld_ss_scene_off(void)
++{
++    static int have = 0; static u32 v;
++    if (!have) { v = ld_ss_env_hex("LD_SHOWROOM_STEPS_SCENE", 0x1F00000u); have = 1; }
++    return v;
++}
++static u32 ld_ss_reads_max(void)
++{
++    static long v = -1;
++    if (v < 0) { const char* e = getenv("LD_SHOWROOM_STEPS_READS"); v = (e && *e) ? atol(e) : (long)LD_SS_READS; if (v < 1) v = 1; }
++    return (u32)v;
++}
++/* LD_SHOWROOM_STEPS_NODISP=1: no after-draw lines for display buffers (their readbacks are left to the traced surfaces) */
++static int ld_ss_nodisp(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("LD_SHOWROOM_STEPS_NODISP"); v = e && *e == '1'; }
++    return v;
++}
++/* LD_SHOWROOM_STEPS_TRACE=off[,off...] (location 0, at most 6): 8-bit colour surfaces read whole after every draw into them */
++static int ld_ss_traced(const surface_t* t)
++{
++    static int n = -1; static u32 offs[6];
++    if (n < 0) {
++        n = 0;
++        const char* e = getenv("LD_SHOWROOM_STEPS_TRACE");
++        while (e && *e && n < 6) {
++            char* end = NULL;
++            const unsigned long v = strtoul(e, &end, 0);
++            if (end == e) break;
++            offs[n++] = (u32)v;
++            if (*end != ',') break;
++            e = end + 1;
++        }
++    }
++    if (t->location != 0u || t->fmt != DXGI_FORMAT_R8G8B8A8_UNORM) return 0;
++    for (int k = 0; k < n; k++) if (offs[k] == t->offset) return 1;
++    return 0;
++}
++/* mean over every 4th pixel (every pixel of a small rect) and the luma of a 3 x 3 grid of points. ro = byte offset of R in a
++ * pixel: 0 for the GPU's R8G8B8A8, 1 for the guest's big-endian A8R8G8B8. */
++static void ld_ss_stats(const u8* base, u32 pitch, u32 w, u32 h, u32 ro, ld_ss_st* st)
++{
++    memset(st, 0, sizeof *st);
++    if (!base || !w || !h) return;
++    const u32 stx = w > 64u ? 4u : 1u, sty = h > 64u ? 4u : 1u;
++    double sr = 0.0, sg = 0.0, sb = 0.0; u32 n = 0;
++    for (u32 y = 0; y < h; y += sty) {
++        const u8* row = base + (size_t)y * pitch + ro;
++        for (u32 x = 0; x < w; x += stx) {
++            const u8* q = row + (size_t)x * 4u;
++            sr += q[0]; sg += q[1]; sb += q[2]; n++;
++        }
++    }
++    st->n = n;
++    if (n) { st->r = sr / (double)n; st->g = sg / (double)n; st->b = sb / (double)n; }
++    for (u32 k = 0; k < 9u; k++) {
++        const u32 x = ((k % 3u) * 2u + 1u) * w / 6u, y = ((k / 3u) * 2u + 1u) * h / 6u;
++        const u8* q = base + (size_t)y * pitch + (size_t)x * 4u + ro;
++        st->pts[k] = (q[0] * 77 + q[1] * 150 + q[2] * 29) >> 8;
++    }
++}
++static void ld_ss_put(u32 draw, const char* step, const char* where, int ok, const ld_ss_st* st)
++{
++    if (g_ld_ss_len + 700u > LD_SS_BUF || g_ld_ss_total + g_ld_ss_lines >= LD_SS_MAX) return;
++    int n;
++    if (!ok) {
++        n = snprintf(g_ld_ss_buf + g_ld_ss_len, LD_SS_BUF - g_ld_ss_len, "[showroom-steps]   draw %3u  %-34s %s  UNREADABLE\n",
++                     draw, step, where);
++    } else {
++        int lo = 255, hi = 0;
++        for (u32 k = 0; k < 9u; k++) { if (st->pts[k] < lo) lo = st->pts[k]; if (st->pts[k] > hi) hi = st->pts[k]; }
++        n = snprintf(g_ld_ss_buf + g_ld_ss_len, LD_SS_BUF - g_ld_ss_len,
++                     "[showroom-steps]   draw %3u  %-34s %s  mean %.1f %.1f %.1f  L9 %d %d %d %d %d %d %d %d %d (min %d max %d)\n",
++                     draw, step, where, st->r, st->g, st->b, st->pts[0], st->pts[1], st->pts[2], st->pts[3], st->pts[4],
++                     st->pts[5], st->pts[6], st->pts[7], st->pts[8], lo, hi);
++    }
++    if (n > 0 && (u32)n < LD_SS_BUF - g_ld_ss_len) { g_ld_ss_len += (u32)n; g_ld_ss_lines++; }
++}
++/* A w x h rect at (x, y) of surface si, in host pixels, read back (one flush); optionally a second rect inside it from the same
++ * readback. 0 = not readable (not an 8-bit surface, outside it, or the frame's readback budget is used up). */
++static int ld_ss_gpu_stats(u32 si, u32 x, u32 y, u32 w, u32 h, ld_ss_st* st, u32 sx, u32 sy, u32 sw, u32 sh, ld_ss_st* st2)
++{
++    memset(st, 0, sizeof *st);
++    if (st2) memset(st2, 0, sizeof *st2);
++    if (!g.ready || si >= g.n_surfaces || g_ld_ss_reads >= ld_ss_reads_max()) return 0;
++    const surface_t* s = &g.surfaces[si];
++    if (!s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || x >= s->w || y >= s->h || !w || !h) return 0;
++    if (w > s->w - x) w = s->w - x;
++    if (h > s->h - y) h = s->h - y;
++    g_ld_ss_reads++;
++    const u32 pitch = (w * 4u + 255u) & ~255u;
++    const UINT64 rb_size = (UINT64)pitch * h;
++    static ID3D12Resource* rb; static UINT64 rb_cap;
++    if (!rb || rb_cap < rb_size) {
++        if (rb) retire_texture(rb);
++        rb = NULL; rb_cap = 0;
++        D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_READBACK;
++        D3D12_RESOURCE_DESC bd = {0};
++        bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = rb_size;
++        bd.Height = 1; bd.DepthOrArraySize = 1; bd.MipLevels = 1;
++        bd.Format = DXGI_FORMAT_UNKNOWN; bd.SampleDesc.Count = 1;
++        bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++        if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
++                D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&rb))) { rb = NULL; return 0; }
++        rb_cap = rb_size;
++    }
++    D3D12_RESOURCE_BARRIER b = {0};
++    b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b.Transition.pResource = s->tex;
++    b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    LDL_ResourceBarrier(1, &b);
++    D3D12_TEXTURE_COPY_LOCATION src = {0}, dstl = {0};
++    src.pResource = s->tex; src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    dstl.pResource = rb; dstl.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    dstl.PlacedFootprint.Footprint.Format = s->fmt;
++    dstl.PlacedFootprint.Footprint.Width = w;
++    dstl.PlacedFootprint.Footprint.Height = h;
++    dstl.PlacedFootprint.Footprint.Depth = 1;
++    dstl.PlacedFootprint.Footprint.RowPitch = pitch;
++    const D3D12_BOX box = { x, y, 0, x + w, y + h, 1 };
++    LDL_CopyTextureRegion(&dstl, 0, 0, 0, &src, &box);
++    b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    LDL_ResourceBarrier(1, &b);
++    ld_flush(LD_FLUSH_READBACK);
++    if (!g.ready) return 0;
++    u8* px = NULL; D3D12_RANGE rr = {0, (SIZE_T)rb_size};
++    if (FAILED(rb->lpVtbl->Map(rb, 0, &rr, (void**)&px)) || !px) return 0;
++    ld_ss_stats(px, pitch, w, h, 0u, st);
++    if (st2 && sw && sh) {
++        const u32 ex = (sx + sw < x + w) ? sx + sw : x + w, ey = (sy + sh < y + h) ? sy + sh : y + h;
++        const u32 bx = sx > x ? sx : x, by = sy > y ? sy : y;
++        if (ex > bx && ey > by) ld_ss_stats(px + (size_t)(by - y) * pitch + (size_t)(bx - x) * 4u, pitch, ex - bx, ey - by, 0u, st2);
++    }
++    D3D12_RANGE wr = {0, 0};
++    rb->lpVtbl->Unmap(rb, 0, &wr);
++    return 1;
++}
++static void ld_ss_where_surf(char* out, size_t cap, u32 si, u32 x, u32 y, u32 w, u32 h)
++{
++    const surface_t* s = &g.surfaces[si];
++    snprintf(out, cap, "surf[%u] %u:0x%X %ux%u host %ux%u rect %u,%u %ux%u", si, s->location, s->offset, s->gw, s->gh, s->w, s->h,
++             x, y, w, h);
++}
++static void ld_ss_gpu_note(u32 draw, const char* step, u32 si, u32 x, u32 y, u32 w, u32 h)
++{
++    if (si >= g.n_surfaces) return;
++    ld_ss_st st; char wh[200];
++    ld_ss_where_surf(wh, sizeof wh, si, x, y, w, h);
++    const int ok = ld_ss_gpu_stats(si, x, y, w, h, &st, 0, 0, 0, 0, NULL);
++    ld_ss_put(draw, step, wh, ok, &st);
++}
++/* guest memory (A8R8G8B8 big-endian rows), no readback: what the title / the SPU jobs wrote */
++static void ld_ss_guest_note(u32 draw, const char* step, u32 loc, u32 off, u32 pitch, u32 w, u32 h)
++{
++    ld_ss_st st; char wh[200];
++    snprintf(wh, sizeof wh, "guest %u:0x%X pitch=%u rect 0,0 %ux%u", loc, off, pitch, w, h);
++    const u8* p = (pitch && w && h) ? guest_ptr(loc, off, pitch * h) : NULL;
++    memset(&st, 0, sizeof st);
++    if (p) ld_ss_stats(p, pitch, w, h, 1u, &st);
++    ld_ss_put(draw, step, wh, p != NULL, &st);
++}
++/* the colour surface of display buffer b that the present would take (the youngest written one of its size) */
++static int ld_ss_pick(u32 loc, u32 off, u32 minw, u32 minh)
++{
++    int best = -1; u32 best_age = 0xFFFFFFFFu;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const surface_t* s = &g.surfaces[i];
++        if (!s->tex || s->location != loc || s->offset != off || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM ||
++            s->gw < minw || s->gh < minh || !ld_surface_has_colour(s)) continue;
++        u32 age = 0;
++#if !defined(YZ_PERF_CLEAN)
++        age = g_ld_surface_generation - s->last_write_generation;
++#endif
++        if (best < 0 || age < best_age) { best = (int)i; best_age = age; }
++    }
++    return best;
++}
++static int ld_ss_display_of(const surface_t* t)    /* display buffer a surface is the picture of, or -1 */
++{
++    if (t->fmt != DXGI_FORMAT_R8G8B8A8_UNORM) return -1;
++    for (u32 k = 0; k < 8u; k++) {
++        const display_buffer_t* d = &g.display_buffers[k];
++        if (d->valid && d->location == t->location && d->offset == t->offset && t->gw >= d->width && t->gh >= d->height) return (int)k;
++    }
++    return -1;
++}
++/* the display buffer's GPU surface (whole picture) and its guest memory, under one step name */
++static void ld_ss_disp_note(u32 draw, const char* step, u32 b)
++{
++    if (b >= 8u || !g.display_buffers[b].valid) return;
++    const display_buffer_t* d = &g.display_buffers[b];
++    const int si = ld_ss_pick(d->location, d->offset, d->width, d->height);
++    char gs[80];
++    snprintf(gs, sizeof gs, "%s [guest mem]", step);
++    if (si >= 0) {
++        const surface_t* s = &g.surfaces[si];
++        ld_ss_gpu_note(draw, step, (u32)si, 0, 0, ld_hx(s, d->width), ld_hy(s, d->height));
++    } else {
++        ld_ss_put(draw, step, "no colour surface for this display buffer", 0, NULL);
++    }
++    ld_ss_guest_note(draw, gs, d->location, d->offset, d->pitch, d->width, d->height);
++}
++/* LD_SHOWROOM_STEPS_WATCH=off: the top-left texel of the largest 8-bit colour surface at that guest offset (location 0),
++ * which is what a one-texel texture there reads, is read after every draw, clear, 2D copy and GPU copy of a logged frame
++ * (its own readbacks, outside the frame's budget); a line whenever it changes. */
++static int g_ld_ss_watch_last = -2;
++static void ld_ss_text(u32 draw, const char* text)
++{
++    if (g_ld_ss_len + 700u > LD_SS_BUF || g_ld_ss_total + g_ld_ss_lines >= LD_SS_MAX) return;
++    const int n = snprintf(g_ld_ss_buf + g_ld_ss_len, LD_SS_BUF - g_ld_ss_len, "[showroom-steps]   draw %3u  %s\n", draw, text);
++    if (n > 0 && (u32)n < LD_SS_BUF - g_ld_ss_len) { g_ld_ss_len += (u32)n; g_ld_ss_lines++; }
++}
++static void ld_ss_watch(const char* what)
++{
++    static int have = 0, on = 0; static u32 off;
++    if (!have) { const char* e = getenv("LD_SHOWROOM_STEPS_WATCH"); on = e && *e; off = on ? (u32)strtoul(e, NULL, 0) : 0u; have = 1; }
++    if (!on || !g_ld_ss_active || !g.ready) return;
++    int best = -1; u64 area = 0;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        const surface_t* s = &g.surfaces[i];
++        if (!s->tex || s->location != 0u || s->offset != off || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM) continue;
++        if ((u64)s->gw * s->gh > area) { area = (u64)s->gw * s->gh; best = (int)i; }
++    }
++    if (best < 0) return;
++    ld_ss_st st;
++    const u32 saved = g_ld_ss_reads;
++    g_ld_ss_reads = 0;
++    const int ok = ld_ss_gpu_stats((u32)best, 0, 0, 1, 1, &st, 0, 0, 0, 0, NULL);
++    g_ld_ss_reads = saved;
++    const int v = ok ? (int)(((u32)st.r << 16) | ((u32)st.g << 8) | (u32)st.b) : -1;
++    if (v == g_ld_ss_watch_last) return;
++    g_ld_ss_watch_last = v;
++    char wh[200], step[96];
++    ld_ss_where_surf(wh, sizeof wh, (u32)best, 0, 0, 1, 1);
++    snprintf(step, sizeof step, "watch: texel now, after %s", what);
++    ld_ss_put(g_ld_ss_draw, step, wh, ok, &st);
++}
++/* every clear of a logged frame: its target, the guest's colour-target word and whether the colour was cleared */
++static void ld_ss_note_clear(u32 target, u32 mask, u32 color_target, u32 argb, int colour_done, const D3D12_RECT* rect)
++{
++    if (!ld_ss_on() || !ld_ss_decide() || target >= g.n_surfaces) return;
++    const surface_t* s = &g.surfaces[target];
++    char text[320];
++    snprintf(text, sizeof text, "clear surf[%u] %u:0x%X %ux%u host %ux%u mask=0x%02X color_target=0x%X argb=0x%08X rect %ld,%ld-%ld,%ld%s",
++             target, s->location, s->offset, s->gw, s->gh, s->w, s->h, mask, color_target, argb,
++             rect ? (long)rect->left : -1L, rect ? (long)rect->top : -1L, rect ? (long)rect->right : -1L,
++             rect ? (long)rect->bottom : -1L, colour_done ? " COLOUR CLEARED" : "");
++    ld_ss_text(g_ld_ss_draw, text);
++    char w[48];
++    snprintf(w, sizeof w, "clear of surf[%u]", target);
++    ld_ss_watch(w);
++}
++/* Decides, at the first event of a frame, whether it is logged; true for the first 2 frames predicted for each buffer. */
++static int ld_ss_decide(void)
++{
++    if (g_ld_ss_decided) return g_ld_ss_active;
++    g_ld_ss_decided = 1; g_ld_ss_active = 0;
++    if (!g.ready || g_ld_frames < ld_ss_from() || g_ld_ss_total >= LD_SS_MAX) return 0;
++    int pred = -1;
++    for (u32 k = 1; k <= 8u && pred < 0; k++) {
++        const u32 b = (u32)(g_ld_ss_last + (int)k) & 7u;     /* last = -1: from buffer 0 */
++        if (g.display_buffers[b].valid) pred = (int)b;
++    }
++    if (pred < 0 || g_ld_ss_done[pred] >= 2u) return 0;
++    g_ld_ss_pred = pred;
++    g_ld_ss_frame_no = ++g_ld_ss_done[pred];
++    g_ld_ss_active = 1;
++    g_ld_ss_draw = 0; g_ld_ss_reads = 0; g_ld_ss_copies = 0; g_ld_ss_take_mask = 0; g_ld_ss_first_disp = 0;
++    ld_ss_disp_note(0, "frame-start", (u32)pred);
++    g_ld_ss_watch_last = -2;
++    ld_ss_watch("frame start");
++    return 1;
++}
++/* before a draw's own work (before the guest picture is taken into its target): the first draw into a display buffer */
++static void ld_ss_pre_draw(u32 target)
++{
++    if (!ld_ss_decide() || g_ld_ss_first_disp || target >= g.n_surfaces) return;
++    const int b = ld_ss_display_of(&g.surfaces[target]);
++    if (b < 0) return;
++    g_ld_ss_first_disp = 1;
++    ld_ss_disp_note(g_ld_ss_draw + 1u, "before-first-draw-into-display", (u32)b);
++}
++/* the textures a draw reads that are the top-left window of an 8-bit colour surface (what the composite reads from the scratch
++ * surface, the display copy a pass reads, ...): the window's mean, after the draw (the draw's own target excepted from change
++ * only when it is not the surface it reads) */
++static void ld_ss_note_reads(u32 n)
++{
++    for (u32 u = 0; u < SRV_TABLE_SIZE; u++) {
++        rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
++        if (!t.enabled || !((g_ld_fp_units >> u) & 1u) || t.cubemap || ld_tex_texel_bytes(t.format) != 4u || !t.width || !t.height) continue;
++        const int si = ld_ss_pick(t.location, t.offset, t.width, t.height);
++        if (si < 0) continue;
++        const surface_t* s = &g.surfaces[si];
++        char step[64];
++        snprintf(step, sizeof step, "reads u%u %ux%u fmt=0x%02X", u, t.width, t.height, t.format);
++        ld_ss_gpu_note(n, step, (u32)si, 0, 0, ld_hx(s, t.width), ld_hy(s, t.height));
++    }
++}
++/* after a draw was recorded: into a display buffer = the whole picture and the draw's rectangle; into the scratch surface = the
++ * draw's rectangle (at most 512 x 512); both = the textures read from surfaces */
++static void ld_ss_post_draw(u32 target, const D3D12_RECT* sc)
++{
++    if (!g_ld_ss_active || target >= g.n_surfaces) return;
++    const surface_t* t = &g.surfaces[target];
++    { char w[64]; snprintf(w, sizeof w, "draw into surf[%u] %u:0x%X %ux%u", target, t->location, t->offset, t->gw, t->gh); ld_ss_watch(w); }
++    const int bd = ld_ss_display_of(t);
++    const int scratch = t->location == 0u && t->offset == ld_ss_scratch_off() && t->fmt == DXGI_FORMAT_R8G8B8A8_UNORM;
++    const int traced = ld_ss_traced(t);
++    if (bd < 0 && !scratch && !traced) return;
++    const u32 n = g_ld_ss_draw;
++    u32 rx = 0, ry = 0, rw = 0, rh = 0;
++    if (sc && sc->left >= 0 && sc->top >= 0 && sc->right > sc->left && sc->bottom > sc->top) {
++        rx = (u32)sc->left; ry = (u32)sc->top; rw = (u32)(sc->right - sc->left); rh = (u32)(sc->bottom - sc->top);
++    }
++    if (traced) {
++        const u32 fw = ld_hx(t, t->gw), fh = ld_hy(t, t->gh);
++        ld_ss_st st, st2; char wh[200], step[48];
++        ld_ss_where_surf(wh, sizeof wh, target, 0, 0, fw, fh);
++        const int ok = ld_ss_gpu_stats(target, 0, 0, fw, fh, &st, rx, ry, rw, rh, &st2);
++        snprintf(step, sizeof step, "after-draw traced 0x%X (whole)", t->offset);
++        ld_ss_put(n, step, wh, ok, &st);
++        if (ok && rw && rh && (rw < fw || rh < fh)) {
++            ld_ss_where_surf(wh, sizeof wh, target, rx, ry, rw, rh);
++            snprintf(step, sizeof step, "after-draw traced 0x%X (draw rect)", t->offset);
++            ld_ss_put(n, step, wh, st2.n != 0, &st2);
++        }
++    } else if (bd >= 0) {
++        if (ld_ss_nodisp()) { ld_ss_note_reads(n); return; }
++        const display_buffer_t* d = &g.display_buffers[bd];
++        const u32 fw = ld_hx(t, d->width), fh = ld_hy(t, d->height);
++        ld_ss_st st, st2; char wh[200], step[48];
++        ld_ss_where_surf(wh, sizeof wh, target, 0, 0, fw, fh);
++        const int ok = ld_ss_gpu_stats(target, 0, 0, fw, fh, &st, rx, ry, rw, rh, &st2);
++        snprintf(step, sizeof step, "after-draw display %d (whole)", bd);
++        ld_ss_put(n, step, wh, ok, &st);
++        if (ok && rw && rh && (rw < fw || rh < fh)) {
++            ld_ss_where_surf(wh, sizeof wh, target, rx, ry, rw, rh);
++            snprintf(step, sizeof step, "after-draw display %d (draw rect)", bd);
++            ld_ss_put(n, step, wh, st2.n != 0, &st2);
++        }
++    } else {
++        if (rw > 512u) rw = 512u;
++        if (rh > 512u) rh = 512u;
++        if (!rw || !rh) { rw = 128u; rh = 128u; }
++        ld_ss_gpu_note(n, "after-draw scratch (draw rect)", target, rx, ry, rw, rh);
++    }
++    ld_ss_note_reads(n);
++}
++/* take_guest_writes was asked about display buffer bi: once per frame and buffer, its guest memory and the write counters */
++static void ld_ss_note_take(u32 bi)
++{
++    if (bi >= 8u || !ld_ss_decide() || ((g_ld_ss_take_mask >> bi) & 1u)) return;
++    g_ld_ss_take_mask |= 1u << bi;
++    const display_buffer_t* d = &g.display_buffers[bi];
++    char step[96];
++    snprintf(step, sizeof step, "take b%u dirty=%d bytes=%ld puts=%ld [guest mem]", bi, (int)g_ld_guest_dirty[bi],
++             (long)g_ld_guest_bytes[bi], (long)g_ld_guest_puts[bi]);
++    ld_ss_guest_note(g_ld_ss_draw, step, d->location, d->offset, d->pitch, d->width, d->height);
++}
++/* stage 1: the guest picture that is about to be uploaded (after the wait); stage 2: the GPU surface after the upload */
++static void ld_ss_note_upload(u32 bi, u32 target, int stage)
++{
++    if (bi >= 8u || !ld_ss_decide()) return;
++    const display_buffer_t* d = &g.display_buffers[bi];
++    if (stage == 1) {
++        ld_ss_guest_note(g_ld_ss_draw, "upload: guest picture [guest mem]", d->location, d->offset, d->pitch, d->width, d->height);
++    } else if (target < g.n_surfaces) {
++        const surface_t* s = &g.surfaces[target];
++        ld_ss_gpu_note(g_ld_ss_draw, "upload: surface after upload", target, 0, 0, ld_hx(s, d->width), ld_hy(s, d->height));
++        ld_ss_watch("upload of a display buffer");
++    }
++}
++/* a 2D copy (NV3089 blit or resolve) was handled: when its source is the scene / scratch surface or its destination is a display
++ * buffer, the source rect and the destination rect after it (main memory destinations are read from guest memory; r = what the
++ * copy returned, 2 = the pixels go to guest memory, possibly later). sw x sh = the source rect, w x h = the destination's. */
++static void ld_ss_note_copy(const char* kind, u32 sl, u32 sa, u32 sp, u32 dl, u32 da, u32 dp, u32 sw, u32 sh, u32 w, u32 h, int r)
++{
++    if (g_ld_ss_decided && g_ld_ss_active) {
++        char wc[96];
++        snprintf(wc, sizeof wc, "%s %u:0x%X -> %u:0x%X %ux%u", kind, sl, sa, dl, da, w, h);
++        ld_ss_watch(wc);
++    }
++    if (!g_ld_ss_decided || !g_ld_ss_active || g_ld_ss_copies >= 24u || !sw || !sh || !w || !h) return;
++    u32 sx = 0, sy = 0, dx = 0, dy = 0;
++    const int si = sp ? surface_containing(sl, sa, sp, sw, sh, &sx, &sy) : -1;
++    const int di = dp ? surface_containing(dl, da, dp, w, h, &dx, &dy) : -1;
++    int dd = -1;
++    for (u32 k = 0; k < 8u; k++) {
++        const display_buffer_t* d = &g.display_buffers[k];
++        if (d->valid && d->location == dl && da >= d->offset && da < d->offset + d->pitch * d->height) dd = (int)k;
++    }
++    const int from_scene = si >= 0 && (g.surfaces[si].offset == ld_ss_scene_off() || g.surfaces[si].offset == ld_ss_scratch_off());
++    if (!from_scene && dd < 0) return;
++    g_ld_ss_copies++;
++    const u32 n = g_ld_ss_draw;
++    char step[96];
++    if (si >= 0) {
++        const surface_t* s = &g.surfaces[si];
++        snprintf(step, sizeof step, "%s src (r=%d to %u:0x%X)", kind, r, dl, da);
++        ld_ss_gpu_note(n, step, (u32)si, ld_hx(s, sx), ld_hy(s, sy), ld_hx(s, sx + sw) - ld_hx(s, sx), ld_hy(s, sy + sh) - ld_hy(s, sy));
++    } else {
++        snprintf(step, sizeof step, "%s src %u:0x%X is no surface", kind, sl, sa);
++        ld_ss_put(n, step, "-", 0, NULL);
++    }
++    if (di >= 0) {
++        const surface_t* d = &g.surfaces[di];
++        snprintf(step, sizeof step, "%s dst (display %d, r=%d)", kind, dd, r);
++        ld_ss_gpu_note(n, step, (u32)di, ld_hx(d, dx), ld_hy(d, dy), ld_hx(d, dx + w) - ld_hx(d, dx), ld_hy(d, dy + h) - ld_hy(d, dy));
++    } else {
++        snprintf(step, sizeof step, "%s dst in guest memory (r=%d) [guest mem]", kind, r);
++        ld_ss_guest_note(n, step, dl, da, dp, w, h);
++    }
++}
++/* at the present, after the AA pass: the presented surface and the display buffer's guest memory */
++static void ld_ss_present_note(u32 target, u32 buffer_id)
++{
++    if (!ld_ss_decide() || target >= g.n_surfaces) return;
++    const surface_t* s = &g.surfaces[target];
++    u32 w = s->w, h = s->h;
++    const int dv = buffer_id < 8u && g.display_buffers[buffer_id].valid;
++    if (dv) { w = ld_hx(s, g.display_buffers[buffer_id].width); h = ld_hy(s, g.display_buffers[buffer_id].height); }
++    ld_ss_gpu_note(g_ld_ss_draw, "present: surface after AA", target, 0, 0, w, h);
++    ld_ss_watch("present");
++    if (dv) {
++        const display_buffer_t* d = &g.display_buffers[buffer_id];
++        ld_ss_guest_note(g_ld_ss_draw, "present: display buffer [guest mem]", d->location, d->offset, d->pitch, d->width, d->height);
++    }
++}
++/* the end of the present: print the frame's lines (if it was logged), remember the flipped buffer, start the next frame */
++static void ld_ss_present_end(u32 buffer_id)
++{
++    if (g_ld_ss_active && g_ld_ss_len) {
++        fprintf(stderr, "[showroom-steps] ---- frame %u display %u (predicted %d, frame %u of this buffer), %u draws counted, "
++                        "%u readbacks, present gamma host %.3f video-out %.3f\n",
++                g_ld_frames, buffer_id, g_ld_ss_pred, g_ld_ss_frame_no, g_ld_ss_draw, g_ld_ss_reads,
++                rsx_live_draw_present_gamma, cellAvconfExt_display_gamma());
++        g_ld_ss_buf[g_ld_ss_len] = 0;
++        fputs(g_ld_ss_buf, stderr);
++        fflush(stderr);
++        g_ld_ss_total += g_ld_ss_lines;
++    }
++    if (buffer_id < 8u) g_ld_ss_last = (int)buffer_id;
++    g_ld_ss_len = 0; g_ld_ss_lines = 0; g_ld_ss_decided = 0; g_ld_ss_active = 0; g_ld_ss_draw = 0;
++}
+ static int ld_ap_on(void)
+ {
+     static int on = -1;
+@@ -16071,6 +16623,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     { static u64 skipk = 1;
+       if (skipk == 1) { const char* e = getenv("LD_SKIP_PSO"); skipk = e ? _strtoui64(e, 0, 16) : 0; }
+       if (skipk && live_legacy_pso_key() == skipk) return; }
++    if (ld_ss_on()) ld_ss_pre_draw(target);      /* LD_SHOWROOM_STEPS */
+     ld_surface_take_guest_writes(target);       /* a picture the title wrote into this display buffer's memory */
+     ld_surface_mirror_step(target);
+     /* MRT: colour targets B..D, resolved (and created) here, before any of
+@@ -16158,6 +16711,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+       } }
+     g_ld_fb_bound_n = 0;
+     if (ld_sb_on()) g_ld_sb_draw++;
++    if (ld_ss_on() && g_ld_ss_active) g_ld_ss_draw++;      /* LD_SHOWROOM_STEPS: the same numbering as g_ld_sb_draw */
+     for (u32 u = 0; u < SRV_TABLE_SIZE; u++) {
+         rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
+         /* LD_PS1_BUF0=1 -- DIAGNOSTIC, not a fix. Force a 24-bit PS1 VRAM
+@@ -16353,6 +16907,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             if (cf >= 0) { slots[u] = (u32)cf; g_ld_bind_surf++; g_ld_light_units |= 1u << u; ld_sb_note(target, u, &t, "cube-faces", sb_found, slots[u]); continue; }
+         }
+         if (sampled >= 0 && t.cubemap && ld_surface_mirror_max()) { sampled = -1; sb_path = "cube-surface-refused"; }
++        if (sampled >= 0 && ld_null_tex_at_display((u32)sampled, &t)) {      /* [GT6 0192] issue #28: the null texture */
++            slots[u] = SRV_BLACK_OPAQUE; ld_sb_note(target, u, &t, "null-black", sampled, slots[u]); continue;
++        }
+         if (sampled >= 0 && ld_tiny_tex_for_surface((u32)sampled, &t)) {      /* [issue #28] a tiny texture is a texel, not the picture */
+             const int tw = surface_tiny_window((u32)sampled, &t, 0);
+             if (tw >= 0) { slots[u] = (u32)tw; g_ld_bind_surf++; ld_sb_note(target, u, &t, "tiny-window", sampled, slots[u]); continue; }
+@@ -17084,6 +17641,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     if (vertex_pull) ld_vertex_pull_note(&pull_plan, &vs);
+     g.vb_used += (u32)draw_vb_bytes;
+     g.ib_used += (u32)draw_ib_bytes;
++    if (ld_ss_on() && g_ld_ss_active) ld_ss_post_draw(target, &sc);      /* LD_SHOWROOM_STEPS */
+     ld_profile_note_ring_highwater();
+ }
+ 
+@@ -17247,6 +17805,10 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+          * with dst-alpha blending: loading guest memory (alpha 0) there turned every face black. */
+         if (!partial) cts->mirror_stale = 0;
+     }
++    if (ld_ss_on())      /* LD_SHOWROOM_STEPS */
++        ld_ss_note_clear(target, mask, sf.color_target, rsx_dsp_clear_color(&g.rsx),
++                         (sf.color_target != 0u || ld_masked_draw_stamp_all()) &&
++                         (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G | RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A)) != 0u, &rect);
+     if ((mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) && g.depth) {
+         const int cup = ld_upscaled(cts);
+         const u32 zslot = zdepth_get(sf.zeta_location, sf.zeta_offset,
+@@ -18009,6 +18571,9 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     static const u8 white[4] = {255, 255, 255, 255};
+     g.white_tex = create_texture_rgba(white, 1, 1);
+     if (g.white_tex) srv_write(SRV_WHITE, g.white_tex);
++    static const u8 black_opaque[4] = {0, 0, 0, 255};      /* [GT6 0192] */
++    g.black_tex = create_texture_rgba(black_opaque, 1, 1);
++    if (g.black_tex) srv_write(SRV_BLACK_OPAQUE, g.black_tex);
+ 
+     /* dispatcher + sink */
+     rsx_dispatch_sink sink = {0};
+@@ -19031,6 +19596,7 @@ void rsx_live_draw_present(u32 buffer_id)
+         }
+     }
+     ld_present_aa(target, buffer_id);
++    if (ld_ss_on()) ld_ss_present_note(target, buffer_id);      /* LD_SHOWROOM_STEPS */
+     if (dump_now) {
+         char path[MAX_PATH * 2];
+         snprintf(path, sizeof(path), "%s\\frame_%06u.ppm", dump_dir, dump_n - 1u);
+@@ -19424,6 +19990,7 @@ void rsx_live_draw_present(u32 buffer_id)
+         }
+         g_ld_sb_len = 0; g_ld_sb_lines = 0; g_ld_sb_draw = 0; g_ld_sb_nseen = 0;
+     }
++    if (ld_ss_on()) ld_ss_present_end(buffer_id);      /* LD_SHOWROOM_STEPS */
+     { static int sr_on = -1;      /* LD_SHOWROOM_DIAG=1 (issue #28): the frame's blend constants, left-out draws, VRAM 0x0 */
+       if (sr_on < 0) { const char* e = getenv("LD_SHOWROOM_DIAG"); sr_on = e && *e == '1'; }
+       if (sr_on) {
+@@ -20499,6 +21066,7 @@ void rsx_live_draw_shutdown(void)
+     if (g.movie_overlay_rgba) free(g.movie_overlay_rgba);
+     if (g.movie_overlay_mask) free(g.movie_overlay_mask);
+     if (g.white_tex) g.white_tex->lpVtbl->Release(g.white_tex);
++    if (g.black_tex) g.black_tex->lpVtbl->Release(g.black_tex);
+     if (g.depth) g.depth->lpVtbl->Release(g.depth);
+     if (g.ps_cb) g.ps_cb->lpVtbl->Release(g.ps_cb);
+     if (g.depth_snapshot_pso)
