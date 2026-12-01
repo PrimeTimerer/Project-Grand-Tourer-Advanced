@@ -38,6 +38,7 @@ static int native_usb_callback_worker_start(void);
 /* cellPad's existing SDL/PadRig owner implements this entry point (0082).
  * The native worker calls it on a steady host clock, not from the renderer. */
 extern void gt6_native_g27_host_tick(void);
+extern void gt6_native_g27_host_shutdown(void);
 static int native_input_worker_start(void);
 #endif
 
@@ -201,6 +202,57 @@ int32_t gt6_native_g27_hle_dispatch(Gt6HleUsbOp op, const uint64_t args[8])
 /* Guest USB transfers and joystick input are independent jobs. A render
  * stall or a guest callback waiting on the RSX must not freeze G29 axes.
  * Keep SDL ownership in the existing pad backend, guarded by pad_lock_try(). */
+#ifdef GT6_PERF
+/* Diagnostic builds only: drain the existing lock-free counters from the
+ * input worker after each host poll, never from inside the pad/USB locks.
+ * Histogram buckets are ordered <=100, 500, 1000, 2000, 4000, 8000,
+ * 16000, 32000 and >32000 us. Quantiles are upper bucket bounds. */
+static unsigned perf_percentile_bucket(const Gt6PerfSnapshot *s, unsigned pct)
+{
+    const uint64_t target=(s->count*pct+99u)/100u;
+    uint64_t sum=0;
+    for (unsigned i=0;i<9;++i) {
+        sum+=s->histogram[i];
+        if (sum>=target) return i;
+    }
+    return 8;
+}
+
+static void native_perf_report_if_due(void)
+{
+    static int enabled=-1;
+    static uint64_t last_ms;
+    if (enabled<0) enabled=env_equals("GT6_NATIVE_G27_PERF","1");
+    if (!enabled) return;
+    const uint64_t now_ms=host_now_ms();
+    if (!last_ms) { last_ms=now_ms; return; }
+    if (now_ms-last_ms<10000u) return;
+    last_ms=now_ms;
+    static const Gt6PerfMetric selected[]={
+        GT6_PERF_SDL_UPDATE, GT6_PERF_SDL_GETTERS,
+        GT6_PERF_WHEEL_SAMPLE, GT6_PERF_HOST_LOCK_SKIP,
+        GT6_PERF_PAD_LOCK_WAIT, GT6_PERF_PAD_SERVICE,
+        GT6_PERF_USB_HLE_SERVICE, GT6_PERF_USB_DONE_IN,
+        GT6_PERF_FFB_TICK, GT6_PERF_MOTOR_SEND
+    };
+    fprintf(stderr,"[gt6-native-perf] window=10s (approx histogram quantiles)\n");
+    for (unsigned i=0;i<sizeof selected/sizeof selected[0];++i) {
+        Gt6PerfSnapshot s={0};
+        gt6_perf_take(selected[i],&s);
+        if (!s.count) continue;
+        fprintf(stderr,"[gt6-native-perf] %s n=%llu avg_us=%llu max_us=%llu "
+                       "over1ms=%llu over8ms=%llu p95bin=%u p99bin=%u\n",
+                gt6_perf_name(selected[i]),
+                (unsigned long long)s.count,
+                (unsigned long long)(s.sum_us/s.count),
+                (unsigned long long)s.max_us,
+                (unsigned long long)s.over_1ms,
+                (unsigned long long)s.over_8ms,
+                perf_percentile_bucket(&s,95),
+                perf_percentile_bucket(&s,99));
+    }
+}
+#endif
 static atomic_int s_input_worker_stop;
 #ifdef _WIN32
 static HANDLE s_input_worker_handle;
@@ -215,6 +267,9 @@ static void *native_input_worker_entry(void *unused)
     (void)unused;
     while (!atomic_load_explicit(&s_input_worker_stop, memory_order_acquire)) {
         gt6_native_g27_host_tick();
+#ifdef GT6_PERF
+        native_perf_report_if_due();
+#endif
 #ifdef _WIN32
         Sleep(4);
 #else
@@ -234,14 +289,23 @@ static void native_input_worker_shutdown(void)
     atomic_store_explicit(&s_input_worker_stop, 1, memory_order_release);
 #ifdef _WIN32
     if (!s_input_worker_handle) return;
-    if (GetCurrentThreadId() != s_input_worker_id)
-        (void)WaitForSingleObject(s_input_worker_handle, 2000);
+    /* A timed-out driver poll could still own pad_lock. Never block process
+     * exit indefinitely while trying to close its joystick; only disarm when
+     * the worker is known to have stopped. */
+    const DWORD wait_result = GetCurrentThreadId() == s_input_worker_id ?
+        WAIT_FAILED : WaitForSingleObject(s_input_worker_handle, 2000);
+    if (wait_result == WAIT_OBJECT_0) gt6_native_g27_host_shutdown();
+    else fprintf(stderr, "[gt6-native-usb] wheel worker not joined at exit; "
+                         "explicit FFB STOP unavailable (wait=%lu)\n",
+                 (unsigned long)wait_result);
     CloseHandle(s_input_worker_handle);
     s_input_worker_handle = NULL;
 #else
     if (!s_input_worker_started) return;
-    if (!pthread_equal(pthread_self(), s_input_worker_thread))
+    if (!pthread_equal(pthread_self(), s_input_worker_thread)) {
         (void)pthread_join(s_input_worker_thread, NULL);
+        gt6_native_g27_host_shutdown();
+    }
     s_input_worker_started = 0;
 #endif
 }
@@ -513,8 +577,10 @@ void gt6_native_g27_poll(const Gt6G29RawInput *raw, uint64_t now_ms)
         }
     }
     if (s_pump.enabled) {
+        GT6_PERF_BEGIN(ffb_begin);
         const int status = gt6_usb_sync_ffb_tick(s_usb, &s_pump,
                           s_motion.position, s_motion.velocity, now_ms);
+        GT6_PERF_END(GT6_PERF_FFB_TICK,ffb_begin);
         if (status == GT6_PUMP_FAULT) {
             fprintf(stderr, "[gt6-native-usb] motor output FAULT: latched OFF\n");
         }

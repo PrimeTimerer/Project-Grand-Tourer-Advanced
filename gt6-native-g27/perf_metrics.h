@@ -46,6 +46,7 @@ typedef enum {
     GT6_PERF_FFB_TICK,
     GT6_PERF_MOTOR_SEND,
     GT6_PERF_REPORT_IO,
+    GT6_PERF_HOST_LOCK_SKIP,
     GT6_PERF_METRIC_COUNT
 } Gt6PerfMetric;
 

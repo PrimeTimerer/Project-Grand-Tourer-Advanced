@@ -1,0 +1,121 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 1b93bb3..80e5d54 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -166,7 +166,16 @@ static void pad_host_release(PadHostState* hs)
+ #endif
+ static volatile char s_poll_lock;
+ static int  pad_lock_try(void) { return !__atomic_test_and_set(&s_poll_lock, __ATOMIC_ACQUIRE); }
+-static void pad_lock(void)     { while (!pad_lock_try()) pad_yield(); }
++static void pad_lock(void)
++{
++#if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
++    GT6_PERF_BEGIN(lock_begin);
++#endif
++    while (!pad_lock_try()) pad_yield();
++#if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
++    GT6_PERF_END(GT6_PERF_PAD_LOCK_WAIT,lock_begin);
++#endif
++}
+ static void pad_unlock(void)   { __atomic_clear(&s_poll_lock, __ATOMIC_RELEASE); }
+ 
+ /* CELL_PAD_STATUS_ASSIGN_CHANGES: a port whose reported connection changed
+@@ -840,6 +849,7 @@ static int rig_native_poll(PadRig* r)
+     const uint64_t sample_now = gt6_perf_ms_clock();
+     if (s_native_last_sample && sample_now - s_native_last_sample < 8u) return 1;
+     s_native_last_sample = sample_now;
++    GT6_PERF_BEGIN(wheel_begin);
+     static const uint32_t buttons[16] = {
+         GT6_G27_SELECT, GT6_G27_L3, GT6_G27_R3, GT6_G27_START,
+         0, 0, 0, 0, GT6_G27_L1, GT6_G27_R1, GT6_G27_L2,
+@@ -849,6 +859,7 @@ static int rig_native_poll(PadRig* r)
+     const PadRigMap* m = &r->map;
+     Gt6G29RawInput raw;
+     memset(&raw, 0, sizeof raw);
++    GT6_PERF_BEGIN(getters_begin);
+     /* Explicit mapping from the user's G29 wheel. Never use pad deadzone,
+      * speed-sensitive stick conversion, or right-stick pedal emulation. */
+     raw.steer = SDL_JoystickGetAxis(r->joy, 0);
+@@ -888,8 +899,10 @@ static int rig_native_poll(PadRig* r)
+     uint32_t extended=0;
+     for (int i=12;i<SDL_JoystickNumButtons(r->joy) && i<23;i++)
+         if (SDL_JoystickGetButton(r->joy,i)) extended|=1u<<i;
++    GT6_PERF_END(GT6_PERF_SDL_GETTERS,getters_begin);
+     gt6_g29_decode_buttons(&raw,extended);
+     gt6_native_g27_poll(&raw, sample_now);
++    GT6_PERF_END(GT6_PERF_WHEEL_SAMPLE,wheel_begin);
+     return 1;
+ }
+ #endif
+@@ -1117,6 +1130,17 @@ static void pad_sdl_scan(void)
+ {
+     const int n = SDL_NumJoysticks();   /* also refreshes sdl2-compat's index list */
+     for (int idx = 0; idx < n; idx++) {
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++        /* An external SDL controller mapping can classify a G29 as a pad.
++         * Native USB must claim the exact tested device first, otherwise
++         * SDL_IsGameController routes it past the wheel detection entirely. */
++        if (gt6_native_g27_enabled() &&
++            SDL_JoystickGetDeviceVendor(idx) == 0x046d &&
++            SDL_JoystickGetDeviceProduct(idx) == 0xc24f) {
++            pad_rig_consider(idx);
++            continue;
++        }
++#endif
+         if (!SDL_IsGameController(idx)) { pad_rig_consider(idx); continue; }   /* a wheel, perhaps */
+         const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(idx);
+         if (id < 0 || pad_sdl_port_of(id) >= 0) continue;
+@@ -1179,7 +1203,9 @@ static int native_sdl_update(void)
+     static uint64_t last;
+     const uint64_t now = gt6_perf_ms_clock();
+     if (last && now - last < 8u) return 0;
++    GT6_PERF_BEGIN(sdl_begin);
+     SDL_JoystickUpdate();
++    GT6_PERF_END(GT6_PERF_SDL_UPDATE,sdl_begin);
+     last = now;
+     return 1;
+ }
+@@ -1376,13 +1402,21 @@ void gt6_native_g27_host_tick(void)
+ {
+ #if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
+     if (!gt6_native_g27_enabled()) return;
+-    if (!pad_lock_try()) return; /* never block the frame clock on guest input */
++    if (!pad_lock_try()) {
++        GT6_PERF_EVENT(GT6_PERF_HOST_LOCK_SKIP);
++        return; /* never block the frame clock on guest input */
++    }
++    GT6_PERF_BEGIN(host_begin);
+     if (!s_pad_initialized && !s_native_host_backend_owned) {
+         pad_init_backend();
+         s_native_host_backend_owned = 1;
+         fprintf(stderr, "[gt6-native-usb] host wheel sampler active (independent of cellPad)\n");
+     }
+-    if (!native_sdl_update()) { pad_unlock(); return; }
++    if (!native_sdl_update()) {
++        GT6_PERF_END(GT6_PERF_PAD_SERVICE,host_begin);
++        pad_unlock();
++        return;
++    }
+     pad_sdl_hotplug(0);
+     for (int i = 0; i < PAD_RIG_MAX; ++i) {
+         PadRig* r = &s_rig[i];
+@@ -1395,6 +1429,19 @@ void gt6_native_g27_host_tick(void)
+         }
+         (void)rig_native_poll(r);
+     }
++    GT6_PERF_END(GT6_PERF_PAD_SERVICE,host_begin);
++    pad_unlock();
++#endif
++}
++
++/* Normal process shutdown is independent of the guest's cellPadEnd or USB
++ * device removal. Disarm the motor while the joystick and SDL haptic handle
++ * still exist. The input worker must be joined before calling this function. */
++void gt6_native_g27_host_shutdown(void)
++{
++#if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
++    pad_lock();
++    if (s_native_g29) rig_native_detach(s_native_g29);
+     pad_unlock();
+ #endif
+ }

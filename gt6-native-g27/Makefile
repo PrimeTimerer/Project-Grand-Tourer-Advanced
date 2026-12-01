@@ -5,7 +5,7 @@ CXXFLAGS ?= -std=c++17 -O2 -g -Wall -Wextra -Wpedantic
 
 .PHONY: test integration-test source-integration-check source-sdl-check clean
 
-test: tests/test_pad_ldd tests/test_ffb_core tests/test_vusb_g27 tests/test_wheel_bus tests/test_lv2_usb_bridge tests/test_lv2_usb_sparse tests/test_lv2_usb_abi tests/test_lv2_usb_sync tests/test_hle_usb_bridge tests/test_ffb_pump tests/test_sdl_ffb_backend tests/test_usb_to_motor tests/test_g29_input tests/test_hle_nid_trace tests/test_hle_registration_inert tests/test_hle_registration_abi
+test: tests/test_pad_ldd tests/test_ffb_core tests/test_vusb_g27 tests/test_wheel_bus tests/test_lv2_usb_bridge tests/test_lv2_usb_sparse tests/test_lv2_usb_abi tests/test_lv2_usb_sync tests/test_hle_usb_bridge tests/test_ffb_pump tests/test_sdl_ffb_backend tests/test_usb_to_motor tests/test_g29_input tests/test_hle_nid_trace tests/test_hle_registration_inert tests/test_hle_registration_abi tests/test_perf_metrics
 	./tests/test_pad_ldd
 	./tests/test_ffb_core
 	./tests/test_vusb_g27
@@ -22,6 +22,7 @@ test: tests/test_pad_ldd tests/test_ffb_core tests/test_vusb_g27 tests/test_whee
 	./tests/test_hle_nid_trace
 	./tests/test_hle_registration_inert
 	./tests/test_hle_registration_abi
+	./tests/test_perf_metrics
 
 # The USB host binding and HLE registration are otherwise absent from the
 # mock-driven tests. Compile their actual source with the pinned ps3recomp
@@ -49,6 +50,17 @@ source-sdl-check:
 		-I../ps3recomp/runtime/ppu -I../ps3recomp/runtime/syscalls \
 		-I. -Iintegration -fsyntax-only ../ps3recomp/libs/input/cellPad.c \
 		sdl_ffb_backend.c
+	@for t in test_native_host_shutdown test_native_g29_scan; do \
+		$(CC) $(CFLAGS) -Werror=implicit-function-declaration \
+			-D_GNU_SOURCE -DPS3RECOMP_PAD_USE_SDL2=1 \
+			-DGT6_NATIVE_G27_INTEGRATION=1 -DGT6_USB_QPC_CLOCK=1 \
+			-DGT6_PAD_SOURCE='"../../ps3recomp/libs/input/cellPad.c"' \
+			-I"$(SDL2_HEADERS_ROOT)" -I../ps3recomp/include \
+			-I../ps3recomp/runtime/ppu -I../ps3recomp/runtime/syscalls \
+			-I. -Iintegration -ffunction-sections -fdata-sections \
+			-Wl,--gc-sections -o tests/$$t tests/$$t.c || exit 1; \
+		./tests/$$t || exit 1; \
+	done
 
 # Tests actual patched ps3recomp allocator code, not just the model. This
 # requires running tools/apply_native_g27_patches.py first on a clean submodule.
@@ -67,6 +79,10 @@ tests/test_pad_ldd: pad_ldd.c pad_ldd.h tests/test_pad_ldd.c
 
 tests/test_hle_nid_trace: tests/test_hle_nid_trace.cpp integration/gt6_usb_hle_trace.h
 	$(CXX) $(CXXFLAGS) -o $@ tests/test_hle_nid_trace.cpp
+
+tests/test_perf_metrics: perf_metrics.c perf_metrics.h tests/test_perf_metrics.c tests/fake_win/windows.h
+	$(CC) $(CFLAGS) -DGT6_PERF=1 -DGT6_USB_QPC_CLOCK=1 -I. -Itests/fake_win \
+		-o $@ perf_metrics.c tests/test_perf_metrics.c
 
 tests/test_hle_registration_inert: integration/gt6_hle_registration.c integration/gt6_hle_registration.h tests/test_hle_registration.c tests/fake_ppu/ppu_context.h
 	$(CC) $(CFLAGS) -I. -Itests/fake_ppu -o $@ integration/gt6_hle_registration.c tests/test_hle_registration.c
@@ -112,4 +128,4 @@ tests/test_g29_input: g29_input.c g29_input.h vusb_g27.h tests/test_g29_input.c
 	$(CC) $(CFLAGS) -o $@ g29_input.c tests/test_g29_input.c
 
 clean:
-	$(RM) tests/test_pad_ldd tests/test_ffb_core tests/test_vusb_g27 tests/test_wheel_bus tests/test_lv2_usb_bridge tests/test_lv2_usb_sparse tests/test_lv2_usb_abi tests/test_lv2_usb_sync tests/test_hle_usb_bridge tests/test_ffb_pump tests/test_sdl_ffb_backend tests/test_usb_to_motor tests/test_g29_input tests/test_hle_nid_trace tests/test_hle_registration_inert tests/test_hle_registration_abi tests/test_guest_descriptor_allocator_integration
+	$(RM) tests/test_pad_ldd tests/test_ffb_core tests/test_vusb_g27 tests/test_wheel_bus tests/test_lv2_usb_bridge tests/test_lv2_usb_sparse tests/test_lv2_usb_abi tests/test_lv2_usb_sync tests/test_hle_usb_bridge tests/test_ffb_pump tests/test_sdl_ffb_backend tests/test_usb_to_motor tests/test_g29_input tests/test_hle_nid_trace tests/test_hle_registration_inert tests/test_hle_registration_abi tests/test_perf_metrics tests/test_guest_descriptor_allocator_integration tests/test_native_host_shutdown tests/test_native_g29_scan

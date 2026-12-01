@@ -435,6 +435,12 @@ if(WIN32 AND EXISTS "${GT6_SDL2_DIR}/lib/x64/SDL2.lib")
             "${PS3RECOMP_DIR}/runtime/syscalls"
             "${PS3RECOMP_DIR}/runtime/ppu")
         target_compile_definitions(ps3recomp_runtime PRIVATE GT6_NATIVE_G27_INTEGRATION=1 GT6_USB_QPC_CLOCK=1 GT6_USB_COALESCE=1)
+        # Opt-in performance build, kept separate from normal input/FFB so
+        # measurement counters cannot silently affect release frame times.
+        option(GT6_NATIVE_G27_DIAGNOSTICS "Collect QPC native G29/USB/SDL timing histograms" OFF)
+        if(GT6_NATIVE_G27_DIAGNOSTICS)
+            target_compile_definitions(ps3recomp_runtime PRIVATE GT6_PERF=1)
+        endif()
         # ppu_hle.cpp is built by GT6Recomp, not ps3recomp_runtime. Scope
         # the optional NID trace to that one file: target-wide flags would
         # pointlessly rebuild the hundreds of generated PPU translation units.

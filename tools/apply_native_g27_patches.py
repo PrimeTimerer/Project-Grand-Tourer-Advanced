@@ -1,4 +1,4 @@
-"""Apply the port's existing 0001–0090 patches plus native wheel patch 0091."""
+"""Apply the port's 0001–0090 patches, native wheel 0091 and follow-up 0092."""
 from pathlib import Path
 import subprocess
 
@@ -13,7 +13,9 @@ assert not git("status", "--porcelain").stdout, "Runtime already modified; use a
 patches = sorted((root / "patches").glob("*.patch"))
 wheel = [p for p in patches if p.name.startswith("0091-native-g27-")]
 assert len(wheel) == 1, "Expected one numbered native wheel patch (0091)"
-assert not any(p.name[:4].isdigit() and int(p.name[:4]) > 91
+followup = [p for p in patches if p.name.startswith("0092-native-g27-")]
+assert len(followup) == 1, "Expected one numbered wheel lifecycle patch (0092)"
+assert not any(p.name[:4].isdigit() and int(p.name[:4]) > 92
                for p in patches), "Unexpected later patch in wheel-only branch"
 for patch in patches:
     data = patch.read_bytes()

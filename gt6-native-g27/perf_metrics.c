@@ -19,7 +19,7 @@ static const char *const metric_names[] = {
     "usb_hle_lock_hold", "usb_condition_wait", "usb_worker_batch",
     "pad_lock_wait", "pad_service_call", "pad_original_call",
     "pad_get_data", "pad_ldd_insert", "pad_info", "ffb_tick",
-    "motor_send", "report_io"
+    "motor_send", "report_io", "host_lock_skip"
 };
 _Static_assert(sizeof metric_names / sizeof metric_names[0] == GT6_PERF_METRIC_COUNT,
                "metric names mismatch");

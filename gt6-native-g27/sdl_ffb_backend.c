@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "sdl_ffb_backend.h"
 #include "ffb_pump.h"
+#include "perf_metrics.h"
 #include <SDL2/SDL.h>
 #include <string.h>
 
@@ -95,11 +96,13 @@ int gt6_sdl_ffb_send(void *context, int16_t level, uint32_t duration_ms)
         effect.constant.length = duration_ms; /* Native: SDL_HAPTIC_INFINITY */
         effect.constant.level = level;
     }
+    GT6_PERF_BEGIN(motor_begin);
     int failed=needs_update && SDL_HapticUpdateEffect(b->haptic, b->effect_id, &effect)<0;
     if (!failed && needs_run) {
         b->running=1; /* also attempt STOP if Run partially succeeds */
         failed=SDL_HapticRunEffect(b->haptic,b->effect_id,1)<0;
     }
+    GT6_PERF_END(GT6_PERF_MOTOR_SEND,motor_begin);
     if (failed) {
         gt6_sdl_ffb_stop(b);
         return -1;
