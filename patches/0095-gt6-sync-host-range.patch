@@ -1,0 +1,95 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index f27d37d..bd89545 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -54,6 +54,7 @@ void rsx_live_draw_note_resolve(u32 sl, u32 sa, u32 dl, u32 da)
+ { (void)sl; (void)sa; (void)dl; (void)da; }
+ void rsx_live_draw_note_guest_write(u32 l, u32 o, u32 s) { (void)l; (void)o; (void)s; }
+ int  rsx_live_draw_is_gpu_depth(u32 l, u32 a) { (void)l; (void)a; return 0; }
++int  rsx_live_draw_sync_host_range(const void* lo, const void* hi) { (void)lo; (void)hi; return -1; }
+ void rsx_live_draw_flush(void) {}
+ void rsx_live_draw_present(u32 b) { (void)b; }
+ void rsx_live_draw_set_movie_mode(int on) { (void)on; }
+@@ -6678,6 +6679,52 @@ static void ld_mirror_sync_range(u32 location, u32 lo, u32 hi)
+     }
+     if (any) ld_mirror_bounds();
+ }
++/* [GT6 0195] (public issue #42, the garage's thumbnails) A CPU reader on another thread - Gran Turismo 6's own PNG writer for the
++ * garage photos, func_00F79CA4, which reads the picture from a plain buffer in main memory - is about to read guest bytes [lo, hi):
++ * the draw thread copies every surface the lazy mirror keeps newer than guest memory over that range (LD_SYNC_RANGE_ALL=1: also
++ * every other drawn, not upscaled surface that lies in it). Without it the writer read zeros: every saved photo was an empty
++ * 317 / 901-byte PNG. The D3D12 lists belong to the draw thread, so the asker leaves a request and waits (250 ms at most) for it
++ * to be served at the draw thread's next draw or copy. */
++static volatile LONG g_ld_sreq_state;          /* 0 free, 1 asked, 2 served, 3 being set up */
++static const u8* g_ld_sreq_lo; static const u8* g_ld_sreq_hi; static u32 g_ld_sreq_n;
++/* The request is in HOST pointers: surfaces of location 1 are addressed by RSX io offsets, the game's buffer by its effective
++ * address; guest_ptr(loc, offset) is the one translation both sides share. */
++static void ld_sync_req_service(void)
++{
++    if (g_ld_sreq_state != 1) return;
++    const u8* const lo = g_ld_sreq_lo; const u8* const hi = g_ld_sreq_hi;
++    u32 n = 0;
++    static int all = -1;
++    if (all < 0) { const char* e = getenv("LD_SYNC_RANGE_ALL"); all = e && *e == '1'; }
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        surface_t* s = &g.surfaces[i];
++        if (!s->tex || !s->pitch || !s->h) continue;
++        const u32 span = s->pitch * (s->h - 1u) + s->w * 4u;
++        const u8* h0 = guest_ptr(s->location, s->offset, span);
++        if (!h0 || h0 >= hi || h0 + span <= lo) continue;
++        const u32 olo = s->offset + (lo > h0 ? (u32)(lo - h0) : 0u), ohi = s->offset + (u32)(hi - h0);
++        if (s->gx1 > s->gx0 && s->gy1 > s->gy0) {          /* the lazy mirror holds newer pixels than guest memory */
++            const u32 before = (u32)g_ld_mirror_syncs;
++            ld_mirror_sync_range(s->location, olo, ohi < s->offset + span ? ohi : s->offset + span);
++            n += (u32)g_ld_mirror_syncs - before;
++        } else if (all && !ld_upscaled(s)) {                /* LD_SYNC_RANGE_ALL=1: any other drawn surface over the range */
++            if (ld_surface_download(s, 0, 0, s->w, s->h, (u8*)h0, s->pitch)) n++;
++        }
++    }
++    g_ld_sreq_n = n;
++    InterlockedCompareExchange(&g_ld_sreq_state, 2, 1);   /* (an asker that gave up meanwhile left it free: it stays free) */
++}
++int rsx_live_draw_sync_host_range(const void* lo, const void* hi)
++{
++    if (!g.ready || (const u8*)lo >= (const u8*)hi || InterlockedCompareExchange(&g_ld_sreq_state, 3, 0) != 0) return -1;
++    g_ld_sreq_lo = (const u8*)lo; g_ld_sreq_hi = (const u8*)hi; g_ld_sreq_n = 0;
++    InterlockedExchange(&g_ld_sreq_state, 1);
++    for (int ms = 0; ms < 250 && g_ld_sreq_state == 1; ms++) Sleep(1);
++    if (InterlockedCompareExchange(&g_ld_sreq_state, 0, 1) == 1) return -2;   /* not served in time: the request is withdrawn */
++    const int n = (int)g_ld_sreq_n;
++    InterlockedExchange(&g_ld_sreq_state, 0);
++    return n;
++}
+ /* A surface is about to get another resource (or go): what only its old one holds goes into guest memory. */
+ static void ld_mirror_drop_surface(surface_t* s)
+ {
+@@ -7009,6 +7056,7 @@ static u32 ld_mirror_row_width(const surface_t* s)
+ /* Finish the old target and prepare its successor before the draw can sample either. */
+ static void ld_surface_mirror_step(u32 target)
+ {
++    ld_sync_req_service();      /* [GT6 0195] a CPU reader's request (every draw passes here) */
+     const u32 maxpx = ld_surface_mirror_max();
+     if (!maxpx || target >= g.n_surfaces) return;
+     static u32 prev = LD_INVALID_SURFACE;
+@@ -7216,6 +7264,7 @@ static int ld_blit_download_async(const surface_t* s, u32 sx, u32 sy, u32 w, u32
+ int rsx_live_draw_blit(u32 src_loc, u32 src_abs, u32 src_pitch,
+                        u32 dst_loc, u32 dst_abs, u32 dst_pitch, u32 w, u32 h)
+ {
++    ld_sync_req_service();      /* [GT6 0195] a CPU reader's request (a copy between draws) */
+     if (ld_ss_on()) ld_ss_decide();      /* LD_SHOWROOM_STEPS: the frame's first event reads its start state before the copy */
+     int r = ld_blit_gpu(src_loc, src_abs, src_pitch, dst_loc, dst_abs, dst_pitch, w, h);
+     /* LD_BLIT_DOWNLOAD: the copy went into main memory, where only CPU/SPU code can be the reader. */
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+index f9aa015..7812320 100644
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -116,6 +116,9 @@ int rsx_live_draw_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds,
+ /* 1 when loc:abs lies in a depth buffer the live renderer keeps only on the GPU
+  * (bound in the last two frames): a guest-memory copy out of it is stale. */
+ int rsx_live_draw_is_gpu_depth(u32 loc, u32 abs);
++/* [GT6 0195] Make guest main-memory [lo, hi) (host pointers) hold what live surfaces drew there: waits for the draw thread, 250 ms
++ * at most. >= 0 the number of surfaces copied; -1 renderer not ready / another request open; -2 not served in time. */
++int rsx_live_draw_sync_host_range(const void* lo, const void* hi);
+ /* NV3089 scaled blit out of a GPU-only depth buffer into a colour buffer, drawn on the GPU (1 when done). */
+ int rsx_live_draw_depth_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds, u32 dt,
+                                      u32 dst_loc, u32 dst_abs, u32 dst_pitch,

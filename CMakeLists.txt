@@ -168,6 +168,10 @@ if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
         # (generated into the lifted module from its own code; the live-lane form by tools/spu_lanes.py); gt6_native_a8dec1.c
         # decides when it may run. On by default; GT6_NATIVE_A8DEC1=0 off, GT6_AB=a8dec1.
         list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_a8dec1.c")
+        # [GT6 0210] the curve step loop of graphics job module eb5784355e56 (0x4958, the largest graphics site of exact
+        # float fix-ups, [GT6 0180]) as native code; tools/native_eb57_hook.py puts the call in. On by default;
+        # GT6_NATIVE_EB57=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_eb57_4958.c")
     endif()
     # The job manager itself (the WWS job manager policy module all eight PDI workloads run): its body lifted by
     # tools/lift_policy_module.py into spu_policy/ - a directory of its own, so adding or re-lifting it compiles two
@@ -198,6 +202,36 @@ if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
         list(APPEND SPU_SOURCES ${AUDIO_LIFTED}
             "${CMAKE_CURRENT_SOURCE_DIR}/spu_audio/audio_register.c"
             "${CMAKE_CURRENT_SOURCE_DIR}/spu_audio/audio_isa.c")
+        # [GT6 0198] the engine-sound biquad (socisynth leaf 0x9318) as native code; tools/native_aud9318_hook.py puts the
+        # call at the top of the leaf's dispatcher. On by default; GT6_NATIVE_AUD9318=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud9318.c")
+        # [GT6 0199] the sound-filter biquad (socefilter leaf 0x12DC0) the same way; tools/native_aud12dc0_hook.py.
+        # On by default; GT6_NATIVE_AUD12DC0=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud12dc0.c")
+        # [GT6 0200] the distortion level loop (socepdidist 0x19CE4) the same way; tools/native_aud19ce4_hook.py.
+        # On by default; GT6_NATIVE_AUD19CE4=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud19ce4.c")
+        # [GT6 0201] the voice-record packer loop (socisynth 0xB468 / 0xB4D0) as native code; tools/native_audb468_hook.py
+        # puts the call at the end of the dispatcher 0xB3E0. On by default; GT6_NATIVE_AUDB468=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_audb468.c")
+        # [GT6 0202] the second engine-sound biquad (socisynth leaf 0x9878) the same way as 0x9318; tools/native_aud9878_hook.py.
+        # On by default; GT6_NATIVE_AUD9878=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud9878.c")
+        # [GT6 0203] the equaliser block loop (socepdideq 0x5670 in 04c00, 0x1CE70 in its twin 1c400) as native code;
+        # tools/native_audeq5670_hook.py puts the call behind the loop label of both modules. On by default; GT6_NATIVE_AUDEQ5670=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_audeq5670.c")
+        # [GT6 0204] the engine-sound voice-decode output stage (socisynth leaf 0x6A80) the same way as 0x9878; tools/native_aud6a80_hook.py.
+        # On by default; GT6_NATIVE_AUD6A80=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud6a80.c")
+        # [GT6 0205] the engine-sound voice decode (socisynth leaf 0x6500), first half of the same loop; tools/native_aud6500_hook.py.
+        # On by default; GT6_NATIVE_AUD6500=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud6500.c")
+        # [GT6 0217] the distortion matrix-vector leaf (socepdidist 0x19598), the tap loop that feeds 0x195CC; tools/native_auddist19598_hook.py.
+        # On by default; GT6_NATIVE_AUDDIST=0 off. (gt6_native_audtverb8320.c, the reverb 0x8320, is kept out: about 2x only, [GT6 0216].)
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_auddist19598.c")
+        # [GT6 0222] the engine-sound resampler (socisynth leaf 0x90C4: interpolating 8-tap, 256 samples) as native code; tools/native_aud90c4_hook.py.
+        # On by default; GT6_NATIVE_AUD90C4=0 off.
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud90c4.c")
     endif()
     # The audio JobChain policy is independent of the 33 codec/DSP load variants.
     # GT6_AUDIO_PM_LIFT=0 disables it at runtime for the same-binary control.
@@ -265,10 +299,14 @@ set_source_files_properties(${GT6_MENU_SOURCES} PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
 
 add_executable(${PROJECT_NAME}
+    gt6_cpu_check.c
     main.cpp
     stubs.cpp
     gt6_host.cpp
     gt6_trainer.cpp
+    gt6_wall_sense.cpp
+    gt6_ai_lights.cpp
+    gt6_patch_caves.cpp
     gt6_menu_engine.cpp
     ${GT6_MENU_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
@@ -287,7 +325,7 @@ add_executable(${PROJECT_NAME}
 #                          SPU sources are small and decode-hot, so they get
 #                          full optimization. The last -O on the line wins.
 if(SPU_SOURCES)
-    # GT6_SPU_CG_HELPERS ([GT6 0159], 2026-11-27): SSE4.1 forms of the SPU integer helpers spu_helpers.h still does
+    # GT6_SPU_CG_HELPERS ([GT6 0193], 2026-11-27): SSE4.1 forms of the SPU integer helpers spu_helpers.h still does
     # with scalar code (nand nor andc orc, cbd chd cdd cbx chx cdx, shli shlhi rotmi rotmhi, rotqmbii), from Project
     # Tourline 5 (MIT; runtime/spu/spu_codegen_helpers.h). Bit-identical (ps3recomp tests/test_spu_cg_helpers.c). A
     # compile-time choice: an A/B is two builds, each with a PGO profile of its own (a changed helper changes the
@@ -487,6 +525,15 @@ if(GT6_PPU_ARCH STREQUAL "V3" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     foreach(_t ${_gt6_tuned_targets})
         target_compile_options(${_t} PRIVATE -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt -mf16c /clang:-ffp-contract=off)
     endforeach()
+endif()
+# [GT6 0232] gt6_cpu_check.c is the exe's real entry point (/ENTRY) and checks CPUID / XGETBV before any code that was
+# compiled for V3 runs: compiled WITHOUT those instruction sets (the later -mno-* wins over the target's -m* above), no
+# stack protector, no profile counters, no C library. It then calls the CRT's mainCRTStartup. Public issue #26.
+if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    set_source_files_properties(gt6_cpu_check.c PROPERTIES COMPILE_OPTIONS
+        "-mno-avx512f;-mno-avx2;-mno-avx;-mno-fma;-mno-bmi2;-mno-bmi;-mno-lzcnt;-mno-movbe;-mno-popcnt;-mno-f16c;/GS-;/clang:-fno-profile-instr-generate;/clang:-fno-builtin")
+    target_link_options(${PROJECT_NAME} PRIVATE /ENTRY:gt6_cpu_entry)
+    target_link_libraries(${PROJECT_NAME} PRIVATE user32)
 endif()
 message(STATUS "PPU / port instruction set: ${GT6_PPU_ARCH}")
 # GT6_PGO (OFF | GEN | USE): profile-guided optimisation. GEN builds the instrumented exe (it writes its counters to

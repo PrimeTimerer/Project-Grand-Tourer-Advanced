@@ -105,6 +105,8 @@ extern "C" volatile unsigned g_spu_ib_ring_n;
 extern "C" int      rsx_null_backend_init(uint32_t w, uint32_t h, const char* title);
 extern "C" int      rsx_null_backend_pump_messages(void);
 extern "C" void*    rsx_null_backend_get_hwnd(void);
+extern "C" uint32_t rsx_live_draw_get_frames(void);       /* [GT6 0211] boot caption */
+extern "C" double   rsx_live_draw_get_present_fps(void);
 extern "C" void     rsx_null_backend_suppress_present(int on);
 extern "C" uint32_t cellGcmResolveLocated(int local, uint32_t offset);
 extern "C" uint32_t cellGcmResolveIO(uint32_t offset);
@@ -928,6 +930,35 @@ static DWORD WINAPI frame_clock(LPVOID)
                 ps3_host_quit("window closed");
                 continue;
             }
+            /* [GT6 0211] The first seconds are black while the game boots and builds its first pipelines, and a user took
+             * that for a crash and closed the window (issue #36). Until the first real frame is presented the caption says
+             * so (the engine's own once-a-second "FPS: 0.00" caption is overwritten again within 50 ms); at the first
+             * frame the normal caption comes back and the log says how long it took. */
+            { static int boot_done = 0; static unsigned long long boot_set = 0;
+              if (!boot_done && rsx_ok) {
+                  const int shown = s_rsx_live ? (rsx_live_draw_get_frames() > 0 || rsx_live_draw_get_present_fps() > 0.0)
+                                               : (cellGcm_flip_request_count() > 0);
+                  HWND hw = s_rsx_live ? (HWND)rsx_null_backend_get_hwnd() : nullptr;
+                  if (shown) {
+                      boot_done = 1;
+                      FILETIME ct, et, kt, ut, nt; GetSystemTimeAsFileTime(&nt);
+                      double secs = -1.0;
+                      if (GetProcessTimes(GetCurrentProcess(), &ct, &et, &kt, &ut)) {
+                          const unsigned long long a = ((unsigned long long)ct.dwHighDateTime << 32) | ct.dwLowDateTime;
+                          const unsigned long long b = ((unsigned long long)nt.dwHighDateTime << 32) | nt.dwLowDateTime;
+                          secs = (double)(b - a) / 1e7;
+                      }
+                      printf("[boot] first frame after %.1f s\n", secs);
+                      fflush(stdout);
+                      if (hw) SetWindowTextA(hw, title);
+                  } else if (hw) {
+                      const unsigned long long t_us = ps3_qpc_us();
+                      if (t_us >= boot_set) {
+                          boot_set = t_us + 50000;
+                          SetWindowTextA(hw, "Gran Turismo 6 - starting... (the first start can take a minute, the screen stays black for the first seconds)");
+                      }
+                  }
+              } }
             /* Fallback present on a flip REQUEST: only when flips do not arrive through the FIFO
              * (boot, or a flip that never reaches it). See the Sakatsuku port's notes. */
             unsigned fc = cellGcm_flip_request_count();

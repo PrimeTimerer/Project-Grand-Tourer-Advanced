@@ -438,6 +438,8 @@ namespace GT6Launcher
                     L.T("게임 창을 테두리 없는 전체 화면으로 엽니다. 게임 중에는 Alt+Enter로 바꿉니다. 화면이 16:9가 아니면 비율을 지키고 남는 곳은 검게 둡니다.")));
             else if (build.Available)
                 screen.Children.Add(Ui.Text(L.T("이 빌드에는 전체 화면 스위치가 없습니다. Alt+Enter와 함께 다음 빌드부터 들어갑니다."), "Caption"));
+            screen.Children.Add(Toggle("LowEnd", L.T("저사양 PC 모드"),
+                L.T("약한 PC에서 CPU 부담과 소리 끊김을 줄입니다: 안티에일리어싱을 끄고 소리 버퍼를 80 ms로 늘립니다. 그림에 계단이 보이고 소리가 조금 늦게 납니다. 해상도는 위에서 720p로 고르면 가장 가볍습니다. 게임을 시작할 때 적용됩니다.")));
             if (build.Aa || build.FullScreen)
             {
                 var preset = Ui.Button(L.T("휴대용(UMPC) 권장 설정 적용"), delegate

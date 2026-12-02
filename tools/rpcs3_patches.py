@@ -32,6 +32,9 @@ WANT = {
     # have to be written by hand like GT6_NO_MLAA. The two also change the same addresses in different ways.
     "Use Sharper MLAA":                  ("g_gt6p_sharper_mlaa",      "GT6_PATCH_SHARPER_MLAA"),
     "Use Sharper MLAA - Strong":         ("g_gt6p_sharper_mlaa_strong", "GT6_PATCH_SHARPER_MLAA_STRONG"),
+    # [GT6 0214] data only: the auto exposure's tables for a render scale other than 100 % (public issues: tunnels too dark,
+    # loading / tunnel lighting at real resolution). gt6_host.cpp turns it on by itself with the real resolution.
+    "Auto Exposure Resolution Scale Fix": ("g_gt6p_exposure_scale_fix", "GT6_PATCH_EXPOSURE_SCALE_FIX"),
 }
 # Patches of which only the plain replacements are taken; their code caves are left out (noted in the list):
 #   Unlock FPS   the two frame-rate cap immediates; not the cave that turns a 30 fps menu interval into 60.

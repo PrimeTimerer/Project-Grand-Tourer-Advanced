@@ -33,6 +33,20 @@
 extern "C" {
 extern uint8_t* vm_base;
 extern float rsx_live_draw_present_gamma;   /* rsx_live_draw.c [GT6 0101]: the present's exponent, out = in^g */
+/* [GT6 0215] the RPCS3 community patches' switches (gt6_patch_caves.cpp; the exposure fix: gt6_host.cpp) */
+extern int g_gt6p_hide_wheel;               /* Disable Steering Wheel Rendering */
+extern int g_gt6p_aspect;                   /* Aspect Ratio: the target aspect x 1000, 0 = off */
+extern int g_gt6p_chase_rotation;           /* [GT6 0223] Camera Rotation in Chase View, and its "Rotation" x 1000 */
+extern int g_gt6p_chase_rot_milli;
+extern int g_gt6p_roof_rotation;            /* Camera Rotation in Roof/Hood View */
+extern int g_gt6p_roof_rot_milli;
+extern int g_gt6p_glare_scale_fix;          /* Bloom/Glare Resolution Scale Fix */
+extern int g_gt6p_smoke_scale_fix;          /* Smoke and Dust Resolution Scale Fix */
+void gt6_patch_caves_init(void);
+void gt6_patch_caves_sync(void);            /* after a switch changed: the data words written / put back, the present's shape */
+int gt6_patch_exposure_fix_get(void);       /* Auto Exposure Resolution Scale Fix (data words, written or put back live) */
+void gt6_patch_exposure_fix_set(int on);
+int gt6_real_res(void);                     /* main.cpp [GT6 0102] */
 }
 
 // ---- [GT6 0087] the menu's language (see gt6_menu.h) ----------------------------------------------------------
@@ -281,6 +295,136 @@ void cameraTick(const Settings& s)
     last = on;
     lastSpring = spring;
     lastAngle = angle;
+}
+
+// [GT6 0215] RPCS3 community patches by AlexHaust for BCES01893 1.22 (public), live from the F2 menu. Everything stays as the game
+// has it until a switch is turned on (or a saved one is read); the game's own bytes go back when it is turned off.
+//  - Field of view: the race camera's FOV function (func_002E12D4, DirectRaceCameraStatus' vtable slot 0x28) is the camera
+//    settings' degrees (+0x70) x the constant pi/180 at 0x0112E518 (no other code reads that word); the constant x fovPct / 100.
+//    (The RPCS3 patch writes a chosen FOV per view in a code cave; this is the data-only form: all four views by one factor.)
+//  - Lamp Glare Intensity: the glare sprite's fragment program and its constants (guest data 0x0165AAE0..0x0165AB0F), as the patch writes
+//    them: colour to R1, output = R1 x intensity, alpha 1.0. The original 48 bytes are kept for the off state.
+//  - Disable Steering Wheel Rendering / Aspect Ratio / the glare and smoke scale fixes: the switches of gt6_patch_caves.cpp.
+//  - Auto Exposure Resolution Scale Fix: gt6_host.cpp's data words.
+// A switch that is at its default and was never changed is not touched, so GT6_PATCH_* variables keep working.
+void patchTick(const Settings& s)
+{
+    static bool inited = false;
+    if (!inited) {
+        inited = true;
+        gt6_patch_caves_init();   // reads the GT6_PATCH_* variables once, before the menu sets anything
+    }
+    bool sync = false;
+    static int lastWheel = -1, lastAspect = -1, lastFix = -1;
+    const int wheel = s.hideWheel ? 1 : 0;
+    if (lastWheel == -1 ? wheel != 0 : wheel != lastWheel) {
+        g_gt6p_hide_wheel = wheel;
+        sync = true;
+    }
+    lastWheel = wheel;
+    // [GT6 0223] the two camera rotation patches: 0 = off, 1..4 = the patch's Rotation values 360 / 360 reversed / 270 / 180 (nothing to sync:
+    // the hooks read the switches). A mode at 0 that was never changed leaves GT6_PATCH_CHASE_ROTATION / _ROOF_ROTATION alone.
+    {
+        static const int k_milli[5] = {0, -2000, 2000, -1500, -1000};
+        static int lastChase = -1, lastRoof = -1;
+        const int ch = std::clamp(s.chaseRot, 0, 4), rf = std::clamp(s.roofRot, 0, 4);
+        if (lastChase == -1 ? ch != 0 : ch != lastChase) {
+            g_gt6p_chase_rotation = ch != 0;
+            if (ch)
+                g_gt6p_chase_rot_milli = k_milli[ch];
+        }
+        lastChase = ch;
+        if (lastRoof == -1 ? rf != 0 : rf != lastRoof) {
+            g_gt6p_roof_rotation = rf != 0;
+            if (rf)
+                g_gt6p_roof_rot_milli = k_milli[rf];
+        }
+        lastRoof = rf;
+    }
+    const int aspectMode = std::clamp(s.aspectMode, 0, 2);
+    if (lastAspect == -1 ? aspectMode != 0 : aspectMode != lastAspect) {
+        g_gt6p_aspect = aspectMode == 1 ? 2333 : aspectMode == 2 ? 3556 : 0;
+        sync = true;
+    }
+    lastAspect = aspectMode;
+    const int fixes = s.scaleFixes ? 1 : 0;
+    if (lastFix == -1 ? fixes == 0 : fixes != lastFix) {
+        const int on = fixes && gt6_real_res() > 0 ? 1 : 0;   // on = as the real resolution decides by itself
+        g_gt6p_glare_scale_fix = on;
+        g_gt6p_smoke_scale_fix = on;
+        gt6_patch_exposure_fix_set(on);
+        sync = true;
+    }
+    lastFix = fixes;
+    if (sync)
+        gt6_patch_caves_sync();
+
+    // Field of view
+    {
+        constexpr uint32_t K = 0x0112E518u;
+        static uint32_t orig = 0;
+        static int last = -1;
+        static float lastF = 0.0f;
+        const float f = (float)std::clamp(std::isfinite(s.fovPct) ? s.fovPct : 125.0, 100.0, 200.0);
+        const int on = s.fovOn ? 1 : 0;
+        if (!orig) {
+            const uint32_t v = u32z(K);
+            orig = v == 0x3C8EFA35u ? v : 0;   // the game's pi/180 (anything else: not this build, do nothing)
+        }
+        if (orig && (on != last || (on && f != lastF)) && (on || last == 1)) {
+            float k;
+            std::memcpy(&k, &orig, 4);
+            k *= f / 100.0f;
+            uint32_t u;
+            std::memcpy(&u, &k, 4);
+            if (!on)
+                u = orig;
+            if (!w32(K, u))
+                logf("field of view: the write at 0x%08X failed", K);
+        }
+        last = on;
+        lastF = f;
+    }
+
+    // Lamp glare intensity
+    {
+        constexpr uint32_t A = 0x0165AAE0u, N = 0x30;
+        static uint8_t orig[N];
+        static bool have = false, same = false;
+        static int last = -1;
+        static float lastL = -1.0f;
+        const float lv = (float)std::clamp(std::isfinite(s.glareLevel) ? s.glareLevel : 0.5, 0.0, 2.0);
+        const int on = s.glareOn ? 1 : 0;
+        if (!have) {
+            // the game's bytes, and a check that this is the glare shader as 1.22 has it
+            have = rd(A, orig, N);
+            same = have && rbe32(orig + 0x00) == 0x0E800200u && rbe32(orig + 0x10) == 0x10800140u && rbe32(orig + 0x2C) == 0;
+            if (have && !same)
+                logf("lamp glare: the shader at 0x%08X is not the one of 1.22, left alone", A);
+        }
+        if (same && (on != last || (on && lv != lastL)) && (on || last == 1)) {
+            if (on) {
+                uint8_t b[4];
+                bef32(b, lv);
+                bool ok = true;
+                if (last != 1) {
+                    ok &= w32(A + 0x00, 0x0E020200u);
+                    ok &= w32(A + 0x10, 0x1E800400u);
+                    ok &= w32(A + 0x14, 0xC8041C9Du);
+                    ok &= w32(A + 0x18, 0x2A020001u);
+                    ok &= w32(A + 0x1C, 0xD4020001u);
+                    ok &= w32(A + 0x2C, 0x00003F80u);
+                }
+                ok &= wr(A + 0x22, b, 4);    // 0x0165AB02: the intensity, low half
+                ok &= wr(A + 0x26, b, 4);    // 0x0165AB06: the intensity, high half
+                if (!ok)
+                    logf("lamp glare: a write failed");
+            } else if (!wr(A, orig, N))
+                logf("lamp glare: putting the game's bytes back failed");
+        }
+        last = on;
+        lastL = lv;
+    }
 }
 
 // Committed, readable guest memory (Rpcs3Memory.Regions): the RSX range 0xC0000000..0xD0000000 is left out.
@@ -802,6 +946,15 @@ std::string settingsToJson(const Settings& s)
     w.kv("CameraLooseChase", s.camLoose);
     w.kv("CameraChaseSpring", s.camSpring);
     w.kv("CameraChaseAngle", s.camAngle);
+    w.kv("PatchFovOn", s.fovOn);
+    w.kv("PatchFovPercent", s.fovPct);
+    w.kv("PatchHideWheel", s.hideWheel);
+    w.kv("PatchChaseRotation", s.chaseRot);
+    w.kv("PatchRoofRotation", s.roofRot);
+    w.kv("PatchAspect", s.aspectMode);
+    w.kv("PatchGlareOn", s.glareOn);
+    w.kv("PatchGlareLevel", s.glareLevel);
+    w.kv("PatchScaleFixes", s.scaleFixes);
     w.kv("NetLanMode", s.lanMode);
     w.kv("MenuLang", s.menuLang);
     w.kv("GameLang", s.gameLang);
@@ -872,6 +1025,20 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         s.camSpring = std::clamp(std::isfinite(s.camSpring) ? s.camSpring : 90.0, 0.0, 300.0);
         D("CameraChaseAngle", s.camAngle);
         s.camAngle = std::clamp(std::isfinite(s.camAngle) ? s.camAngle : 35.0, 0.0, 100.0);
+        B("PatchFovOn", s.fovOn);
+        D("PatchFovPercent", s.fovPct);
+        s.fovPct = std::clamp(std::isfinite(s.fovPct) ? s.fovPct : 125.0, 100.0, 200.0);
+        B("PatchHideWheel", s.hideWheel);
+        I("PatchChaseRotation", s.chaseRot);
+        s.chaseRot = std::clamp(s.chaseRot, 0, 4);
+        I("PatchRoofRotation", s.roofRot);
+        s.roofRot = std::clamp(s.roofRot, 0, 4);
+        I("PatchAspect", s.aspectMode);
+        s.aspectMode = std::clamp(s.aspectMode, 0, 2);
+        B("PatchGlareOn", s.glareOn);
+        D("PatchGlareLevel", s.glareLevel);
+        s.glareLevel = std::clamp(std::isfinite(s.glareLevel) ? s.glareLevel : 0.5, 0.0, 2.0);
+        B("PatchScaleFixes", s.scaleFixes);
         B("NetLanMode", s.lanMode);
         I("MenuLang", s.menuLang);
         s.menuLang = std::clamp(s.menuLang, 0, 2);
@@ -1674,6 +1841,7 @@ struct Engine {
             // [GT6 0101] Brightness (Settings -> Display), live: the presenter draws the picture as out = in^(1 / b)
             rsx_live_draw_present_gamma = (float)(1.0 / std::clamp(std::isfinite(s.screenBright) ? s.screenBright : 1.0, 0.5, 2.0));
             cameraTick(s);
+            patchTick(s);
             control(now, s);
             std::vector<Command> cmds;
             {

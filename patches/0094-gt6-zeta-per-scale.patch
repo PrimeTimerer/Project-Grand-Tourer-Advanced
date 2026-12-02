@@ -1,0 +1,189 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index c8461fe..f27d37d 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -389,6 +389,10 @@ typedef struct {
+      * stencil of its HUD names with a display buffer bound (upscaled) and reads it as a texture into a 1628x92
+      * band (1:1) - the reader must take the writer's pixels. */
+     float ux, uy;
++    /* [GT6 0094] the host scale this resource was made for (LD_ZETA_PER_SCALE, see zdepth_get), and a counter raised
++     * by every depth / stencil write or clear: of two resources at one address a reader takes the newer. */
++    float kx, ky;
++    u64 wseq;
+ } zdepth_t;
+ static inline u32 ld_zhx(const zdepth_t* z, u32 gx)
+ {
+@@ -7957,10 +7961,27 @@ static void zdepth_grow_snapshot(u32 i, u32 rt_w, u32 rt_h)
+     z->snap_serial++;
+ }
+ 
++/* [GT6 0094] One depth resource per (address, host scale of the pass), as the colour surfaces are keyed by guest size.
++ * Gran Turismo 6 binds the same zeta address in the 1440x1080 / 1536x1408 screen passes and in the 258x529
++ * environment-cube pass. With the "real resolution" switch the screen passes are upscaled (1.333 x 1 at 1920x1080,
++ * 1.778 x 1.333 at 2560x1440, 2.667 x 2 at 3840x2160) and the cube pass is not: one resource then held depth laid
++ * out at two scales, the scale tag (zdepth_t::ux) belonged to whichever pass wrote last, and every read of the depth
++ * as a texture (zdepth_window, unnorm_dim, zstencil_view, the depth resolve) converted sizes with that one; the cube
++ * pass's full-resource clear also wiped the screen passes' depth. Without the switch every pass has scale 1 x 1, the
++ * key is the address alone and nothing differs. LD_ZETA_PER_SCALE=0: one resource per address as before. */
++static int ld_zps_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_ZETA_PER_SCALE"); on = (e && *e == '0') ? 0 : 1; }
++    return on;
++}
++static u64 g_zd_wseq;
++
+ /* Returns DSV slot 1+i. Slot 0 is the legacy shared depth fallback. */
+-static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
++static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h, float sx, float sy)
+ {
+     if (!honor_zeta_track()) return 0;
++    if (!ld_zps_on()) { sx = 1.0f; sy = 1.0f; }
+     /* The DSV must cover the complete live framebuffer/viewport it is bound
+      * with.  Some early passes declare a smaller clip than the active canvas;
+      * allocating only that clip causes the D3D device to reject later
+@@ -7971,7 +7992,7 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+     u32 slot = MAX_SURFACES;
+     for (u32 i = 0; i < g.n_zdepths; i++) {
+         zdepth_t* z = &g.zdepths[i];
+-        if (z->location == location && z->offset == offset) {
++        if (z->location == location && z->offset == offset && z->kx == sx && z->ky == sy) {
+             if (z->w >= want_w && z->h >= want_h) {
+                 zdepth_grow_snapshot(i, rt_w, rt_h);
+                 z->last_bind_frame = g_ld_frames;
+@@ -8047,6 +8068,8 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+     }
+     z->location = location;
+     z->offset = offset;
++    z->kx = sx; z->ky = sy;
++    z->wseq = ++g_zd_wseq;
+     z->w = want_w;
+     z->h = want_h;
+     z->had_write = 0;
+@@ -8102,9 +8125,52 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+             rt_w, rt_h, g.width, g.height);
+     if (slot == g.n_zdepths) g.n_zdepths++;
+     z->last_bind_frame = g_ld_frames;
++    if (sx != 1.0f || sy != 1.0f) {
++        static u32 said;
++        if (PS3_LOG_FIRST(said, 8))
++            fprintf(stderr, "[zetatrack] zeta %u:0x%X: a resource of its own for host scale %.3f x %.3f (#%u, %ux%u)\n",
++                    location, offset, sx, sy, slot, want_w, want_h);
++    }
+     return 1 + slot;
+ }
+ 
++/* [GT6 0094] The resource a texture read of the zeta at location:offset takes: of those at that address (one per host
++ * scale), the one depth or stencil was written or cleared into last. excl = the DSV slot (1 + i) a draw is bound to
++ * and must not read (0 = none); need_tex = skip a slot with no resource. Returns g.n_zdepths when there is none.
++ * With LD_ZETA_PER_SCALE=0, or when one resource stands at the address (every run without the real-resolution
++ * switch), it is the first match - what the loops did before. */
++static u32 zdepth_pick(u32 location, u32 offset, u32 excl, int need_tex)
++{
++    u32 best = g.n_zdepths;
++    for (u32 i = 0; i < g.n_zdepths; i++) {
++        const zdepth_t* z = &g.zdepths[i];
++        if (z->location != location || z->offset != offset || (need_tex && !z->tex) || excl == 1u + i) continue;
++        if (!ld_zps_on()) return i;
++        if (best == g.n_zdepths || z->wseq > g.zdepths[best].wseq) best = i;
++    }
++    return best;
++}
++
++/* The same pick the draw makes for its own texture reads (the bound zeta is left out unless the draw reads the zeta it
++ * tests but does not write), decided from the registers; for code that runs before the draw binds (unnorm_dim). */
++static u32 ld_zdepth_pick_for_draw(u32 location, u32 offset)
++{
++    u32 excl = 0;
++    if (ld_zps_on() && (g_up_x != 1.0f || g_up_y != 1.0f)) {   /* one resource per address otherwise: nothing to tell apart */
++        rsx_dsp_surface usf;
++        rsx_dsp_get_surface(&g.rsx, &usf);
++        float ux, uy;
++        ld_up_for(usf.clip_w ? usf.clip_w : g.width, usf.clip_h ? usf.clip_h : g.height, &ux, &uy);
++        const int write_both = (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) && (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u);
++        if (write_both)
++            for (u32 i = 0; i < g.n_zdepths; i++) {
++                const zdepth_t* z = &g.zdepths[i];
++                if (z->location == usf.zeta_location && z->offset == usf.zeta_offset && z->kx == ux && z->ky == uy) { excl = 1u + i; break; }
++            }
++    }
++    return zdepth_pick(location, offset, excl, 0);
++}
++
+ /* 1 when loc:abs lies inside a depth buffer the live renderer keeps on the
+  * GPU and a pass bound in the last two frames. The draws never write its
+  * guest memory, so a CPU copy out of it (Sakatsuku's match resolves its
+@@ -8609,7 +8675,10 @@ int rsx_live_draw_depth_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u3
+         if (!zz->tex || zz->location != src_loc || src_abs < zz->offset) continue;
+         const u32 w = zz->snapshot_w ? zz->snapshot_w : zz->w;
+         const u32 h = zz->snapshot_h ? zz->snapshot_h : zz->h;
+-        if ((u64)src_abs < (u64)zz->offset + (u64)w * 4u * h) { zi = (int)i; break; }
++        if ((u64)src_abs < (u64)zz->offset + (u64)w * 4u * h) {
++            if (zi < 0 || (ld_zps_on() && zz->wseq > g.zdepths[zi].wseq)) zi = (int)i;   /* [GT6 0094] the newer of two scales */
++            if (!ld_zps_on()) break;
++        }
+     }
+     if (zi < 0) return 0;
+     ID3D12PipelineState* pso = ld_depth_resolve_pso();
+@@ -11296,7 +11365,7 @@ static ID3D12PipelineState* get_pso(
+            * VRAM, instead of a stretched copy of the whole depth buffer. */
+           if ((ut.format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) ==
+                   TEX_FMT_DEPTH24_D8) {
+-              for (u32 zi = 0; zi < g.n_zdepths; zi++) {
++              for (u32 zi = ld_zdepth_pick_for_draw(ut.location, ut.offset); zi < g.n_zdepths; zi = g.n_zdepths) {
+                   const zdepth_t* z = &g.zdepths[zi];
+                   if (z->location != ut.location || z->offset != ut.offset)
+                       continue;
+@@ -16655,7 +16724,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     rsx_dsp_get_viewport(&g.rsx, &vp);
+     const u32 current_zslot = g.depth
+         ? zdepth_get(sf.zeta_location, sf.zeta_offset, tup ? ld_hx(&g.surfaces[target], sf.clip_w) : sf.clip_w,
+-                     tup ? ld_hy(&g.surfaces[target], sf.clip_h) : sf.clip_h)
++                     tup ? ld_hy(&g.surfaces[target], sf.clip_h) : sf.clip_h, tux, tuy)
+         : 0;
+     u32 slots[SRV_TABLE_SIZE], smp_slots[SMP_TABLE_SIZE];
+     u32 surf_used[SRV_TABLE_SIZE], n_surf_used = 0;
+@@ -17003,7 +17072,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+              * must match, and the pass must have executed a depth-writing draw.
+              * Clear-only zetas intentionally fall through to guest VRAM. */
+             if (ld_tex_reads_depth(t.format))
+-                for (u32 i = 0; i < g.n_zdepths; i++)
++                for (u32 i = zdepth_pick(t.location, t.offset, self_zeta_read ? 0u : current_zslot, 0); i < g.n_zdepths; i = g.n_zdepths)
+                     if (g.zdepths[i].location == t.location &&
+                         g.zdepths[i].offset == t.offset &&
+                         (current_zslot != 1 + i || self_zeta_read)) {
+@@ -17058,7 +17127,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+              * would fill the view again. */
+             u32 zs_slot = 0;
+             if (sampled_depth < 0 && texture_base_fmt == TEX_FMT_A8R8G8B8 && rsx_dsp_reg(&g.rsx, M_COLOR_MASK))
+-                for (u32 i = 0; i < g.n_zdepths; i++)
++                for (u32 i = zdepth_pick(t.location, t.offset, 0u, 1); i < g.n_zdepths; i = g.n_zdepths)
+                     if (g.zdepths[i].tex && g.zdepths[i].location == t.location &&
+                         g.zdepths[i].offset == t.offset) {
+                         zs_slot = zstencil_view(i, t.remap & 0xFFFFu, ld_zhx(&g.zdepths[i], t.width),
+@@ -17562,6 +17631,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                                                 gcm_stencil_op(depth_state.bs_zpass) != D3D12_STENCIL_OP_KEEP)));
+         const float zux = z->ux > 0.0f ? z->ux : 1.0f, zuy = z->uy > 0.0f ? z->uy : 1.0f;
+         if (sw_ops || (depth_state.depth_test && depth_state.depth_write)) {
++            z->wseq = ++g_zd_wseq;   /* [GT6 0094] */
+             if (zux != tux || zuy != tuy) {
+                 static u32 said;
+                 if (PS3_LOG_FIRST(said, 12))
+@@ -17812,7 +17882,8 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+     if ((mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) && g.depth) {
+         const int cup = ld_upscaled(cts);
+         const u32 zslot = zdepth_get(sf.zeta_location, sf.zeta_offset,
+-                                     cup ? ld_hx(cts, sf.clip_w) : sf.clip_w, cup ? ld_hy(cts, sf.clip_h) : sf.clip_h);
++                                     cup ? ld_hx(cts, sf.clip_w) : sf.clip_w, cup ? ld_hy(cts, sf.clip_h) : sf.clip_h,
++                                     cup ? ld_fx(cts) : 1.0f, cup ? ld_fy(cts) : 1.0f);
+         zdepth_t* const z = zslot ? &g.zdepths[zslot - 1u] : NULL;
+         D3D12_RECT depth_rect = rect;
+         if (partial) {
+@@ -17850,6 +17921,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+         }
+         if (z) {
+             z->cleared = 1;
++            z->wseq = ++g_zd_wseq;   /* [GT6 0094] */
+             z->stencil_gen++;
+             if (mask & RSX_CLEAR_DEPTH) {
+                 if (!partial) z->had_write = 0;

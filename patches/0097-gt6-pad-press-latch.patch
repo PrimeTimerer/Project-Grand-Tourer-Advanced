@@ -1,0 +1,187 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 7aa047c..6700d3b 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -20,6 +20,7 @@
+ #include "../../runtime/platform/win32_compat.h"   /* GetTickCount64 on POSIX */
+ #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
+ #include "ps3emu/log_first.h"
++#include "pad_latch.h"   /* [GT6 0212] */
+ 
+ /* PAD_CLOCK=flips: PAD_SCRIPT and PAD_STICK times count guest flips instead of
+  * wall-clock seconds. A loaded machine runs a title at a third of its usual
+@@ -105,6 +106,15 @@ static PadHostState  s_host_state[PAD_MAX_HOST_PORTS];
+ /* Per-port "a report has arrived since your last read" flag; see cellPadGetData. */
+ static int s_data_fresh[PAD_MAX_HOST_PORTS];
+ 
++/* [GT6 0212] Presses shorter than a read interval (see pad_latch.h); PAD_LATCH=0 turns it off. */
++static PadLatch s_latch[PAD_MAX_HOST_PORTS];
++static int pad_latch_enabled(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("PAD_LATCH"); on = !(e && e[0] == '0'); }
++    return on;
++}
++
+ #if PAD_BACKEND_SDL2
+ /* PS3 port i's controller, by SDL instance id (-1 = none); the port keeps the
+  * GUID of the last one it had so that pad gets the same port back. */
+@@ -953,6 +963,65 @@ static int pad_sdl_port_of(SDL_JoystickID id)
+     return -1;
+ }
+ 
++/* [GT6 0212] A game controller's button and a wheel's button / hat event into the latch of the port it feeds. */
++static u16 pad_latch_cbtn(int b)
++{
++    switch (b) {
++    case SDL_CONTROLLER_BUTTON_BACK:          return CELL_PAD_CTRL_SELECT;
++    case SDL_CONTROLLER_BUTTON_LEFTSTICK:     return CELL_PAD_CTRL_L3;
++    case SDL_CONTROLLER_BUTTON_RIGHTSTICK:    return CELL_PAD_CTRL_R3;
++    case SDL_CONTROLLER_BUTTON_START:         return CELL_PAD_CTRL_START;
++    case SDL_CONTROLLER_BUTTON_DPAD_UP:       return CELL_PAD_CTRL_UP;
++    case SDL_CONTROLLER_BUTTON_DPAD_RIGHT:    return CELL_PAD_CTRL_RIGHT;
++    case SDL_CONTROLLER_BUTTON_DPAD_DOWN:     return CELL_PAD_CTRL_DOWN;
++    case SDL_CONTROLLER_BUTTON_DPAD_LEFT:     return CELL_PAD_CTRL_LEFT;
++    case SDL_CONTROLLER_BUTTON_LEFTSHOULDER:  return CELL_PAD_CTRL_L1;
++    case SDL_CONTROLLER_BUTTON_RIGHTSHOULDER: return CELL_PAD_CTRL_R1;
++    case SDL_CONTROLLER_BUTTON_Y:             return CELL_PAD_CTRL_TRIANGLE;
++    case SDL_CONTROLLER_BUTTON_B:             return CELL_PAD_CTRL_CIRCLE;
++    case SDL_CONTROLLER_BUTTON_A:             return CELL_PAD_CTRL_CROSS;
++    case SDL_CONTROLLER_BUTTON_X:             return CELL_PAD_CTRL_SQUARE;
++    default:                                  return 0;
++    }
++}
++
++static void pad_latch_sdl_event(const SDL_Event* e)
++{
++    switch (e->type) {
++    case SDL_CONTROLLERBUTTONDOWN:
++    case SDL_CONTROLLERBUTTONUP: {
++        const int p = pad_sdl_port_of(e->cbutton.which);
++        const u16 bit = pad_latch_cbtn(e->cbutton.button);
++        if (p < 0 || !bit) break;
++        if (e->type == SDL_CONTROLLERBUTTONDOWN) pad_latch_down(&s_latch[p], bit); else pad_latch_up(&s_latch[p], bit);
++        break; }
++    case SDL_JOYBUTTONDOWN:
++    case SDL_JOYBUTTONUP:
++        for (int k = 0; k < PAD_RIG_MAX; k++) {
++            const PadRig* r = &s_rig[k];
++            if (!r->joy || r->id != e->jbutton.which) continue;
++            for (int i = 0; i < 16; i++)
++                if (r->map.btn[i].kind == RIG_BUTTON && r->map.btn[i].index == e->jbutton.button) {
++                    if (e->type == SDL_JOYBUTTONDOWN) pad_latch_down(&s_latch[0], k_rig_buttons[i].bit);
++                    else                              pad_latch_up(&s_latch[0], k_rig_buttons[i].bit);
++                }
++        }
++        break;
++    case SDL_JOYHATMOTION:
++        for (int k = 0; k < PAD_RIG_MAX; k++) {
++            const PadRig* r = &s_rig[k];
++            if (!r->joy || r->id != e->jhat.which) continue;
++            for (int i = 0; i < 16; i++)
++                if (r->map.btn[i].kind == RIG_HAT && r->map.btn[i].index == e->jhat.hat) {
++                    if (e->jhat.value & r->map.btn[i].arg) pad_latch_down(&s_latch[0], k_rig_buttons[i].bit);
++                    else                                   pad_latch_up(&s_latch[0], k_rig_buttons[i].bit);
++                }
++        }
++        break;
++    default: break;
++    }
++}
++
+ /* Close port p's controller (gone, or shutting down). */
+ static void pad_sdl_close(int p, int gone)
+ {
+@@ -965,6 +1034,7 @@ static void pad_sdl_close(int p, int gone)
+     s_sdl_ids[p] = -1;
+     memset(&s_rumble[p], 0, sizeof s_rumble[p]);
+     pad_host_release(&s_host_state[p]);
++    memset(&s_latch[p], 0, sizeof s_latch[p]);
+ }
+ 
+ /* Open every game controller SDL lists that no port has yet. */
+@@ -1009,10 +1079,12 @@ static void pad_sdl_hotplug(int force)
+     /* SDL_JOYAXISMOTION (0x600) up to the touch events (0x700): every
+      * joystick and game controller event, which only this file uses. */
+     while ((got = SDL_PeepEvents(ev, 32, SDL_GETEVENT, SDL_JOYAXISMOTION, SDL_JOYAXISMOTION + 0xFF)) > 0)
+-        for (int i = 0; i < got; i++)
++        for (int i = 0; i < got; i++) {
++            if (pad_latch_enabled()) pad_latch_sdl_event(&ev[i]);   /* [GT6 0212] the events are taken here, keep the presses */
+             if (ev[i].type == SDL_JOYDEVICEADDED || ev[i].type == SDL_JOYDEVICEREMOVED ||
+                 ev[i].type == SDL_CONTROLLERDEVICEADDED || ev[i].type == SDL_CONTROLLERDEVICEREMOVED)
+                 changed = 1;
++        }
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++)
+         if (s_sdl_controllers[p] && !SDL_GameControllerGetAttached(s_sdl_controllers[p])) {
+             pad_sdl_close(p, 1);
+@@ -1374,6 +1446,20 @@ skip_inject: ;
+     data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = (u16)(hs->buttons & 0xFF);
+     data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = (u16)((hs->buttons >> 8) & 0xFF);
+ 
++    /* [GT6 0212] A press that began and ended between two reads (a wheel's button on the assign screen) is in the
++     * latch, not in the snapshot: show it in this packet. Only a delivered packet (len != 0) takes it. PAD_LATCH=0 off. */
++    if (data->len && port_no < PAD_MAX_HOST_PORTS && pad_latch_enabled()) {
++        static int wlog = -1;
++        if (wlog < 0) wlog = getenv("PAD_WHEEL_LOG") ? 1 : 0;
++        pad_lock();
++        const u16 st = hs->buttons;
++        const u16 out = pad_latch_deliver(&s_latch[port_no], st);
++        pad_unlock();
++        data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = (u16)(out & 0xFF);
++        data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = (u16)((out >> 8) & 0xFF);
++        if (wlog && (out ^ st)) fprintf(stderr, "[cellPad] latch: port %u packet 0x%04X, snapshot 0x%04X (short press kept)\n", port_no, out, st);
++    }
++
+     /* PAD_AUTOPRESS: headless bring-up input -- pulse CROSS then START every few
+      * seconds of polling so boot screens that wait for input advance without a
+      * human at the pad. Env-gated test scaffolding, off by default. */
+diff --git a/libs/input/pad_latch.h b/libs/input/pad_latch.h
+new file mode 100644
+index 0000000..4b98d80
+--- /dev/null
++++ b/libs/input/pad_latch.h
+@@ -0,0 +1,44 @@
++/* [GT6 0212] Press latch for the host pad path (issue #27, a wheel's button press lost on the assign screen).
++ *
++ * The pad is polled as a snapshot (SDL state at the poll, 4 ms or more apart) and the game reads one packet per
++ * read. A press that starts and ends between two reads leaves no trace in either snapshot. SDL still queues its
++ * button-down / button-up events, so those are recorded here and merged into the next packet that is delivered:
++ *   pending  - pressed since the last delivered packet (shown in the next one, then cleared)
++ *   released - released since the last delivered packet
++ *   last     - what the last delivered packet showed
++ *   ev       - the button state as the events saw it (a repeated "down" is not a new press)
++ * A release followed by a press inside one interval, with the button shown down in the last packet, is shown as
++ * one packet with the button up, then the press in the next one, so an edge detector sees a press.
++ * Plain C, no SDL types, so the offline test (tools\tests\test_pad_latch.c) uses this very code. */
++#ifndef PAD_LATCH_H
++#define PAD_LATCH_H
++#include <stdint.h>
++
++typedef struct { uint16_t pending, released, last, ev; } PadLatch;
++
++static inline void pad_latch_down(PadLatch* l, uint16_t bits)
++{
++    const uint16_t fresh = (uint16_t)(bits & ~l->ev);
++    l->ev |= bits;
++    l->pending |= fresh;
++}
++
++static inline void pad_latch_up(PadLatch* l, uint16_t bits)
++{
++    const uint16_t was = (uint16_t)(bits & l->ev);
++    l->ev &= (uint16_t)~bits;
++    l->released |= was;
++}
++
++/* state = the buttons the snapshot shows now; returns the buttons for this packet. Call once per delivered packet. */
++static inline uint16_t pad_latch_deliver(PadLatch* l, uint16_t state)
++{
++    uint16_t out = (uint16_t)(state | l->pending);
++    const uint16_t gap = (uint16_t)(l->released & l->pending & l->last);
++    out &= (uint16_t)~gap;
++    l->pending = gap;      /* the press after the gap is shown in the next packet */
++    l->released = 0;
++    l->last = out;
++    return out;
++}
++#endif

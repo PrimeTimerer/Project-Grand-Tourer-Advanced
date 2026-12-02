@@ -838,36 +838,296 @@ namespace GT6Launcher
         void Begin(string title, double share)
         {
             Check();
-            done += weight;
-            weight = share;
-            now.Step++;
-            now.Title = title;
-            now.Detail = "";
-            now.Fraction = done;
-            Note("step " + now.Step + ": " + title);
-            Report();
+            lock (sync)
+            {
+                done += weight;
+                weight = share;
+                now.Step++;
+                now.Title = title;
+                now.Detail = "";
+                now.Fraction = done;
+                stepRate = new Rate(6000);
+                Note("step " + now.Step + ": " + title);
+                Report(true);
+            }
         }
 
         void At(double fraction, string detail)
         {
-            now.Fraction = done + weight * Math.Max(0, Math.Min(1, fraction));
-            if (detail != null)
-                now.Detail = detail;
-            Report();
+            lock (sync)
+            {
+                now.Fraction = done + weight * Math.Max(0, Math.Min(1, fraction));
+                if (detail != null)
+                    now.Detail = detail;
+                Report(false);
+            }
         }
 
+        // The progress is written by the step's thread and (FastIo) by the ticker; both under `sync`.
+        readonly object sync = new object();
         long lastReport;
 
         void Report()
         {
-            long tick = Environment.TickCount;
-            if (now.Fraction < 1 && tick - lastReport < 120 && tick - lastReport >= 0 && now.Detail.Length > 0)
-                return;   // not more often than the eye follows
-            lastReport = tick;
-            Action<SetupProgress> handler = Progress;
-            if (handler != null)
-                handler(new SetupProgress { Step = now.Step, Steps = now.Steps, Title = now.Title, Detail = now.Detail, Fraction = now.Fraction });
+            Report(false);
         }
+
+        void Report(bool force)
+        {
+            lock (sync)
+            {
+                long tick = Environment.TickCount;
+                if (!force && now.Fraction < 1 && tick - lastReport < (fast ? 90 : 120) && tick - lastReport >= 0 && now.Detail.Length > 0)
+                    return;   // not more often than the eye follows
+                lastReport = tick;
+                Action<SetupProgress> handler = Progress;
+                if (handler != null)
+                {
+                    string detail = now.Detail, extra = side != null ? side() : "";
+                    if (!string.IsNullOrEmpty(extra))
+                        detail = detail.Length > 0 ? detail + "  ·  " + extra : extra;
+                    handler(new SetupProgress { Step = now.Step, Steps = now.Steps, Title = now.Title, Detail = detail, Fraction = now.Fraction });
+                }
+            }
+        }
+
+        // ---- [Setup] FastIo (launcher.ini; on unless "0"): the I/O of the setup overlapped where it was serial. ----
+        // The update packages download (and check themselves) from the start of the setup, beside the disc's extraction
+        // and the preparation of the tool, and RPCS3 installs package N while the later ones are still coming; the disc's
+        // copy reads, hashes and writes at the same time; the bar moves with bytes (several times a second) and says the
+        // speed and the time left. FastIo=0 is the old order: disc, tool, firmware, all downloads, all checks, installs.
+        bool fast;
+        Func<string> side;                      // text for what runs beside the current step
+        readonly Stopwatch clock = Stopwatch.StartNew();
+        Rate stepRate = new Rate(6000);
+        Thread ticker;
+        volatile bool tickerStop;
+        JobQueue updateQueue;
+        List<UpdatePackage> updateTodo;
+        Dictionary<string, string> updatePaths;
+        long updateTotal, updateGot;
+        readonly Rate updateRate = new Rate(8000);
+        bool updateStep;                        // the update step is the current one (the ticker then draws its bar)
+        int updateInstalled;
+        string updatePhase = "";
+
+        // "1.20 GB / 12.49 GB  ·  45 MB/s  ·  about 3 min left"
+        string Counted(long got, long all, Rate rate)
+        {
+            lock (sync)
+            {
+                rate.Add(clock.ElapsedMilliseconds, got);
+                string text = FastIo.Bytes(got) + " / " + FastIo.Bytes(all);
+                double speed = rate.PerSecond;
+                if (speed > 0)
+                {
+                    text += "  ·  " + FastIo.Speed(speed);
+                    if (got < all)
+                    {
+                        int minutes, seconds;
+                        FastIo.Split((all - got) / speed, out minutes, out seconds);
+                        text += "  ·  " + L.T("약 ") + (minutes > 0 ? minutes + L.T("분 남음") : seconds + L.T("초 남음"));
+                    }
+                }
+                return text;
+            }
+        }
+
+        string UpdateDownloadText()
+        {
+            return Counted(Interlocked.Read(ref updateGot), updateTotal, updateRate);
+        }
+
+        void Tick()
+        {
+            lock (sync)
+            {
+                if (updateStep)
+                {
+                    double download = updateTotal > 0 ? Math.Min(1.0, (double)Interlocked.Read(ref updateGot) / updateTotal) : 1;
+                    double installed = updateTodo != null && updateTodo.Count > 0 ? (double)updateInstalled / updateTodo.Count : 1;
+                    string text = updatePhase;
+                    if (updateQueue != null && !updateQueue.AllDone)
+                        text += "  ·  " + L.T("받는 중") + " " + UpdateDownloadText();
+                    At(0.85 * download + 0.15 * installed, text);
+                    Report(true);
+                }
+                else if (side != null)
+                    Report(true);
+            }
+        }
+
+        void StartTicker()
+        {
+            tickerStop = false;
+            ticker = new Thread(delegate()
+            {
+                while (!tickerStop)
+                {
+                    try
+                    {
+                        Tick();
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    Thread.Sleep(250);
+                }
+            }) { IsBackground = true };
+            ticker.Start();
+        }
+
+        void StopFast()
+        {
+            tickerStop = true;
+            side = null;
+            lock (sync)
+                updateStep = false;
+            if (updateQueue != null)
+            {
+                updateQueue.Stop();
+                updateQueue = null;
+                Fetch.OnTimeout = null;
+            }
+        }
+
+        // 4 (fast). The packages still to install go into a queue of download-and-check jobs, in install order, several
+        // at a time (launcher.ini [Setup] Downloads, 6; each job is the old Fetch.ToFile with its resume, then the
+        // package's own hash check - on the job's thread, so that the checks overlap too).
+        void StartUpdates()
+        {
+            string have = InstalledVersion;
+            updateTodo = SetupFacts.Updates.Where(u => string.CompareOrdinal(u.Version, have) > 0).ToList();
+            updateTotal = updateTodo.Sum(u => u.Size);
+            updateGot = 0;
+            updateInstalled = 0;
+            updatePaths = new Dictionary<string, string>();
+            var jobs = new List<JobQueue.Job>();
+            foreach (UpdatePackage package in updateTodo)
+            {
+                UpdatePackage pkg = package;
+                string cachedFile = Cached(pkg.FileName), local = Path.Combine(WorkDir, "dl", pkg.FileName);
+                bool fetch;
+                if (cachedFile != null && new FileInfo(cachedFile).Length == pkg.Size)
+                {
+                    updatePaths[pkg.Version] = cachedFile;
+                    updateGot += pkg.Size;
+                    fetch = false;
+                }
+                else
+                {
+                    updatePaths[pkg.Version] = local;
+                    if (File.Exists(local) && new FileInfo(local).Length == pkg.Size)
+                    {
+                        updateGot += pkg.Size;
+                        fetch = false;
+                    }
+                    else
+                    {
+                        if (File.Exists(local + ".part"))
+                            updateGot += Math.Min(pkg.Size, new FileInfo(local + ".part").Length);
+                        fetch = true;
+                    }
+                }
+                string path = updatePaths[pkg.Version];
+                bool download = fetch;
+                jobs.Add(new JobQueue.Job
+                {
+                    Name = pkg.Version,
+                    Work = delegate(Func<bool> stop)
+                    {
+                        Fetch.Stage = "update " + pkg.Version;
+                        if (download)
+                            Fetch.ToFile(pkg.Url, path, pkg.Size, delegate(long n) { Interlocked.Add(ref updateGot, n); }, stop);
+                        if (stop())
+                            throw new OperationCanceledException();
+                        if (!Hashes.PackageIntact(path, pkg.Sha1))
+                        {
+                            if (path.StartsWith(WorkDir, StringComparison.OrdinalIgnoreCase))
+                                File.Delete(path);
+                            throw new SetupFailed(L.T("받은 업데이트 파일이 온전하지 않습니다 (") + pkg.Version + L.T("). 다시 시작하면 그 파일만 다시 받습니다."));
+                        }
+                    }
+                });
+            }
+            int workers = 6;
+            if (!int.TryParse(launcher.Value("Setup", "Downloads", "6"), out workers))
+                workers = 6;
+            workers = Math.Max(1, Math.Min(12, workers));
+            Fetch.Connections = workers + 2;
+            Note("updates: " + jobs.Count + " packages, " + FastIo.Bytes(updateTotal) + ", " + FastIo.Bytes(updateGot) + " there already, " + workers + " downloads at a time");
+            updateQueue = new JobQueue(jobs, workers, Cancelled);
+            // ([GT6 0211]) A timeout means the server (or the line) is throttling: half as many downloads at a time from now
+            // on, down to one, at most once every 15 s (the downloads that are on stop and resume by themselves).
+            JobQueue queue = updateQueue;
+            long lastCut = 0;
+            Fetch.OnTimeout = delegate
+            {
+                lock (queue)
+                {
+                    long now = Environment.TickCount & 0x7FFFFFFF;
+                    if (lastCut != 0 && now - lastCut < 15000 && now >= lastCut)
+                        return;
+                    lastCut = now == 0 ? 1 : now;
+                }
+                int left = queue.Reduce();
+                if (left > 0)
+                    Note("downloads: timeout seen, now " + left + " at a time");
+            };
+            side = delegate { return updateQueue != null && !updateQueue.AllDone ? L.T("게임 업데이트를 받는 중") + " " + UpdateDownloadText() : ""; };
+            updateQueue.Start();
+        }
+
+        SetupFailed UpdateFailure(Exception failure)
+        {
+            var failed = failure as SetupFailed;
+            if (failed != null)
+                return failed;
+            Note("update download failed: " + failure.GetType().Name + ": " + failure.Message);
+            // (the message of a FetchFailure ends with the address that failed)
+            return new SetupFailed(L.T("게임 업데이트를 받지 못했습니다: ") + failure.Message + L.T(" (인터넷 연결을 확인하고 다시 시작하면 받던 곳부터 이어집니다.)") +
+                                   L.T(" 로그: logs\\launcher\\setup.log - 위 주소를 브라우저에서 열어 보면 서버 문제인지 네트워크 문제인지 알 수 있습니다."));
+        }
+
+        // 4b (fast). RPCS3's installer takes the packages in order, each as soon as it is downloaded and checked.
+        void UpdatesPipelined(HiddenDesktop desktop)
+        {
+            PointTool(Path.Combine(launcher.GameDir, "dev_hdd0"));
+            side = null;
+            lock (sync)
+                updateStep = true;
+            for (int i = 0; i < updateTodo.Count; i++)
+            {
+                UpdatePackage package = updateTodo[i];
+                string count = " (" + (i + 1) + " / " + updateTodo.Count + ")";
+                lock (sync)
+                    updatePhase = L.T("받기를 기다리는 중") + " " + package.Version + count;
+                while (true)
+                {
+                    Check();
+                    if (updateQueue.Failure != null)
+                        throw UpdateFailure(updateQueue.Failure);
+                    if (updateQueue.WaitFor(i, 200))
+                        break;
+                }
+                lock (sync)
+                    updatePhase = L.T("설치하는 중") + " " + package.Version + count;
+                int code = Agent(desktop, "pkg " + Quote(ToolDir) + " " + Quote(updatePaths[package.Version]), 2400000);
+                if (code != SetupAgent.Ok || string.CompareOrdinal(InstalledVersion, package.Version) < 0)
+                    throw new SetupFailed(L.T("업데이트 ") + package.Version + L.T("을 설치하지 못했습니다 (코드 ") + code + L.T("). logs\\launcher\\setup.log를 봐 주세요."));
+                lock (sync)
+                    updateInstalled = i + 1;
+            }
+            if (updateQueue.Failure != null)
+                throw UpdateFailure(updateQueue.Failure);
+            if (!UpdatesReady)
+                throw new SetupFailed(L.T("업데이트를 설치했지만 게임 데이터가 1.22가 아닙니다 (지금 ") + InstalledVersion + ").");
+            packagePaths = updatePaths;
+            lock (sync)
+                updateStep = false;
+            At(1, null);
+        }
+
 
         static string Gb(long bytes)
         {
@@ -1067,8 +1327,13 @@ namespace GT6Launcher
             cached = null;
             bool needDisc = !DiscReady, needUpdates = !UpdatesReady, needExe = !ExecutableReady, needModule = !ModuleReady;
             bool needTool = needUpdates || needExe || needModule, gameInstall = needUpdates || InstallPending;
-            now.Steps = (needDisc ? 1 : 0) + (needTool ? 2 : 0) + (needUpdates ? 2 : 0) + (needExe ? 1 : 0) + (needModule ? 1 : 0) + (needTool ? 1 : 0) + (gameInstall ? 1 : 0);
-            Note("setup starts: disc " + needDisc + ", updates " + needUpdates + " (installed " + InstalledVersion + "), executable " + needExe + ", module " + needModule +
+            fast = launcher.Value("Setup", "FastIo", "1") != "0";
+            Fetch.Fast = fast;
+            Fetch.Log = Note;   // ([GT6 0211]) every failed try of a download, with its address, goes into setup.log
+            Fetch.OnTimeout = null;
+            Fetch.Stage = "setup";
+            now.Steps = (needDisc ? 1 : 0) + (needTool ? 2 : 0) + (needUpdates ? (fast ? 1 : 2) : 0) + (needExe ? 1 : 0) + (needModule ? 1 : 0) + (needTool ? 1 : 0) + (gameInstall ? 1 : 0);
+            Note("setup starts: fastio " + fast + ", disc " + needDisc + ", updates " + needUpdates + " (installed " + InstalledVersion + "), executable " + needExe + ", module " + needModule +
                  ", patch folders " + PatchFolders.Length + ", cache '" + cache + "'");
             if (needDisc && (source == null || !source.Usable))
                 throw new SetupFailed(L.T("게임 디스크(ISO 또는 폴더)를 먼저 골라 주세요."));
@@ -1085,6 +1350,12 @@ namespace GT6Launcher
                 total = 1;
             try
             {
+                if (fast)
+                {
+                    StartTicker();
+                    if (needUpdates)
+                        StartUpdates();   // the downloads begin now and run beside the disc's extraction and the tool's preparation
+                }
                 if (needDisc)
                 {
                     Begin(L.T("디스크의 게임 파일을 꺼내는 중"), 14 / total);
@@ -1098,7 +1369,12 @@ namespace GT6Launcher
                         Tool();
                         Begin(L.T("시스템 파일을 준비하는 중"), 2 / total);
                         Firmware(desktop);
-                        if (needUpdates)
+                        if (needUpdates && fast)
+                        {
+                            Begin(L.T("게임 업데이트를 받아 설치하는 중"), 40 / total);
+                            UpdatesPipelined(desktop);
+                        }
+                        else if (needUpdates)
                         {
                             Begin(L.T("게임 업데이트를 받는 중"), 34 / total);
                             List<UpdatePackage> packages = Download();
@@ -1147,6 +1423,10 @@ namespace GT6Launcher
                 Note("FAILED: " + error);
                 throw new SetupFailed(now.Title + L.T(" 단계에서 실패했습니다: ") + error.Message);
             }
+            finally
+            {
+                StopFast();
+            }
         }
 
         // 1. The disc's files into game\dev_bdvd (straight out of the image, nothing mounted); the data file is checked
@@ -1184,8 +1464,8 @@ namespace GT6Launcher
                 todo.Add(new KeyValuePair<string, long>(name, size));
                 total += size;
             }
-            var buffer = new byte[4 << 20];
-            using (Stream iso = files == null ? null : new FileStream(source.Path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan))
+            var buffer = new byte[fast ? 16 : 4 << 20];   // (the old loop's; the overlapped copy has its own blocks)
+            using (Stream iso = files == null ? null : new FileStream(source.Path, FileMode.Open, FileAccess.Read, FileShare.Read, fast ? 1 << 16 : 1 << 20, FileOptions.SequentialScan))
             {
                 foreach (KeyValuePair<string, long> item in todo)
                 {
@@ -1195,15 +1475,33 @@ namespace GT6Launcher
                     if (files != null)
                         iso.Seek(Iso9660.Find(files, name).Offset, SeekOrigin.Begin);
                     else
-                        from = new FileStream(Path.Combine(source.Path, name.Replace('/', '\\')), FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, FileOptions.SequentialScan);
+                        from = new FileStream(Path.Combine(source.Path, name.Replace('/', '\\')), FileMode.Open, FileAccess.Read, FileShare.Read, fast ? 1 << 16 : 1 << 20, FileOptions.SequentialScan);
                     Directory.CreateDirectory(Path.GetDirectoryName(target));
                     bool right = true;
                     try
                     {
                         using (var hash = new SHA256Cng())
-                        using (var to = new FileStream(target + ".part", FileMode.Create, FileAccess.Write, FileShare.None, 1 << 20))
+                        using (var to = new FileStream(target + ".part", FileMode.Create, FileAccess.Write, FileShare.None, fast ? 1 << 16 : 1 << 20))
                         {
                             long left = item.Value;
+                            if (fast)
+                            {
+                                // reading, hashing and writing at the same time (FastIo.Copy); the .part file gets its size at once
+                                to.SetLength(item.Value);
+                                try
+                                {
+                                    FastIo.Copy(from, to, item.Value, volume ? hash : null, delegate(long n)
+                                    {
+                                        copied += n;
+                                        At((double)copied / Math.Max(1, total), Counted(copied, total, stepRate));
+                                    }, Cancelled);
+                                }
+                                catch (EndOfStreamException)
+                                {
+                                    throw new SetupFailed(L.T("디스크를 끝까지 읽지 못했습니다 (파일이 온전하지 않습니다)."));
+                                }
+                                left = 0;
+                            }
                             while (left > 0)
                             {
                                 Check();
@@ -1258,6 +1556,7 @@ namespace GT6Launcher
                     if (!File.Exists(archive))
                     {
                         long got = 0;
+                        Fetch.Stage = "tool";
                         Fetch.ToFile(SetupFacts.ToolUrl, archive, SetupFacts.ToolSize, delegate(long n)
                         {
                             got += n;
@@ -1455,6 +1754,7 @@ namespace GT6Launcher
                     };
                     try
                     {
+                        Fetch.Stage = "firmware";
                         Fetch.ToFile(SetupFacts.FirmwareUrl, pup, SetupFacts.FirmwareSize, progress, Cancelled);
                     }
                     catch (OperationCanceledException)
@@ -1464,6 +1764,7 @@ namespace GT6Launcher
                     catch (Exception)
                     {
                         // Sony moved the file: its own list says where the current one is.
+                        Fetch.Stage = "firmware list";
                         Match current = Regex.Match(Fetch.Text(SetupFacts.FirmwareList), @"CDN=(http[^;]+PS3UPDAT\.PUP)");
                         if (!current.Success)
                             throw new SetupFailed(L.T("PS3 시스템 소프트웨어를 받지 못했습니다 (소니 서버의 목록에서 주소를 찾지 못함)."));
@@ -1527,6 +1828,7 @@ namespace GT6Launcher
                         }
                         try
                         {
+                            Fetch.Stage = "update " + package.Version;
                             Fetch.ToFile(package.Url, paths[package.Version], package.Size, delegate(long n)
                             {
                                 lock (gate)
@@ -1727,6 +2029,7 @@ namespace GT6Launcher
             environment.Remove("PS3_USRDIR_OVERLAY");   // no mod may stand in while the game merges its own files
             environment.Remove("PS3_FSLOG");            // set at all (the bat's "0" too) = a line for every file operation
             environment.Remove("PS3_VERBOSE");
+            environment["GT6_CPU_CHECK_QUIET"] = "1";   // ([GT6 0232]) the exe's own CPU check reports by its exit code, no message box here
             environment["PS3_MUTE"] = "1";
             environment["PAD_NO_KEYBOARD"] = "1";        // what the user types meanwhile goes elsewhere
             environment["PS3_OSK_TEXT"] = "Player";      // and no text box can open
@@ -1749,7 +2052,22 @@ namespace GT6Launcher
                             last = left;
                             lastChange = watch.ElapsedMilliseconds;
                         }
-                        At(1.0 - (double)left / start, left > 0 ? L.T("남은 파일 ") + left.ToString("N0") : L.T("마무리하는 중"));
+                        string word = left > 0 ? L.T("남은 파일 ") + left.ToString("N0") : L.T("마무리하는 중");
+                        if (fast && left > 0)
+                        {
+                            lock (sync)
+                            {
+                                stepRate.Add(clock.ElapsedMilliseconds, start - left);
+                                double speed = stepRate.PerSecond;
+                                if (speed > 0)
+                                {
+                                    int minutes, seconds;
+                                    FastIo.Split(left / speed, out minutes, out seconds);
+                                    word += "  ·  " + L.T("약 ") + (minutes > 0 ? minutes + L.T("분 남음") : seconds + L.T("초 남음"));
+                                }
+                            }
+                        }
+                        At(1.0 - (double)left / start, word);
                         if (!InstallPending)
                         {
                             if (finishedAt < 0)
@@ -1757,8 +2075,9 @@ namespace GT6Launcher
                             else if (watch.ElapsedMilliseconds - finishedAt > 3000)
                                 break;
                         }
-                        else if (exited && unchecked((uint)game.ExitCode) == 0xC000001Du)   // ([GT6 0167])
-                            throw new SetupFailed(L.T("게임이 이 PC의 CPU에 없는 명령에서 멈췄습니다 (0xC000001D).") + Cpu.MissingText() + L.T(" 이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다."));
+                        else if (exited && (unchecked((uint)game.ExitCode) == 0xC000001Du || unchecked((uint)game.ExitCode) == Cpu.ExitCode))   // ([GT6 0167]; [GT6 0232] the exe's own check)
+                            throw new SetupFailed((unchecked((uint)game.ExitCode) == Cpu.ExitCode ? L.T("게임이 시작하자마자 CPU를 검사하고 멈췄습니다.") + Cpu.OwnReport(Logs.Tail(Path.Combine(launcher.LauncherLogsDir, "setup_game_err.txt"), 50))
+                                                                                                      : L.T("게임이 이 PC의 CPU에 없는 명령에서 멈췄습니다 (0xC000001D).")) + Cpu.MissingText() + L.T(" 이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다."));
                         else if (exited)
                             throw new SetupFailed(L.T("게임이 데이터를 합치다가 꺼졌습니다 (코드 ") + game.ExitCode + L.T("). logs\\launcher\\setup_game_err.txt를 봐 주세요."));
                         else if (watch.ElapsedMilliseconds - lastChange > 900000)

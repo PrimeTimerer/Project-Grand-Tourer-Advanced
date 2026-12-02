@@ -396,11 +396,78 @@ namespace GT6Launcher
     // Downloads to a file; an unfinished one (<target>.part) is continued where it stopped.
     public static class Fetch
     {
+        // [Setup] FastIo: bigger read / write blocks, and more than the two connections per server that .NET Framework
+        // allows by default (the setup's four download threads shared two). Set by the setup runner; the old values stay
+        // when it is off.
+        public static bool Fast;
+        public static int Connections = 8;
+
+        // ([GT6 0211]) Timeouts in milliseconds (the harness shortens them), a log sink (the setup runner points it at
+        // logs\launcher\setup.log), a callback for the setup runner when a request timed out (it lowers the number of
+        // parallel downloads), and the name of what the calling thread is fetching, for the log.
+        public static int RequestTimeout = 60000, TextTimeout = 45000;
+        public static Action<string> Log;
+        public static Action OnTimeout;
+        [ThreadStatic] public static string Stage;
+        static readonly object logGate = new object();
+
+        static void Say(string text)
+        {
+            Action<string> log = Log;
+            if (log == null)
+                return;
+            try
+            {
+                lock (logGate)
+                    log(text);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        // A timeout comes as WebException(Timeout), as an IOException around a socket timeout (a stalled body), or as TimeoutException.
+        public static bool IsTimeout(Exception error)
+        {
+            for (Exception e = error; e != null; e = e.InnerException)
+            {
+                var web = e as WebException;
+                if (web != null && web.Status == WebExceptionStatus.Timeout)
+                    return true;
+                var socket = e as System.Net.Sockets.SocketException;
+                if (socket != null && socket.SocketErrorCode == System.Net.Sockets.SocketError.TimedOut)
+                    return true;
+                if (e is TimeoutException)
+                    return true;
+            }
+            return false;
+        }
+
+        // A corporate / system proxy that wants the Windows login: send it.
+        static void Prepare(HttpWebRequest request)
+        {
+            try
+            {
+                IWebProxy proxy = request.Proxy;
+                if (proxy != null && proxy.Credentials == null)
+                    proxy.Credentials = CredentialCache.DefaultCredentials;
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        static string Who(string address)
+        {
+            return (Stage ?? "fetch") + " " + address;
+        }
+
         public static void ToFile(string address, string target, long expected, Action<long> progress, Func<bool> cancelled)
         {
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;   // TLS 1.2
             string part = target + ".part";
             Directory.CreateDirectory(Path.GetDirectoryName(target));
+            long lastHave = -1;
             for (int attempt = 0; ; attempt++)
             {
                 long have = File.Exists(part) ? new FileInfo(part).Length : 0;
@@ -409,14 +476,22 @@ namespace GT6Launcher
                     File.Delete(part);
                     have = 0;
                 }
+                // [GT6 0231] (issue #29) A slow or dropping server that still delivers bytes is not "failed six times": only attempts that
+                // brought no new bytes count towards the limit (the file only grows, so this ends).
+                if (lastHave >= 0 && have > lastHave)
+                    attempt = 0;
+                lastHave = have;
                 try
                 {
                     if (expected <= 0 || have < expected)
                     {
                         var request = (HttpWebRequest)WebRequest.Create(address);
                         request.UserAgent = "GT6Launcher";
-                        request.Timeout = 30000;
-                        request.ReadWriteTimeout = 60000;
+                        request.Timeout = RequestTimeout;
+                        request.ReadWriteTimeout = RequestTimeout;
+                        Prepare(request);
+                        if (Fast && request.ServicePoint.ConnectionLimit < Connections)
+                            request.ServicePoint.ConnectionLimit = Connections;
                         if (have > 0)
                             request.AddRange(have);
                         using (var response = (HttpWebResponse)request.GetResponse())
@@ -424,9 +499,9 @@ namespace GT6Launcher
                             if (have > 0 && response.StatusCode != HttpStatusCode.PartialContent)
                                 have = 0;   // the server sends the whole file again
                             using (Stream from = response.GetResponseStream())
-                            using (var to = new FileStream(part, have > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.Read))
+                            using (var to = new FileStream(part, have > 0 ? FileMode.Append : FileMode.Create, FileAccess.Write, FileShare.Read, Fast ? 1 << 20 : 4096))
                             {
-                                var buffer = new byte[1 << 18];
+                                var buffer = new byte[Fast ? 1 << 20 : 1 << 18];
                                 int n;
                                 long done = have;
                                 while ((n = from.Read(buffer, 0, buffer.Length)) > 0)
@@ -453,24 +528,59 @@ namespace GT6Launcher
                 {
                     throw;
                 }
-                catch (Exception)
+                catch (Exception error)
                 {
+                    bool timeout = IsTimeout(error);
+                    Say(Who(address) + ": attempt " + (attempt + 1) + " failed" + (timeout ? " (timeout)" : "") + ": " + error.GetType().Name + ": " + error.Message);
+                    if (timeout)
+                    {
+                        Action lower = OnTimeout;
+                        if (lower != null)
+                            lower();
+                    }
                     if (attempt >= 5)
-                        throw;
-                    Thread.Sleep(1500 * (attempt + 1));
+                        throw new FetchFailure(address, error);
+                    Thread.Sleep(1500 * (attempt + 1) + (timeout ? 4000 : 0));
                 }
             }
         }
 
+        // Four tries (2, 4, 8 s apart); the Sony lists are small but their servers are slow to answer in some countries.
         public static string Text(string address)
         {
             ServicePointManager.SecurityProtocol |= (SecurityProtocolType)3072;
-            var request = (HttpWebRequest)WebRequest.Create(address);
-            request.UserAgent = "GT6Launcher";
-            request.Timeout = 20000;
-            using (var response = (HttpWebResponse)request.GetResponse())
-            using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
-                return reader.ReadToEnd();
+            for (int attempt = 0; ; attempt++)
+            {
+                try
+                {
+                    var request = (HttpWebRequest)WebRequest.Create(address);
+                    request.UserAgent = "GT6Launcher";
+                    request.Timeout = TextTimeout;
+                    request.ReadWriteTimeout = TextTimeout;
+                    Prepare(request);
+                    using (var response = (HttpWebResponse)request.GetResponse())
+                    using (var reader = new StreamReader(response.GetResponseStream(), Encoding.UTF8))
+                        return reader.ReadToEnd();
+                }
+                catch (Exception error)
+                {
+                    Say(Who(address) + ": text attempt " + (attempt + 1) + " failed" + (IsTimeout(error) ? " (timeout)" : "") + ": " + error.GetType().Name + ": " + error.Message);
+                    if (attempt >= 3)
+                        throw new FetchFailure(address, error);
+                    Thread.Sleep(2000 << attempt);
+                }
+            }
+        }
+    }
+
+    // A failed download: the message of the real error plus the address, so that a user can try it in a browser.
+    public sealed class FetchFailure : Exception
+    {
+        public readonly string Url;
+
+        public FetchFailure(string url, Exception inner) : base(inner.Message + " (" + url + ")", inner)
+        {
+            Url = url;
         }
     }
 
@@ -499,12 +609,12 @@ namespace GT6Launcher
         public static bool PackageIntact(string path, string sha1)
         {
             using (var sha = new SHA1Cng())
-            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20))
+            using (var f = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20, Fetch.Fast ? FileOptions.SequentialScan : FileOptions.None))
             {
                 long body = f.Length - 0x20;
                 if (body <= 0)
                     return false;
-                var buffer = new byte[1 << 20];
+                var buffer = new byte[Fetch.Fast ? 4 << 20 : 1 << 20];
                 while (body > 0)
                 {
                     int n = f.Read(buffer, 0, (int)Math.Min(buffer.Length, body));

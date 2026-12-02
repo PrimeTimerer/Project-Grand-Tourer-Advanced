@@ -49,6 +49,8 @@ namespace GT6Launcher
             {" · 켜짐", " · On"},
             {" 게임 데이터의 모드 확인: ", " Mod check in the game data: "},
             {" 단계에서 실패했습니다: ", " failed: "},
+            {" 없는 명령: ", " Missing instructions: "},
+            {"게임이 시작하자마자 CPU를 검사하고 멈췄습니다.", "The game checked the CPU as it started and stopped."},
             {" 받는 중...", " downloading..."},
             {" 받음: 다음 실행 때 적용", " downloaded: applied the next time it runs"},
             {" 백업으로 세이브를 되돌립니다. 지금 세이브는 먼저 \"복원 전\" 백업으로 남깁니다.", " backup: your save data will be set back to it. The current save data is first kept as a \"Before restore\" backup."},
@@ -547,6 +549,14 @@ namespace GT6Launcher
             {"확인하지 못함: ", "Could not check: "},
             {"휴대용 권장 설정을 적용했습니다: 720p · 안티에일리어싱 끄기 · 전체 화면으로 시작", "Handheld preset applied: 720p · anti-aliasing off · start in full screen"},
             {"휴대용(UMPC) 권장 설정 적용", "Apply the handheld (UMPC) preset"},
+            {"저사양 PC 모드", "Low-end PC mode"},
+            {"약한 PC에서 CPU 부담과 소리 끊김을 줄입니다: 안티에일리어싱을 끄고 소리 버퍼를 80 ms로 늘립니다. 그림에 계단이 보이고 소리가 조금 늦게 납니다. 해상도는 위에서 720p로 고르면 가장 가볍습니다. 게임을 시작할 때 적용됩니다.", "Eases the CPU load and audio crackle on a weak PC: turns anti-aliasing off and lengthens the audio buffer to 80 ms. Edges look more jagged and sound arrives a little later. For the lightest picture also choose 720p above. Applied when the game starts."},
+            {"분 남음", " min left"},
+            {"초 남음", " s left"},
+            {"받는 중", "Downloading"},
+            {"받기를 기다리는 중", "Waiting for the download of"},
+            {"게임 업데이트를 받아 설치하는 중", "Downloading and installing the game updates"},
+            {" 로그: logs\\launcher\\setup.log - 위 주소를 브라우저에서 열어 보면 서버 문제인지 네트워크 문제인지 알 수 있습니다.", " Log: logs\\launcher\\setup.log - opening the address above in a browser shows whether the server or your network is the problem."},
         };
     }
 }

@@ -265,6 +265,7 @@ namespace GT6Launcher
             { "UseGhCli", "0" },        // a private repository: the GitHub CLI's login of this PC when no token was pasted
             { "AA", "" },               // anti-aliasing of a run: "" = the game's own default (GPU filter), "off", "spu" (GT6_AA)
             { "Fullscreen", "0" },      // start in borderless full screen (GT6_FULLSCREEN=1)
+            { "LowEnd", "0" },          // low-end PC mode: GT6_AA=off + PS3_AUDIO_BUF_MS=80 (only switches that cannot break anything)
         };
 
         public static string Default(string key)
@@ -285,6 +286,11 @@ namespace GT6Launcher
             string aa = launcher.Setting("AA");
             if (aa == "off" || aa == "spu")
                 env["GT6_AA"] = aa;                                  // "" = the game's own default, the GPU filter
+            if (launcher.On("LowEnd"))
+            {
+                env["GT6_AA"] = "off";                               // no AA pass at all (the lightest; wins over the AA choice above)
+                env["PS3_AUDIO_BUF_MS"] = "80";                      // the bat sets 40: a longer audio buffer rarely runs dry on a busy CPU (public issue #13)
+            }
             if (launcher.On("Fullscreen"))
                 env["GT6_FULLSCREEN"] = "1";                         // an exe that does not know it ignores it
             return env;
@@ -702,6 +708,7 @@ namespace GT6Launcher
             };
             var record = new StringBuilder();
             record.AppendLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " start " + build.Key + " " + build.ExeName + " (" + build.BatName + ": " + build.Env.Count + " set, " + build.Unset.Count + " removed)");
+            info.EnvironmentVariables["GT6_CPU_CHECK_QUIET"] = "1";   // ([GT6 0232]) the exe's own CPU check only reports (exit code + a line); Diagnosis explains it
             foreach (string name in build.Unset)
                 info.EnvironmentVariables.Remove(name);
             foreach (KeyValuePair<string, string> pair in build.Env)
@@ -779,6 +786,8 @@ namespace GT6Launcher
                 return Make(L.T("필요한 DLL이 없습니다"), L.T("게임 폴더의 DLL(SDL2.dll, vcruntime140.dll 등)을 찾지 못했습니다 (0x") + status.ToString("X8") + ").", L.T("패키지의 파일을 모두 같은 폴더에 두었는지 확인해 주세요."));
             if (status == 0xC000001Du)   // ([GT6 0167]) STATUS_ILLEGAL_INSTRUCTION: a CPU without what the exe is built for
                 return Make(L.T("이 PC의 CPU로는 게임을 실행할 수 없습니다"), L.T("게임이 이 PC의 CPU에 없는 명령에서 멈췄습니다 (0xC000001D).") + Cpu.MissingText(), L.T("이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다. 펜티엄 · 셀러론 · 아톰에는 없는 모델이 많습니다."));
+            if (status == Cpu.ExitCode)   // ([GT6 0232]) the exe's own check at its first instruction (gt6_cpu_check.c) found something missing
+                return Make(L.T("이 PC의 CPU로는 게임을 실행할 수 없습니다"), L.T("게임이 시작하자마자 CPU를 검사하고 멈췄습니다.") + Cpu.OwnReport(text) + Cpu.MissingText(), L.T("이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다. 펜티엄 · 셀러론 · 아톰에는 없는 모델이 많습니다."));
             if (own != null && status < 0xC0000000u)
                 return Make(L.T("게임이 스스로 멈췄습니다"), own + L.T(" (종료 코드 ") + code + ")", L.T("로그 페이지에서 그 줄의 앞뒤를 확인해 주세요. 계속되면 로그를 함께 알려 주세요."));
             if (status == 0xFFFFFFFFu || code == 1)   // also what the task manager's "작업 끝내기" leaves
@@ -804,6 +813,16 @@ namespace GT6Launcher
     // the setup is never blocked on a guess.
     public static class Cpu
     {
+        // ([GT6 0232]) the exit code of GT6Recomp.exe's own check at its first instruction (gt6_cpu_check.c, GT6_CPU_EXIT)
+        public const uint ExitCode = 0xC0475401u;
+
+        // what that check wrote on the error stream ("GT6 CPU check: ... lacks: AVX2, BMI2"), as " 없는 명령: ...", or ""
+        public static string OwnReport(string log)
+        {
+            var m = Regex.Match(log ?? "", @"GT6 CPU check:[^\r\n]*lacks:\s*([^\r\n]+)");
+            return m.Success ? L.T(" 없는 명령: ") + m.Groups[1].Value.Trim() + "." : "";
+        }
+
         [DllImport("kernel32.dll")]
         static extern IntPtr VirtualAlloc(IntPtr address, UIntPtr size, uint type, uint protect);
         [DllImport("kernel32.dll")]

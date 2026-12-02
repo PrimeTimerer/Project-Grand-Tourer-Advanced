@@ -281,9 +281,11 @@ def apply_audio_local_gprs(variant):
 # norm_audio_capture02: distinct first GETs, not continuation chunks. The full
 # socdac3@4C00, socisynth@4C00, soceumix@12000 and socedly@17400 captures also
 # match their EMAIN payloads byte for byte.
+# [GT6 0207] three more from the race diagnostics of [GT6 0206] (the sound JobChain policy interpreted socisynth at
+# 0x28C00 - about 23 ms a call, longer than four sound blocks -, socdac3 at 0x18C00 and soceumix at 0x36000).
 BASES = {
-    "socdac3": [0x4C00],
-    "socisynth": [0x4C00, 0x18C00],
+    "socdac3": [0x4C00, 0x18C00],          # (0x18C00: [GT6 0207], race drive aud1 2026-12-02)
+    "socisynth": [0x4C00, 0x18C00, 0x28C00],   # (0x28C00: [GT6 0207])
     "socedmix": [0x4C00, 0x10400, 0x12000],
     "socethru": [0x4C00, 0x10400],
     "soceamp": [0x4C00, 0xC800],
@@ -291,7 +293,7 @@ BASES = {
     "socecomp": [0x4C00, 0x8400, 0x10000],
     "socelverb": [0x4C00],
     "socedly": [0x4C00, 0x17400],
-    "soceumix": [0x4C00, 0x12000],
+    "soceumix": [0x4C00, 0x12000, 0x36000],    # (0x36000: [GT6 0207])
     "socelverbx": [0x4C00],
     "socetverb": [0x4C00, 0x10800, 0x18400, 0x29000],
     "socepdicomp": [0x4C00, 0xCC00, 0x14800],

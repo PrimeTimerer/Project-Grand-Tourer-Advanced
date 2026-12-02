@@ -9,12 +9,14 @@
 #include <array>
 #include <atomic>
 #include <cmath>
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
 #include <cwchar>
 #include <string>
+#include <vector>
 
 extern "C" __declspec(dllexport) gt6_trainer_bridge_data gt6_trainer_bridge = {
     {'G','T','6','N','T','R','0','1'}, 1, 64, 0,
@@ -365,8 +367,111 @@ static void lan_site(ppu_context* c, uint32_t site) {
  * whose amount is below the credits gets the credits as its amount, so the game's own check passes, and the game then writes
  * the payment into the book and seals it as it always does. */
 extern "C" void gt6_menu_bank_book(uint32_t plain, uint32_t size);   /* gt6_menu_engine.cpp */
+/* [GT6 0195] (public issue #42: no thumbnails in the garage / favourites) the site 0x00F79CA4 = the entry of the game's own image
+ * save routine (after its `stdu`; r3 = the image object, vtable 0x015C3490: +0x08 the pixel buffer in main memory, +0x14 the row
+ * stride in pixels, +0x1C bytes per pixel, +0x20 width, +0x24 height). It writes the garage photos (USRDIR/car/<id>/garage/S|L/
+ * <n>.png) from that buffer with the PPU; the picture had been drawn by the GPU and never reached guest memory, so every photo was
+ * an empty 317 / 901-byte PNG. The renderer is asked to copy what it drew over the buffer first (rsx_live_draw_sync_host_range). */
+extern "C" int rsx_live_draw_sync_host_range(const void* lo, const void* hi);   /* ps3recomp\libs\video\rsx_live_draw.c */
+static void thumb_save_site(ppu_context* c) {
+    const uint32_t img = (uint32_t)c->gpr[3];
+    if (!range((uint64_t)img + 0x28, 4)) return;
+    const uint32_t buf = r32(img + 8), stride = r32(img + 0x14), bpp = r32(img + 0x1C), w = r32(img + 0x20), h = r32(img + 0x24);
+    if (!buf || !stride || !h || bpp < 1 || bpp > 4 || w > 8192 || h > 8192 || (uint64_t)stride * bpp * h > (64u << 20)) return;
+    const uint32_t bytes = stride * bpp * h;
+    if (!range((uint64_t)buf, bytes)) return;
+    uint32_t nz0 = 0;
+    for (uint32_t i = 0; i < bytes && i < 65536; ++i) nz0 += vm_base[buf + i] != 0;       /* non-zero bytes of the first 64 KB before */
+    const int n = rsx_live_draw_sync_host_range(vm_base + buf, vm_base + buf + bytes);
+    uint32_t nz1 = 0;
+    for (uint32_t i = 0; i < bytes && i < 65536; ++i) nz1 += vm_base[buf + i] != 0;
+    static uint32_t said;
+    if (said++ < 40) fprintf(stderr, "[thumb] save %ux%u (stride %u, %u B/px) buffer %08X: %d surface(s) copied in, non-zero bytes of the first 64 KB %u -> %u\n",
+                             w, h, stride, bpp, buf, n, nz0, nz1);
+}
+extern "C" void gt6_ai_lights_site(uint32_t site, uint64_t* gpr, const uint8_t* vm, uint64_t lr);   /* gt6_ai_lights.cpp ([GT6 0193] / [GT6 0208] the AI cars' night lights) */
+
+/* ---- [GT6 0230] Looking back, the cars behind light the road (issue #24) ---------------------------------------------------
+ * The game lights the road with four additional-light cubes. PDIScene::PassAddLight::render (func_008D11A4, the pass of
+ * bit 0x100000) rebuilds its light list every frame from every car's CallLightMaskRender (vtable 0x01594378): slot 3
+ * (func_003E3D38) adds the car with priority = the distance from the list's reference point (the camera target car's
+ * place) to its lamp; the list is sorted (func_008BA344) and the first four get the cubes. The camera's direction is not
+ * used: looking back, my own beam and the nearest cars - often ahead of me - keep the cubes, and a car behind me lights the
+ * road only when it is one of the three nearest. Here, while the first camera's input holds a look-back bit, every OTHER
+ * car not at least 2 m behind mine (along my way of travel) gets 1000 more before the sort: my car stays first as the game
+ * has it (a chase view looking back sees my own lamps) and the cars behind me follow, nearest first. Looking ahead nothing
+ * changes. GT6_LOOKBACK_LIGHTS=0: the game's choice always. */
+static uint32_t g_cam0_data;                       /* the first camera's data (camera + 0x10) */
+/* Site 0x002D0630: the camera manager's update (func_002D04C4) right after the first camera's update (r25 = the manager,
+ * r31 = camera x 8). The camera's input object is at data + 0x73A0: + 0x38 the action bits held (func_002FD9DC; 2 and 4 =
+ * look back, 8 / 0x10 = look left / right, 1 = change view). */
+static void cam0_capture(ppu_context* c) {
+    if ((uint32_t)c->gpr[31] != 0) return;
+    const uint32_t mgr = (uint32_t)c->gpr[25];
+    if (!range((uint64_t)mgr + 0x18, 4)) return;
+    const uint32_t cam = r32(mgr + 0x18);
+    if (!range((uint64_t)cam + 0x10, 4)) return;
+    const uint32_t d = r32(cam + 0x10);
+    if (range((uint64_t)d + 0x7380, 0x20) && range((uint64_t)d + 0x73A0, 0x48)) g_cam0_data = d;
+}
+/* Site 0x008D1278 (PassAddLight::render, the list just rebuilt, before its sort): r3 = the list, + 4 / + 8 = the begin / end
+ * of {light, float priority} pairs. */
+static void addlight_pick(ppu_context* c) {
+    static const int mode = [] { const char* e = getenv("GT6_LOOKBACK_LIGHTS"); return e && *e ? atoi(e) : 1; }();
+    static const uint32_t lookBits = [] { const char* e = getenv("GT6_LOOKBACK_BITS"); return e && *e ? (uint32_t)strtoul(e, nullptr, 0) : 6u; }();
+    if (mode == 0 || !g_cam0_data) return;
+    const uint32_t list = (uint32_t)c->gpr[3];
+    if (!range((uint64_t)list + 4, 8)) return;
+    const uint32_t b = r32(list + 4), e = r32(list + 8);
+    if (!b || e < b || e - b > 8u * 64u || !range((uint64_t)b, e - b + 4, true)) return;
+    const int n = (int)((e - b) / 8);
+    /* my car: the entry whose Impl + 0x1900 is set (the camera target); its way of travel from its place over ~0.2 s */
+    float px = 0, pz = 0; bool have = false;
+    for (int j = 0; j < n; ++j) {
+        const uint32_t L = r32(b + 8 * j);
+        if (!range((uint64_t)L, 8) || r32(L) != 0x01594378u) continue;
+        const uint32_t im = r32(L + 4);
+        if (!range((uint64_t)im + 0xCD0, 0x10) || !range((uint64_t)im + 0x1900, 4) || !(r32(im + 0x1900) >> 24)) continue;
+        px = rf32(im + 0xCD0); pz = rf32(im + 0xCD8); have = true; break;
+    }
+    if (!have) return;
+    static float hx[16], hz[16]; static ULONGLONG ht[16]; static int hn = 0;
+    static float fx = 0, fz = 0;
+    const ULONGLONG now = GetTickCount64();
+    hx[hn & 15] = px; hz[hn & 15] = pz; ht[hn & 15] = now; ++hn;
+    for (int k = 1; k < 16 && k < hn; ++k) {
+        const int i = (hn - 1 - k) & 15;
+        if (now - ht[i] >= 150) {
+            const float dx = px - hx[i], dz = pz - hz[i], len = std::sqrt(dx * dx + dz * dz);
+            if (len > 0.5f) { fx = dx / len; fz = dz / len; }
+            break;
+        }
+    }
+    const uint32_t held = range((uint64_t)g_cam0_data + 0x73A0, 0x48) ? r32(g_cam0_data + 0x73A0 + 0x38) : 0;
+    static bool wasBack = false;
+    static uint32_t switches = 0;
+    const bool back = (held & lookBits) != 0 && (fx != 0 || fz != 0);
+    if (back != wasBack) {
+        if (++switches <= 10 || switches % 100 == 0)
+            fprintf(stderr, "[gt6] look-back lights %s (camera input %X, switch %u)\n", back ? "on: the cars behind me first" : "off: the game's choice", held, switches);
+        wasBack = back;
+    }
+    if (!back) return;
+    for (int j = 0; j < n; ++j) {
+        const uint32_t L = r32(b + 8 * j);
+        if (!range((uint64_t)L, 8) || r32(L) != 0x01594378u) continue;
+        const uint32_t im = r32(L + 4);
+        if (!range((uint64_t)im + 0xCD0, 0x10) || !range((uint64_t)im + 0x1900, 4) || (r32(im + 0x1900) >> 24)) continue;   /* (my car keeps its place) */
+        const float along = (rf32(im + 0xCD0) - px) * fx + (rf32(im + 0xCD8) - pz) * fz;
+        if (along > -2.0f) wf32(b + 8 * j + 4, rf32(b + 8 * j + 4) + 1000.0f);
+    }
+}
+
+
+extern "C" int gt6_patch_caves_site(ppu_context* c, uint32_t site);   /* gt6_patch_caves.cpp ([GT6 0213] AlexHaust's patches with code caves) */
 
 extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
+    if (gt6_patch_caves_site(c, site)) return;   /* [GT6 0213] the glare / smoke scale fixes, the steering wheel, the aspect ratio */
     if (site == 0x003A3E0C) { graph_search_leave(); return; }
     if (c) graph_search_selftest(c);
     if (!c || !ready()) return;
@@ -376,6 +481,10 @@ extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
         return;
     }
     if (site == 0x00A0BDAC || site == 0x00A0BF50 || site == 0x0081715C || site == 0x00B69768) { lan_site(c, site); return; }   /* [GT6 0114] */
+    if (site == 0x00F79CA4) { thumb_save_site(c); return; }   /* [GT6 0195] the garage photos */
+    if (site == 0x003CB6EC || site == 0x003CBCB8) { gt6_ai_lights_site(site, c->gpr, vm_base, c->lr); return; }   /* [GT6 0208] the AI cars' night lights (the pool is created with four; GT6_AI_LIGHTS=0 off) */
+    if (site == 0x008D1278) { addlight_pick(c); return; }   /* [GT6 0230] looking back, the light cubes go to the cars behind me (issue #24) */
+    if (site == 0x002D0630) cam0_capture(c);                 /* [GT6 0230] the first camera's data (no return: later steps on this site follow) */
     if (site == 0x000EDDF0) { name_code = (uint32_t)c->gpr[3]; w32(P + 0x40, name_code); return; }
     if (site == 0x000EDDFC) {
         std::string name;

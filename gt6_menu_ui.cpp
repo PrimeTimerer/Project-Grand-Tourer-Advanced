@@ -835,6 +835,64 @@ void pageSettings(Settings& s)
         if (rowSlider(T_("느슨한 추적 카메라: 최대 각도"), T_("카메라가 차 뒤에서 옆으로 돌아갈 수 있는 가장 큰 각도입니다(게임 기본 30)."),
                       nullptr, &s.camAngle, 0.0, 100.0, 0.0, 100.0, "%.0f", true))
             U.dirty = true;
+        // [GT6 0215] RPCS3 community patches by AlexHaust (public; all off = the game as it is), live
+        if (rowSlider(T_("시야각 (FOV)"), T_("레이스 중 범퍼 · 콕핏 · 루프/후드 · 추적 시점의 세로 시야각을 넓힙니다 — 오른쪽 스위치로 켭니다. 100 %가 게임 기본(시점에 따라 약 47~52도)이고 125 %는 약 59~65도입니다. 바로 적용됩니다. RPCS3 패치 Extended FOV(AlexHaust)와 같은 효과이며, 시점마다 따로 정할 수는 없습니다."),
+                      &s.fovOn, &s.fovPct, 100.0, 170.0, 100.0, 200.0, "%.0f %%"))
+            U.dirty = true;
+        if (rowToggle(T_("핸들 · 변속 패들 숨기기"), T_("운전석 · 범퍼 시점에서 핸들과 변속 패들을 그리지 않습니다. 바로 적용됩니다. RPCS3 패치 Disable Steering Wheel Rendering(AlexHaust)과 같습니다."),
+                      &s.hideWheel))
+            U.dirty = true;
+        rowLabel(T_("추적 시점 카메라 돌리기"), T_("추적 시점에서 시점 돌리기(오른쪽 스틱 · 룩 좌/우)가 고정된 옆 시점으로 바뀌는 대신, 카메라가 차 둘레를 돕니다. 값은 돌 수 있는 범위입니다(360 = 좌우 180도씩, 반대는 방향이 거꾸로). 룩 버튼은 늘 90도입니다. 새 값은 시점이 새로 만들어질 때(레이스를 다시 시작할 때) 온전히 적용됩니다. RPCS3 패치 Camera Rotation in Chase View(AlexHaust)와 같습니다."));
+        {
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 4) / 5.0f;
+            const char* names[] = {T_("끄기"), "360", T_("360 반대"), "270", "180"};
+            for (int i = 0; i < 5; i++) {
+                if (i)
+                    ImGui::SameLine();
+                ImGui::PushID(990 + i);
+                if (button(names[i], s.chaseRot == i ? 1 : 2, std::floor(w))) {
+                    s.chaseRot = i;
+                    U.dirty = true;
+                }
+                ImGui::PopID();
+            }
+        }
+        rowLabel(T_("루프 · 후드 시점 카메라 돌리기"), T_("루프 · 후드 시점에서 시점 돌리기가 고정된 옆 시점으로 바뀌는 대신 카메라를 좌우로 돌립니다. 값은 돌 수 있는 범위입니다(360 = 좌우 180도씩). 바로 적용됩니다. RPCS3 패치 Camera Rotation in Roof/Hood View(AlexHaust)와 같습니다."));
+        {
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 4) / 5.0f;
+            const char* names[] = {T_("끄기"), "360", T_("360 반대"), "270", "180"};
+            for (int i = 0; i < 5; i++) {
+                if (i)
+                    ImGui::SameLine();
+                ImGui::PushID(1000 + i);
+                if (button(names[i], s.roofRot == i ? 1 : 2, std::floor(w))) {
+                    s.roofRot = i;
+                    U.dirty = true;
+                }
+                ImGui::PopID();
+            }
+        }
+        rowLabel(T_("화면 비율"), T_("울트라와이드 모니터용으로 게임의 3D 화면을 더 넓은 비율로 그립니다. HUD와 메뉴는 16:9 그대로입니다. 창이나 전체 화면이 같은 비율일 때 가장 자연스럽습니다. 바뀐 비율은 시점이 새로 만들어질 때(레이스를 다시 시작할 때) 적용될 수 있습니다. RPCS3 패치 Aspect Ratio(AlexHaust)와 같습니다."));
+        {
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3.0f;
+            const char* names[] = {T_("16:9 (끄기)"), "21:9", "32:9"};
+            for (int i = 0; i < 3; i++) {
+                if (i)
+                    ImGui::SameLine();
+                ImGui::PushID(980 + i);
+                if (button(names[i], s.aspectMode == i ? 1 : 2, std::floor(w))) {
+                    s.aspectMode = i;
+                    U.dirty = true;
+                }
+                ImGui::PopID();
+            }
+        }
+        if (rowSlider(T_("램프 글레어 세기"), T_("램프와 불빛에 생기는 별 모양 글레어의 세기입니다 — 오른쪽 스위치로 켭니다. 0은 글레어 없음, 1.00이 게임 기본입니다. 바로 적용됩니다. RPCS3 패치 Lamp Glare Intensity(AlexHaust)와 같습니다."),
+                      &s.glareOn, &s.glareLevel, 0.0, 2.0, 0.0, 2.0, "%.2f"))
+            U.dirty = true;
+        if (rowToggle(T_("해상도 배율 보정 (실제 해상도에 맞춰 자동)"), T_("실제 해상도를 켜면 자동으로 켜지는 보정입니다: 자동 노출(터널 · 어두운 장면이 너무 어둡거나 밝음), 빛 번짐(초록 글레어), 연기 · 먼지. 끄면 항상 꺼집니다. 켜 두어도 실제 해상도가 꺼져 있으면 쓰이지 않습니다(그 해상도에서는 필요 없습니다). 바로 적용됩니다. RPCS3 패치 Auto Exposure / Bloom-Glare / Smoke and Dust Resolution Scale Fix(AlexHaust)입니다."),
+                      &s.scaleFixes))
+            U.dirty = true;
         endRows();
     }
     if (s.fullHd != (gt6_res_1080() != 0))

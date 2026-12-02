@@ -51,6 +51,16 @@ struct Settings {
     bool camLoose = false;         // [GT6 0113] Looser Chase Camera (public issue #7; the RPCS3 patch by Edo for 1.22): the chase
     double camSpring = 90.0;       // camera's spring damper (the game's 300) and its largest angle (the game's 30) - gt6_trainer.cpp
     double camAngle = 35.0;        // chase_cam, live
+    // [GT6 0215] RPCS3 community patches by AlexHaust (BCES01893 1.22), public, all off = the game as it is, live
+    bool fovOn = false;            // Field of view: the race camera's vertical FOV (all four views) x fovPct / 100 (the constant degrees -> radians at 0x0112E518)
+    double fovPct = 125.0;
+    bool hideWheel = false;        // Disable Steering Wheel Rendering (g_gt6p_hide_wheel)
+    int chaseRot = 0;              // [GT6 0223] Camera Rotation in Chase View: 0 = off, 1 = 360, 2 = 360 reversed, 3 = 270, 4 = 180 (g_gt6p_chase_rotation / _rot_milli)
+    int roofRot = 0;               // Camera Rotation in Roof/Hood View: the same values (g_gt6p_roof_rotation / _rot_milli)
+    int aspectMode = 0;            // Aspect Ratio: 0 = 16:9 (off), 1 = 21:9, 2 = 32:9 (g_gt6p_aspect; the HUD stays 16:9)
+    bool glareOn = false;          // Lamp Glare Intensity: the lamp glare shader's intensity constant (guest data), 1.0 = the game's own
+    double glareLevel = 0.5;
+    bool scaleFixes = true;        // the resolution scale fixes (exposure, glare, smoke), automatic with the real resolution; off = never
     bool lanMode = false;          // [GT6 0114] LAN play without PSN (from the next start; main.cpp gt6_menu_setting_lan_mode)
     double screenBright = 1.0;     // Brightness (2026-11-24, a player's report: "image is very dim"): the picture goes to the window as
                                    // out = in^(1 / this) - 1 = as the game draws it, live [GT6 0101]

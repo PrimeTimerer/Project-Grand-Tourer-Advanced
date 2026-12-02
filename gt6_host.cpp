@@ -840,6 +840,12 @@ extern "C" int gt6_watch_trap(EXCEPTION_POINTERS* ep, uint32_t guest_addr)
  * GT6_PATCHES=list prints what there is. Data-only patches are written into guest memory here, once.
  * -------------------------------------------------------------------------*/
 #include "gt6_patches.inc"
+extern "C" int gt6_real_res(void);   /* main.cpp: 0 = off, 1 / 2 / 3 = the game's 1440x1080 buffers drawn at 1080p / 1440p / 4K */
+extern "C" void gt6_patch_caves_init(void);   /* gt6_patch_caves.cpp ([GT6 0213]): the cave patches' switches and data words */
+/* [GT6 0215] The auto exposure fix's data words with the game's own bytes (taken before the first write), so the F2 menu can
+ * switch the fix off and on again (gt6_patch_exposure_fix_set below). */
+static unsigned char s_exp_orig[4096];
+static unsigned s_exp_orig_n = 0;
 static void gt6_patches_init(void)
 {
     const char* list = getenv("GT6_PATCHES");
@@ -849,11 +855,56 @@ static void gt6_patches_init(void)
         if (*p.guard || (list && !strcmp(list, "list")))
             fprintf(stderr, "[gt6-patch] %s=%d  \"%s\" (%s)\n", p.env, *p.guard, p.title, p.author);
     }
+    /* [GT6 0214] The auto exposure's resolution scale fix (AlexHaust's data-only patch: the exposure tables for a render scale
+     * other than 100 %) is on by itself with the real resolution - the game's 1440x1080 buffers drawn larger on the host made
+     * tunnels and dark scenes too dark or too bright (public issues). GT6_PATCH_EXPOSURE_SCALE_FIX=0 (or =1) decides it
+     * explicitly; GT6_PATCH_SCALE_FIXES=0 keeps every automatic resolution scale fix off. */
+    {
+        const char* e = getenv("GT6_PATCH_EXPOSURE_SCALE_FIX");
+        const char* all = getenv("GT6_PATCH_SCALE_FIXES");
+        if (!(e && *e) && !(all && *all == '0') && gt6_real_res() > 0) {
+            g_gt6p_exposure_scale_fix = 1;
+            fprintf(stderr, "[gt6-patch] GT6_PATCH_EXPOSURE_SCALE_FIX=1 by the real resolution (%d)  \"Auto Exposure Resolution Scale Fix\" (AlexHaust)\n",
+                    gt6_real_res());
+        }
+    }
+    for (const auto& d : k_gt6_patch_data) {   /* [GT6 0215] the game's bytes of the exposure fix, before any write */
+        if (d.guard != &g_gt6p_exposure_scale_fix) continue;
+        for (unsigned k = 0; k < d.len && s_exp_orig_n < sizeof s_exp_orig; k++) s_exp_orig[s_exp_orig_n++] = vm_read8(d.addr + k);
+    }
     for (const auto& d : k_gt6_patch_data) {
         if (!d.guard || !*d.guard) continue;
         for (unsigned k = 0; k < d.len; k++) vm_write8(d.addr + k, d.bytes[k]);
-        fprintf(stderr, "[gt6-patch] %u bytes written at 0x%08X\n", d.len, d.addr);
     }
+    /* one line a patch (the exposure fix alone is 724 words: a line each filled the log) */
+    for (const auto& p : k_gt6_patches) {
+        if (!*p.guard) continue;
+        unsigned writes = 0, bytes = 0, lo = 0xFFFFFFFFu, hi = 0;
+        for (const auto& d : k_gt6_patch_data) {
+            if (d.guard != p.guard) continue;
+            ++writes; bytes += d.len;
+            if (d.addr < lo) lo = d.addr;
+            if (d.addr + d.len > hi) hi = d.addr + d.len;
+        }
+        if (writes) fprintf(stderr, "[gt6-patch] \"%s\": %u data writes, %u bytes, 0x%08X..0x%08X\n", p.title, writes, bytes, lo, hi);
+    }
+    gt6_patch_caves_init();   /* [GT6 0213] the cave patches' switches (env / real resolution) and their data words, here and not at a first hit */
+}
+
+/* [GT6 0215] F2 menu: "Auto Exposure Resolution Scale Fix" on / off while the game runs (the data words written, or the game's own
+ * bytes put back). gt6_patch_exposure_fix_get = 1 while the fix is on (also when the real resolution switched it on by itself). */
+extern "C" int gt6_patch_exposure_fix_get(void) { return g_gt6p_exposure_scale_fix; }
+extern "C" void gt6_patch_exposure_fix_set(int on)
+{
+    on = on ? 1 : 0;
+    if (on == g_gt6p_exposure_scale_fix || !s_exp_orig_n) return;
+    unsigned o = 0;
+    for (const auto& d : k_gt6_patch_data) {
+        if (d.guard != &g_gt6p_exposure_scale_fix) continue;
+        for (unsigned k = 0; k < d.len && o <= sizeof s_exp_orig; k++, o++) vm_write8(d.addr + k, on ? d.bytes[k] : (o < s_exp_orig_n ? s_exp_orig[o] : d.bytes[k]));
+    }
+    g_gt6p_exposure_scale_fix = on;
+    fprintf(stderr, "[gt6-patch] \"Auto Exposure Resolution Scale Fix\" %s by the F2 menu (%u bytes)\n", on ? "written" : "put back", o);
 }
 
 /* ---------------------------------------------------------------------------

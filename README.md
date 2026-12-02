@@ -61,6 +61,23 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
+## Low-end PCs
+
+The port is limited by the CPU (the game's own threads, the SPU jobs and the draw submission), not by the graphics card, so a weaker GPU or a lower resolution helps less than one would expect. Frame rates are not promised; there is no measured number here. What can be done:
+
+- **Launcher, Settings, "Low-end PC mode"** (off by default): turns anti-aliasing off (`GT6_AA=off`) and lengthens the audio buffer from 40 to 80 ms (`PS3_AUDIO_BUF_MS=80`), applied when the game starts. Cost: visible jagged edges and sound that arrives about 40 ms later. Benefit: the anti-aliasing pass is not done, and the sound runs dry less often on a busy CPU.
+- **Resolution 720p** (Settings, resolution tiles; or F2 menu, Screen): the lightest picture. "1080p sharp", 1440p and 4K are drawn at that size for real and cost the graphics card more. The "handheld (UMPC) preset" button sets 720p, anti-aliasing off and full-screen start together.
+- **Anti-aliasing** can be chosen alone in the same place (GPU filter, off, original SPU MLAA). The original SPU MLAA is the heaviest on the CPU.
+- Close other programs, use the Windows "High performance" power plan, and on a laptop run on mains power. The game uses most cores for its SPU jobs.
+
+Experimental switches, for people who start the game from a command prompt (set the variable first, then run `PLAY_GT6.bat`); they are not part of the launcher setting because their effect has not been shown to help on every PC:
+
+- `PS3_USLEEP_BACKOFF_US=1000` (or `2000`): the game's short waits for SPU jobs keep a core at 100 % while they wait; with this they sleep after that many microseconds. It lowers CPU use and heat, and can lower the frame rate a little when a frame has no spare time. Off by default.
+- `LD_PSO_PREWARM_THREADS=2` (default 6, 1 - 8): fewer threads that build graphics pipelines in the background. Less CPU competition on a 4-core CPU, but new tracks and effects can stutter for longer on the first visit.
+- `LD_PRESENT_MAX_FPS=30` limits how often finished pictures are shown (30 - 120). It does not slow the game's own clock and does not make the CPU work less.
+
+If you try these, please report your CPU, GPU and what changed in a new issue, with `logs\play_err.txt`.
+
 ## Build
 
 [BUILD.md](BUILD.md) has the steps. In short: apply `patches/*.patch` to the `ps3recomp` submodule in number order, prepare `game\` from your own disc with the launcher's setup, lift `game\EMAIN.ELF` with ps3recomp's PPU lifter, then run `build_release.bat` and `build_launcher.bat`.
@@ -144,6 +161,15 @@ The launcher checks this repository's releases once a day. A newer release is do
 - **[ps3recomp](https://github.com/sp00nznet/ps3recomp)**(sp00nznet): 이 포트의 바탕인 정적 리컴파일러와 런타임입니다.
 - **[MABEC](https://github.com/Mabec-games/Gran-Turismo-6-PC)**(Gran Turismo 6 PC, RPCS3용 GT6 빌드): PSN 없는 LAN 플레이 - 숨은 부팅 인자 "lanmode"와 abowen의 "LAN Room Sync Without PSN" 패치, RPCS3의 "Develop Settings" - 가 포트 LAN 모드의 바탕이고, Edo의 "Looser Chase Camera" 패치(포트의 느슨한 추적 카메라)와 게임 자체의 크레딧 설정 방법도 그 기록에서 알았습니다. 그 코드는 쓰지 않았고 사실만 썼습니다. 감사합니다.
 - **[Dear ImGui](https://github.com/ocornut/imgui)**: 게임 안 메뉴입니다.
+
+### 저사양 PC
+
+이 포트는 그래픽카드가 아니라 CPU(게임 자체 스레드, SPU 작업, 그리기 요청)에서 막힙니다. 그래서 약한 GPU나 낮은 해상도는 기대만큼 도움이 되지 않습니다. 프레임 수치는 약속하지 않으며, 측정한 숫자도 여기에 없습니다.
+
+- **런처 설정의 "저사양 PC 모드"**(기본 꺼짐): 안티에일리어싱을 끄고(`GT6_AA=off`) 소리 버퍼를 40에서 80 ms로 늘립니다(`PS3_AUDIO_BUF_MS=80`). 게임을 시작할 때 적용됩니다. 대가: 가장자리에 계단이 보이고 소리가 약 40 ms 늦습니다.
+- **해상도 720p**가 가장 가볍습니다. "휴대용(UMPC) 권장 설정" 버튼은 720p, 안티에일리어싱 끄기, 전체 화면 시작을 한 번에 켭니다.
+- 다른 프로그램을 닫고, Windows 전원 계획을 "고성능"으로 하고, 노트북은 전원을 연결하세요.
+- 실험용 스위치(명령 프롬프트에서 변수를 먼저 설정한 뒤 `PLAY_GT6.bat` 실행): `PS3_USLEEP_BACKOFF_US=1000`(CPU 사용과 발열을 줄이지만 여유 없는 프레임에서 fps가 조금 내려갈 수 있음), `LD_PSO_PREWARM_THREADS=2`(백그라운드 파이프라인 빌드 스레드를 줄임, 기본 6; 새 트랙 첫 방문에서 끊김이 길어질 수 있음).
 
 ### 빌드(개요)와 라이선스
 
