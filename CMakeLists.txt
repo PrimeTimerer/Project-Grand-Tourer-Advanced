@@ -446,7 +446,17 @@ if(WIN32 AND EXISTS "${GT6_SDL2_DIR}/lib/x64/SDL2.lib")
     add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
                 "${GT6_SDL2_DIR}/lib/x64/SDL2.dll" "$<TARGET_FILE_DIR:${PROJECT_NAME}>")
-    message(STATUS "Pad backend:     SDL2 (${GT6_SDL2_DIR}) + keyboard fallback")
+    # sdl2-compat (the SDL2 API on top of SDL3) as SDL2.dll needs SDL3.dll beside
+    # it; SDL3's drivers are what read the 2026 Steam Controller. Put SDL3.dll
+    # into lib/x64 next to SDL2.dll and it is copied as well.
+    if(EXISTS "${GT6_SDL2_DIR}/lib/x64/SDL3.dll")
+        add_custom_command(TARGET ${PROJECT_NAME} POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                    "${GT6_SDL2_DIR}/lib/x64/SDL3.dll" "$<TARGET_FILE_DIR:${PROJECT_NAME}>")
+        message(STATUS "Pad backend:     SDL2 API on SDL3 (sdl2-compat, ${GT6_SDL2_DIR}) + keyboard fallback")
+    else()
+        message(STATUS "Pad backend:     SDL2 (${GT6_SDL2_DIR}) + keyboard fallback (no SDL3.dll: no 2026 Steam Controller)")
+    endif()
 else()
     message(STATUS "Pad backend:     XInput + keyboard (no third_party/SDL2)")
 endif()
