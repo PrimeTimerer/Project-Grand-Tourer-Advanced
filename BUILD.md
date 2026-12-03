@@ -11,7 +11,11 @@ Windows 10 / 11 x64 PC.
 - **Python 3** with ps3recomp's packages: `pip install -r ps3recomp\requirements.txt`. `build_release.bat` uses
   `python` from PATH, or the interpreter in the `PY` environment variable if it is set.
 - **SDL2**: the Visual C++ development package (`SDL2-devel-2.x.x-VC.zip`), unpacked so that
-  `third_party\SDL2\include` and `third_party\SDL2\lib\x64\SDL2.lib` exist.
+  `third_party\SDL2\include` and `third_party\SDL2\lib\x64\SDL2.lib` exist. For the 2026 Steam Controller, use
+  sdl2-compat's package instead (`sdl2-compat-devel-2.32.x-VC.zip`, the SDL2 API on top of SDL3, from
+  [libsdl-org/sdl2-compat](https://github.com/libsdl-org/sdl2-compat/releases)) and put `SDL3.dll` from SDL3's
+  `SDL3-3.4.x-win32-x64.zip` (3.4.20 or later) into `third_party\SDL2\lib\x64` beside its `SDL2.dll`; the build
+  copies both. SDL2 itself reads only the 2015 Steam Controller.
 - The launcher is built with the C# compiler of the .NET Framework 4 that comes with Windows.
 
 ## 1. Source and engine
@@ -86,6 +90,6 @@ optional; without them those jobs run in the SPU interpreter, which is slower:
 
 ## 6. Package
 
-Put `GT6Recomp.exe`, `SDL2.dll`, the Visual C++ runtime DLLs, `GT6 Launcher.exe` and `package\PLAY_GT6.bat` into one
+Put `GT6Recomp.exe`, `SDL2.dll` (and `SDL3.dll` with sdl2-compat), the Visual C++ runtime DLLs, `GT6 Launcher.exe` and `package\PLAY_GT6.bat` into one
 folder, and run
 `pwsh -File tools\make_release.ps1 -Package <that folder>` for the release zip.
