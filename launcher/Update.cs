@@ -28,6 +28,7 @@ namespace GT6Launcher
         public long ZipSize;
         public bool Newer;
         public bool NoRelease;   // the repository is there (and readable) but has no release yet
+        public bool Skipped;     // [GT6 0261] newer, but its launcher failed the self-test here once (launcher.ini SkipUpdate)
         public string Error;
     }
 
@@ -372,6 +373,13 @@ namespace GT6Launcher
                 }
                 string local = LocalStamp(launcher);
                 info.Newer = info.Stamp != null && string.CompareOrdinal(info.Stamp, local) > 0;
+                // [GT6 0261] a version whose new launcher failed its self-test here is not installed again; a later one is
+                string skip = launcher.Setting("SkipUpdate");
+                if (info.Newer && !string.IsNullOrEmpty(skip) && skip == info.Stamp)
+                {
+                    info.Newer = false;
+                    info.Skipped = true;
+                }
                 launcher.SetState("LastUpdateCheck", DateTime.Now.ToString("yyyy-MM-dd"));
             }
             catch (Exception error)
@@ -613,7 +621,8 @@ namespace GT6Launcher
             }
             if (!info.Newer)
             {
-                Log(launcher, L.T("새 버전 없음 (이 폴더 ") + LocalStamp(launcher) + L.T(", 최신 ") + (info.Stamp ?? "?") + ")");
+                Log(launcher, info.Skipped ? L.T("자가 점검에 실패했던 새 버전을 건너뜀: ") + info.Stamp
+                                           : L.T("새 버전 없음 (이 폴더 ") + LocalStamp(launcher) + L.T(", 최신 ") + (info.Stamp ?? "?") + ")");
                 return 0;
             }
             try
@@ -746,6 +755,36 @@ namespace GT6Launcher
                 throw;
             }
             File.WriteAllText(versionFile, ready[0]);
+            // [GT6 0261] A new launcher is started once with --selftest before the install counts as done (the launcher of
+            // 2026-12-03 morning closed at start and so could never update itself again). If it does not answer 0 within
+            // 30 s, the previous version is put back, the version is skipped from now on (launcher.ini SkipUpdate) and the
+            // install fails with the reason - the user keeps a launcher that starts.
+            if (files.Any(f => f.Equals(Launcher.ExeName, StringComparison.OrdinalIgnoreCase)))
+            {
+                string why = SelfTest(launcher);
+                if (why != null)
+                {
+                    try
+                    {
+                        File.Delete(Path.Combine(launcher.Dir, Launcher.ExeName));   // not running: the running one was renamed (Replace)
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    PutBack(launcher);
+                    launcher.SetSetting("SkipUpdate", ready[0]);
+                    try
+                    {
+                        Directory.Delete(root, true);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                    string text = L.T("새 런처가 자가 점검에 실패해 설치를 되돌렸습니다: ") + ready[1] + " (" + why + ", logs\\launcher\\crash.txt)";
+                    Log(launcher, text);
+                    throw new InvalidOperationException(text);
+                }
+            }
             try
             {
                 Directory.Delete(root, true);
@@ -755,6 +794,40 @@ namespace GT6Launcher
             }
             progress(L.T("설치 완료: ") + ready[1] + L.T(" (이전 버전 ") + oldStamp + L.T("은 update\\backup에 있습니다)"));
             return Path.Combine(launcher.Dir, Launcher.ExeName);
+        }
+
+        // [GT6 0261] The launcher now in the folder started with --selftest (no window): null = it answered 0, else the reason.
+        static string SelfTest(Launcher launcher)
+        {
+            try
+            {
+                var info = new ProcessStartInfo(Path.Combine(launcher.Dir, Launcher.ExeName), "--selftest")
+                {
+                    WorkingDirectory = launcher.Dir,
+                    UseShellExecute = false,
+                    CreateNoWindow = true
+                };
+                using (Process p = Process.Start(info))
+                {
+                    if (!p.WaitForExit(30000))
+                    {
+                        try
+                        {
+                            p.Kill();
+                            p.WaitForExit(5000);   // the file must be free before the rollback deletes it
+                        }
+                        catch (Exception)
+                        {
+                        }
+                        return "no answer in 30 s";
+                    }
+                    return p.ExitCode == 0 ? null : "exit code 0x" + p.ExitCode.ToString("X8");
+                }
+            }
+            catch (Exception error)
+            {
+                return error.Message;
+            }
         }
 
         static void PutBack(Launcher launcher)

@@ -556,6 +556,9 @@ namespace GT6Launcher
             {"받기를 기다리는 중", "Waiting for the download of"},
             {"게임 업데이트를 받아 설치하는 중", "Downloading and installing the game updates"},
             {" 로그: logs\\launcher\\setup.log - 위 주소를 브라우저에서 열어 보면 서버 문제인지 네트워크 문제인지 알 수 있습니다.", " Log: logs\\launcher\\setup.log - opening the address above in a browser shows whether the server or your network is the problem."},
+            {"자가 점검에 실패했던 새 버전을 건너뜀: ", "Skipped a new version whose launcher failed its self-check: "},
+            {"새 런처가 자가 점검에 실패해 설치를 되돌렸습니다: ", "The new launcher failed its self-check; the install was rolled back: "},
+            {"이 버전은 새 런처가 자가 점검에 실패해 설치를 되돌렸고, 건너뜁니다. 이유는 logs\\launcher\\crash.txt와 update.log에 있습니다. 다음 버전은 다시 설치합니다.", "This version's new launcher failed its self-check, so the install was rolled back and this version is skipped. The reason is in logs\\launcher\\crash.txt and update.log. The next version installs normally."},
         };
     }
 }

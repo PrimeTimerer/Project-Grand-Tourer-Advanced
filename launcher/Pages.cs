@@ -1261,6 +1261,7 @@ namespace GT6Launcher
             {
                 stack.Children.Add(Line(L.T("최신 릴리스"), (info.Tag ?? "?") + (info.Stamp != null ? " (" + info.Stamp + ")" : L.T(" (GT6_PC_<날짜>.zip 없음)")), info.Newer ? Ui.Brush("Accent") : null));
                 stack.Children.Add(Ui.Text(info.Newer ? L.T("새 버전이 있습니다. 설치하면 런처, 게임 실행 파일, bat, 트레이너 파일만 바뀌고 game(게임 데이터·세이브), mods, 설정, 로그는 그대로입니다. 바뀌는 파일은 먼저 update\\backup에 남겨, 아래 버튼으로 되돌릴 수 있습니다.")
+                                         : info.Skipped ? L.T("이 버전은 새 런처가 자가 점검에 실패해 설치를 되돌렸고, 건너뜁니다. 이유는 logs\\launcher\\crash.txt와 update.log에 있습니다. 다음 버전은 다시 설치합니다.")   // [GT6 0261]
                                                       : L.T("최신 버전입니다."), "Caption"));
             }
             string[] ready = PortUpdate.Ready(Launcher);

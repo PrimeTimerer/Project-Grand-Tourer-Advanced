@@ -34,8 +34,38 @@ namespace GT6Launcher
             return args.Any(a => a.Equals(name, StringComparison.OrdinalIgnoreCase));
         }
 
+        // [GT6 0261] Every way out of the launcher by an exception leaves logs\launcher\crash.txt (Crash.cs); a mode without
+        // a window (any "--" argument but --play) only writes it, the window also tells the user where it is.
         [STAThread]
         static int Main(string[] args)
+        {
+            bool quiet = args.Any(a => a.StartsWith("--", StringComparison.Ordinal) && !a.Equals("--play", StringComparison.OrdinalIgnoreCase));
+            Crash.Install(quiet);
+            try
+            {
+                return MainBody(args);
+            }
+            catch (Exception error)
+            {
+                Crash.Report(error, "Main");
+                return 70;
+            }
+        }
+
+        // [GT6 0261] --selftest: what a start needs before its window, done once without one - the language table (its
+        // static constructor) and a text through it, the theme - then exit 0. The updater starts the new launcher this way
+        // before an install counts as done (PortUpdate.Apply); a crash = an exit code other than 0 and the report in crash.txt.
+        static int SelfTest()
+        {
+            if (string.IsNullOrEmpty(L.T("게임 언어")))
+                return 3;
+            var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            using (Stream theme = typeof(Program).Assembly.GetManifestResourceStream("Theme.xaml"))
+                app.Resources = (ResourceDictionary)XamlReader.Load(theme);
+            return 0;
+        }
+
+        static int MainBody(string[] args)
         {
             try
             {
@@ -46,6 +76,8 @@ namespace GT6Launcher
             }
             var launcher = new Launcher(AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\', '/'));
             L.Init(launcher);   // the launcher's language, before any text is made
+            if (Has(args, "--selftest"))
+                return SelfTest();
             // The setup's helper on its hidden desktop (SetupRun.cs), and the setup without a window.
             int agent = Array.FindIndex(args, a => a.Equals("--setup-agent", StringComparison.OrdinalIgnoreCase));
             if (agent >= 0)
@@ -65,6 +97,10 @@ namespace GT6Launcher
             if (importCareer >= 0 && importCareer + 1 < args.Length)
                 return CareerMod.ImportHeadless(launcher, args[importCareer + 1]);
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
+            app.DispatcherUnhandledException += delegate(object sender, System.Windows.Threading.DispatcherUnhandledExceptionEventArgs e)
+            {
+                Crash.Report(e.Exception, "the window (dispatcher)");   // [GT6 0261]
+            };
             using (Stream theme = typeof(Program).Assembly.GetManifestResourceStream("Theme.xaml"))
                 app.Resources = (ResourceDictionary)XamlReader.Load(theme);
             int shot = Array.FindIndex(args, a => a.Equals("--shot", StringComparison.OrdinalIgnoreCase));
