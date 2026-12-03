@@ -5,7 +5,7 @@ namespace GT6Launcher
 {
     public static partial class L
     {
-        static readonly Dictionary<string, string> Table = new Dictionary<string, string>
+        static readonly Dictionary<string, string> Table = new TolerantTable
         {
             {"  ·  네이티브 PC 포트", "  ·  Native PC port"},
             {" 설치 도구(RPCS3)가 필요한 DLL이 없어 시작하지 못했습니다. 대개 Microsoft Visual C++ 2015-2022 재배포 패키지(x64)가 없을 때입니다 - 설치한 뒤 다시 해 주세요.", " The setup tool (RPCS3) could not start because a DLL it needs is missing. Usually that is the Microsoft Visual C++ 2015-2022 Redistributable (x64) - install it and start the setup again."},
@@ -194,7 +194,6 @@ namespace GT6Launcher
             {"이 PC의 CPU로는 게임을 실행할 수 없습니다", "The game cannot run on this PC's CPU"},
             {"게임이 이 PC의 CPU에 없는 명령에서 멈췄습니다 (0xC000001D).", "The game stopped at an instruction this PC's CPU does not have (0xC000001D)."},
             {"이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다. 펜티엄 · 셀러론 · 아톰에는 없는 모델이 많습니다.", "This port needs a CPU with AVX2 - Intel Core 4th generation (2013, Haswell) or newer, or AMD Ryzen or newer. Many Pentium, Celeron and Atom models lack it."},
-            {" 없는 명령: ", " Missing: "},
             {"이 PC의 CPU에는 게임에 필요한 명령이 없습니다: ", "This PC's CPU lacks instructions the game needs: "},
             {". 이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다. 펜티엄 · 셀러론 · 아톰에는 없는 모델이 많습니다.", ". This port needs a CPU with AVX2 - Intel Core 4th generation (2013, Haswell) or newer, or AMD Ryzen or newer. Many Pentium, Celeron and Atom models lack it."},
             {" 이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다.", " This port needs a CPU with AVX2 - Intel Core 4th generation (2013, Haswell) or newer, or AMD Ryzen or newer."},

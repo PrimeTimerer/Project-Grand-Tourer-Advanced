@@ -46,7 +46,7 @@ with io.open(out_inc, 'w', encoding='utf-8', newline='\n') as fo:
 with io.open(out_cs, 'w', encoding='utf-8', newline='\r\n') as fo:
     fo.write('// Made by the translation tool: Korean text of the launcher (as in the source) -> English. Do not edit by hand.\n')
     fo.write('using System.Collections.Generic;\n\nnamespace GT6Launcher\n{\n    public static partial class L\n    {\n')
-    fo.write('        static readonly Dictionary<string, string> Table = new Dictionary<string, string>\n        {\n')
+    fo.write('        static readonly Dictionary<string, string> Table = new TolerantTable\n        {\n')
     for ko in sorted(cs): fo.write('            {"%s", "%s"},\n' % (ko, cs[ko]))
     fo.write('        };\n    }\n}\n')
 if gtr:

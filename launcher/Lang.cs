@@ -11,6 +11,17 @@ using System.Text.RegularExpressions;
 
 namespace GT6Launcher
 {
+    // The translation table's type: a Dictionary whose collection initializer does not throw on a key given twice (the
+    // later text wins). A plain Dictionary's Add threw in L's static constructor for one duplicated Korean text in
+    // v2026.12.03 / v20261203-0558, and the launcher closed before its window opened.
+    public sealed class TolerantTable : Dictionary<string, string>
+    {
+        public new void Add(string key, string value)
+        {
+            this[key] = value;
+        }
+    }
+
     public static partial class L
     {
         public static bool English;
