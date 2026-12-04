@@ -48,6 +48,7 @@ struct Settings {
     bool fullHd = false;           // the game's own 1080p mode from the next start on (main.cpp reads the file before the game boots)
     int realRes = 0;               // [GT6 0102] with fullHd: the game's 1440x1080 buffers drawn on the host at 0 = 1440x1080 (stretched,
                                    // as before), 1 = 1920x1080, 2 = 2560x1440, 3 = 3840x2160 - a real resolution (from the next start)
+    bool mirrorHalf = false;       // [GT6 0265] the bumper view's rear-view mirror scene drawn every other frame (from the next start; main.cpp -> GT6_MIRROR_HALF)
     bool camLoose = false;         // [GT6 0113] Looser Chase Camera (public issue #7; the RPCS3 patch by Edo for 1.22): the chase
     double camSpring = 90.0;       // camera's spring damper (the game's 300) and its largest angle (the game's 30) - gt6_trainer.cpp
     double camAngle = 35.0;        // chase_cam, live

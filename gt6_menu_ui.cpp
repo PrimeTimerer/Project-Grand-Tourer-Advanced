@@ -822,6 +822,23 @@ void pageSettings(Settings& s)
                 ImGui::PopID();
             }
         }
+        // [GT6 0265] Rear-view mirror: the bumper view's mirror scene drawn every other frame (from the next start; a test switch -
+        // no frame-rate difference was measured, and the cockpit's mirror is not a scene pass)
+        rowLabel(T_("룸미러"), T_("범퍼 시점의 룸미러를 한 프레임 걸러 그립니다(시험용: 측정된 fps 차이는 없었습니다). 다음 실행부터 적용됩니다."));
+        {
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f;
+            const char* names[] = {T_("매 프레임"), T_("한 프레임 걸러")};
+            for (int i = 0; i < 2; i++) {
+                if (i)
+                    ImGui::SameLine();
+                ImGui::PushID(1010 + i);
+                if (button(names[i], (s.mirrorHalf ? 1 : 0) == i ? 1 : 2, std::floor(w))) {
+                    s.mirrorHalf = i == 1;
+                    U.dirty = true;
+                }
+                ImGui::PopID();
+            }
+        }
         // [GT6 0101] Brightness (2026-11-24, a player's report: "image is very dim"): applied at the present, live
         if (rowSlider(T_("밝기"), T_("화면이 어둡거나 밝게 보일 때 조절합니다. 1.00이 게임이 그린 그대로이고, 올리면 중간 밝기가 "
                                    "밝아집니다(검정과 흰색은 그대로). 바로 적용됩니다."),

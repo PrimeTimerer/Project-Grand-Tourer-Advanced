@@ -942,6 +942,7 @@ std::string settingsToJson(const Settings& s)
     w.kv("MenuUiScale", (double)s.uiScale);
     w.kv("MenuFullHd", s.fullHd);
     w.kv("ScreenRealRes", s.realRes);
+    w.kv("ScreenMirrorHalf", s.mirrorHalf);
     w.kv("ScreenBright", s.screenBright);
     w.kv("CameraLooseChase", s.camLoose);
     w.kv("CameraChaseSpring", s.camSpring);
@@ -1019,6 +1020,7 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         B("MenuFullHd", s.fullHd);
         I("ScreenRealRes", s.realRes);
         s.realRes = std::clamp(s.realRes, 0, 3);
+        B("ScreenMirrorHalf", s.mirrorHalf);
         D("ScreenBright", s.screenBright);
         B("CameraLooseChase", s.camLoose);
         D("CameraChaseSpring", s.camSpring);
@@ -1087,6 +1089,24 @@ extern "C" int gt6_menu_setting_real_res(void)
         if (!x || x->t != J::Num) return 0;
         const int v = (int)x->n;
         return v >= 0 && v <= 3 ? v : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
+// [GT6 0265] the rear-view mirror every other frame (Settings -> Screen): read by main.cpp at its start like the one above.
+// No file, a broken file or no such key = off (every frame, as before).
+extern "C" int gt6_menu_setting_mirror_half(void)
+{
+    try {
+        std::string text;
+        J j;
+        if (!readFile(settingsPath(), text) || !jsonParse(text, j) || j.t != J::Obj)
+            return 0;
+        const J* x = j.get("ScreenMirrorHalf");
+        if (!x) return 0;
+        if (x->t == J::Num) return x->n != 0.0 ? 1 : 0;
+        return x->t == J::Bool && x->b ? 1 : 0;
     } catch (...) {
         return 0;
     }

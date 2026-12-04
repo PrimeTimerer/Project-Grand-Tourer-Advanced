@@ -228,6 +228,7 @@ static int g_gt6_lan = 0;                             /* [GT6 0114] this run boo
 extern "C" int gt6_lan_mode(void) { return g_gt6_lan; }
 extern "C" int gt6_menu_setting_real_res(void);     /* gt6_menu_engine.cpp */
 extern "C" int gt6_menu_setting_lan_mode(void);     /* gt6_menu_engine.cpp [GT6 0114] */
+extern "C" int gt6_menu_setting_mirror_half(void);  /* gt6_menu_engine.cpp [GT6 0265] */
 extern "C" int gt6_menu_setting_game_language(char* out, int n);   /* gt6_menu_engine.cpp [GT6 0141] */
 extern "C" void rsx_live_draw_reports_tick(void);   /* rsx_live_draw.c: ZPASS counts the title may be waiting for [0056] */
 extern "C" int g_spu_force_ch_block;        /* runtime/spu/spu_channels.c: an empty SPU channel read sleeps */
@@ -582,7 +583,8 @@ static void ab_start(void)
             {"rec", PS3_AB_LD_REC},           /* [GT6 0183] the drawing thread's D3D12 calls on a thread of their own */
             {"a8avx", PS3_AB_A8DEC1_AVX2},    /* [GT6 0185] the a8dec1 loop eight vertices at once (AVX2) */
             {"intsw", PS3_AB_SPU_INTSW},      /* [GT6 0186] the SPU interrupt-switch idiom branches on directly */
-            {"fastirq", PS3_AB_SPU_FAST_IRQ}}; /* [GT6 0187] the fast dispatch inside an SPU interrupt handler too */
+            {"fastirq", PS3_AB_SPU_FAST_IRQ},  /* [GT6 0187] the fast dispatch inside an SPU interrupt handler too */
+            {"mirhalf", PS3_AB_MIRROR_HALF}};   /* [GT6 0265] the rear-view mirror pass every other frame */
         char buf[256];
         strncpy(buf, e, sizeof(buf) - 1); buf[sizeof(buf) - 1] = 0;
         for (char* t = strtok(buf, ",; "); t; t = strtok(NULL, ",; ")) {
@@ -1382,6 +1384,19 @@ int main(int argc, char** argv)
                 fprintf(stderr, "[gt6] real resolution %ux%u (%s): the game's 1440x1080 buffers are that large on the host\n", uw, uh,
                         up && *up ? "GT6_UPSCALE" : "the F2 menu's switch");
             } }
+      } }
+
+    /* [GT6 0265] The rear-view mirror every other frame (the renderer reads GT6_MIRROR_HALF / LD_MIRROR_HALF): the F2 menu's
+     * switch (Settings -> Screen -> Rear-view mirror) sets GT6_MIRROR_HALF=1 when neither variable is in the environment. */
+    { const char* g = getenv("GT6_MIRROR_HALF");
+      const char* l = getenv("LD_MIRROR_HALF");
+      const int by_l = l && *l;                 /* the renderer takes LD_MIRROR_HALF first, as here */
+      if (by_l || (g && *g))
+          fprintf(stderr, "[gt6] rear-view mirror %s (%s=%s)\n", (by_l ? l : g)[0] == '1' ? "every other frame" : "every frame",
+                  by_l ? "LD_MIRROR_HALF" : "GT6_MIRROR_HALF", by_l ? l : g);
+      else if (gt6_menu_setting_mirror_half()) {
+          _putenv_s("GT6_MIRROR_HALF", "1");
+          fprintf(stderr, "[gt6] rear-view mirror every other frame (the F2 menu's switch)\n");
       } }
 
     printf("=== GT6 native port (ps3recomp) ===\n");

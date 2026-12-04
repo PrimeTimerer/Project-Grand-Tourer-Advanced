@@ -1,0 +1,418 @@
+diff --git a/include/ps3emu/ps3_ab.h b/include/ps3emu/ps3_ab.h
+index 23ebf5d..bd51889 100644
+--- a/include/ps3emu/ps3_ab.h
++++ b/include/ps3emu/ps3_ab.h
+@@ -46,6 +46,8 @@ extern volatile unsigned g_ps3_ab_on_bits; /* [GT6 0172] the switches of the mas
+                                      * branches on directly (main.cpp ab_apply_spu) */
+ #define PS3_AB_SPU_FAST_IRQ 0x20000u /* SPU_FAST_IRQ ([GT6 0187], spu_channels.c g_spu_fast_irq): the fast dispatch also
+                                      * inside an interrupt handler (all but the irete) */
++#define PS3_AB_MIRROR_HALF 0x40000u /* LD_MIRROR_HALF ([GT6 0265], rsx_live_draw.c): the rear-view mirror pass drawn every
++                                     * other frame */
+ 
+ static inline int ps3_ab_on(unsigned bit, int env_on)
+ {
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 60f8199..57c4949 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -16329,6 +16329,377 @@ static D3D12_RECT ld_surface_scissor(const rsx_dsp_surface* sf, const surface_t*
+     return rect;
+ }
+ 
++/* [GT6 0265] (LD_MIRROR_HALF=1 / GT6_MIRROR_HALF=1, the in-run switch PS3_AB_MIRROR_HALF; off unless asked) The bumper
++ * view of Gran Turismo 6 draws the scene behind the car once more for the rear-view mirror strip, every frame. With this
++ * on a mirror's pass is left out every other time - its clears and draws are dropped before any vertex, constant, texture
++ * or pipeline work - and the picture its last drawn pass left is copied back in its place: the mirror shows half as many
++ * pictures a second. MEASURED (drive mh1, 1080p, 16 cars, Red Bull Ring): the pass is 60..170 of a frame's 600..1,100
++ * colour draw groups, and leaving it out every other time changed the frame rate by nothing that could be told from the
++ * run's own noise (start pack 48.9 -> 49.0 fps). The cockpit view has no such pass - its mirror is 3 draws into 512x512
++ * of the same atlas - so there is nothing to leave out there. Kept as a test switch.
++ * A mirror pass is found by what it is, not by the title's addresses: a run of colour events (a clear or a draw, with its
++ * target and its clip rect in the target's pixels - the scissor, for a draw cut to the viewport as the hardware cuts it)
++ * on a big 8-bit target kept at the guest's size (an atlas: 2048 x 2048 or more) whose rects lie inside the first
++ * event's, that rect being a small part of the target (128..1024 x 32..512 and a sixteenth of the target at most) - and
++ * with LD_MIRROR_HALF_MIN depth-tested draws or more (default 24) the last time it was drawn: a scene, not a picture
++ * worked on. The title's other passes into that atlas
++ * (the exposure measurement: 3 draws into 128x128; the glare chain; text labels) are light and are never touched.
++ * The atlas is reused right after the mirror (the measurement lies over the strip), so the picture is copied into a
++ * private texture the moment a drawn pass ends, and copied back at the first event of a pass that is left out. A pass
++ * is left out only when its last one was drawn and a picture of exactly that target and rect is kept, at most 3 frames
++ * old. One pass is told from the next by the target, not by the frame counter (a flip is counted when it happens, at
++ * any point of the stream: two frames' passes can see one number, which left the second out with no picture put back):
++ * once another pass has written the target, the next run of a mirror's events is a new pass and is decided anew; a run
++ * with nothing written in between is a later part of the same pass and follows its decision.
++ * LD_MIRROR_HALF_LOG=1 prints a census of the runs of events per target for 3 frames out of every 600 (also with the
++ * switch off): what the passes of a view look like, for the next change here. */
++#define LD_MH_N 8u
++typedef struct {
++    int used;
++    u32 slot, serial; D3D12_RECT rect;       /* the pass: its target and the rect of its first event */
++    ID3D12Resource* keep; u32 kw, kh;        /* the picture its last drawn pass left (state COPY_SOURCE between uses) */
++    int have; u32 k_frame;
++    int inst, dirty;                         /* a pass of it was decided on; another pass wrote its target since */
++    int dec_skip, last_drawn;                /* that decision; the last decision was "drawn" */
++    u32 cnt, last_draws;                     /* depth-tested draws of the pass in progress, of the last drawn pass */
++    u32 seen_frame;
++} ld_mh_ent;
++static struct {
++    ld_mh_ent e[LD_MH_N];
++    int open, ent, skip;                     /* a pass is in progress; its entry (-1: none yet); it is left out */
++    u32 slot, serial, zeta, frame, draws; D3D12_RECT rect;
++    u32 n_drawn, n_skipped, draws_dropped, clears_dropped, kept, put_back;      /* since the last report */
++    u32 stat_frame, told; int was_on;
++    u32 fk[5]; int fk_valid, fk_cand;        /* the registers of the last target looked up; it can hold a mirror */
++    struct { int open; u32 frame, slot, loc, off, w, h, pitch, fmt, draws, clears, events, dropped; int part;
++             D3D12_RECT first, uni; u32 lines_frame, lines; } c;                /* the census run */
++} g_mh;
++
++static int ld_mh_on(void)
++{
++    static int env = -1;
++    if (env < 0) {
++        const char* e = getenv("LD_MIRROR_HALF");
++        if (!e || !*e) e = getenv("GT6_MIRROR_HALF");
++        env = e && e[0] == '1';
++    }
++    const int on = ps3_ab_on(PS3_AB_MIRROR_HALF, env);
++    if (g_mh.was_on && !on)                  /* switched off: nothing is followed from here on - the kept pictures are
++                                              * not the last drawn ones any more, the targets are written unseen */
++        for (u32 i = 0; i < LD_MH_N; i++) {
++            g_mh.e[i].have = g_mh.e[i].last_drawn = g_mh.e[i].inst = 0;
++            g_mh.e[i].dirty = 1;
++        }
++    g_mh.was_on = on;
++    return on;
++}
++static u32 ld_mh_min(void)
++{
++    static long v = -1;
++    if (v < 0) { const char* e = getenv("LD_MIRROR_HALF_MIN"); v = (e && *e) ? atol(e) : 24; if (v < 1) v = 1; }
++    return (u32)v;
++}
++static int ld_mh_log(void)
++{
++    static int v = -1;
++    if (v < 0) { const char* e = getenv("LD_MIRROR_HALF_LOG"); v = e && e[0] == '1'; }
++    return v;
++}
++static inline int ld_mh_census_now(void)
++{
++    return ld_mh_log() && (g_mh.c.open || (g_ld_frames % 600u) < 3u);
++}
++/* the one test every draw and clear pays with the switch and the census off (a pass that was in progress when the switch
++ * went off is still followed to its end) */
++static inline int ld_mh_watch(void)
++{
++    return ld_mh_on() || g_mh.open || ld_mh_census_now();
++}
++static inline int ld_mh_inside(D3D12_RECT r, D3D12_RECT p)
++{
++    return r.left >= p.left && r.top >= p.top && r.right <= p.right && r.bottom <= p.bottom;
++}
++static inline int ld_mh_same(D3D12_RECT a, D3D12_RECT b)
++{
++    return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
++}
++/* a target a mirror's picture can be part of */
++static inline int ld_mh_atlas(const surface_t* s)
++{
++    return s->tex && s->fmt == DXGI_FORMAT_R8G8B8A8_UNORM && !ld_upscaled(s) && s->w >= 2048u && s->h >= 2048u;
++}
++/* ... and a rect such a picture can have */
++static int ld_mh_candidate(const surface_t* s, D3D12_RECT r)
++{
++    if (!ld_mh_atlas(s) || r.right <= r.left || r.bottom <= r.top) return 0;
++    const u32 w = (u32)(r.right - r.left), h = (u32)(r.bottom - r.top);
++    return w >= 128u && w <= 1024u && h >= 32u && h <= 512u && (u64)w * h * 16u <= (u64)s->w * s->h;
++}
++static ID3D12Resource* ld_mh_keep_tex(ld_mh_ent* e, const surface_t* s, u32 w, u32 h)
++{
++    if (e->keep && e->kw == w && e->kh == h) return e->keep;
++    if (e->keep) { retire_texture(e->keep); e->keep = NULL; }      /* the open list may still copy out of the old one */
++    e->have = 0;
++    D3D12_RESOURCE_DESC rd;
++    s->tex->lpVtbl->GetDesc(s->tex, &rd);
++    rd.Width = w; rd.Height = h;
++    rd.DepthOrArraySize = 1; rd.MipLevels = 1; rd.Flags = D3D12_RESOURCE_FLAG_NONE;
++    D3D12_HEAP_PROPERTIES hp = {0};
++    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++    if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
++            D3D12_RESOURCE_STATE_COPY_SOURCE, NULL, &IID_ID3D12Resource, (void**)&e->keep))) {
++        e->keep = NULL;
++        return NULL;
++    }
++    e->kw = w; e->kh = h;
++    return e->keep;
++}
++/* save = 1: the rect of the surface into the kept picture (at 0,0); save = 0: the kept picture back into the rect */
++static void ld_mh_copy(ID3D12Resource* surf, ID3D12Resource* keep, D3D12_RECT r, int save)
++{
++    const u32 w = (u32)(r.right - r.left), h = (u32)(r.bottom - r.top);
++    D3D12_RESOURCE_BARRIER b[2] = {0};
++    b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    b[0].Transition.pResource = surf;
++    b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    b[0].Transition.StateAfter = save ? D3D12_RESOURCE_STATE_COPY_SOURCE : D3D12_RESOURCE_STATE_COPY_DEST;
++    b[1] = b[0];
++    b[1].Transition.pResource = keep;
++    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
++    LDL_ResourceBarrier(save ? 2 : 1, b);
++    D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
++    dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    D3D12_BOX box;
++    if (save) {
++        dst.pResource = keep; src.pResource = surf;
++        box.left = (UINT)r.left; box.top = (UINT)r.top; box.front = 0;
++        box.right = (UINT)r.right; box.bottom = (UINT)r.bottom; box.back = 1;
++        LDL_CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
++    } else {
++        dst.pResource = surf; src.pResource = keep;
++        box.left = 0; box.top = 0; box.front = 0; box.right = w; box.bottom = h; box.back = 1;
++        LDL_CopyTextureRegion(&dst, (UINT)r.left, (UINT)r.top, 0, &src, &box);
++    }
++    b[0].Transition.StateBefore = b[0].Transition.StateAfter;
++    b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
++    LDL_ResourceBarrier(save ? 2 : 1, b);
++}
++static int ld_mh_ent_find(u32 slot, u32 serial, D3D12_RECT r)
++{
++    for (u32 i = 0; i < LD_MH_N; i++) {
++        const ld_mh_ent* e = &g_mh.e[i];
++        if (e->used && e->slot == slot && e->serial == serial && ld_mh_same(e->rect, r)) return (int)i;
++    }
++    return -1;
++}
++/* an entry for the pass that just ended: a free one, or the one whose pass was seen longest ago */
++static int ld_mh_ent_new(const surface_t* s)
++{
++    u32 k = LD_MH_N;
++    for (u32 i = 0; i < LD_MH_N; i++) if (!g_mh.e[i].used) { k = i; break; }
++    if (k == LD_MH_N) {
++        k = 0;
++        for (u32 i = 1; i < LD_MH_N; i++) if (g_mh.e[i].seen_frame < g_mh.e[k].seen_frame) k = i;
++    }
++    ld_mh_ent* e = &g_mh.e[k];
++    ID3D12Resource* const keep = e->keep;                   /* its texture serves the next pass when the size fits */
++    const u32 kw = e->kw, kh = e->kh;
++    memset(e, 0, sizeof *e);
++    e->keep = keep; e->kw = kw; e->kh = kh;
++    e->used = 1; e->slot = g_mh.slot; e->serial = g_mh.serial; e->rect = g_mh.rect;
++    e->inst = 1; e->last_drawn = 1; e->seen_frame = g_ld_frames;      /* its pass was drawn; no other wrote the target yet */
++    if (g_mh.told < 12u) {
++        g_mh.told++;
++        fprintf(stderr, "[mirror-half] a mirror pass (entry %u): surface %u:0x%X %ux%u pitch %u (slot %u), rect %ld,%ld %ldx%ld, "
++                        "%u depth-tested draws, frame %u\n", k, s->location, s->offset, s->w, s->h, s->pitch, g_mh.slot,
++                g_mh.rect.left, g_mh.rect.top, g_mh.rect.right - g_mh.rect.left, g_mh.rect.bottom - g_mh.rect.top,
++                g_mh.draws, g_mh.frame);
++    }
++    return (int)k;
++}
++/* The pass in progress ended (an event that is not its own, or another frame). A drawn pass that is heavy enough has an
++ * entry from here on, and with the switch on its picture goes into the private texture - before the event that ended it
++ * is recorded, so before anything else is drawn over it. */
++static void ld_mh_pass_end(int on)
++{
++    if (!g_mh.open) return;
++    g_mh.open = 0;
++    if (g_mh.skip || g_mh.slot >= g.n_surfaces) return;
++    surface_t* s = &g.surfaces[g_mh.slot];
++    if (!s->tex || s->resource_serial != g_mh.serial) return;
++    int i = g_mh.ent;
++    if (i < 0) {
++        if (g_mh.draws < ld_mh_min()) return;
++        i = ld_mh_ent_new(s);
++    }
++    ld_mh_ent* e = &g_mh.e[i];
++    e->cnt += g_mh.draws;
++    e->last_draws = e->cnt;
++    e->dirty = 0;                                           /* its rect holds this mirror's picture */
++    if (g_ld_frames - g_mh.frame > 2u) { e->have = 0; return; }     /* open for frames: not one pass's picture */
++    if (!on) return;
++    ID3D12Resource* keep = ld_mh_keep_tex(e, s, (u32)(g_mh.rect.right - g_mh.rect.left), (u32)(g_mh.rect.bottom - g_mh.rect.top));
++    if (!keep) return;
++    ld_mh_copy(s->tex, keep, g_mh.rect, 1);
++    e->have = 1; e->k_frame = g_ld_frames;
++    g_mh.kept++;
++}
++/* The first event of a pass that is left out: the stream's previous target is finished as a drawn pass would finish it,
++ * then the kept picture goes back and the target counts as drawn into (what samples it takes the picture anew). */
++static void ld_mh_begin_skip(u32 slot, D3D12_RECT r, ld_mh_ent* e)
++{
++    surface_t* s = &g.surfaces[slot];
++    ld_surface_take_guest_writes(slot);
++    ld_surface_mirror_step(slot);
++    ld_mh_copy(s->tex, e->keep, r, 0);
++    e->dirty = 0;
++    if (s->ap_last != g_ld_frames) { s->ap_prev = s->ap_last; s->ap_last = g_ld_frames; }
++    ld_surface_note_write(slot, LD_SURFACE_WRITE_DRAW);
++    ld_surface_mirror_note_draw(slot, r);
++    g_mh.put_back++;
++}
++static void ld_mh_census_flush(void)
++{
++    if (!g_mh.c.open) return;
++    g_mh.c.open = 0;
++    if (g_mh.c.lines_frame != g_mh.c.frame) { g_mh.c.lines_frame = g_mh.c.frame; g_mh.c.lines = 0; }
++    if (g_mh.c.lines++ >= 60u) return;
++    fprintf(stderr, "[mirror-half] census frame %u: surface %u:0x%X %ux%u pitch %u fmt %u, rect %ld,%ld %ldx%ld, draws %u, clears %u, "
++                    "%s, %s (union %ld,%ld %ldx%ld)\n",
++            g_mh.c.frame, g_mh.c.loc, g_mh.c.off, g_mh.c.w, g_mh.c.h, g_mh.c.pitch, g_mh.c.fmt,
++            g_mh.c.first.left, g_mh.c.first.top, g_mh.c.first.right - g_mh.c.first.left, g_mh.c.first.bottom - g_mh.c.first.top,
++            g_mh.c.draws, g_mh.c.clears,
++            g_mh.c.part ? "a small part of an atlas" : "-",
++            g_mh.c.dropped && g_mh.c.dropped == g_mh.c.events ? "left out" : g_mh.c.dropped ? "partly left out" : "drawn",
++            g_mh.c.uni.left, g_mh.c.uni.top, g_mh.c.uni.right - g_mh.c.uni.left, g_mh.c.uni.bottom - g_mh.c.uni.top);
++}
++/* a census run: the events on one colour target whose rects lie inside the first one's */
++static void ld_mh_census_add(u32 slot, D3D12_RECT r, int is_draw, int colour, int part, int dropped)
++{
++    if (!ld_mh_log()) return;
++    if (g_mh.c.open && (g_mh.c.frame != g_ld_frames || (colour && (g_mh.c.slot != slot || !ld_mh_inside(r, g_mh.c.first)))))
++        ld_mh_census_flush();
++    if (!g_mh.c.open) {
++        if (!colour || (g_ld_frames % 600u) >= 3u) return;
++        const surface_t* s = &g.surfaces[slot];
++        g_mh.c.open = 1; g_mh.c.frame = g_ld_frames; g_mh.c.slot = slot;
++        g_mh.c.loc = s->location; g_mh.c.off = s->offset; g_mh.c.w = s->w; g_mh.c.h = s->h; g_mh.c.pitch = s->pitch;
++        g_mh.c.fmt = (u32)s->fmt; g_mh.c.draws = g_mh.c.clears = g_mh.c.events = g_mh.c.dropped = 0;
++        g_mh.c.part = part; g_mh.c.first = g_mh.c.uni = r;
++    } else if (g_mh.c.slot != slot) return;      /* a depth-only event of another target is not part of the run */
++    if (is_draw) g_mh.c.draws++; else g_mh.c.clears++;
++    g_mh.c.events++; if (dropped) g_mh.c.dropped++;
++    if (r.left < g_mh.c.uni.left) g_mh.c.uni.left = r.left;
++    if (r.top < g_mh.c.uni.top) g_mh.c.uni.top = r.top;
++    if (r.right > g_mh.c.uni.right) g_mh.c.uni.right = r.right;
++    if (r.bottom > g_mh.c.uni.bottom) g_mh.c.uni.bottom = r.bottom;
++}
++static void ld_mh_report(void)
++{
++    if (g_ld_frames - g_mh.stat_frame < 300u) return;
++    u32 n = 0;
++    for (u32 i = 0; i < LD_MH_N; i++) if (g_mh.e[i].used && g_ld_frames - g_mh.e[i].seen_frame < 300u) n++;
++    fprintf(stderr, "[mirror-half] last %u frames: %u mirror pass(es) seen, drawn %u, left out %u, draws dropped %u, clears dropped %u, "
++                    "pictures kept %u, put back %u\n", g_ld_frames - g_mh.stat_frame, n, g_mh.n_drawn, g_mh.n_skipped,
++            g_mh.draws_dropped, g_mh.clears_dropped, g_mh.kept, g_mh.put_back);
++    g_mh.stat_frame = g_ld_frames;
++    g_mh.n_drawn = g_mh.n_skipped = g_mh.draws_dropped = g_mh.clears_dropped = g_mh.kept = g_mh.put_back = 0;
++}
++/* One clear or draw: its target, its clip rect in the target's pixels, whether it writes colour, its depth buffer
++ * (is_draw: 0 a clear, 1 a draw, 2 a depth-tested draw). Returns 1: it belongs to a mirror pass that is left out this
++ * frame - drop it. */
++static int ld_mh_event(u32 slot, D3D12_RECT r, int is_draw, int colour, u32 zeta)
++{
++    if (slot >= g.n_surfaces) return 0;
++    surface_t* s = &g.surfaces[slot];
++    const int on = ld_mh_on();
++    if (on) ld_mh_report();
++    if (g_mh.open && g_mh.skip && g_ld_frames - g_mh.frame > 2u) ld_mh_pass_end(on);   /* nothing is dropped for long */
++    { const u32 rw = ld_mirror_row_width(s);               /* as the extent tracker clips it */
++      if (r.left < 0) r.left = 0;
++      if (r.top < 0) r.top = 0;
++      if (r.right > (LONG)rw) r.right = (LONG)rw;
++      if (r.bottom > (LONG)s->h) r.bottom = (LONG)s->h; }
++    if (r.right <= r.left || r.bottom <= r.top) return 0;  /* nothing can be written: not an event */
++    int drop = 0, part = 0;
++    if (!colour) {                                         /* a depth-only event follows the pass it lies in */
++        drop = g_mh.open && g_mh.skip && slot == g_mh.slot && zeta == g_mh.zeta && ld_mh_inside(r, g_mh.rect);
++    } else {
++        part = ld_mh_candidate(s, r);
++        if (g_mh.open) {
++            if (part && slot == g_mh.slot && ld_mh_inside(r, g_mh.rect)) {
++                drop = g_mh.skip;
++                if (is_draw == 2 && !drop) g_mh.draws++;
++            } else ld_mh_pass_end(on);
++        }
++        if (!g_mh.open) {                                  /* not an event of a pass in progress */
++            const int i = part ? ld_mh_ent_find(slot, s->resource_serial, r) : -1;
++            for (u32 k = 0; k < LD_MH_N; k++)              /* it writes this target: the other mirrors' rects there may go */
++                if (g_mh.e[k].used && g_mh.e[k].slot == slot && (int)k != i) g_mh.e[k].dirty = 1;
++            if (part) {                                    /* a pass starts with this event */
++                int skip = 0;
++                if (i >= 0) {
++                    ld_mh_ent* e = &g_mh.e[i];
++                    if (e->inst && !e->dirty && (!e->dec_skip || g_ld_frames - e->k_frame <= 4u))
++                        skip = e->dec_skip;                /* a later part of the pass: nothing else wrote the target since */
++                    else {                                 /* a new pass: every other one is left out */
++                        skip = on && e->have && e->keep && e->last_drawn && e->last_draws >= ld_mh_min() &&
++                               g_ld_frames - e->k_frame <= 3u;
++                        e->inst = 1; e->dec_skip = skip; e->last_drawn = !skip;
++                        if (on) { if (skip) g_mh.n_skipped++; else g_mh.n_drawn++; }
++                        if (skip) ld_mh_begin_skip(slot, r, e);
++                        else e->cnt = 0;
++                    }
++                    e->seen_frame = g_ld_frames;
++                }
++                g_mh.open = 1; g_mh.ent = i; g_mh.skip = skip;
++                g_mh.slot = slot; g_mh.serial = s->resource_serial; g_mh.zeta = zeta; g_mh.frame = g_ld_frames; g_mh.rect = r;
++                g_mh.draws = (is_draw == 2 && !skip) ? 1u : 0u;
++                drop = skip;
++            }
++        }
++    }
++    if (drop) { if (is_draw) g_mh.draws_dropped++; else g_mh.clears_dropped++; }
++    ld_mh_census_add(slot, r, is_draw, colour, part, drop);
++    return drop;
++}
++/* A draw is about to be set up. Returns 1: leave it out. Most draws go to targets that cannot hold a mirror, and the
++ * target's own registers say so without a lookup: that is all such a draw pays with the switch on. */
++static int ld_mh_draw(void)
++{
++    const int census = ld_mh_census_now();
++    const u32 k[5] = { rsx_dsp_reg(&g.rsx, 0x0208), rsx_dsp_reg(&g.rsx, 0x0200), rsx_dsp_reg(&g.rsx, 0x0204),
++                       rsx_dsp_reg(&g.rsx, 0x0210), rsx_dsp_reg(&g.rsx, 0x0194) };   /* format, clip, colour offset and location */
++    if (g_mh.fk_valid && !g_mh.fk_cand && !g_mh.open && !census && !memcmp(k, g_mh.fk, sizeof k)) return 0;
++    const u32 t = current_surface();
++    if (t == LD_INVALID_SURFACE) return 0;
++    const surface_t* s = &g.surfaces[t];
++    memcpy(g_mh.fk, k, sizeof k);
++    g_mh.fk_valid = 1; g_mh.fk_cand = ld_mh_atlas(s);
++    if (!g_mh.fk_cand && !g_mh.open && !census) return 0;
++    rsx_dsp_surface sf;
++    rsx_dsp_viewport vp;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    rsx_dsp_get_viewport(&g.rsx, &vp);
++    LONG wx, wy;
++    D3D12_RECT r = ld_surface_scissor(&sf, s, &wx, &wy);
++    if (vp.w && vp.h) {
++        const LONG vl = (LONG)ld_hx(s, vp.x * sf.aa_sx) + wx, vt = (LONG)ld_hy(s, vp.y * sf.aa_sy) + wy;
++        const LONG vr = vl + (LONG)ld_hx(s, vp.w * sf.aa_sx), vb = vt + (LONG)ld_hy(s, vp.h * sf.aa_sy);
++        if (vl > r.left) r.left = vl;
++        if (vt > r.top) r.top = vt;
++        if (vr < r.right) r.right = vr;
++        if (vb < r.bottom) r.bottom = vb;
++    }
++    const int colour = sf.color_target != 0u && (rsx_dsp_reg(&g.rsx, M_COLOR_MASK) & 0x01010101u) != 0u;
++    return ld_mh_event(t, r, (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) ? 2 : 1, colour, sf.zeta_offset);
++}
++
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
+@@ -16336,6 +16707,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     if (!dc.n_packets) { g_ld_stats.groups_empty++; return; }
+     g_ld_stats.groups_seen++;
+     if (dc.packet_error) { g_ld_stats.group_drop_alloc++; return; }
++    /* [GT6 0265] a draw of a rear-view mirror pass that is left out this frame goes here, before any vertex, constant,
++     * texture or pipeline work; with the switch and the census off this is the one branch */
++    if (ld_mh_watch() && ld_mh_draw()) return;
+     /*
+      * a010's native per-mesh constant builder can overwrite the otherwise
+      * valid reconstructed camera with NaNs after the ordinary camera upload.
+@@ -17962,6 +18336,12 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+     LONG win_x, win_y;
+     const D3D12_RECT rect = ld_surface_scissor(&sf, cts, &win_x, &win_y);
+     if (rect.right <= rect.left || rect.bottom <= rect.top) return;
++    /* [GT6 0265] a clear of a rear-view mirror pass that is left out this frame (colour and depth together) */
++    if (ld_mh_watch() &&
++        ld_mh_event(target, rect, 0, (sf.color_target != 0u || ld_masked_draw_stamp_all()) &&
++                                     (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G | RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A)) != 0u,
++                    sf.zeta_offset))
++        return;
+     const UINT partial = rect.left != 0 || rect.top != 0 ||
+         rect.right < (LONG)cts->w || rect.bottom < (LONG)cts->h;
+     /* [GT6 0119] a depth-only pass has no colour target to clear. */
