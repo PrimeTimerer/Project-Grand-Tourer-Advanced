@@ -1,0 +1,120 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 97d2859..14cadb1 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -201,7 +201,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define FORMER_MAX_SHADER_BLOBS 2048
+ #define MAX_SHADER_BLOBS 8192
+ #define MAX_REJECTED_PSO_KEYS 8192
+-/* (the texture upload buffer is g_ld_upload_bytes, chosen at start by ld_vram_init: 64 MB as before, up to 256 MB) */
++/* (the texture upload buffer is g_ld_upload_bytes, chosen at start by ld_vram_init: 64 MB, or LD_UPLOAD_MB up to 256 MB) */
+ #define SHADER_DISK_CACHE_MAGIC   0x43535A59u /* "YZSC" */
+ /* v2: OP_KIL now emits discard (was a dropped TODO) — cached v1 pixel
+  * shaders would silently keep the old no-discard codegen. */
+@@ -2938,7 +2938,7 @@ void rsx_live_draw_flush(void)
+  * fence has passed instead of released, and the next texture of the same kind, format, size and level count
+  * is written into it (ld_tex_reuse_take, the path a refresh in place takes). Only plain 2D textures the cache
+  * retired itself: they are known to rest in the pixel-shader-resource state. */
+-#define LD_TEX_POOL_N 2048u      /* ceiling of the array; g_ld_pool_slots is the number in use */
++#define LD_TEX_POOL_N 4096u      /* ceiling of the array; g_ld_pool_slots is the number in use */
+ #define LD_TEX_POOL_MARKS 1024u
+ static struct { ID3D12Resource* r; u64 key; u32 bytes; } g_tex_pool[LD_TEX_POOL_N];
+ static ID3D12Resource* g_tex_pool_mark[LD_TEX_POOL_MARKS];
+@@ -3316,7 +3316,8 @@ static int g_ld_tex_not_zeroed = -1;
+  * read the old one. A texture that does not fit a block, or a heap that cannot be made, goes the committed way as
+  * before. LD_TEX_PLACED=0 = all committed. */
+ #define LD_PH_HEAP_BYTES (64ull << 20)
+-#define LD_PH_MAX_HEAPS 96u
++#define LD_PH_MAX_HEAPS 512u                 /* ceiling of the array; [GT6 0268] the limit in use is g_ld_ph_max_heaps */
++static u32 g_ld_ph_max_heaps = 96u;          /* 96 = the old limit (FIXED mode, and before ld_vram_init); 512 in auto / manual */
+ #define LD_PH_CLASSES 9u                     /* 64 KB << k, k = 0 .. 8 (16 MB) */
+ #define LD_PH_MAP 131072u                    /* power of two */
+ typedef struct { u32 heap, cls; u64 offset; } ld_ph_block;
+@@ -3362,7 +3363,7 @@ static int ld_ph_take_block(u32 cls, ld_ph_block* out)
+     }
+     const u64 size = (64ull << 10) << cls;
+     if (!g_ph.n_heaps || g_ph.bump + size > LD_PH_HEAP_BYTES) {
+-        if (g_ph.n_heaps >= LD_PH_MAX_HEAPS) return 0;
++        if (g_ph.n_heaps >= g_ld_ph_max_heaps) return 0;
+         D3D12_HEAP_DESC hd = {0};
+         hd.SizeInBytes = LD_PH_HEAP_BYTES;
+         hd.Properties.Type = D3D12_HEAP_TYPE_DEFAULT;
+@@ -5303,6 +5304,13 @@ static void ld_tex_ww_adaptive_note(texcache_t* entry,
+  * so an evicted placed texture does not lower the number DXGI reports; its block goes to the free list and the next
+  * texture of that size takes it instead of opening a new heap. Under pressure the process therefore stops growing;
+  * only committed resources (textures above 16 MB, or LD_TEX_PLACED=0) really return to the system.
++ *
++ * [GT6 0268, Phase 6A-1] The old hard ceiling of 8 GB on the cap is gone. The cap is now 80 % of the budget, or the budget
++ * minus 1 GB (512 MB under a 4 GB budget) when that is lower, and never under half of the budget; only a sanity ceiling
++ * of 64 GB remains. A manual LD_VRAM_BUDGET_MB may be 512 .. 65536 and is honoured even above what DXGI reports (one
++ * warning line). In auto and manual mode the placed allocator may open up to 512 heaps of 64 MB (FIXED mode keeps
++ * 96), the retired-texture pool holds up to 4096 entries (from a 16 GB budget; 15 % of the cap, at most 4 GB), and the
++ * upload buffer stays 64 MB in every tier (a larger LD_UPLOAD_MB is still honoured).
+  * -------------------------------------------------------------------------*/
+ static IDXGIAdapter3* g_ld_vram_adapter;
+ static u32 g_ld_vram_budget_mb, g_ld_vram_cap_mb;
+@@ -5317,8 +5325,16 @@ static u32 g_ld_vram_free_n;
+ 
+ static u32 ld_vram_cap_of(u32 budget_mb)
+ {
+-    const u64 c = (u64)budget_mb * 80u / 100u;
+-    return c > 8192u ? 8192u : (u32)c;
++    /* [GT6 0268, Phase 6A-1] The cap is 80 % of the budget, but never more than the budget minus a margin for the
++     * system (1 GB when the budget is 4 GB or more, else 512 MB). Protective floor: the cap never falls under half of
++     * the budget (without it a 600 MB budget would get a cap of 88 MB). Only a sanity ceiling of 64 GB is left. */
++    const u32 os_margin_mb = budget_mb >= 4096u ? 1024u : 512u;
++    const u64 cap_pct = (u64)budget_mb * 80u / 100u;
++    u64 cap_safe = budget_mb > os_margin_mb ? (u64)(budget_mb - os_margin_mb) : cap_pct;
++    if (cap_safe < budget_mb / 2u) cap_safe = budget_mb / 2u;
++    u64 cap_mb = cap_pct < cap_safe ? cap_pct : cap_safe;
++    if (cap_mb > 65536u) cap_mb = 65536u;
++    return (u32)cap_mb;
+ }
+ /* DXGI's view of the local (dedicated) video memory of this adapter, in MB. 0 when it cannot be asked. */
+ static int ld_vram_query(u32* usage_mb, u32* budget_mb)
+@@ -5343,7 +5359,7 @@ static void ld_vram_init(IDXGIFactory4* factory)
+           const unsigned long v = strtoul(e, &end, 10);
+           if (end != e) {
+               if (v == 0) { mode = 0; why = " (LD_VRAM_BUDGET_MB=0)"; }
+-              else { mode = 2; manual_mb = v < 512ul ? 512u : v > 8192ul ? 8192u : (u32)v; }
++              else { mode = 2; manual_mb = v < 512ul ? 512u : v > 65536ul ? 65536u : (u32)v; }
+           }
+       } }
+ 
+@@ -5366,13 +5382,22 @@ static void ld_vram_init(IDXGIFactory4* factory)
+     const u32 budget_mb = mode == 2 ? manual_mb : mode == 1 ? dxgi_mb : 0u;
+     const u32 cap_mb = mode ? ld_vram_cap_of(budget_mb) : 0u;
+ 
++    if (mode == 2 && queried && manual_mb > dxgi_mb)
++        fprintf(stderr, "[vram] warning: LD_VRAM_BUDGET_MB=%u MB is above the budget DXGI reports (%u MB); "
++                        "the manual value is used\n", manual_mb, dxgi_mb);
++
+     u32 slots = 8192u, pool_n = 384u, upload_mb = 64u;
+     u64 pool_bytes = 192ull << 20;
+     if (mode && budget_mb >= 8192u) {
+-        slots = 32768u; pool_n = 2048u; upload_mb = 256u; pool_bytes = (u64)cap_mb * 15u / 100u << 20;
++        u64 pool_mb = (u64)cap_mb * 15u / 100u;
++        if (pool_mb > 4096u) pool_mb = 4096u;
++        slots = 32768u; pool_n = budget_mb >= 16384u ? 4096u : 2048u; pool_bytes = pool_mb << 20;
+     } else if (mode && budget_mb > 4096u) {
+-        slots = 16384u; pool_n = 1024u; upload_mb = 128u; pool_bytes = (u64)cap_mb * 15u / 100u << 20;
++        u64 pool_mb = (u64)cap_mb * 15u / 100u;
++        if (pool_mb > 4096u) pool_mb = 4096u;
++        slots = 16384u; pool_n = 1024u; pool_bytes = pool_mb << 20;
+     }
++    if (mode) g_ld_ph_max_heaps = LD_PH_MAX_HEAPS;   /* FIXED keeps the old 96 */
+     { const char* e = getenv("LD_UPLOAD_MB");
+       if (e && *e) {
+           const unsigned long v = strtoul(e, NULL, 10);
+@@ -5386,8 +5411,9 @@ static void ld_vram_init(IDXGIFactory4* factory)
+     g_ld_tex_hash_mask = slots > 8192u ? TEX_HASH_SIZE - 1u : 16384u - 1u;   /* (no texture exists yet) */
+     g_ld_upload_bytes = upload_mb << 20;
+     fprintf(stderr, "[vram] mode=%s%s dxgi_budget=%u MB budget=%u MB cap=%u MB: texture slots %u, pool %u entries / %u MB, "
+-                    "upload buffer %u MB\n", mode == 1 ? "auto" : mode == 2 ? "manual" : "fixed", why, dxgi_mb, budget_mb, cap_mb,
+-            slots, pool_n, (u32)(pool_bytes >> 20), upload_mb);
++                    "upload buffer %u MB LD_PH_MAX_HEAPS=%u (%u MB placed)\n",
++            mode == 1 ? "auto" : mode == 2 ? "manual" : "fixed", why, dxgi_mb, budget_mb, cap_mb,
++            slots, pool_n, (u32)(pool_bytes >> 20), upload_mb, g_ld_ph_max_heaps, g_ld_ph_max_heaps * 64u);
+ }
+ static int ld_vram_cand_cmp(const void* a, const void* b)
+ {

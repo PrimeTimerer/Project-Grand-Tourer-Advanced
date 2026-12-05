@@ -302,6 +302,7 @@ namespace GT6Launcher
             { "AA", "" },               // anti-aliasing of a run: "" = the game's own default (GPU filter), "off", "spu" (GT6_AA)
             { "Fullscreen", "0" },      // start in borderless full screen (GT6_FULLSCREEN=1)
             { "LowEnd", "0" },          // low-end PC mode: GT6_AA=off + PS3_AUDIO_BUF_MS=80 (only switches that cannot break anything)
+            { "Cap30", "0" },           // 30 FPS cap: LD_PRESENT_MAX_FPS=30 (the host's present limit; the game's own clock is unchanged)
         };
 
         public static string Default(string key)
@@ -326,6 +327,13 @@ namespace GT6Launcher
             {
                 env["GT6_AA"] = "off";                               // no AA pass at all (the lightest; wins over the AA choice above)
                 env["PS3_AUDIO_BUF_MS"] = "80";                      // the bat sets 40: a longer audio buffer rarely runs dry on a busy CPU (public issue #13)
+            }
+            if (launcher.On("Cap30"))
+            {
+                // A value the user set in the launcher's own environment wins. The package bats clear LD_PRESENT_MAX_FPS
+                // (GameBuild.Unset, applied before these overrides), so that value is handed on here explicitly.
+                string own = Environment.GetEnvironmentVariable("LD_PRESENT_MAX_FPS");
+                env["LD_PRESENT_MAX_FPS"] = string.IsNullOrEmpty(own) ? "30" : own;
             }
             if (launcher.On("Fullscreen"))
                 env["GT6_FULLSCREEN"] = "1";                         // an exe that does not know it ignores it

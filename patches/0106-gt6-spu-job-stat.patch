@@ -1,0 +1,954 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index e66c457..a6bed94 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -3843,6 +3843,11 @@ static u32 gcm_ea2io(u32 ea)
+     if (io_page == 0xFFFF) return 0xFFFFFFFFu;
+     return ((u32)io_page << 20) | (ea & 0xFFFFFu);
+ }
++/* [GT6 0270, Phase 6A-3] The same table read for the SPU job profiler (runtime/spu/spu_channels.c, on only with
++ * GT6_SPU_JOB_STAT=1): the IO offset of main memory the game mapped for the RSX, 0xFFFFFFFF when it is not mapped.
++ * No side effects. */
++u32 cellGcm_ea_to_io(u32 ea);
++u32 cellGcm_ea_to_io(u32 ea) { return gcm_ea2io(ea); }
+ 
+ void cellGcm_fifo_recycle(u32 ctx_ea)
+ {
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 5336156..7849d4e 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -13,6 +13,7 @@
+  */
+ 
+ #include "spu_dma.h"
++#include "spu_job_stat.h"  /* [GT6 0270, Phase 6A-3] opt-in SPU job profiler */
+ #include "spu_coherency.h" /* lock-line lock + PPU-write coherence bitmap */
+ #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
+ #include "spu_lockstep.h"
+@@ -122,6 +123,11 @@ static void spu_interp_owner_note(spu_context* ctx, uint32_t pc, uint64_t ns, in
+ #else
+ #  define SPU_TLS __thread
+ #endif
++/* [GT6 0270, Phase 6A-3] SPU job profiler (spu_job_stat.h; its block is further down, after the dispatch cache).
++ * These are called from this file only, and only behind SPU_JS_ON(). */
++static void spu_js_interp_reset(void);
++static int  spu_js_wait_begin(const spu_context* ctx);
++static void spu_js_wait_end(int prev_bucket);
+ /* Called after an SPU atomic commits a 128-byte line, with the lock-line lock
+  * released. cellSpurs sets it so a PPU blocked in cellSpursEventFlagWait wakes
+  * when a task sets the flag, instead of on its next 2 ms poll. */
+@@ -420,11 +426,13 @@ int spu_run_with_halt(void (*entry)(spu_context*), spu_context* ctx)
+     switch (SPU_SETJMP(s_spu_halt_env)) {
+     case 1:
+         spu_float_flag_sync();       /* longjmp put MXCSR back to its value at the setjmp */
++        if (SPU_JS_ON()) spu_js_interp_reset();   /* [GT6 0270, Phase 6A-3] a skipped interpreter bracket */
+         halted = 1;
+         g_spu_trampoline_fn = 0;
+         break;
+     case 2:
+         spu_float_flag_sync();
++        if (SPU_JS_ON()) spu_js_interp_reset();   /* [GT6 0270, Phase 6A-3] a skipped interpreter bracket */
+         /* A one-way guest stack reset invalidates every lifted host caller.
+          * Re-enter its target with the same guest state on the driver stack. */
+         ctx->host_depth = 0;
+@@ -1430,6 +1438,8 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+ {
+     spu_float_mode_resync();     /* x86: follow g_spu_float_rz inside a run (see spu_float_mode_enter) */
+     if (!yz_ch_block() || spu_ch_ready(ctx, channel)) return;
++    /* [GT6 0270, Phase 6A-3] the CPU this wait path burns goes to bucket CH_WAIT; a blocked thread accrues none. */
++    const int js_prev = SPU_JS_ON() ? spu_js_wait_begin(ctx) : -1;
+     /* SPU_LS_DUMP=<dir> [GT6 0036]: the local-store bytes 0x0800-0x1800 of an SPU the first time it parks on its
+      * event channel - for a SPURS thread that is the idle service the kernel has loaded at 0xA00 at that moment,
+      * the code that runs interpreted between jobs (the other dump, in spu_interp.c, catches the job manager's
+@@ -1458,7 +1468,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+         const LONGLONG until = t0.QuadPart + f.QuadPart * g_spu_ch_spin_us / 1000000;
+         for (;;) {
+             for (int i = 0; i < 24; i++) _mm_pause();
+-            if (spu_ch_ready(ctx, channel)) return;
++            if (spu_ch_ready(ctx, channel)) { if (js_prev >= 0) spu_js_wait_end(js_prev); return; }
+             if (ctx->stop_request) break;
+             QueryPerformanceCounter(&t);
+             if (t.QuadPart >= until) break;
+@@ -1503,6 +1513,7 @@ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+     yz_lockstep_block_end(ctx);            /* rejoin the rotation, reacquire the token */
+     if (ft_t0) spu_ft_wait_span(ctx, channel, ft_t0);
+     ctx->status = SPU_STATUS_RUNNING;
++    if (js_prev >= 0) spu_js_wait_end(js_prev);
+ }
+ 
+ /* ===========================================================================
+@@ -1960,6 +1971,13 @@ spu_fn spu_lookup(uint32_t addr, int image_id)   /* exported: clang-built fast-p
+  * invalidates every cached entry, including cached misses. The generation is
+  * read before the walk, so a registration that races the walk leaves the entry
+  * stale and the next lookup redoes it. */
++/* [GT6 0270, Phase 6A-3] SPU job profiler (spu_job_stat.h): bucket 260 = an image id outside 0..255. */
++#define SPU_JS_B_HI 260u
++static unsigned spu_js_bucket_of_image(int img)
++{
++    return (img >= 0 && img < 256) ? (unsigned)img : SPU_JS_B_HI;
++}
++static void spu_js_enter_bucket(const spu_context* ctx, unsigned b);   /* the profiler block further down */
+ typedef struct { uint32_t addr, gen; int image; spu_fn fn; } spu_lookup_memo;
+ #define SPU_LOOKUP_MEMO_SIZE 2048  /* power of two; 512 until the indirect-branch fast path asked it too ([GT6 0146]) */
+ static SPU_TLS spu_lookup_memo t_lookup_memo[SPU_LOOKUP_MEMO_SIZE];
+@@ -1977,7 +1995,14 @@ static spu_fn spu_lookup_memoized(uint32_t addr, int image_id)
+ /* The same answer as spu_lookup, from the per-thread memo: for the clang-built fast path (spu_dispatch_mt.c), which
+  * asked spu_lookup itself on every indirect branch - two walks of the address's hash chain, one entry per image
+  * registered at that address, and for a job module resident in a code slot both of them misses. */
+-spu_fn spu_lookup_cached(uint32_t addr, int image_id) { return spu_lookup_memoized(addr, image_id); }
++spu_fn spu_lookup_cached(uint32_t addr, int image_id)
++{
++    const spu_fn fn = spu_lookup_memoized(addr, image_id);
++    /* [GT6 0270, Phase 6A-3] the clang fast path (spu_dispatch_mt.c) dispatches from here, past spu_lifted_lookup: a
++     * hit switches the profiler to the image asked for (it is the registry's own answer for that image). */
++    if (__builtin_expect(g_spu_job_stat != 0, 0) && fn) spu_js_enter_bucket(NULL, spu_js_bucket_of_image(image_id));
++    return fn;
++}
+ 
+ /* Which image registered a function at this LS address, or -1 if none did.
+  *
+@@ -2074,6 +2099,25 @@ typedef struct {
+  * check), so it is sized for the job code too. */
+ #define SPU_DCACHE_ENTRIES 2048u
+ static SPU_TLS spu_dcache_ent t_dcache[SPU_DCACHE_ENTRIES];
++/* [GT6 0270, Phase 6A-3] SPU job profiler (see spu_job_stat.h). Bucket 260 = an image id outside 0..255. t_js_img
++ * holds, for each dispatch cache entry, the bucket of the image that owns the cached function. It sits beside
++ * t_dcache with the same index because spu_dcache_ent is not ours to grow, and it is only filled and read while
++ * g_spu_job_stat is on. */
++static SPU_TLS uint16_t t_js_img[SPU_DCACHE_ENTRIES];
++/* The image that registered `fn` at `lsa`: read from the registry entry itself, so it is exact whichever of the
++ * resident slot, task, overlay or primary image resolved it. Falls back to the context's image (a wildcard entry,
++ * a function that is not in the registry). Called when a cache entry is filled, never on a hit. */
++static unsigned spu_js_image_of(const spu_context* ctx, uint32_t lsa, spu_lifted_fn fn)
++{
++    for (uint32_t n = s_hash_head[spu_fn_hash(lsa)]; n; n = s_hash_next[n - 1]) {
++        const spu_reg_entry* e = &s_registry[n - 1];
++        if (e->addr == lsa && (spu_lifted_fn)e->fn == fn) {
++            if (e->image_id) return spu_js_bucket_of_image(e->image_id);
++            break;
++        }
++    }
++    return spu_js_bucket_of_image(ctx ? ctx->image_id : 0);
++}
+ static uint32_t s_dcache_next_id;
+ static unsigned long long s_dcache_hits, s_dcache_misses, s_dcache_shadow_bad;
+ static int spu_dcache_mode(void)   /* 0 off, 1 on, 2 shadow */
+@@ -2136,16 +2180,30 @@ static int spu_lsa_in_resident_slot(const spu_context* ctx, uint32_t lsa)
+ 
+ #include "spu_gt6_irq.h"
+ 
+-spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
++/* [GT6 0270, Phase 6A-3] The resolver proper. `jimg` is NULL for the normal call and then every use of it folds away
++ * (the function is inlined twice, with a constant NULL and with a real pointer). With the profiler on, *jimg gets
++ * the bucket of the image of the function returned, on EVERY return path, the dispatch cache hit included. */
++static inline __attribute__((always_inline))
++spu_lifted_fn spu_lifted_lookup_core(const spu_context* ctx, uint32_t lsa, unsigned* jimg)
+ {
+     spu_lifted_fn gt6_irq = spu_gt6_irq_lookup(ctx, lsa);
+-    if (gt6_irq) return gt6_irq;
++    if (gt6_irq) {
++        if (jimg) *jimg = spu_js_bucket_of_image(ctx ? ctx->image_id : 0);   /* the irq stubs belong to the context's image */
++        return gt6_irq;
++    }
+     if (__builtin_expect(__atomic_load_n(&s_overlay_recheck, __ATOMIC_ACQUIRE) != 0, 0) && ctx) {
+         spu_lifted_fn checked;
+-        if (spu_overlay_recheck_lookup((spu_context*)ctx, lsa, &checked)) return checked;
++        if (spu_overlay_recheck_lookup((spu_context*)ctx, lsa, &checked)) {
++            if (jimg && checked) *jimg = spu_js_image_of(ctx, lsa, checked);
++            return checked;
++        }
+     }
+     const int mode = spu_dcache_mode();
+-    if (!mode || !ctx) return spu_lifted_lookup_full(ctx, lsa);
++    if (!mode || !ctx) {
++        const spu_lifted_fn plain = spu_lifted_lookup_full(ctx, lsa);
++        if (jimg && plain) *jimg = spu_js_image_of(ctx, lsa, plain);
++        return plain;
++    }
+     spu_context* c = (spu_context*)ctx;
+     uint32_t id = c->dcache_id;
+     if (!id) {
+@@ -2168,10 +2226,12 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+                             "cached=%p full=%p\n", c->image_id, c->resident_ovl, c->resident_task,
+                             lsa, (void*)e->fn, (void*)full);
+                 e->fn = NULL;
++                if (jimg && full) *jimg = spu_js_image_of(ctx, lsa, full);
+                 return full;
+             }
+             spu_dcache_shadow_stats();
+         }
++        if (jimg) *jimg = t_js_img[e - t_dcache];   /* the image of the cached function, filled with the entry */
+         return e->fn;
+     }
+     if (mode == 2) {   /* shared counters only in shadow mode: they would bounce between SPU threads */
+@@ -2187,15 +2247,28 @@ spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
+         e->fn = fn; e->id = id; e->lsa = lsa; e->rgen = rgen;
+         e->residency = c->dcache_residency; e->image = c->image_id;
+         e->ovl = c->resident_ovl; e->task = c->resident_task; e->neg = 0;
++        if (jimg) t_js_img[e - t_dcache] = (uint16_t)spu_js_image_of(ctx, lsa, fn);
+     } else if (mode == 1 && spu_dcache_neg_on() && !spu_lsa_in_resident_slot(ctx, lsa) &&
+                !spu_overlay_copy_page(lsa)) {
+         e->fn = NULL; e->neg = 1; e->id = id; e->lsa = lsa; e->rgen = rgen;
+         e->residency = c->dcache_residency; e->image = c->image_id;
+         e->ovl = c->resident_ovl; e->task = c->resident_task;
+     }
++    if (jimg && fn) *jimg = spu_js_image_of(ctx, lsa, fn);
+     return fn;
+ }
+ 
++spu_lifted_fn spu_lifted_lookup(const spu_context* ctx, uint32_t lsa)
++{
++    if (__builtin_expect(g_spu_job_stat != 0, 0)) {
++        unsigned jimg = SPU_JS_B_HI;
++        const spu_lifted_fn fn = spu_lifted_lookup_core(ctx, lsa, &jimg);
++        if (fn) spu_js_enter_bucket(ctx, jimg);   /* a lookup that finds nothing leaves the bucket alone */
++        return fn;
++    }
++    return spu_lifted_lookup_core(ctx, lsa, NULL);
++}
++
+ /* ---- Swappable code overlays (see spu_context.resident_ovl) --------------
+  * A title registers each runtime-streamed overlay's SOURCE content EA with
+  * the image id its lifted functions were registered under. The MFC GET path
+@@ -2213,6 +2286,556 @@ typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; ui
+ static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
+ static int s_ovl_src_count = 0;
+ static int s_ovl_unlifted_calls;
++
++/* ---- [GT6 0270, Phase 6A-3] SPU job profiler: where the CPU of the SPU host threads goes ----------------------------
++ * GT6_SPU_JOB_STAT=1 turns it on (a CRT initializer reads it once, before any SPU thread exists); off, nothing in
++ * this block runs but the one test of g_spu_job_stat in each hook. GT6_SPU_JOB_STAT_OUT=<csv path> adds a CSV.
++ * Every host thread that runs SPU code keeps a thread-local block: the bucket it is in (0..255 = image id of the
++ * code running, 256 INTERP, 257 DMA_COPY (filled at report time), 258 CH_WAIT, 259 OTHER, 260 an image id outside
++ * 0..255) and per bucket the CPU cycles (QueryThreadCycleTime, so a blocked thread accrues nothing) and the calls.
++ * A DMA copy is timed with __rdtsc (too many for a cycle-time call each): its ticks are kept per bucket in dma_tsc
++ * and taken out of that bucket at report time. A low-priority thread reports the delta of every 10 s window.
++ * How a bucket is entered: by the lookups that resolve the function about to run (spu_lifted_lookup,
++ * spu_indirect_fast, spu_lookup_cached, the two job-image fallbacks of spu_indirect_branch). How it is left: by the
++ * next such lookup, or - for a plain host return, which no hook sees - by spu_js_fix at the next DMA or channel wait
++ * of that thread. The lifted call bracket itself (spu_context.h) is not touched, so the lifted modules are the same
++ * object code with and without this patch. The other SPU files reach the profiler through g_spu_js_calls
++ * (spu_job_stat.h), not through externals of this file. */
++#if defined(_WIN32)
++#define SPU_JS_NB 512u               /* bucket array size */
++#define SPU_JS_NI 261u               /* image-like buckets: 0..255 and SPU_JS_B_HI */
++#define SPU_JS_B_INTERP 256u
++#define SPU_JS_B_DMA 257u
++#define SPU_JS_B_CHWAIT 258u
++#define SPU_JS_B_OTHER 259u
++#define SPU_JS_WINDOW_MS 10000u
++#define SPU_JS_MAX_WINDOWS 400u
++
++typedef struct {   /* all members are u64 arrays: the report treats the struct as one flat u64 array */
++    uint64_t cycles[SPU_JS_NB];
++    uint64_t calls[SPU_JS_NB];
++    uint64_t dma_tsc[SPU_JS_NB];
++    uint64_t get[SPU_JS_NI];
++    uint64_t put[SPU_JS_NI];
++    /* PUT destination classes; the four add up to put[] */
++    uint64_t put_lo[SPU_JS_NI];      /* below 0x80000000, not mapped for the RSX */
++    uint64_t put_heap[SPU_JS_NI];    /* 0x80000000 .. 0xBFFFFFFF (this port's game heap), not mapped for the RSX */
++    uint64_t put_io[SPU_JS_NI];      /* 0xC0000000 and up (RSX local memory) */
++    uint64_t put_map[SPU_JS_NI];     /* main memory the game mapped for the RSX (cellGcm's EA -> IO table) */
++    uint64_t interp[SPU_JS_NI];      /* INTERP cycles of the interpreted code that belongs to this image */
++} spu_js_cnt;
++
++typedef struct spu_js_thread {
++    struct spu_js_thread* next;
++    HANDLE h;                        /* a real handle of the thread, for its total cycle count */
++    const spu_context* ctx;          /* first context seen on this thread, an identity only: never dereferenced */
++    uint32_t spu_id;
++    int ctx_image;
++    DWORD tid;
++    char name[48];                   /* the thread's own name ("spu <group>:<n>"), read by the reporter */
++    unsigned cur, interp_prev, interp_img;
++    unsigned base;                   /* the last bucket entered for code outside every resident code slot */
++    int cur_slot;                    /* the current bucket was entered for code inside a resident code slot */
++    int interp_depth;
++    uintptr_t interp_frame;
++    uint64_t last, interp_c0;
++    uint64_t prev_total;
++    spu_js_cnt cnt;                  /* written only by the owning thread */
++    spu_js_cnt prev;                 /* the reporter's last snapshot of cnt */
++} spu_js_thread;
++
++static SPU_TLS spu_js_thread* t_js;
++static spu_js_thread s_js_dummy;     /* only if a thread block cannot be allocated */
++static spu_js_thread* s_js_head;
++static unsigned s_js_count;
++static SRWLOCK s_js_lock = SRWLOCK_INIT;
++static CRITICAL_SECTION s_js_cs;     /* one report at a time (the timer thread and the atexit one) */
++static LARGE_INTEGER s_js_qpf, s_js_q0, s_js_qprev;
++static uint64_t s_js_tsc_prev;
++static uint32_t s_js_frames_prev;
++static unsigned s_js_window_no;
++static char s_js_out[512], s_js_tmp[520];
++static char* s_js_win_csv[SPU_JS_MAX_WINDOWS];
++static unsigned s_js_win_n;
++static spu_js_cnt s_js_agg, s_js_d;  /* report scratch, used under s_js_cs only */
++
++/* Frames: the guest's flip requests (cellGcmSys.c, non-static). A program that does not link the video library
++ * falls back to 0 frames, then the report divides by 1. The same for the EA -> IO lookup that says whether a PUT
++ * lands in main memory the game mapped for the RSX (0xFFFFFFFF = not mapped). */
++extern unsigned cellGcm_flip_request_count(void);
++extern unsigned cellGcm_ea_to_io(unsigned ea);
++unsigned spu_js_no_frame_counter(void);
++unsigned spu_js_no_frame_counter(void) { return 0; }
++unsigned spu_js_no_ea_to_io(unsigned ea);
++unsigned spu_js_no_ea_to_io(unsigned ea) { (void)ea; return 0xFFFFFFFFu; }
++#if defined(_MSC_VER)
++#pragma comment(linker, "/alternatename:cellGcm_flip_request_count=spu_js_no_frame_counter")
++#pragma comment(linker, "/alternatename:cellGcm_ea_to_io=spu_js_no_ea_to_io")
++#endif
++
++static spu_js_thread* spu_js_new(const spu_context* ctx)
++{
++    spu_js_thread* t = (spu_js_thread*)calloc(1, sizeof *t);
++    if (!t) { t_js = &s_js_dummy; return &s_js_dummy; }
++    HANDLE self = GetCurrentThread();
++    if (!DuplicateHandle(GetCurrentProcess(), self, GetCurrentProcess(), &t->h, 0, FALSE, DUPLICATE_SAME_ACCESS))
++        t->h = NULL;
++    t->cur = t->base = SPU_JS_B_OTHER;
++    t->tid = GetCurrentThreadId();
++    ULONG64 now = 0;
++    QueryThreadCycleTime(self, &now);
++    t->last = t->prev_total = now;     /* CPU spent before the first hook is in neither the buckets nor the total */
++    if (ctx) { t->ctx = ctx; t->spu_id = ctx->spu_id; t->ctx_image = ctx->image_id; }
++    else t->spu_id = 0xFFFFFFFFu;
++    AcquireSRWLockExclusive(&s_js_lock);
++    t->next = s_js_head; s_js_head = t; s_js_count++;
++    ReleaseSRWLockExclusive(&s_js_lock);
++    t_js = t;
++    return t;
++}
++static inline spu_js_thread* spu_js_thread_get(const spu_context* ctx)
++{
++    spu_js_thread* t = t_js;
++    if (!t) return spu_js_new(ctx);
++    if (ctx && !t->ctx) { t->ctx = ctx; t->spu_id = ctx->spu_id; t->ctx_image = ctx->image_id; }
++    return t;
++}
++static inline void spu_js_switch(spu_js_thread* t, unsigned b)
++{
++    ULONG64 now = 0;
++    QueryThreadCycleTime(GetCurrentThread(), &now);
++    t->cnt.cycles[t->cur] += now - t->last;
++    t->last = now;
++    t->cur = b;
++}
++static inline int spu_js_is_img(unsigned b) { return b < 256u || b == SPU_JS_B_HI; }
++/* The image of the resident code slot that holds `pc`, 0 if none does. */
++static inline int spu_js_slot_image(const spu_context* ctx, uint32_t pc)
++{
++    pc &= SPU_LS_MASK;
++    for (unsigned s = 0; s < ctx->resident_code_count; ++s)
++        if (ctx->resident_code[s].image_id && pc >= ctx->resident_code[s].lsa &&
++            pc - ctx->resident_code[s].lsa < ctx->resident_code[s].size)
++            return ctx->resident_code[s].image_id;
++    return 0;
++}
++/* Is bucket `b` the module of one of the context's resident code slots (a streamed job module)? */
++static inline int spu_js_is_slot_bucket(const spu_context* ctx, unsigned b)
++{
++    if (!ctx) return 0;
++    for (unsigned s = 0; s < ctx->resident_code_count; ++s)
++        if (ctx->resident_code[s].image_id && spu_js_bucket_of_image(ctx->resident_code[s].image_id) == b) return 1;
++    return 0;
++}
++
++/* The lookup hook: switch to the image bucket of the function just resolved. While the interpreter steps (depth > 0)
++ * its own rejoin probes must not flip the bucket. A switch from one image to another counts as a call. */
++static void spu_js_enter_bucket(const spu_context* ctx, unsigned b)
++{
++    spu_js_thread* t = spu_js_thread_get(ctx);
++    if (t->interp_depth) {
++        char probe;
++        if ((uintptr_t)&probe <= t->interp_frame) return;   /* still inside the interpreter's frame */
++        t->interp_depth = 0;                                /* its leave was skipped by a longjmp */
++    }
++    if (b == t->cur) return;
++    const unsigned from = t->cur;
++    spu_js_switch(t, b);
++    t->cur_slot = spu_js_is_slot_bucket(ctx, b);
++    if (!t->cur_slot) t->base = b;
++    if (spu_js_is_img(from) && spu_js_is_img(b)) t->cnt.calls[b]++;
++}
++
++/* A callee goes back to its caller with a plain host return (SPU_RET at host depth > 0): no hook sees that, and the
++ * callee's bucket would keep the caller's time until the caller's next lookup. The lifter sets ctx->pc at every
++ * indirect transfer and at every return, and a direct call never leaves its module, so ctx->pc always lies in the
++ * module whose code is running. The hooks that have the context - a DMA, a channel wait - use that to put the bucket
++ * right: pc inside a resident code slot = that slot's module runs; pc outside every slot while the bucket was
++ * entered for slot code = that module has returned, so back to the bucket that ran before it (the job manager).
++ * The time between the return and the first such hook stays with the callee: that is the method's error, and it is
++ * why the report says "entered by lookup, corrected at DMA and channel waits". Not counted as a call. */
++static inline void spu_js_fix(spu_js_thread* t, const spu_context* ctx)
++{
++    if (!ctx || t->interp_depth || !spu_js_is_img(t->cur)) return;
++    const int img = spu_js_slot_image(ctx, ctx->pc);
++    unsigned want;
++    if (img) want = spu_js_bucket_of_image(img);
++    else if (t->cur_slot) want = t->base;
++    else return;
++    if (want != t->cur) spu_js_switch(t, want);
++    t->cur_slot = img != 0;
++}
++
++static void spu_js_interp_enter_impl(const spu_context* ctx, uint32_t pc, void* frame)
++{
++    spu_js_thread* t = spu_js_thread_get(ctx);
++    if (t->interp_depth && (uintptr_t)frame >= t->interp_frame) t->interp_depth = 0;   /* stale: leave was skipped */
++    if (t->interp_depth++) return;
++    t->interp_frame = (uintptr_t)frame;
++    /* the image the interpreted pc belongs to: a resident code slot, else the context's own image */
++    unsigned img = spu_js_bucket_of_image(ctx->image_id);
++    pc &= SPU_LS_MASK;
++    for (unsigned s = 0; s < ctx->resident_code_count; ++s)
++        if (ctx->resident_code[s].image_id && pc >= ctx->resident_code[s].lsa &&
++            pc - ctx->resident_code[s].lsa < ctx->resident_code[s].size) {
++            img = spu_js_bucket_of_image(ctx->resident_code[s].image_id);
++            break;
++        }
++    t->interp_img = img;
++    t->interp_prev = t->cur;
++    t->interp_c0 = t->cnt.cycles[SPU_JS_B_INTERP];
++    if (t->cur != SPU_JS_B_INTERP) spu_js_switch(t, SPU_JS_B_INTERP);
++}
++static void spu_js_interp_leave_impl(void)
++{
++    spu_js_thread* t = t_js;
++    if (!t || !t->interp_depth) return;
++    if (--t->interp_depth) return;
++    spu_js_switch(t, t->interp_prev);
++    t->cnt.interp[t->interp_img] += t->cnt.cycles[SPU_JS_B_INTERP] - t->interp_c0;
++}
++static void spu_js_interp_reset(void)
++{
++    spu_js_thread* t = t_js;
++    if (!t) return;
++    t->interp_depth = 0;
++    if (t->cur == SPU_JS_B_INTERP || t->cur == SPU_JS_B_CHWAIT) spu_js_switch(t, SPU_JS_B_OTHER);
++}
++
++static int spu_js_wait_begin(const spu_context* ctx)
++{
++    spu_js_thread* t = spu_js_thread_get(ctx);
++    if (t->cur == SPU_JS_B_CHWAIT) return -1;
++    spu_js_fix(t, ctx);
++    const int prev = (int)t->cur;
++    spu_js_switch(t, SPU_JS_B_CHWAIT);
++    return prev;
++}
++static void spu_js_wait_end(int prev_bucket)
++{
++    spu_js_thread* t = t_js;
++    if (!t || t->cur != SPU_JS_B_CHWAIT || prev_bucket < 0) return;
++    spu_js_switch(t, (unsigned)prev_bucket);
++}
++
++static void spu_js_dma_done_impl(const spu_context* ctx, uint64_t t0, uint32_t size, uint64_t ea, int is_put)
++{
++    const uint64_t dt = __rdtsc() - t0;
++    spu_js_thread* t = spu_js_thread_get(ctx);
++    /* The copy's ticks come out of the bucket whose cycles hold them: the one current while it ran. Then the bucket is
++     * put right (see spu_js_fix), and the bytes go to the module whose code asked for the copy. */
++    t->cnt.dma_tsc[t->cur] += dt;
++    spu_js_fix(t, ctx);
++    /* bytes go to the image the running code belongs to */
++    unsigned ix = t->cur;
++    if (!spu_js_is_img(ix)) ix = ix == SPU_JS_B_INTERP ? t->interp_img : spu_js_bucket_of_image(ctx ? ctx->image_id : 0);
++    if (is_put) {
++        const uint32_t e32 = (uint32_t)ea;
++        t->cnt.put[ix] += size;
++        if (e32 >= 0xC0000000u) t->cnt.put_io[ix] += size;
++        else if (cellGcm_ea_to_io(e32) != 0xFFFFFFFFu) t->cnt.put_map[ix] += size;
++        else if (e32 >= 0x80000000u) t->cnt.put_heap[ix] += size;
++        else t->cnt.put_lo[ix] += size;
++    } else {
++        t->cnt.get[ix] += size;
++    }
++}
++
++/* ---- report ---------------------------------------------------------------------------------------------------- */
++typedef struct { char* p; size_t n, cap; } spu_js_buf;
++static void spu_js_bprintf(spu_js_buf* b, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
++static void spu_js_bprintf(spu_js_buf* b, const char* fmt, ...)
++{
++    for (;;) {
++        va_list ap;
++        va_start(ap, fmt);
++        const int w = vsnprintf(b->p ? b->p + b->n : NULL, b->cap - b->n, fmt, ap);
++        va_end(ap);
++        if (w < 0) return;
++        if ((size_t)w + 1 <= b->cap - b->n) { b->n += (size_t)w; return; }
++        size_t nc = b->cap ? b->cap * 2 : 4096;
++        while (nc - b->n < (size_t)w + 1) nc *= 2;
++        char* np = (char*)realloc(b->p, nc);
++        if (!np) return;
++        b->p = np; b->cap = nc;
++    }
++}
++static const char* spu_js_bucket_name(unsigned b, char* buf, size_t cap)
++{
++    switch (b) {
++    case SPU_JS_B_INTERP: return "INTERP";
++    case SPU_JS_B_DMA: return "DMA_COPY";
++    case SPU_JS_B_CHWAIT: return "CH_WAIT";
++    case SPU_JS_B_OTHER: return "OTHER";
++    case SPU_JS_B_HI: return "IMG_HI";
++    default: snprintf(buf, cap, "img%u", b); return buf;
++    }
++}
++/* Content EA and span of a job module image, from the overlay registry the job modules registered themselves in. */
++static void spu_js_image_ea(unsigned b, uint32_t* ea, uint32_t* span)
++{
++    *ea = 0; *span = 0;
++    if (b >= 256u) return;
++    const int n = s_ovl_src_count;
++    for (int i = 0; i < n && i < SPU_OVL_SRC_MAX; ++i)
++        if (s_ovl_src[i].image_id == (int)b && s_ovl_src[i].src_ea) { *ea = s_ovl_src[i].src_ea; *span = s_ovl_src[i].span; return; }
++}
++/* d = a - b (floored at 0) over the flat u64 array, then b = a. */
++static void spu_js_delta(spu_js_cnt* d, const spu_js_cnt* a, spu_js_cnt* b)
++{
++    const uint64_t* pa = (const uint64_t*)a;
++    uint64_t* pb = (uint64_t*)b;
++    uint64_t* pd = (uint64_t*)d;
++    for (size_t i = 0; i < sizeof(spu_js_cnt) / sizeof(uint64_t); ++i) {
++        const uint64_t x = pa[i];
++        pd[i] = x > pb[i] ? x - pb[i] : 0;
++        pb[i] = x;
++    }
++}
++typedef struct { unsigned b; uint64_t cyc; } spu_js_row;
++static int spu_js_row_cmp(const void* x, const void* y)
++{
++    const uint64_t a = ((const spu_js_row*)x)->cyc, b = ((const spu_js_row*)y)->cyc;
++    return a < b ? 1 : a > b ? -1 : 0;
++}
++static uint64_t spu_js_sub0(uint64_t a, uint64_t b) { return a > b ? a - b : 0; }
++
++/* The name the runtime gave the thread (ps3emu/thread_name.h, "spu <group>:<n>"), made safe for one CSV field and
++ * one log token; "spu<id>" until it can be read. Reporter only. */
++static const char* spu_js_thread_name(spu_js_thread* t)
++{
++    typedef HRESULT (WINAPI *get_desc_t)(HANDLE, PWSTR*);
++    static get_desc_t get_desc;
++    static int looked;
++    if (!looked) {
++        HMODULE k = GetModuleHandleA("kernel32.dll");
++        get_desc = k ? (get_desc_t)(void*)GetProcAddress(k, "GetThreadDescription") : NULL;
++        looked = 1;
++    }
++    if (t->name[0] && t->name[0] != '?') return t->name;
++    PWSTR w = NULL;
++    size_t n = 0;
++    if (get_desc && t->h && SUCCEEDED(get_desc(t->h, &w)) && w) {
++        for (const WCHAR* p = w; *p && n + 1 < sizeof t->name; ++p)
++            t->name[n++] = (*p > 0x20 && *p < 0x7F && *p != ',' && *p != '"') ? (char)*p : '_';
++        LocalFree(w);
++    }
++    t->name[n] = 0;
++    if (!n) snprintf(t->name, sizeof t->name, "?spu%u", t->spu_id);   /* '?' = look again next time */
++    return t->name;
++}
++
++static void spu_js_write_csv(void)
++{
++    if (!s_js_out[0]) return;
++    FILE* f = fopen(s_js_tmp, "wb");
++    if (!f) return;
++    fputs("window,t0_s,t1_s,frames,thread_tid,thread_spu_id,thread_ctx_image,thread_name,bucket,bucket_name,ea,span,"
++          "cycles,dma_tsc,interp_cycles,calls,dma_get_bytes,dma_put_bytes,dma_put_bytes_lo,dma_put_bytes_heap,"
++          "dma_put_bytes_io,dma_put_bytes_iomap,cycles_per_second\n", f);
++    for (unsigned i = 0; i < s_js_win_n; ++i)
++        if (s_js_win_csv[i]) fputs(s_js_win_csv[i], f);
++    fclose(f);
++    MoveFileExA(s_js_tmp, s_js_out, MOVEFILE_REPLACE_EXISTING);
++}
++
++typedef struct { spu_js_thread* t; uint64_t dtot; } spu_js_trec;
++
++static void spu_js_report(int final_window)
++{
++    (void)final_window;
++    EnterCriticalSection(&s_js_cs);
++    LARGE_INTEGER q;
++    QueryPerformanceCounter(&q);
++    const uint64_t tsc = __rdtsc();
++    const double secs = (double)(q.QuadPart - s_js_qprev.QuadPart) / (double)s_js_qpf.QuadPart;
++    if (secs < 0.05) { LeaveCriticalSection(&s_js_cs); return; }   /* nothing new since the last window */
++    const double cps = (double)(tsc - s_js_tsc_prev) / secs;       /* cycles per second, measured over the window */
++    const uint32_t fr_now = (uint32_t)cellGcm_flip_request_count();
++    const uint32_t frames = fr_now - s_js_frames_prev;
++    const double fdiv = frames ? (double)frames : 1.0;
++    const double t0 = (double)(s_js_qprev.QuadPart - s_js_q0.QuadPart) / (double)s_js_qpf.QuadPart;
++    const double t1 = (double)(q.QuadPart - s_js_q0.QuadPart) / (double)s_js_qpf.QuadPart;
++    const unsigned win = ++s_js_window_no;
++
++    AcquireSRWLockShared(&s_js_lock);
++    spu_js_thread* head = s_js_head;
++    const unsigned nthreads = s_js_count;
++    ReleaseSRWLockShared(&s_js_lock);
++    spu_js_trec* recs = (spu_js_trec*)calloc(nthreads ? nthreads : 1, sizeof *recs);
++    spu_js_buf csv = {0};
++    memset(&s_js_agg, 0, sizeof s_js_agg);
++    uint64_t total_all = 0;
++    unsigned nrec = 0;
++    for (spu_js_thread* t = head; t && nrec < nthreads && recs; t = t->next) {
++        ULONG64 tot = 0;
++        if (t->h) QueryThreadCycleTime(t->h, &tot);
++        const uint64_t dtot = tot > t->prev_total ? tot - t->prev_total : 0;
++        t->prev_total = tot;
++        spu_js_delta(&s_js_d, &t->cnt, &t->prev);
++        recs[nrec].t = t; recs[nrec].dtot = dtot; nrec++;
++        total_all += dtot;
++        const spu_js_cnt* d = &s_js_d;
++        for (unsigned b = 0; b < SPU_JS_NB; ++b) {
++            s_js_agg.cycles[b] += d->cycles[b]; s_js_agg.calls[b] += d->calls[b]; s_js_agg.dma_tsc[b] += d->dma_tsc[b];
++        }
++        for (unsigned b = 0; b < SPU_JS_NI; ++b) {
++            s_js_agg.get[b] += d->get[b]; s_js_agg.put[b] += d->put[b]; s_js_agg.put_lo[b] += d->put_lo[b];
++            s_js_agg.put_heap[b] += d->put_heap[b]; s_js_agg.put_io[b] += d->put_io[b];
++            s_js_agg.put_map[b] += d->put_map[b];
++            s_js_agg.interp[b] += d->interp[b];
++        }
++        const char* tname = spu_js_thread_name(t);
++        if (*tname == '?') tname++;
++        if (!s_js_out[0]) continue;
++        for (unsigned b = 0; b < SPU_JS_NB; ++b) {
++            if (b == SPU_JS_B_DMA || b > SPU_JS_B_HI) continue;
++            const int img = spu_js_is_img(b);
++            const uint64_t calls = d->calls[b];
++            if (!d->cycles[b] && !d->dma_tsc[b] && !calls && !(img && (d->get[b] || d->put[b] || d->interp[b]))) continue;
++            char nm[24];
++            uint32_t ea, span;
++            spu_js_image_ea(b, &ea, &span);
++            spu_js_bprintf(&csv, "%u,%.1f,%.1f,%u,%lu,%u,%d,%s,%u,%s,0x%08X,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%.0f\n",
++                           win, t0, t1, frames, (unsigned long)t->tid, t->spu_id, t->ctx_image, tname, b,
++                           spu_js_bucket_name(b, nm, sizeof nm),
++                           ea, span, (unsigned long long)d->cycles[b], (unsigned long long)d->dma_tsc[b],
++                           (unsigned long long)(img ? d->interp[b] : 0), (unsigned long long)calls,
++                           (unsigned long long)(img ? d->get[b] : 0), (unsigned long long)(img ? d->put[b] : 0),
++                           (unsigned long long)(img ? d->put_lo[b] : 0), (unsigned long long)(img ? d->put_heap[b] : 0),
++                           (unsigned long long)(img ? d->put_io[b] : 0), (unsigned long long)(img ? d->put_map[b] : 0), cps);
++        }
++        spu_js_bprintf(&csv, "%u,%.1f,%.1f,%u,%lu,%u,%d,%s,-1,THREAD_TOTAL,0x00000000,0,%llu,0,0,0,0,0,0,0,0,0,%.0f\n",
++                       win, t0, t1, frames, (unsigned long)t->tid, t->spu_id, t->ctx_image, tname,
++                       (unsigned long long)dtot, cps);
++    }
++
++    /* rows: every bucket's own time (a bucket's cycles minus the DMA copies done in it) and the DMA_COPY sum */
++    static spu_js_row rows[SPU_JS_NI + 4];
++    unsigned nrows = 0;
++    uint64_t raw_sum = 0, dma_sum = 0, shown = 0;
++    for (unsigned b = 0; b < SPU_JS_NB; ++b) { raw_sum += s_js_agg.cycles[b]; dma_sum += s_js_agg.dma_tsc[b]; }
++    for (unsigned b = 0; b < SPU_JS_NB; ++b) {
++        if (b == SPU_JS_B_DMA || b > SPU_JS_B_HI) continue;
++        const uint64_t own = spu_js_sub0(s_js_agg.cycles[b], s_js_agg.dma_tsc[b]);
++        if (!own) continue;
++        rows[nrows].b = b; rows[nrows].cyc = own; nrows++; shown += own;
++    }
++    if (dma_sum) { rows[nrows].b = SPU_JS_B_DMA; rows[nrows].cyc = dma_sum; nrows++; shown += dma_sum; }
++    qsort(rows, nrows, sizeof rows[0], spu_js_row_cmp);
++
++    const double ms_per_cyc = cps > 0.0 ? 1000.0 / cps / fdiv : 0.0;
++    fprintf(stderr, "[spu-job-stat] window=%u t=%.0f..%.0fs frames=%u threads=%u total_core_ms_per_frame=%.1f attributed=%.1f%%\n",
++            win, t0, t1, frames, nthreads, (double)total_all * ms_per_cyc, total_all ? 100.0 * (double)raw_sum / (double)total_all : 0.0);
++    /* putRsxKB/f: the part of putKB/f that lands where the RSX reads - its local memory or main memory mapped for it.
++     * calls/f: entries into the module from another module. interp%: of the module's own + interpreted time. */
++    fprintf(stderr, "  rank  img  EA          span     core-ms/f  share%%  calls/f  getKB/f  putKB/f  putRsxKB/f  interp%%\n");
++    uint64_t rest_cyc = 0;
++    const double dshown = shown ? (double)shown : 1.0;
++    for (unsigned i = 0; i < nrows; ++i) {
++        const unsigned b = rows[i].b;
++        if (i >= 40) { rest_cyc += rows[i].cyc; continue; }
++        char nm[24];
++        uint32_t ea = 0, span = 0;
++        spu_js_image_ea(b, &ea, &span);
++        double calls = 0, getk = 0, putk = 0, iok = 0, ip = 0;
++        if (spu_js_is_img(b)) {
++            calls = (double)s_js_agg.calls[b] / fdiv; getk = (double)s_js_agg.get[b] / 1024.0 / fdiv;
++            putk = (double)s_js_agg.put[b] / 1024.0 / fdiv;
++            iok = (double)(s_js_agg.put_io[b] + s_js_agg.put_map[b]) / 1024.0 / fdiv;
++            const double all = (double)s_js_agg.cycles[b] + (double)s_js_agg.interp[b];
++            ip = all > 0.0 ? 100.0 * (double)s_js_agg.interp[b] / all : 0.0;
++        } else if (b == SPU_JS_B_DMA) {
++            uint64_t g = 0, p = 0, io = 0;
++            for (unsigned k = 0; k < SPU_JS_NI; ++k) {
++                g += s_js_agg.get[k]; p += s_js_agg.put[k]; io += s_js_agg.put_io[k] + s_js_agg.put_map[k];
++            }
++            getk = (double)g / 1024.0 / fdiv; putk = (double)p / 1024.0 / fdiv; iok = (double)io / 1024.0 / fdiv;
++        }
++        fprintf(stderr, "  %4u  %-6s 0x%08X  0x%06X  %9.2f  %6.1f  %7.1f  %7.1f  %7.1f  %9.1f  %6.1f\n",
++                i + 1, spu_js_bucket_name(b, nm, sizeof nm), ea, span, (double)rows[i].cyc * ms_per_cyc,
++                100.0 * (double)rows[i].cyc / dshown, calls, getk, putk, iok, ip);
++    }
++    if (rest_cyc)
++        fprintf(stderr, "  rest  %-6s 0x%08X  0x%06X  %9.2f  %6.1f  %7.1f  %7.1f  %7.1f  %9.1f  %6.1f\n",
++                "rest", 0u, 0u, (double)rest_cyc * ms_per_cyc, 100.0 * (double)rest_cyc / dshown, 0.0, 0.0, 0.0, 0.0, 0.0);
++    for (unsigned i = 0; i < nrec; ++i) {
++        if (!recs[i].dtot) continue;
++        const char* tname = recs[i].t->name;
++        if (*tname == '?') tname++;
++        fprintf(stderr, "  thread tid=%lu spu_id=%u ctx_image=%d name=%s core-ms/f=%.2f share%%=%.1f\n",
++                (unsigned long)recs[i].t->tid, recs[i].t->spu_id, recs[i].t->ctx_image, tname,
++                (double)recs[i].dtot * ms_per_cyc, total_all ? 100.0 * (double)recs[i].dtot / (double)total_all : 0.0);
++    }
++    fflush(stderr);
++
++    if (s_js_out[0] && csv.p) {
++        if (s_js_win_n == SPU_JS_MAX_WINDOWS) {   /* keep the newest windows */
++            free(s_js_win_csv[0]);
++            memmove(&s_js_win_csv[0], &s_js_win_csv[1], (SPU_JS_MAX_WINDOWS - 1u) * sizeof s_js_win_csv[0]);
++            s_js_win_n--;
++        }
++        s_js_win_csv[s_js_win_n++] = csv.p;
++        csv.p = NULL;
++        spu_js_write_csv();
++    }
++    free(csv.p);
++    free(recs);
++    s_js_qprev = q; s_js_tsc_prev = tsc; s_js_frames_prev = fr_now;
++    LeaveCriticalSection(&s_js_cs);
++}
++
++static DWORD WINAPI spu_js_thread_main(LPVOID unused)
++{
++    (void)unused;
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
++    for (;;) {
++        Sleep(SPU_JS_WINDOW_MS);
++        spu_js_report(0);
++    }
++}
++static void __cdecl spu_js_atexit(void) { spu_js_report(1); }   /* the harness may kill the process: never relied on */
++
++/* Runs once at start, before main (CRT initializer; clang-cl and MSVC both honour it). */
++static void __cdecl spu_js_init(void)
++{
++    const char* e = getenv("GT6_SPU_JOB_STAT");
++    if (!e || !*e || *e == '0') return;
++    InitializeCriticalSection(&s_js_cs);
++    QueryPerformanceFrequency(&s_js_qpf);
++    QueryPerformanceCounter(&s_js_q0);
++    s_js_qprev = s_js_q0;
++    s_js_tsc_prev = __rdtsc();
++    s_js_frames_prev = (uint32_t)cellGcm_flip_request_count();
++    const char* o = getenv("GT6_SPU_JOB_STAT_OUT");
++    if (o && *o && strlen(o) < sizeof s_js_out - 1) {
++        snprintf(s_js_out, sizeof s_js_out, "%s", o);
++        snprintf(s_js_tmp, sizeof s_js_tmp, "%s.tmp", o);
++    }
++    g_spu_js_calls.interp_enter = spu_js_interp_enter_impl;
++    g_spu_js_calls.interp_leave = spu_js_interp_leave_impl;
++    g_spu_js_calls.dma_done = spu_js_dma_done_impl;
++    g_spu_job_stat = 1;              /* last: a hook that sees the switch on finds every call in place */
++    atexit(spu_js_atexit);
++    HANDLE th = CreateThread(NULL, 0, spu_js_thread_main, NULL, 0, NULL);
++    if (th) CloseHandle(th);
++    fprintf(stderr, "[spu-job-stat] on: window %u s%s%s\n", SPU_JS_WINDOW_MS / 1000u, s_js_out[0] ? ", csv " : "", s_js_out);
++}
++#if defined(_MSC_VER)
++#pragma section(".CRT$XCU", read)
++#if defined(__clang__)
++__attribute__((used))
++#endif
++__declspec(allocate(".CRT$XCU")) static void (__cdecl* const spu_js_init_entry)(void) = spu_js_init;
++#else
++__attribute__((constructor)) static void spu_js_init_ctor(void) { spu_js_init(); }
++#endif
++#else  /* not Windows: no profiler; SPU_JS_ON() is 0 and these are never called */
++static void spu_js_enter_bucket(const spu_context* ctx, unsigned b) { (void)ctx; (void)b; }
++static void spu_js_interp_reset(void) {}
++static int  spu_js_wait_begin(const spu_context* ctx) { (void)ctx; return -1; }
++static void spu_js_wait_end(int prev_bucket) { (void)prev_bucket; }
++#endif
+ /* Registered LS-copy candidates by 1 KB page. No scan on kernel/ordinary
+  * unowned addresses, and no negative memo across an unnotified LS copy. */
+ static uint64_t s_ovl_copy_pages[SPU_LS_SIZE / 1024u][(SPU_OVL_SRC_MAX + 63u) / 64u];
+@@ -3046,6 +3669,8 @@ spu_fn spu_indirect_fast(spu_context* ctx, uint32_t pc)
+     }
+     ctx->pc = pc;
+     spu_check_stack_reset(ctx, fn);
++    /* [GT6 0270, Phase 6A-3] this hit never reaches spu_lifted_lookup: switch the profiler's bucket here. */
++    if (__builtin_expect(g_spu_job_stat != 0, 0)) spu_js_enter_bucket(ctx, t_js_img[e - t_dcache]);
+     return fn;
+ }
+ 
+@@ -4017,6 +4642,8 @@ void spu_indirect_branch(spu_context* ctx)
+                                 "pc=0x%05X -> overlay image %d\n", codeBase, ctx->pc & SPU_LS_MASK, img);
+                 }
+                 fn = spu_lookup(ctx->pc, img);
++                if (__builtin_expect(g_spu_job_stat != 0, 0) && fn)   /* [GT6 0270, Phase 6A-3] */
++                    spu_js_enter_bucket(ctx, spu_js_bucket_of_image(img));
+             }
+         }
+     }
+@@ -4038,6 +4665,8 @@ void spu_indirect_branch(spu_context* ctx)
+                       ((uint32_t)ctx->ls[ctx->pc+2] << 8) | ctx->ls[ctx->pc+3];
+         if (w0 != 0)
+             fn = spu_lookup(ctx->pc, 1);
++        if (__builtin_expect(g_spu_job_stat != 0, 0) && fn)   /* [GT6 0270, Phase 6A-3] image 1, the job image */
++            spu_js_enter_bucket(ctx, spu_js_bucket_of_image(1));
+     }
+     /* Null-code PM job (empty buffer): return control to the dispatcher's own
+      * host-call bracket so its post-job continuation runs the completion
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 0ae56d4..90324f0 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -19,6 +19,7 @@
+ #include "../../include/ps3emu/log_first.h"
+ #include "../../include/ps3emu/ps3_ftrace.h"   /* park-write probe (PS3_FTRACE) */
+ #include "spu_coherency.h"
++#include "spu_job_stat.h"   /* [GT6 0270, Phase 6A-3] opt-in SPU job profiler: DMA bytes and copy time */
+ #include <stdint.h>
+ #include <string.h>
+ #include <stdlib.h>
+@@ -617,7 +618,9 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+               }
+           } }
+         /* GET: main memory -> local store */
++        const unsigned long long js_t0 = SPU_JS_TSC();   /* [GT6 0270, Phase 6A-3] 0 when the profiler is off */
+         memcpy(ls_ptr, ea_ptr, size);
++        if (js_t0) spu_js_dma_done(spu, js_t0, size, ea, 0);
+         /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
+          * dword = the completion-word EA arriving in a job buffer. */
+         { static int s_se = -1; if (s_se < 0) s_se = getenv("SPU_STACKEA_WATCH") ? 1 : 0;
+@@ -693,6 +696,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+          * reserved between the scan and the end of the copy. That peer's
+          * snapshot may be torn, so it gets its event and loses its reservation
+          * rather than committing against a line it never saw whole. */
++        const unsigned long long js_t0 = SPU_JS_TSC();   /* [GT6 0270, Phase 6A-3] 0 when the profiler is off */
+         {
+             extern int  spu_coh_is_reserved(uint32_t);
+             extern void spu_coh_notify_write(uint32_t);
+@@ -755,6 +759,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                 }
+             }
+         }
++        if (js_t0) spu_js_dma_done(spu, js_t0, size, ea, 1);
+         /* Tell whoever is listening where this PUT landed.
+          *
+          * A title whose SPUs build the RSX command stream never tells libgcm
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+index f1a4267..59dc52c 100644
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -8,6 +8,7 @@
+ #include <time.h>
+ #include "spu_interp.h"
+ #include "spu_helpers.h"
++#include "spu_job_stat.h"   /* [GT6 0270, Phase 6A-3] opt-in SPU job profiler */
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+@@ -559,7 +560,7 @@ static void interp_capture(const spu_context* ctx, uint32_t start, uint32_t stop
+             ok ? "saved" : "incomplete", base);
+ }
+ 
+-uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
++static uint32_t spu_interp_run_until_impl(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
+     int capture_pending = interp_capture_on(ctx);
+     if (interp_stats_on(ctx)) {
+         /* Credit an entry inside a resident code region to the image that
+@@ -739,6 +740,20 @@ uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t sto
+     }
+ }
+ 
++/* [GT6 0270, Phase 6A-3] The job profiler counts the time between entry and return as INTERP. Every caller (the three
++ * in spu_channels.c, spu_dispatch, spu_interp_run) comes through here; the rejoin probes inside the loop ask
++ * spu_lifted_lookup, which does not flip the bucket while this bracket is open. Off: one test, then the same call. */
++uint32_t spu_interp_run_until(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
++    if (__builtin_expect(g_spu_job_stat != 0, 0)) {
++        int frame_marker = 0;
++        spu_js_interp_enter(ctx, start_lsa, &frame_marker);
++        const uint32_t r = spu_interp_run_until_impl(ctx, start_lsa, stop_lsa);
++        spu_js_interp_leave();
++        return r;
++    }
++    return spu_interp_run_until_impl(ctx, start_lsa, stop_lsa);
++}
++
+ void spu_dispatch(spu_context* ctx, uint32_t target) {
+     for (;;) {
+         target &= 0x3FFFC;
+diff --git a/runtime/spu/spu_job_stat.h b/runtime/spu/spu_job_stat.h
+new file mode 100644
+index 0000000..0ab8608
+--- /dev/null
++++ b/runtime/spu/spu_job_stat.h
+@@ -0,0 +1,71 @@
++/* [GT6 0270, Phase 6A-3] Opt-in CPU profiler of the SPU host threads, split by recompiled program image.
++ *
++ * GT6_SPU_JOB_STAT=1 turns it on (default off), GT6_SPU_JOB_STAT_OUT=<csv path> also writes a CSV. The state is
++ * thread-local and lives in spu_channels.c; this header only carries what the other SPU files need to call it.
++ * With the switch off every hook is one predicted-not-taken test of g_spu_job_stat and nothing else.
++ */
++#ifndef SPU_JOB_STAT_H
++#define SPU_JOB_STAT_H
++
++#include <stdint.h>
++#include "spu_context.h"
++
++#if defined(_WIN32)
++#include <intrin.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* The switch, and the calls the other SPU files make into the profiler. Both are "pick any one" definitions of this
++ * header, not externals of spu_channels.c: a program that includes spu_dma.h or links spu_interp.c without
++ * spu_channels.c (the stand-alone SPU tests with their own channel stubs) links as before, and there the switch
++ * stays 0 and the pointers NULL. spu_channels.c fills the pointers and then sets the switch, once, in a CRT
++ * initializer before any SPU thread exists; nothing writes them afterwards. */
++typedef struct spu_js_calls {
++    /* Interpreter bracket (spu_interp.c): bucket INTERP between enter and leave. `frame` is the address of a local
++     * of the caller, used only to notice an enter whose matching leave was skipped by a longjmp. */
++    void (*interp_enter)(const spu_context* ctx, uint32_t pc, void* frame);
++    void (*interp_leave)(void);
++    /* One finished MFC copy (spu_dma.h): t0 is the __rdtsc() taken before the copy. */
++    void (*dma_done)(const spu_context* ctx, uint64_t t0, uint32_t size, uint64_t ea, int is_put);
++} spu_js_calls;
++extern int g_spu_job_stat;
++extern spu_js_calls g_spu_js_calls;
++__declspec(selectany) int g_spu_job_stat = 0;
++__declspec(selectany) spu_js_calls g_spu_js_calls = {0, 0, 0};
++
++#ifdef __cplusplus
++}
++#endif
++
++#define SPU_JS_ON() __builtin_expect(g_spu_job_stat != 0, 0)
++/* The time stamp that starts a DMA measurement: 0 when the profiler is off. */
++#define SPU_JS_TSC() (SPU_JS_ON() ? __rdtsc() : (unsigned long long)0)
++
++static inline void spu_js_interp_enter(const spu_context* ctx, uint32_t pc, void* frame)
++{
++    if (g_spu_js_calls.interp_enter) g_spu_js_calls.interp_enter(ctx, pc, frame);
++}
++static inline void spu_js_interp_leave(void)
++{
++    if (g_spu_js_calls.interp_leave) g_spu_js_calls.interp_leave();
++}
++static inline void spu_js_dma_done(const spu_context* ctx, uint64_t t0, uint32_t size, uint64_t ea, int is_put)
++{
++    if (g_spu_js_calls.dma_done) g_spu_js_calls.dma_done(ctx, t0, size, ea, is_put);
++}
++
++#else  /* not Windows: the profiler does not exist, every hook compiles away */
++
++#define g_spu_job_stat 0
++#define SPU_JS_ON() 0
++#define SPU_JS_TSC() ((unsigned long long)0)
++static inline void spu_js_interp_enter(const spu_context* ctx, uint32_t pc, void* frame) { (void)ctx; (void)pc; (void)frame; }
++static inline void spu_js_interp_leave(void) {}
++static inline void spu_js_dma_done(const spu_context* ctx, uint64_t t0, uint32_t size, uint64_t ea, int is_put)
++{ (void)ctx; (void)t0; (void)size; (void)ea; (void)is_put; }
++
++#endif
++
++#endif /* SPU_JOB_STAT_H */

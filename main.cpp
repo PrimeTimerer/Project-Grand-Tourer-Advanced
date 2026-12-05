@@ -381,7 +381,15 @@ static void gt6_ab_tick(int sec)
                 else if (!strcmp(name, "wd")) g_spu_dma_repeat_precise = v;
                 else if (!strcmp(name, "usleep")) g_sys_usleep_precise = v;
                 else if (!strcmp(name, "spin")) g_spu_ch_spin_us = v;
+#if defined(GT6_SPU_ASSUME_RZ) && GT6_SPU_ASSUME_RZ
+                /* [GT6 0272, Phase 6B-1] this build's lifted SPU code has no per-op float mode test: the mode cannot be switched. */
+                else if (!strcmp(name, "rz")) {
+                    static int s_rz_note = 0;
+                    if (!s_rz_note++) fprintf(stderr, "[gt6] A/B \"rz\" ignored: this build assumes the SPU float mode (rebuild with -DGT6_SPU_ASSUME_RZ=OFF to switch it)\n");
+                }
+#else
                 else if (!strcmp(name, "rz")) g_spu_float_rz = v ? 1 : 0;
+#endif
                 else if (!strcmp(name, "unmark")) g_spu_coh_unmark_ms = v < 0 ? 0 : v;
                 else if (!strcmp(name, "vreuse")) g_ld_vreuse_stats = v ? 1 : 0;
                 else if (!strcmp(name, "frun")) g_gcm_method_run = v ? 1 : 0;
@@ -584,7 +592,8 @@ static void ab_start(void)
             {"a8avx", PS3_AB_A8DEC1_AVX2},    /* [GT6 0185] the a8dec1 loop eight vertices at once (AVX2) */
             {"intsw", PS3_AB_SPU_INTSW},      /* [GT6 0186] the SPU interrupt-switch idiom branches on directly */
             {"fastirq", PS3_AB_SPU_FAST_IRQ},  /* [GT6 0187] the fast dispatch inside an SPU interrupt handler too */
-            {"mirhalf", PS3_AB_MIRROR_HALF}};   /* [GT6 0265] the rear-view mirror pass every other frame */
+            {"mirhalf", PS3_AB_MIRROR_HALF},    /* [GT6 0265] the rear-view mirror pass every other frame */
+            {"lowprio", PS3_AB_LOWCORE_PRIO}};  /* [GT6 0266] the pipeline warm-up stands back on a busy low-core CPU */
         char buf[256];
         strncpy(buf, e, sizeof(buf) - 1); buf[sizeof(buf) - 1] = 0;
         for (char* t = strtok(buf, ",; "); t; t = strtok(NULL, ",; ")) {
@@ -1432,7 +1441,14 @@ int main(int argc, char** argv)
      * job code then does fa/fs/fm/fma with one native op a vector instead of a widening to double (a third of the
      * SPU threads' busy time in the heavy part of a lap, run239). Same bits either way - the kit's
      * tests/test_spu_float_exact.c (447 M lanes in each mode) and test_spu_float_rz_x86.c. SPU_FLOAT_RZ=0 = off. */
+#if defined(GT6_SPU_ASSUME_RZ) && GT6_SPU_ASSUME_RZ
+    /* [GT6 0272, Phase 6B-1] the lifted SPU code of this build assumes the mode (cmake GT6_SPU_ASSUME_RZ): always on. */
+    { const char* e = getenv("SPU_FLOAT_RZ");
+      if (e && *e == '0') fprintf(stderr, "[gt6] SPU_FLOAT_RZ=0 is ignored: this build's SPU code assumes the SPU float mode (round toward zero). Rebuild with -DGT6_SPU_ASSUME_RZ=OFF to turn it off.\n");
+      g_spu_float_rz = 1; }
+#else
     { const char* e = getenv("SPU_FLOAT_RZ"); g_spu_float_rz = (e && *e == '0') ? 0 : 1; }
+#endif
     ps3_sampler_start();     /* no-op unless PS3_SAMPLE=<ms> or PS3_SAMPLE_MULTI=<names> */
 
     g_ps3_guest_caller = harness_guest_caller;

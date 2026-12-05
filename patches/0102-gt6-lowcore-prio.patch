@@ -1,0 +1,239 @@
+diff --git a/include/ps3emu/ps3_ab.h b/include/ps3emu/ps3_ab.h
+index bd51889..8cf9098 100644
+--- a/include/ps3emu/ps3_ab.h
++++ b/include/ps3emu/ps3_ab.h
+@@ -48,6 +48,9 @@ extern volatile unsigned g_ps3_ab_on_bits; /* [GT6 0172] the switches of the mas
+                                      * inside an interrupt handler (all but the irete) */
+ #define PS3_AB_MIRROR_HALF 0x40000u /* LD_MIRROR_HALF ([GT6 0265], rsx_live_draw.c): the rear-view mirror pass drawn every
+                                      * other frame */
++#define PS3_AB_LOWCORE_PRIO 0x100000u /* GT6_LOWCORE_PRIO ([GT6 0266], rsx_pso_warmup.h): the background recipes of the pipeline
++                                     * warm-up stand back while the process is using nearly all of its processors, and are
++                                     * built at idle priority */
+ 
+ static inline int ps3_ab_on(unsigned bit, int env_on)
+ {
+diff --git a/libs/video/rsx_pso_warmup.h b/libs/video/rsx_pso_warmup.h
+index 6473d6c..eddea5d 100644
+--- a/libs/video/rsx_pso_warmup.h
++++ b/libs/video/rsx_pso_warmup.h
+@@ -93,6 +93,7 @@ typedef struct ld_pw_job {
+     struct ld_pw_job* next;
+     ld_pw_entry* entry; /* non-NULL: load/build. NULL: write record. */
+     ld_pw_record* record;
++    int urgent; /* [GT6 0266] a recipe a draw is waiting for (put at the head); never held back */
+ } ld_pw_job;
+ 
+ static struct {
+@@ -122,6 +123,67 @@ static struct {
+     uint64_t runtime_submitted, runtime_full, record_quota_full;
+ } g_ld_pw;
+ 
++/* [GT6 0266] GT6_LOWCORE_PRIO=1 (default off; in-run A/B: GT6_AB=lowprio; busy threshold GT6_LOWCORE_BUSY=<50..100>, default 80).
++ * Measured on a 4-core / 8-thread PC: the two warm-up workers take about 20 % of one core through a whole race, while the
++ * process as a whole uses 87 % of its 8 logical processors and cannot hold 60 fps. With the switch on, a BACKGROUND recipe
++ * (a start-up catalog recipe: entry set, not urgent) is built only while the process uses less than the busy share of its
++ * processors; when it is busier, only worker 0 takes one every LD_PW_HOLD_MS (a slow trickle, so the catalog never stops
++ * entirely) and the others stand back (a timed wait on the condition variable, never a spin). A recipe a draw is waiting
++ * for (urgent, at the head) and a record write (put at the head while the switch is on) are never held back.
++ * While the process is not busy, a background recipe is built at IDLE priority, but only around the driver's
++ * CreateGraphicsPipelineState call: a worker must never hold g_ld_pw.lock at idle priority (a starved lock holder would
++ * stall the drawing thread). A trickle recipe (taken while busy) keeps the workers' usual below-normal priority: the drawing
++ * thread may come to wait for exactly that recipe (ld_pw_take_ex, state 1), and an idle-priority build on a full CPU could
++ * keep it waiting. With the switch off nothing changes: same queue order, same priorities, same waits. The counters are
++ * plain statics, not part of g_ld_pw. Worker 0 writes a "[pso-lowprio]" line every 5 s while the switch is on. */
++#define LD_PW_HOLD_MS 200u
++static int g_ld_pw_lowprio_env;
++static int g_ld_pw_busy_percent = 80;
++static volatile LONG g_ld_pw_lp_idle_builds, g_ld_pw_lp_stood_back, g_ld_pw_lp_trickle;
++static int g_ld_pw_lp_last_cpu;
++
++/* Evaluated every time, never cached: an in-run A/B flips it every few seconds. The in-run A/B exists only where the
++ * including file has ps3emu/ps3_ab.h before this header (rsx_live_draw.c); this header's own unit tests
++ * (tests/test_pso_*.c) do not, and have the environment switch alone. */
++#if defined(PS3_AB_H) && defined(PS3_AB_LOWCORE_PRIO)
++static int ld_pw_lowprio(void) { return ps3_ab_on(PS3_AB_LOWCORE_PRIO, g_ld_pw_lowprio_env); }
++static int ld_pw_lowprio_ab(void) { return (g_ps3_ab_mask & PS3_AB_LOWCORE_PRIO) != 0; }
++#else
++static int ld_pw_lowprio(void) { return g_ld_pw_lowprio_env; }
++static int ld_pw_lowprio_ab(void) { return 0; }
++#endif
++
++/* The share (0..100) of its allowed logical processors this process used since the previous measurement (a quarter second
++ * or more ago; the performance counter, not the 16 ms tick, so the share is not off by several per cent). Called only with
++ * g_ld_pw.lock held, so there is one caller at a time and the static state needs no lock of its own. */
++static int ld_pw_cpu_percent(void)
++{
++    static LONGLONG last_qpc, qpf;
++    static ULONGLONG last_cpu;
++    static int have;
++    FILETIME creation, exit_time, kernel, user;
++    LARGE_INTEGER now;
++    if (!qpf) { LARGE_INTEGER f; qpf = (QueryPerformanceFrequency(&f) && f.QuadPart > 0) ? f.QuadPart : 1; }
++    QueryPerformanceCounter(&now);
++    if (have && (now.QuadPart - last_qpc) * 4 < qpf) return g_ld_pw_lp_last_cpu;
++    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user)) return g_ld_pw_lp_last_cpu;
++    const ULONGLONG cpu = (((ULONGLONG)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
++                          (((ULONGLONG)user.dwHighDateTime << 32) | user.dwLowDateTime); /* 100 ns units */
++    if (!have) { have = 1; last_qpc = now.QuadPart; last_cpu = cpu; g_ld_pw_lp_last_cpu = 0; return 0; }
++    DWORD_PTR pmask = 0, smask = 0;
++    unsigned procs = 0;
++    if (GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask))
++        for (; pmask; pmask &= pmask - 1u) ++procs;
++    if (!procs) { SYSTEM_INFO si; GetSystemInfo(&si); procs = si.dwNumberOfProcessors; }
++    if (!procs) procs = 1;
++    const double wall_s = (double)(now.QuadPart - last_qpc) / (double)qpf;
++    const double used_s = (double)(cpu >= last_cpu ? cpu - last_cpu : 0) / 1e7;
++    int pct = (int)(used_s * 100.0 / (wall_s * (double)procs) + 0.5);
++    if (pct > 100) pct = 100;
++    last_qpc = now.QuadPart; last_cpu = cpu; g_ld_pw_lp_last_cpu = pct;
++    return pct;
++}
++
+ static void ld_pw_progress(void)
+ {
+     if (!InterlockedCompareExchange(&g_ld_pw.discovered, 0, 0) ||
+@@ -366,7 +428,7 @@ static int ld_pw_unpack(ld_pw_record* r, size_t size,
+     return pd->pRootSignature != NULL;
+ }
+ 
+-static void ld_pw_prepare(ld_pw_entry* e)
++static void ld_pw_prepare(ld_pw_entry* e, int idle)
+ {
+     if (InterlockedCompareExchange(&e->state, 1, 0) != 0) return;
+     char path[MAX_PATH]; FILE* f = NULL; ld_pw_record* r = e->pending;
+@@ -400,8 +462,12 @@ static void ld_pw_prepare(ld_pw_entry* e)
+     }
+     if (!pso) {
+         InterlockedIncrement(&g_ld_pw.driver_builds);
++        /* [GT6 0266] idle priority ONLY around the driver's build; g_ld_pw.lock is never held here (a starved lock holder
++         * would stall the drawing thread) */
++        if (idle) { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE); InterlockedIncrement(&g_ld_pw_lp_idle_builds); }
+         g_ld_pw.device->lpVtbl->CreateGraphicsPipelineState(
+             g_ld_pw.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
++        if (idle) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+     }
+ done:
+     if (f) fclose(f);
+@@ -449,19 +515,48 @@ static void ld_pw_write(ld_pw_record* r)
+     free(r);
+ }
+ 
+-static DWORD WINAPI ld_pw_worker(LPVOID unused)
++static DWORD WINAPI ld_pw_worker(LPVOID param)
+ {
+-    (void)unused;
++    const unsigned index = (unsigned)(uintptr_t)param;
++    ULONGLONG last_trickle = 0; /* worker 0 only: when it last took a background recipe while the process was busy */
++    ULONGLONG last_note = 0;    /* worker 0 only: when it last wrote the [pso-lowprio] line */
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+     for (;;) {
+         AcquireSRWLockExclusive(&g_ld_pw.lock);
+-        while (!g_ld_pw.head && !g_ld_pw.stop)
+-            SleepConditionVariableSRW(&g_ld_pw.wake, &g_ld_pw.lock, INFINITE, 0);
+-        ld_pw_job* job = g_ld_pw.head;
++        ld_pw_job* job = NULL;
++        int idle = 0;     /* [GT6 0266] a background recipe taken with the switch on while the process is not busy */
++        int switched = 0; /* [GT6 0266] the taken job is a background recipe and the switch was on */
++        for (;;) {
++            if (g_ld_pw.stop) { job = g_ld_pw.head; break; }
++            if (!g_ld_pw.head) { SleepConditionVariableSRW(&g_ld_pw.wake, &g_ld_pw.lock, INFINITE, 0); continue; }
++            ld_pw_job* h = g_ld_pw.head;
++            if (!(h->entry && !h->urgent) || !ld_pw_lowprio()) { job = h; break; }
++            switched = 1;
++            if (ld_pw_cpu_percent() < g_ld_pw_busy_percent) { job = h; idle = 1; break; }
++            if (index == 0) {
++                const ULONGLONG now = GetTickCount64();
++                if (now - last_trickle >= LD_PW_HOLD_MS) {
++                    last_trickle = now; InterlockedIncrement(&g_ld_pw_lp_trickle);
++                    job = h; break; /* at the workers' usual priority: the drawing thread may come to wait for it */
++                }
++            }
++            InterlockedIncrement(&g_ld_pw_lp_stood_back);
++            SleepConditionVariableSRW(&g_ld_pw.wake, &g_ld_pw.lock, LD_PW_HOLD_MS, 0);
++        }
+         if (job) { g_ld_pw.head = job->next; if (!g_ld_pw.head) g_ld_pw.tail = NULL; }
+         const int stop = g_ld_pw.stop;
++        const int cpu_seen = g_ld_pw_lp_last_cpu;
+         ReleaseSRWLockExclusive(&g_ld_pw.lock);
+         if (!job) break;
++        if (switched && index == 0) { /* what the workers see, every 5 s while the switch is on (outside the lock) */
++            const ULONGLONG now = GetTickCount64();
++            if (now - last_note >= 5000u) {
++                last_note = now;
++                fprintf(stderr, "[pso-lowprio] cpu=%d%% busy_at=%d%% idle_builds=%ld stood_back=%ld trickle=%ld\n",
++                        cpu_seen, g_ld_pw_busy_percent, (long)g_ld_pw_lp_idle_builds, (long)g_ld_pw_lp_stood_back,
++                        (long)g_ld_pw_lp_trickle);
++            }
++        }
+         if (job->entry) {
+             if (stop || !ld_prepare_enter(&g_ld_pw.stop)) {
+                 if (InterlockedCompareExchange(&job->entry->state, 3, 0) == 0) {
+@@ -469,7 +564,7 @@ static DWORD WINAPI ld_pw_worker(LPVOID unused)
+                     WakeByAddressAll((PVOID)&job->entry->state);
+                     InterlockedIncrement(&g_ld_pw.completed); ld_pw_progress();
+                 }
+-            } else { ld_pw_prepare(job->entry); ld_prepare_leave(); }
++            } else { ld_pw_prepare(job->entry, idle); ld_prepare_leave(); }
+         } else ld_pw_write(job->record);
+         free(job);
+     }
+@@ -485,7 +580,11 @@ static int ld_pw_enqueue(ld_pw_entry* entry, ld_pw_record* record)
+     if (!job) return 0;
+     job->entry = entry; job->record = record;
+     AcquireSRWLockExclusive(&g_ld_pw.lock);
+-    if (g_ld_pw_front && entry) {
++    /* [GT6 0266] an urgent recipe is marked; with the switch on a record write also goes to the head (not marked), so it is
++     * not stuck behind background recipes that stand back. With the switch off the order is as before. */
++    const int urgent = g_ld_pw_front && entry;
++    if (urgent) job->urgent = 1;
++    if (urgent || (!entry && ld_pw_lowprio())) {
+         job->next = g_ld_pw.head; g_ld_pw.head = job;
+         if (!g_ld_pw.tail) g_ld_pw.tail = job;
+     } else {
+@@ -518,8 +617,15 @@ static void ld_pw_start(ID3D12Device* dev, ID3D12PipelineLibrary* lib,
+     if (count > 8u) count = 8u;
+     setting = getenv("LD_PSO_PREWARM_THREADS");
+     if (setting) { const int n = atoi(setting); if (n >= 1 && n <= 8) count = (unsigned)n; }
++    /* [GT6 0266] the switch and its counters, set before any worker exists */
++    { const char* lp = getenv("GT6_LOWCORE_PRIO");
++      g_ld_pw_lowprio_env = (lp && lp[0] == '1') ? 1 : 0;
++      g_ld_pw_busy_percent = 80;
++      lp = getenv("GT6_LOWCORE_BUSY");
++      if (lp) { const int b = atoi(lp); if (b >= 50 && b <= 100) g_ld_pw_busy_percent = b; }
++      g_ld_pw_lp_idle_builds = g_ld_pw_lp_stood_back = g_ld_pw_lp_trickle = 0; g_ld_pw_lp_last_cpu = 0; }
+     for (unsigned i = 0; i < count; ++i) {
+-        HANDLE t = CreateThread(NULL, 0, ld_pw_worker, NULL, 0, NULL);
++        HANDLE t = CreateThread(NULL, 0, ld_pw_worker, (LPVOID)(uintptr_t)i, 0, NULL);
+         if (t) g_ld_pw.threads[g_ld_pw.thread_count++] = t;
+     }
+     if (!g_ld_pw.thread_count) return;
+@@ -553,6 +659,9 @@ static void ld_pw_start(ID3D12Device* dev, ID3D12PipelineLibrary* lib,
+     fprintf(stderr, "[pso-prewarm] queued %u exact recipes, %u workers, '%s' resident_limit=%u runtime_reserve=%u\n",
+             g_ld_pw.entry_count, g_ld_pw.thread_count, g_ld_pw.dir,
+             (unsigned)LD_PW_LIMIT, (unsigned)LD_PW_RUNTIME_RESERVE);
++    if (g_ld_pw_lowprio_env || ld_pw_lowprio_ab())
++        fprintf(stderr, "[pso-lowprio] switch env=%d ab_mask=%d busy_percent=%d hold_ms=%u\n",
++                g_ld_pw_lowprio_env, ld_pw_lowprio_ab(), g_ld_pw_busy_percent, (unsigned)LD_PW_HOLD_MS);
+     InterlockedExchange(&g_ld_pw.discovered, 1); ld_pw_progress();
+ }
+ 
+@@ -571,7 +680,7 @@ static ID3D12PipelineState* ld_pw_take_ex(const D3D12_GRAPHICS_PIPELINE_STATE_DE
+     if (!wait && InterlockedCompareExchange(&e->state,0,0)!=2) return NULL;
+     /* Promote a requested queued recipe: prepare it on this thread instead of
+      * waiting behind unrelated tracks. An already running job has sole ownership. */
+-    if (InterlockedCompareExchange(&e->state, 0, 0) == 0) ld_pw_prepare(e);
++    if (InterlockedCompareExchange(&e->state, 0, 0) == 0) ld_pw_prepare(e, 0);
+     LONG state;
+     if ((state = InterlockedCompareExchange(&e->state, 0, 0)) == 1) g_ld_pw.waits++;
+     while ((state = InterlockedCompareExchange(&e->state, 0, 0)) == 1)
+@@ -705,6 +814,10 @@ static void ld_pw_stop(void)
+             (unsigned long long)g_ld_pw.skipped_records, g_ld_pw.library_hits, g_ld_pw.driver_builds,
+             g_ld_pw.unique_blobs, (unsigned long long)g_ld_pw.retained,
+             (unsigned long long)g_ld_pw.deduplicated_bytes);
++    if (g_ld_pw_lowprio_env || g_ld_pw_lp_idle_builds || g_ld_pw_lp_stood_back || g_ld_pw_lp_trickle)
++        fprintf(stderr, "[pso-lowprio] env=%d busy_percent=%d idle_builds=%ld stood_back=%ld trickle=%ld last_cpu_percent=%d\n",
++                g_ld_pw_lowprio_env, g_ld_pw_busy_percent, (long)g_ld_pw_lp_idle_builds, (long)g_ld_pw_lp_stood_back,
++                (long)g_ld_pw_lp_trickle, g_ld_pw_lp_last_cpu);
+     fprintf(stderr, "[pso-prewarm] rejection(file/budget/driver)=%ld/%ld/%ld cancelled=%ld\n",
+             g_ld_pw.rejected_file, g_ld_pw.rejected_budget, g_ld_pw.rejected_driver, g_ld_pw.cancelled);
+     fprintf(stderr, "[pso-prewarm] capacity startup=%u resident=%u/%u runtime_submitted=%llu runtime_full=%llu recorded=%u/%u quota_full=%llu\n",

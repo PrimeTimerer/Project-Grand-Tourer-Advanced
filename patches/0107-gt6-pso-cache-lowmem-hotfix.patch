@@ -1,0 +1,864 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 3402454..1142aaa 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -10094,12 +10094,18 @@ static void ld_pso_library_save(int force)
+      * 4,000 or more worker stores since the last save was started, and - once - the warm-up completing with something
+      * to save. The same single-save guard and the same background thread. */
+     static LONG stores_at_save = 0;
++    static LONG gen_at_save = 0; /* [GT6 0271, Phase 6B-0] the generation when the last save was started */
+     static int complete_seen = 0, complete_pending = 0;
+     const int disk = ld_pw_disk_cache_on();
+-    const int have = ld_pso_library_gen() != g_pso_lib_saved_gen;
+-    if (disk && !complete_seen && ld_pw_complete()) { complete_seen = 1; complete_pending = have; }
++    const LONG gen_now = ld_pso_library_gen();
++    const int have = gen_now != g_pso_lib_saved_gen;
++    /* [GT6 0271, Phase 6B-0] no completion save when fewer than 64 states are new since the last save was started (the
++     * timer / shutdown save takes them); the 4,000-store early save waits while 4,000 or more recipes are still left
++     * (its completion save follows shortly) */
++    if (disk && !complete_seen && ld_pw_complete()) { complete_seen = 1; complete_pending = have && (LONG)(gen_now - gen_at_save) >= 64; }
+     if (!have) return;
+-    const int early = disk && (complete_pending || (LONG)(g_ld_pw_lib_stores - stores_at_save) >= 4000);
++    const int early = disk && (complete_pending ||
++        ((LONG)(g_ld_pw_lib_stores - stores_at_save) >= 4000 && !(!complete_seen && ld_pw_remaining() < 4000)));
+     LARGE_INTEGER now, f; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
+     const LONGLONG every = ld_pso_library_save_every(f.QuadPart);
+     if (!every) return;                                                        /* at shutdown only */
+@@ -10108,7 +10114,7 @@ static void ld_pso_library_save(int force)
+         if (now.QuadPart - g_pso_lib_saved_qpc < every) return;
+     }
+     if (InterlockedCompareExchange(&g_pso_lib_saving, 1, 0) != 0) return;      /* the last one is still running */
+-    if (disk) { stores_at_save = g_ld_pw_lib_stores; complete_pending = 0; }
++    if (disk) { stores_at_save = g_ld_pw_lib_stores; gen_at_save = gen_now; complete_pending = 0; } /* [GT6 0271, Phase 6B-0] gen_at_save */
+     g_pso_lib_saved_qpc = now.QuadPart;
+     HANDLE t = sync ? NULL : CreateThread(NULL, 0, ld_pso_library_save_thread, NULL, 0, NULL);
+     if (t) { SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(t); return; }
+@@ -11172,8 +11178,10 @@ static ID3D12PipelineState* build_pso(
+     pso = ld_pw_take(&pd, point_draw ? 1u : 0u);
+     const int prewarmed = pso != NULL;
+     HRESULT hr = pso ? S_OK : E_FAIL;
++    int lib_busy = 0; /* [GT6 0271, Phase 6B-0] a serialise held the library lock: no wait, no store of this state */
+     if (!pso && g_pso_lib) {
+         hr = ld_pw_library_load(g_pso_lib, lib_name, &pd, &pso);
++        lib_busy = hr == LD_PW_E_BUSY; /* hr is overwritten by CreateGraphicsPipelineState below */
+         if (SUCCEEDED(hr)) g_pso_lib_loaded++;
+         else pso = NULL;
+     }
+@@ -11183,7 +11191,8 @@ static ID3D12PipelineState* build_pso(
+         if (SUCCEEDED(hr) && g_pso_lib && lib_name[0]) {
+             g_pso_lib_built++;
+             /* [GT6 0269, Phase 6A-2] with the disk cache on the store goes through the shared library lock (off: raw call) */
+-            if (SUCCEEDED(ld_pw_disk_cache_on() ? ld_pw_library_store(g_pso_lib, lib_name, pso)
++            if (!lib_busy && /* [GT6 0271, Phase 6B-0] busy load: skip the store */
++                SUCCEEDED(ld_pw_disk_cache_on() ? ld_pw_library_store(g_pso_lib, lib_name, pso)
+                                                 : g_pso_lib->lpVtbl->StorePipeline(g_pso_lib, lib_name, pso))) {
+                 g_pso_lib_dirty = 1;
+                 InterlockedIncrement(&g_pso_lib_gen);
+diff --git a/libs/video/rsx_pso_warmup.h b/libs/video/rsx_pso_warmup.h
+index 2793194..35f3e83 100644
+--- a/libs/video/rsx_pso_warmup.h
++++ b/libs/video/rsx_pso_warmup.h
+@@ -11,10 +11,12 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <windows.h>
++#include <bcrypt.h> /* [GT6 0271, Phase 6B-0] SHA-256 (CNG) for the digest check of a recipe whose DXBC was released */
+ #include <d3d12.h>
+ #include "rsx_prepare_control.h"
+ #if defined(_MSC_VER)
+ #pragma comment(lib, "synchronization.lib")
++#pragma comment(lib, "bcrypt.lib")
+ #endif
+ 
+ /* A learned catalog must not occupy the slots needed by exact pipelines first
+@@ -71,7 +73,9 @@ typedef struct ld_pw_record {
+ 
+ /* Many states share exactly the same DXBC. Retaining a full copy per recipe
+  * exhausted 256 MiB on GT6's 6,782 recipes, rejecting later known pipelines.
+- * Intern only byte-identical programs; hashes never establish equivalence. */
++ * Intern only byte-identical programs. [GT6 0271, Phase 6B-0] The 64-bit FNV key never establishes equivalence: while
++ * a recipe's payload is resident the bytes are compared; once the payload was released (the pipeline state exists)
++ * the SHA-256 digests kept in the entry are compared instead. */
+ typedef struct ld_pw_blob {
+     struct ld_pw_blob* next;
+     uint64_t hash;
+@@ -92,6 +96,12 @@ typedef struct ld_pw_entry {
+     const ld_pw_record* packed;
+     uint32_t packed_size;
+     uint32_t hot_seq; /* [GT6 0269, Phase 6A-2] 0 = not handed to a draw in this run; else the order of first use */
++    /* [GT6 0271, Phase 6B-0] startup: 1 = created by ld_pw_discover_disk and not finished yet (packed may point into the
++     * mapping). dxbc_released: the shaders[] references were dropped once the state existed; sha[] holds the SHA-256 of
++     * VS / PS / GS (zero bytes for an absent stage) that ld_pw_take_ex compares instead of the bytes. */
++    uint32_t startup;
++    uint32_t dxbc_released;
++    uint8_t sha[3][32];
+ } ld_pw_entry;
+ 
+ typedef struct ld_pw_job {
+@@ -222,6 +232,11 @@ static SRWLOCK g_pso_lib_rwlock;
+ static volatile LONG g_ld_pw_lock_waits;    /* times a load/store found the shared lock taken (a serialise was running) */
+ static volatile LONG g_ld_pw_draw_waits;    /* ... of them on a thread that is not a warm-up worker: the drawing thread */
+ static volatile LONG g_ld_pw_draw_wait_us;  /* ... and how long those waits took together, in microseconds */
++/* [GT6 0271, Phase 6B-0] the drawing thread (any thread that is not a warm-up worker) never waits for this lock now: it
++ * tries once and skips the library load / store when a serialise holds the lock. These skips are counted here; the
++ * two draw_wait counters above stay and are 0 from now on. */
++static volatile LONG g_ld_pw_draw_skips;
++#define LD_PW_E_BUSY HRESULT_FROM_WIN32(ERROR_BUSY)
+ static __declspec(thread) int t_ld_pw_worker; /* 1 on a warm-up worker thread */
+ static volatile LONG g_ld_pw_lib_stores;    /* states the workers stored into the library (the .c adds it to its save count) */
+ static volatile LONGLONG g_ld_pw_lib_bytes; /* the library's last known serialised size: the .c sets it, the workers refresh it */
+@@ -232,13 +247,70 @@ static ULONGLONG g_ld_pw_tick_last, g_ld_pw_hot_last;
+ static LONG g_ld_pw_tick_seen;              /* the sum of the counters the tick's last progress line showed */
+ static char g_ld_pw_cache_dir[MAX_PATH];
+ 
++/* [GT6 0271, Phase 6B-0] Limits by installed memory. LD_PSO_TEST_RAM_MB (a number > 0) stands in for the installed
++ * memory (tests); otherwise the physical memory of the machine. */
++static unsigned ld_pw_test_ram_env(void)
++{
++    const char* e = getenv("LD_PSO_TEST_RAM_MB");
++    const long v = (e && *e) ? atol(e) : 0;
++    return v > 0 ? (unsigned)v : 0u;
++}
++
++static unsigned ld_pw_ram_mb(void)
++{
++    const unsigned t = ld_pw_test_ram_env();
++    if (t) return t;
++    MEMORYSTATUSEX ms; memset(&ms, 0, sizeof(ms)); ms.dwLength = sizeof(ms);
++    if (!GlobalMemoryStatusEx(&ms)) return 0u;
++    return (unsigned)(ms.ullTotalPhys / 1048576ull);
++}
++
++/* The start-up recipe limit and the library cap by memory tier: up to 12 GB, up to 16 GB, more. A size of 0 (the
++ * memory could not be read) keeps the limits every machine had before the tiers existed. */
++static void ld_pw_tier_for(unsigned ram_mb, unsigned* startup_limit, unsigned* lib_mb)
++{
++    if (ram_mb && ram_mb <= 12288u) { *startup_limit = 8192u; *lib_mb = 256u; }
++    else if (ram_mb && ram_mb <= 16384u) { *startup_limit = 16384u; *lib_mb = 384u; }
++    else { *startup_limit = 49152u; *lib_mb = 1024u; }
++}
++
++/* LD_PSO_PREWARM_LIMIT (a number >= 1) wins over the tier; always clamped to the compile-time LD_PW_STARTUP_LIMIT. */
++static int ld_pw_limit_env_set(void)
++{
++    const char* e = getenv("LD_PSO_PREWARM_LIMIT");
++    return e && *e && atol(e) >= 1;
++}
++
++static unsigned ld_pw_startup_limit(void)
++{
++    unsigned limit = 0, mb = 0;
++    ld_pw_tier_for(ld_pw_ram_mb(), &limit, &mb);
++    if (ld_pw_limit_env_set()) limit = (unsigned)atol(getenv("LD_PSO_PREWARM_LIMIT"));
++    if (limit > (unsigned)LD_PW_STARTUP_LIMIT) limit = (unsigned)LD_PW_STARTUP_LIMIT;
++    return limit;
++}
++
++/* The limit this start used (set by ld_pw_start; the old path keeps the constant). */
++static unsigned g_ld_pw_startup_limit_used = (unsigned)LD_PW_STARTUP_LIMIT;
++
++/* LD_PSO_LIB_MAX_MB (existing) or LD_PSO_LIBRARY_MAX_MB (alias; the existing name wins): the text, or NULL when neither is set. */
++static const char* ld_pw_lib_env_text(void)
++{
++    const char* e = getenv("LD_PSO_LIB_MAX_MB");
++    if (e && *e) return e;
++    e = getenv("LD_PSO_LIBRARY_MAX_MB");
++    return (e && *e) ? e : NULL;
++}
++
+ static unsigned ld_pw_lib_cap_mb(void)
+ {
+     static int mb = -1;
+     if (mb < 0) {
+-        const char* e = getenv("LD_PSO_LIB_MAX_MB");
+-        long v = (e && *e) ? atol(e) : 1024;
+-        if (v != 0) { if (v < 256) v = 256; if (v > 4096) v = 4096; }
++        const char* e = ld_pw_lib_env_text();
++        long v;
++        if (e) v = atol(e);
++        else { unsigned limit = 0, tier_mb = 0; ld_pw_tier_for(ld_pw_ram_mb(), &limit, &tier_mb); v = (long)tier_mb; }
++        if (e && v != 0) { if (v < 256) v = 256; if (v > 4096) v = 4096; }
+         mb = (int)v;
+     }
+     return (unsigned)mb;
+@@ -265,9 +337,9 @@ static void ld_pw_print_progress(const char* tag, int with_tail)
+     fprintf(stderr, "[pso-prewarm] %s elapsed_ms=%llu %s", tag,
+         (unsigned long long)(GetTickCount64() - g_ld_pw.start_tick), fields);
+     if (with_tail)
+-        fprintf(stderr, " hot=%ld lock_waits=%ld draw_waits=%ld draw_wait_ms=%ld store_fail=%ld capped=%ld pack_bad=%ld",
++        fprintf(stderr, " hot=%ld lock_waits=%ld draw_waits=%ld draw_wait_ms=%ld store_fail=%ld capped=%ld pack_bad=%ld draw_skips=%ld",
+             g_ld_pw_hot_count, g_ld_pw_lock_waits, g_ld_pw_draw_waits, g_ld_pw_draw_wait_us / 1000,
+-            g_ld_pw.store_fail, g_ld_pw.store_capped, g_ld_pw.pack_bad);
++            g_ld_pw.store_fail, g_ld_pw.store_capped, g_ld_pw.pack_bad, (long)g_ld_pw_draw_skips); /* [GT6 0271, Phase 6B-0] draw_skips appended */
+     fputc('\n', stderr);
+ }
+ 
+@@ -278,6 +350,15 @@ static int ld_pw_complete(void)
+         (unsigned)InterlockedCompareExchange(&g_ld_pw.completed, 0, 0) >= g_ld_pw.entry_count;
+ }
+ 
++/* [GT6 0271, Phase 6B-0] Recipes of this start that are not done yet; 0x7FFFFFFF while the warm-up is not active or not
++ * discovered yet (nothing is known to be left). Used by the library save to hold back an early save. */
++static LONG ld_pw_remaining(void)
++{
++    if (!g_ld_pw.active || !InterlockedCompareExchange(&g_ld_pw.discovered, 0, 0)) return 0x7FFFFFFF;
++    const LONG left = (LONG)g_ld_pw.entry_count - InterlockedCompareExchange(&g_ld_pw.completed, 0, 0);
++    return left > 0 ? left : 0;
++}
++
+ static void ld_pw_progress(void)
+ {
+     if (!InterlockedCompareExchange(&g_ld_pw.discovered, 0, 0) ||
+@@ -313,17 +394,22 @@ static SRWLOCK* ld_pw_library_bucket(LPCWSTR name)
+ /* [GT6 0269, Phase 6A-2] The shared side of the library lock. A try first: a failed try means a serialise is running
+  * and this call has to wait; that is counted. On a thread that is not a warm-up worker (the drawing thread: a
+  * stalled frame) the wait is also timed, so a run's log says what the saves cost the picture. */
+-static void ld_pw_lib_shared_enter(void)
++/* [GT6 0271, Phase 6B-0] try_only != 0 (every thread that is not a warm-up worker): one try, no wait, no timing; on
++ * failure the skip is counted and 0 is returned (the lock is NOT held). try_only == 0: as before (a worker waits).
++ * Returns 1 with the shared lock held. */
++static int ld_pw_lib_shared_enter(int try_only)
+ {
+-    if (TryAcquireSRWLockShared(&g_pso_lib_rwlock)) return;
++    if (TryAcquireSRWLockShared(&g_pso_lib_rwlock)) return 1;
++    if (try_only) { InterlockedIncrement(&g_ld_pw_draw_skips); return 0; }
+     InterlockedIncrement(&g_ld_pw_lock_waits);
+-    if (t_ld_pw_worker) { AcquireSRWLockShared(&g_pso_lib_rwlock); return; }
++    if (t_ld_pw_worker) { AcquireSRWLockShared(&g_pso_lib_rwlock); return 1; }
+     LARGE_INTEGER t0, t1, f;
+     QueryPerformanceCounter(&t0);
+     AcquireSRWLockShared(&g_pso_lib_rwlock);
+     QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&f);
+     InterlockedIncrement(&g_ld_pw_draw_waits);
+     InterlockedExchangeAdd(&g_ld_pw_draw_wait_us, (LONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart));
++    return 1;
+ }
+ 
+ /* The exclusive side, for the serialise. The saving thread runs below normal priority: while it WAITS it must not
+@@ -355,7 +441,8 @@ static HRESULT ld_pw_library_load(ID3D12PipelineLibrary* library, LPCWSTR name,
+ {
+     SRWLOCK* lock = ld_pw_library_bucket(name);
+     const int shared = ld_pw_disk_cache_on();
+-    if (shared) ld_pw_lib_shared_enter();
++    /* [GT6 0271, Phase 6B-0] a thread that is not a warm-up worker never waits: busy = LD_PW_E_BUSY, library untouched */
++    if (shared && !ld_pw_lib_shared_enter(!t_ld_pw_worker)) return LD_PW_E_BUSY;
+     AcquireSRWLockExclusive(lock);
+     const HRESULT hr = library->lpVtbl->LoadGraphicsPipeline(
+         library, name, pd, &IID_ID3D12PipelineState, (void**)out);
+@@ -368,7 +455,7 @@ static HRESULT ld_pw_library_load(ID3D12PipelineLibrary* library, LPCWSTR name,
+ static HRESULT ld_pw_library_store(ID3D12PipelineLibrary* library, LPCWSTR name, ID3D12PipelineState* pso)
+ {
+     SRWLOCK* lock = ld_pw_library_bucket(name);
+-    ld_pw_lib_shared_enter();
++    if (!ld_pw_lib_shared_enter(!t_ld_pw_worker)) return LD_PW_E_BUSY; /* [GT6 0271, Phase 6B-0] see ld_pw_library_load */
+     AcquireSRWLockExclusive(lock);
+     const HRESULT hr = library->lpVtbl->StorePipeline(library, name, pso);
+     ReleaseSRWLockExclusive(lock);
+@@ -382,11 +469,13 @@ static HRESULT ld_pw_library_store(ID3D12PipelineLibrary* library, LPCWSTR name,
+ static void ld_pw_worker_store(LPCWSTR name, ID3D12PipelineState* pso)
+ {
+     if (ld_pw_lib_over_cap()) { InterlockedIncrement(&g_ld_pw.store_capped); return; }
+-    if (FAILED(ld_pw_library_store(g_ld_pw.library, name, pso))) { InterlockedIncrement(&g_ld_pw.store_fail); return; }
++    const HRESULT shr = ld_pw_library_store(g_ld_pw.library, name, pso);
++    if (shr == LD_PW_E_BUSY) return; /* [GT6 0271, Phase 6B-0] the drawing thread found a serialise running: skipped, not a failure */
++    if (FAILED(shr)) { InterlockedIncrement(&g_ld_pw.store_fail); return; }
+     InterlockedIncrement(&g_ld_pw.library_stored);
+     const LONG total = InterlockedIncrement(&g_ld_pw_lib_stores);
+     if (!(total & 255) && t_ld_pw_worker) {
+-        ld_pw_lib_shared_enter();
++        ld_pw_lib_shared_enter(0); /* [GT6 0271, Phase 6B-0] worker only, blocking as before */
+         const SIZE_T bytes = g_ld_pw.library->lpVtbl->GetSerializedSize(g_ld_pw.library);
+         ReleaseSRWLockShared(&g_pso_lib_rwlock);
+         g_ld_pw_lib_bytes = (LONGLONG)bytes;
+@@ -528,6 +617,25 @@ static uint64_t ld_pw_hash(const void* data, size_t n, uint64_t h)
+     return h;
+ }
+ 
++/* [GT6 0271, Phase 6B-0] SHA-256 on Windows CNG. One algorithm handle, opened lazily by whichever thread needs it first;
++ * the first to publish it wins, a loser closes its own. Returns 1 and the digest, or 0 on any failure. A zero-length
++ * stage gives 32 zero bytes (and success): an absent GS has no digest. */
++static void* volatile g_ld_pw_sha_alg;
++static int ld_pw_sha256(const void* bytes, size_t len, uint8_t out[32])
++{
++    if (!len) { memset(out, 0, 32); return 1; }
++    if (!bytes || len > 0x7FFFFFFFu) return 0;
++    BCRYPT_ALG_HANDLE h = (BCRYPT_ALG_HANDLE)g_ld_pw_sha_alg;
++    if (!h) {
++        BCRYPT_ALG_HANDLE mine = NULL;
++        if (BCryptOpenAlgorithmProvider(&mine, BCRYPT_SHA256_ALGORITHM, NULL, 0) < 0 || !mine) return 0;
++        void* prev = InterlockedCompareExchangePointer(&g_ld_pw_sha_alg, (void*)mine, NULL);
++        if (prev) { BCryptCloseAlgorithmProvider(mine, 0); h = (BCRYPT_ALG_HANDLE)prev; }
++        else h = mine;
++    }
++    return BCryptHash(h, NULL, 0, (PUCHAR)(uintptr_t)bytes, (ULONG)len, out, 32) >= 0;
++}
++
+ /* g_ld_pw.lock is held. Published entries keep their references until stop;
+  * readers need no lock because a ready entry is immutable. */
+ static void ld_pw_blob_release_locked(ld_pw_blob* blob)
+@@ -556,6 +664,18 @@ static void ld_pw_release_payload(ld_pw_entry* entry)
+     ReleaseSRWLockExclusive(&g_ld_pw.lock);
+ }
+ 
++/* [GT6 0271, Phase 6B-0] Drops the three DXBC references of an entry whose state exists. Unlike ld_pw_release_payload it
++ * leaves e->record (the identity header ld_pw_take_ex compares) alone. */
++static void ld_pw_release_dxbc(ld_pw_entry* entry)
++{
++    AcquireSRWLockExclusive(&g_ld_pw.lock);
++    for (unsigned i = 0; i < 3; ++i) {
++        ld_pw_blob_release_locked(entry->shaders[i]);
++        entry->shaders[i] = NULL;
++    }
++    ReleaseSRWLockExclusive(&g_ld_pw.lock);
++}
++
+ /* The validated disk record remains alive until this completes. On failure
+  * undo every acquired reference, including newly interned blobs. The caller
+  * then uses the ordinary build, without publishing a partial entry. */
+@@ -735,6 +855,23 @@ static int ld_pw_unpack(const ld_pw_record* r, size_t size,
+     return pd->pRootSignature != NULL;
+ }
+ 
++/* [GT6 0271, Phase 6B-0] Start-up recipes that are not finished yet, plus one hold that ld_pw_discover_disk keeps until
++ * it has handed out every pointer into the mapped pack. When the count reaches 0 nothing can read the mapping any more:
++ * every start-up entry's ld_pw_prepare has returned and cleared its pointer. Runtime entries (ld_pw_submit) carry their
++ * own pending record and do not take part. */
++static volatile LONG g_ld_pw_startup_left;
++static volatile LONG g_ld_pw_after_started;
++static void ld_pw_after_warmup(void); /* defined with the pack code */
++
++/* Called exactly once per entry, by the thread that set its final state, where g_ld_pw.completed is incremented and
++ * after the last read through a pointer into the mapping. */
++static void ld_pw_startup_done(ld_pw_entry* e)
++{
++    if (!e->startup) return;
++    e->startup = 0; e->packed = NULL; e->packed_size = 0;
++    if (InterlockedDecrement(&g_ld_pw_startup_left) == 0) ld_pw_after_warmup();
++}
++
+ static void ld_pw_prepare(ld_pw_entry* e, int idle)
+ {
+     if (InterlockedCompareExchange(&e->state, 1, 0) != 0) return;
+@@ -776,10 +913,12 @@ static void ld_pw_prepare(ld_pw_entry* e, int idle)
+     if (InterlockedCompareExchange(&g_ld_pw.stop, 0, 0)) { reject_kind = 3; goto done; }
+     if (!ld_pw_retain_payload(e, rec, &pd)) { reject_kind = 1; goto done; }
+     reject_kind = 2;
++    int lib_busy = 0; /* [GT6 0271, Phase 6B-0] the drawing thread found the library busy: no load, and no store afterwards */
+     if (g_ld_pw.library) {
+         swprintf(name, 40, L"p%016llX", (unsigned long long)rec->library_id);
+-        if (SUCCEEDED(ld_pw_library_load(g_ld_pw.library, name, &pd, &pso)))
+-            InterlockedIncrement(&g_ld_pw.library_hits);
++        const HRESULT lhr = ld_pw_library_load(g_ld_pw.library, name, &pd, &pso);
++        if (SUCCEEDED(lhr)) InterlockedIncrement(&g_ld_pw.library_hits);
++        else { pso = NULL; lib_busy = lhr == LD_PW_E_BUSY; }
+     }
+     if (!pso) {
+         InterlockedIncrement(&g_ld_pw.driver_builds);
+@@ -790,12 +929,28 @@ static void ld_pw_prepare(ld_pw_entry* e, int idle)
+             g_ld_pw.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+         if (idle) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+         /* [GT6 0269, Phase 6A-2] a library miss that built: keep the state in the library (a failure is only counted) */
+-        if (pso && g_ld_pw.library && ld_pw_disk_cache_on()) ld_pw_worker_store(name, pso);
++        if (pso && g_ld_pw.library && ld_pw_disk_cache_on() && !lib_busy) ld_pw_worker_store(name, pso);
+     }
+ done:
+     if (f) fclose(f);
+     if (pso) {
+         e->pso = pso;
++        /* [GT6 0271, Phase 6B-0] the state exists: ld_pw_take_ex needs the DXBC only to tell a key collision from a
++         * match, so keep its SHA-256 digests instead of the bytes (LD_PSO_KEEP_DXBC=1 keeps the bytes). Done before the
++         * entry is published; any hash failure keeps the payload as before. */
++        static int keep_dxbc = -1;
++        if (keep_dxbc < 0) { const char* k = getenv("LD_PSO_KEEP_DXBC"); keep_dxbc = (k && *k == '1') ? 1 : 0; }
++        if (ld_pw_disk_cache_on() && !keep_dxbc && e->record && e->shaders[0] && e->shaders[1]) {
++            uint8_t sha[3][32]; int hashed = 1;
++            for (unsigned i = 0; i < 3 && hashed; ++i)
++                hashed = e->shaders[i] ? ld_pw_sha256(e->shaders[i]->bytes, e->shaders[i]->size, sha[i])
++                                       : ld_pw_sha256(NULL, 0, sha[i]);
++            if (hashed) {
++                memcpy(e->sha, sha, sizeof(sha));
++                ld_pw_release_dxbc(e);
++                e->dxbc_released = 1;
++            }
++        }
+         InterlockedIncrement(&g_ld_pw.ready);
+         InterlockedExchange(&e->state, 2);
+     } else {
+@@ -814,6 +969,7 @@ done:
+     }
+     WakeByAddressAll((PVOID)&e->state);
+     InterlockedIncrement(&g_ld_pw.completed); ld_pw_progress();
++    ld_pw_startup_done(e); /* [GT6 0271, Phase 6B-0] after the last read through rec (it may point into the mapping) */
+ }
+ 
+ static void ld_pw_write(ld_pw_record* r)
+@@ -887,6 +1043,7 @@ static DWORD WINAPI ld_pw_worker(LPVOID param)
+                     InterlockedIncrement(&g_ld_pw.cancelled);
+                     WakeByAddressAll((PVOID)&job->entry->state);
+                     InterlockedIncrement(&g_ld_pw.completed); ld_pw_progress();
++                    ld_pw_startup_done(job->entry); /* [GT6 0271, Phase 6B-0] this cancel is the entry's final state */
+                 }
+             } else { ld_pw_prepare(job->entry, idle); ld_prepare_leave(); }
+         } else if (job->hot_write) {
+@@ -1041,9 +1198,22 @@ static size_t ld_pw_read_loose(uint64_t key, unsigned char** buf, size_t* cap)
+ static DWORD WINAPI ld_pw_pack_thread(LPVOID param)
+ {
+     (void)param;
++    /* [GT6 0271, Phase 6B-0] this thread starts when the start-up warm-up is complete (ld_pw_after_warmup): first the
++     * mapping goes (nothing reads it any more), then - when discovery asked for it - the pack is rebuilt from the loose
++     * files. The thread priority is lowered first: unmapping gigabytes takes time and must not compete with the game. */
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++    if (g_ld_pw_pack.base) {
++        const unsigned long long mb = g_ld_pw_pack.size / 1048576ull;
++        ld_pw_pack_close(&g_ld_pw_pack);
++        fprintf(stderr, "[pso-pack] unmapped after warmup (reclaimed mapped view) %llu MB elapsed_ms=%llu\n", mb,
++            (unsigned long long)(GetTickCount64() - g_ld_pw.start_tick));
++    }
+     ld_pw_cand* cands = g_ld_pw_pack_cands;
++    if (!cands) return 0;
+     const unsigned total = g_ld_pw_pack_cand_n;
+-    const int to_new = g_ld_pw_pack.base != NULL;
++    /* the candidates' pointers went into the mapping that is gone: the build reads every recipe from its loose file */
++    for (unsigned i = 0; i < total; ++i) { cands[i].packed = NULL; cands[i].packed_size = 0; }
++    const int to_new = g_ld_pw_pack.base != NULL; /* 0 now: nothing is mapped */
+     const char* dst = to_new ? g_ld_pw_pack_new : g_ld_pw_pack_path;
+     char tmp[MAX_PATH + 16];
+     const ULONGLONG t0 = GetTickCount64();
+@@ -1101,12 +1271,45 @@ static DWORD WINAPI ld_pw_pack_thread(LPVOID param)
+     return 0;
+ }
+ 
++/* [GT6 0271, Phase 6B-0] The start-up warm-up is complete (the last start-up recipe finished and discovery's hold is
++ * gone): one thread unmaps the pack and, if asked, rebuilds it. Never on the calling thread (it can be the drawing
++ * thread). Runs once per start. The handle is kept in g_ld_pw_pack_thread so ld_pw_stop joins it. */
++static void ld_pw_after_warmup(void)
++{
++    if (InterlockedCompareExchange(&g_ld_pw.stop, 0, 0)) return;
++    if (!g_ld_pw_pack.base && !g_ld_pw_pack_cands) return; /* nothing mapped, no build wanted */
++    if (InterlockedCompareExchange(&g_ld_pw_after_started, 1, 0) != 0) return;
++    g_ld_pw_pack_thread = CreateThread(NULL, 0, ld_pw_pack_thread, NULL, 0, NULL);
++    if (!g_ld_pw_pack_thread) {
++        /* no thread: the mapping stays until stop; a build that was asked for is dropped */
++        free(g_ld_pw_pack_cands); g_ld_pw_pack_cands = NULL; g_ld_pw_pack_cand_n = 0;
++    }
++}
++
+ /* Candidates are discovered into one array, the loose recipe files in the directory's order; a temporary
+  * open-addressing hash of their keys finds the pack row and the hot key of each. */
+ static unsigned ld_pw_cand_slot(uint64_t key, unsigned mask) { return (unsigned)(key ^ (key >> 32)) & mask; }
+ 
++/* [GT6 0271, Phase 6B-0] A killed process leaves a half-written <pack>.tmp (3.9 GB at worst) or library .tmp behind:
++ * delete both at the start, before the pack is opened. */
++static void ld_pw_remove_stale_tmp(const char* cache_dir)
++{
++    static const char* const names[2] = {"pipelines_v1.pack.tmp", "pso_library_v1.bin.tmp"};
++    for (unsigned i = 0; i < 2; ++i) {
++        char path[MAX_PATH + 32];
++        const int n = snprintf(path, sizeof(path), "%s\\%s", cache_dir, names[i]);
++        if (n > 0 && (size_t)n < sizeof(path) && DeleteFileA(path))
++            fprintf(stderr, "[pso-cache] removed stale %s\n", names[i]);
++    }
++}
++
+ static void ld_pw_discover_disk(void)
+ {
++    ld_pw_remove_stale_tmp(g_ld_pw_cache_dir);
++    /* [GT6 0271, Phase 6B-0] the hold: the start-up counter cannot reach 0 while this function still hands out pointers
++     * into the mapping; it is dropped at the very end */
++    InterlockedExchange(&g_ld_pw_startup_left, 1);
++    const unsigned startup_limit = g_ld_pw_startup_limit_used;
+     /* 1. the pack: promote a finished .new first (nothing is mapped yet), then map it */
+     snprintf(g_ld_pw_pack_path, sizeof(g_ld_pw_pack_path), "%s\\pipelines_v1.pack", g_ld_pw_cache_dir);
+     snprintf(g_ld_pw_pack_new, sizeof(g_ld_pw_pack_new), "%s.new", g_ld_pw_pack_path);
+@@ -1171,7 +1374,7 @@ static void ld_pw_discover_disk(void)
+         /* 5. order: the hot keys that are candidates first (file order), then the rest in list order */
+         for (unsigned pass = 0; pass < 2u; ++pass) {
+             const unsigned count = pass ? n : g_ld_pw_hot_old_n;
+-            for (unsigned i = 0; i < count && g_ld_pw.entry_count < LD_PW_STARTUP_LIMIT; ++i) {
++            for (unsigned i = 0; i < count && g_ld_pw.entry_count < startup_limit; ++i) { /* [GT6 0271, Phase 6B-0] tier limit */
+                 unsigned ci;
+                 if (pass) ci = i;
+                 else {
+@@ -1192,10 +1395,13 @@ static void ld_pw_discover_disk(void)
+                 unsigned slot = (unsigned)(key ^ (key >> 32)) & (LD_PW_HASH - 1u);
+                 while (g_ld_pw.index[slot]) slot = (slot + 1u) & (LD_PW_HASH - 1u);
+                 g_ld_pw.index[slot] = (uint16_t)(++g_ld_pw.entry_count);
++                /* [GT6 0271, Phase 6B-0] counted as a start-up recipe BEFORE it can be taken by a worker */
++                e->startup = 1; InterlockedIncrement(&g_ld_pw_startup_left);
+                 if (!ld_pw_enqueue(e, NULL)) {
+                     InterlockedExchange(&e->state, 3);
+                     InterlockedIncrement(&g_ld_pw.rejected); InterlockedIncrement(&g_ld_pw.rejected_budget);
+                     InterlockedIncrement(&g_ld_pw.completed);
++                    ld_pw_startup_done(e);
+                 }
+             }
+         }
+@@ -1204,11 +1410,12 @@ static void ld_pw_discover_disk(void)
+     free(hash); free(used);
+     /* 6. a pack build when there is no valid pack, or the pack lacks 256 or more loose recipes */
+     const int need = cands && n && ((pack_state != 1 && loose_only) || loose_only >= LD_PW_PACK_MIN_LOOSE);
+-    if (need) {
+-        g_ld_pw_pack_cands = cands; g_ld_pw_pack_cand_n = n;
+-        g_ld_pw_pack_thread = CreateThread(NULL, 0, ld_pw_pack_thread, NULL, 0, NULL);
+-        if (!g_ld_pw_pack_thread) { g_ld_pw_pack_cands = NULL; g_ld_pw_pack_cand_n = 0; free(cands); }
+-    } else free(cands);
++    /* [GT6 0271, Phase 6B-0] no thread here any more: the candidates wait for ld_pw_after_warmup, which builds the pack
++     * after the warm-up is complete and the mapping is gone */
++    if (need) { g_ld_pw_pack_cands = cands; g_ld_pw_pack_cand_n = n; }
++    else free(cands);
++    /* drop the hold; if every start-up recipe is already finished (or there were none) the after-warm-up step starts now */
++    if (InterlockedDecrement(&g_ld_pw_startup_left) == 0) ld_pw_after_warmup();
+ }
+ 
+ /* Called once a frame by the drawing thread: one compare of the clock unless 10 s have passed. Every 10 s while the
+@@ -1253,7 +1460,11 @@ static void ld_pw_start(ID3D12Device* dev, ID3D12PipelineLibrary* lib,
+         snprintf(g_ld_pw_cache_dir, sizeof(g_ld_pw_cache_dir), "%s", cache_dir);
+         g_ld_pw_tick_last = g_ld_pw_hot_last = g_ld_pw.start_tick;
+         g_ld_pw_hot_count = 0; g_ld_pw_hot_written = 0; g_ld_pw_hot_pending = 0; g_ld_pw_tick_seen = -1;
+-    }
++        /* [GT6 0271, Phase 6B-0] per-start statics of the after-warm-up step and the memory tier */
++        g_ld_pw_startup_left = 0; g_ld_pw_after_started = 0;
++        g_ld_pw_pack_thread = NULL; g_ld_pw_pack_cands = NULL; g_ld_pw_pack_cand_n = 0;
++        g_ld_pw_startup_limit_used = ld_pw_startup_limit();
++    } else g_ld_pw_startup_limit_used = (unsigned)LD_PW_STARTUP_LIMIT;
+     const int chars = snprintf(g_ld_pw.dir, sizeof(g_ld_pw.dir), "%s\\pipelines_v1", cache_dir);
+     if (chars < 0 || (size_t)chars >= sizeof(g_ld_pw.dir) ||
+         (!CreateDirectoryA(g_ld_pw.dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)) return;
+@@ -1287,8 +1498,14 @@ static void ld_pw_start(ID3D12Device* dev, ID3D12PipelineLibrary* lib,
+     g_ld_pw.active = 1;
+     char search[MAX_PATH]; snprintf(search, sizeof(search), "%s\\*.gpso", g_ld_pw.dir);
+     WIN32_FIND_DATAA data; HANDLE find = INVALID_HANDLE_VALUE;
+-    if (ld_pw_disk_cache_on()) ld_pw_discover_disk(); /* [GT6 0269, Phase 6A-2] pack + hot keys + loose files */
+-    else find = FindFirstFileA(search, &data);
++    if (ld_pw_disk_cache_on()) {
++        /* [GT6 0271, Phase 6B-0] what the memory tier chose, before the queue line */
++        fprintf(stderr, "[pso-prewarm] ram_mb=%u startup_limit=%u lib_max_mb=%u (ram:%s limit:%s lib:%s)\n",
++                ld_pw_ram_mb(), g_ld_pw_startup_limit_used, ld_pw_lib_cap_mb(),
++                ld_pw_test_ram_env() ? "test" : "real", ld_pw_limit_env_set() ? "env" : "auto",
++                ld_pw_lib_env_text() ? "env" : "auto");
++        ld_pw_discover_disk(); /* [GT6 0269, Phase 6A-2] pack + hot keys + loose files */
++    } else find = FindFirstFileA(search, &data);
+     if (find != INVALID_HANDLE_VALUE) {
+         do {
+             if (g_ld_pw.entry_count == LD_PW_STARTUP_LIMIT) break;
+@@ -1342,12 +1559,24 @@ static ID3D12PipelineState* ld_pw_take_ex(const D3D12_GRAPHICS_PIPELINE_STATE_DE
+         WaitOnAddress(&e->state, &state, sizeof(state), 1000);
+     if (state != 2 || !e->record || !e->pso) { g_ld_pw.misses++; return NULL; }
+     const ld_pw_record* r = e->record;
+-    if (memcmp(&r->identity, &id, sizeof(id)) ||
+-        memcmp(e->shaders[0]->bytes, pd->VS.pShaderBytecode, pd->VS.BytecodeLength) ||
+-        memcmp(e->shaders[1]->bytes, pd->PS.pShaderBytecode, pd->PS.BytecodeLength) ||
+-        (pd->GS.BytecodeLength && memcmp(e->shaders[2]->bytes,
+-                                       pd->GS.pShaderBytecode, pd->GS.BytecodeLength))) {
+-        g_ld_pw.collisions++; return NULL;
++    if (memcmp(&r->identity, &id, sizeof(id))) { g_ld_pw.collisions++; return NULL; }
++    if (!e->dxbc_released) {
++        if (memcmp(e->shaders[0]->bytes, pd->VS.pShaderBytecode, pd->VS.BytecodeLength) ||
++            memcmp(e->shaders[1]->bytes, pd->PS.pShaderBytecode, pd->PS.BytecodeLength) ||
++            (pd->GS.BytecodeLength && memcmp(e->shaders[2]->bytes,
++                                           pd->GS.pShaderBytecode, pd->GS.BytecodeLength))) {
++            g_ld_pw.collisions++; return NULL;
++        }
++    } else {
++        /* [GT6 0271, Phase 6B-0] the payload was released once the state existed: compare SHA-256 digests; a mismatch or
++         * a hash failure is treated as a byte mismatch */
++        uint8_t h[32];
++        if (!ld_pw_sha256(pd->VS.pShaderBytecode, pd->VS.BytecodeLength, h) || memcmp(h, e->sha[0], 32) ||
++            !ld_pw_sha256(pd->PS.pShaderBytecode, pd->PS.BytecodeLength, h) || memcmp(h, e->sha[1], 32) ||
++            (pd->GS.BytecodeLength && (!ld_pw_sha256(pd->GS.pShaderBytecode, pd->GS.BytecodeLength, h) ||
++                                       memcmp(h, e->sha[2], 32)))) {
++            g_ld_pw.collisions++; return NULL;
++        }
+     }
+     e->pso->lpVtbl->AddRef(e->pso); g_ld_pw.hits++;
+     /* [GT6 0269, Phase 6A-2] the first draw that gets this recipe: its place in this run's order of use (drawing thread) */
+@@ -1471,6 +1700,8 @@ static void ld_pw_stop(void)
+             WaitForSingleObject(g_ld_pw_pack_thread, INFINITE);
+             CloseHandle(g_ld_pw_pack_thread); g_ld_pw_pack_thread = NULL;
+         }
++        /* [GT6 0271, Phase 6B-0] the thread never ran (the warm-up did not complete): the candidates are still ours */
++        free(g_ld_pw_pack_cands); g_ld_pw_pack_cands = NULL; g_ld_pw_pack_cand_n = 0;
+         ld_pw_hot_write();
+         ld_pw_print_progress("stop", 1);
+         ld_pw_pack_close(&g_ld_pw_pack);
+@@ -1490,7 +1721,7 @@ static void ld_pw_stop(void)
+     fprintf(stderr, "[pso-prewarm] rejection(file/budget/driver)=%ld/%ld/%ld cancelled=%ld\n",
+             g_ld_pw.rejected_file, g_ld_pw.rejected_budget, g_ld_pw.rejected_driver, g_ld_pw.cancelled);
+     fprintf(stderr, "[pso-prewarm] capacity startup=%u resident=%u/%u runtime_submitted=%llu runtime_full=%llu recorded=%u/%u quota_full=%llu\n",
+-            (unsigned)LD_PW_STARTUP_LIMIT, g_ld_pw.entry_count, (unsigned)LD_PW_LIMIT,
++            g_ld_pw_startup_limit_used, g_ld_pw.entry_count, (unsigned)LD_PW_LIMIT, /* [GT6 0271, Phase 6B-0] the limit used */
+             (unsigned long long)g_ld_pw.runtime_submitted, (unsigned long long)g_ld_pw.runtime_full,
+             g_ld_pw.new_records, (unsigned)LD_PW_MAX_NEW_RECORDS,
+             (unsigned long long)g_ld_pw.record_quota_full);
+diff --git a/libs/video/tests/test_pso_lowmem.c b/libs/video/tests/test_pso_lowmem.c
+new file mode 100644
+index 0000000..3ffc328
+--- /dev/null
++++ b/libs/video/tests/test_pso_lowmem.c
+@@ -0,0 +1,266 @@
++/* [GT6 0271, Phase 6B-0] Disposable WARP fixture for the low-memory hotfix of the pipeline-state disk cache:
++ *  (1) the drawing thread never waits for the library lock (a try; busy = LD_PW_E_BUSY, the library untouched);
++ *  (2) the memory tiers (start-up limit, library cap) and LD_PSO_TEST_RAM_MB;
++ *  (3) stale .tmp files are deleted at the start;
++ *  (4) the recipe pack is unmapped once the start-up warm-up is complete, the pack is built only after that, and a ready
++ *      recipe keeps SHA-256 digests instead of its DXBC (LD_PSO_KEEP_DXBC=1 keeps the bytes).
++ * The sole argument is a NEW empty directory. Run with the disk cache switch on (the default). */
++#define _WIN32_WINNT 0x0A00
++#define _CRT_SECURE_NO_WARNINGS
++#include <windows.h>
++#include <initguid.h>
++#include <d3d12.h>
++#include <dxgi1_4.h>
++#include <d3dcompiler.h>
++#include <stddef.h>
++#define LD_PW_STARTUP_LIMIT 4u
++#define LD_PW_RUNTIME_RESERVE 2u
++#define LD_PW_MAX_NEW_RECORDS 4u
++#define LD_PW_HASH 16u
++#include "../rsx_pso_warmup.h"
++
++static unsigned checks;
++static void check(int good, const char* msg)
++{
++    if (!good) { fprintf(stderr, "FAIL: %s\n", msg); exit(1); }
++    checks++;
++}
++static void ok(HRESULT hr, const char* msg)
++{
++    if (FAILED(hr)) { fprintf(stderr, "FAIL %s: %08lX\n", msg, (unsigned long)hr); exit(1); }
++}
++static ID3DBlob* compile(const char* text, const char* target)
++{
++    ID3DBlob *b = NULL, *e = NULL;
++    HRESULT hr = D3DCompile(text, strlen(text), "fixture", NULL, NULL, "main", target, 0, 0, &b, &e);
++    if (e) e->lpVtbl->Release(e);
++    ok(hr, "compile"); return b;
++}
++static void wait_complete(unsigned want)
++{
++    for (unsigned waited = 0; (unsigned)InterlockedCompareExchange(&g_ld_pw.completed, 0, 0) < want && waited < 20000; ++waited) Sleep(1);
++    check((unsigned)InterlockedCompareExchange(&g_ld_pw.completed, 0, 0) >= want, "every recipe completed");
++}
++static void touch(const char* path)
++{
++    FILE* f = fopen(path, "wb");
++    check(f != NULL, "fixture file created");
++    check(fwrite("stale", 1, 5, f) == 5, "fixture file written");
++    fclose(f);
++}
++static int exists(const char* path) { return GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES; }
++
++/* ---- (1) lock helpers ---- */
++static HANDLE g_held, g_release, g_b_in, g_b_done;
++static volatile LONG g_b_result = -1;
++static DWORD WINAPI holder_thread(LPVOID p)
++{
++    (void)p;
++    AcquireSRWLockExclusive(&g_pso_lib_rwlock);
++    SetEvent(g_held);
++    WaitForSingleObject(g_release, 20000);
++    ReleaseSRWLockExclusive(&g_pso_lib_rwlock);
++    return 0;
++}
++static DWORD WINAPI worker_like_thread(LPVOID p)
++{
++    (void)p;
++    t_ld_pw_worker = 1;
++    SetEvent(g_b_in);
++    const int got = ld_pw_lib_shared_enter(0); /* a warm-up worker blocks until the exclusive holder lets go */
++    g_b_result = got;
++    if (got) ReleaseSRWLockShared(&g_pso_lib_rwlock);
++    SetEvent(g_b_done);
++    return 0;
++}
++
++#define N 3u
++int main(int argc, char** argv)
++{
++    check(argc == 2, "provide new fixture directory");
++    check(CreateDirectoryA(argv[1], NULL), "fixture destination must be new");
++    check(ld_pw_disk_cache_on(), "run with the disk cache switch on");
++    const char* keep_env = getenv("LD_PSO_KEEP_DXBC");
++    const int keep = keep_env && *keep_env == '1';
++    char saved_ram[32] = "";
++    { const char* r = getenv("LD_PSO_TEST_RAM_MB"); if (r) snprintf(saved_ram, sizeof(saved_ram), "%s", r); }
++
++    /* ---- (1) the drawing thread never waits ---- */
++    g_held = CreateEventA(NULL, TRUE, FALSE, NULL); g_release = CreateEventA(NULL, TRUE, FALSE, NULL);
++    g_b_in = CreateEventA(NULL, TRUE, FALSE, NULL); g_b_done = CreateEventA(NULL, TRUE, FALSE, NULL);
++    check(!t_ld_pw_worker, "the main thread is not a warm-up worker");
++    check(ld_pw_lib_shared_enter(1) == 1, "free lock: the try returns 1");
++    ReleaseSRWLockShared(&g_pso_lib_rwlock);
++    HANDLE holder = CreateThread(NULL, 0, holder_thread, NULL, 0, NULL);
++    check(WaitForSingleObject(g_held, 5000) == WAIT_OBJECT_0, "a helper holds the library lock exclusively");
++    {
++        const LONG skips0 = g_ld_pw_draw_skips, waits0 = g_ld_pw_draw_waits, lw0 = g_ld_pw_lock_waits;
++        LARGE_INTEGER t0, t1, f; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&t0);
++        const int got = ld_pw_lib_shared_enter(1);
++        QueryPerformanceCounter(&t1);
++        const long long us = (t1.QuadPart - t0.QuadPart) * 1000000ll / f.QuadPart;
++        fprintf(stderr, "== busy try took %lld us\n", us);
++        check(got == 0, "a busy lock: the try returns 0");
++        check(us < 1000, "the try returns in well under 1 ms (no wait)");
++        check(g_ld_pw_draw_skips - skips0 == 1, "the skip is counted once");
++        check(g_ld_pw_draw_waits == waits0 && g_ld_pw_draw_waits == 0, "no drawing-thread wait is counted");
++        check(g_ld_pw_lock_waits == lw0, "a skipped try is not a lock wait");
++        D3D12_GRAPHICS_PIPELINE_STATE_DESC dummy; memset(&dummy, 0, sizeof(dummy));
++        ID3D12PipelineState* out = NULL;
++        check(ld_pw_library_load(NULL, L"p0", &dummy, &out) == LD_PW_E_BUSY, "load on the drawing thread: busy, the (NULL) library is not touched");
++        check(ld_pw_library_store(NULL, L"p0", NULL) == LD_PW_E_BUSY, "store on the drawing thread: busy, the (NULL) library is not touched");
++        check(g_ld_pw_draw_skips - skips0 == 3, "load and store skips are counted");
++        check(out == NULL, "no state came out of a busy load");
++    }
++    HANDLE b = CreateThread(NULL, 0, worker_like_thread, NULL, 0, NULL);
++    check(WaitForSingleObject(g_b_in, 5000) == WAIT_OBJECT_0, "the worker-like helper started");
++    check(WaitForSingleObject(g_b_done, 150) == WAIT_TIMEOUT, "a warm-up worker waits while the lock is held exclusively");
++    SetEvent(g_release);
++    check(WaitForSingleObject(g_b_done, 5000) == WAIT_OBJECT_0, "the worker is let through once the holder releases");
++    check(g_b_result == 1, "the worker's blocking enter returns 1");
++    WaitForSingleObject(holder, 5000); WaitForSingleObject(b, 5000); CloseHandle(holder); CloseHandle(b);
++    check(ld_pw_lib_shared_enter(1) == 1, "after the release the try succeeds again");
++    ReleaseSRWLockShared(&g_pso_lib_rwlock);
++
++    /* ---- (2) tiers ---- */
++    { unsigned lim = 0, mb = 0;
++      ld_pw_tier_for(8192u, &lim, &mb);   check(lim == 8192u && mb == 256u, "tier 8192 MB");
++      ld_pw_tier_for(12288u, &lim, &mb);  check(lim == 8192u && mb == 256u, "tier 12288 MB (upper edge of the small tier)");
++      ld_pw_tier_for(12289u, &lim, &mb);  check(lim == 16384u && mb == 384u, "tier 12289 MB");
++      ld_pw_tier_for(16384u, &lim, &mb);  check(lim == 16384u && mb == 384u, "tier 16384 MB (upper edge of the middle tier)");
++      ld_pw_tier_for(16385u, &lim, &mb);  check(lim == 49152u && mb == 1024u, "tier 16385 MB");
++      ld_pw_tier_for(131072u, &lim, &mb); check(lim == 49152u && mb == 1024u, "tier 131072 MB");
++      ld_pw_tier_for(0u, &lim, &mb);      check(lim == 49152u && mb == 1024u, "unknown memory size keeps the old limits"); }
++
++    /* ---- build the fixture pipelines ---- */
++    IDXGIFactory4* factory = NULL; IDXGIAdapter* warp = NULL; ID3D12Device* dev = NULL;
++    ok(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory), "factory");
++    ok(factory->lpVtbl->EnumWarpAdapter(factory, &IID_IDXGIAdapter, (void**)&warp), "WARP adapter");
++    ok(D3D12CreateDevice((IUnknown*)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&dev), "WARP device");
++    ID3DBlob *rs = NULL, *error = NULL;
++    D3D12_ROOT_SIGNATURE_DESC rd = {0}; rd.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
++    ok(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &rs, &error), "serialize root");
++    ID3D12RootSignature* root = NULL;
++    ok(dev->lpVtbl->CreateRootSignature(dev, 0, rs->lpVtbl->GetBufferPointer(rs), rs->lpVtbl->GetBufferSize(rs), &IID_ID3D12RootSignature, (void**)&root), "root");
++    ID3DBlob* vs = compile("float4 main(uint i:SV_VertexID):SV_Position {float2 p=float2((i<<1)&2,i&2);return float4(p*2-1,0.5,1);}", "vs_5_0");
++    ID3DBlob* ps = compile("float4 main():SV_Target {return float4(.25,.5,.75,1);}", "ps_5_0");
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0}; pd.pRootSignature = root;
++    pd.VS.pShaderBytecode = vs->lpVtbl->GetBufferPointer(vs); pd.VS.BytecodeLength = vs->lpVtbl->GetBufferSize(vs);
++    pd.PS.pShaderBytecode = ps->lpVtbl->GetBufferPointer(ps); pd.PS.BytecodeLength = ps->lpVtbl->GetBufferSize(ps);
++    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
++    pd.SampleMask = 0xFFFFFFFFu; pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID; pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++    pd.RasterizerState.DepthClipEnable = TRUE; pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    pd.NumRenderTargets = 1; pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM; pd.SampleDesc.Count = 1;
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC v[N];
++    for (unsigned i = 0; i < N; ++i) { v[i] = pd; v[i].RasterizerState.DepthBias = (INT)(i + 1); }
++
++    char pack[MAX_PATH], pack_tmp[MAX_PATH], lib_tmp[MAX_PATH], pack_moved[MAX_PATH];
++    snprintf(pack, sizeof(pack), "%s\\pipelines_v1.pack", argv[1]);
++    snprintf(pack_tmp, sizeof(pack_tmp), "%s\\pipelines_v1.pack.tmp", argv[1]);
++    snprintf(lib_tmp, sizeof(lib_tmp), "%s\\pso_library_v1.bin.tmp", argv[1]);
++    snprintf(pack_moved, sizeof(pack_moved), "%s\\pipelines_v1.pack.moved", argv[1]);
++
++    /* ---- (3) stale files + run 0: only writes the recipes ---- */
++    touch(pack_tmp); touch(lib_tmp);
++    check(exists(pack_tmp) && exists(lib_tmp), "stale temporary files are in place");
++    ld_pw_start(dev, NULL, root, root, argv[1]);
++    check(!exists(pack_tmp), "the stale pack temporary file is deleted at the start");
++    check(!exists(lib_tmp), "the stale library temporary file is deleted at the start");
++    check(g_ld_pw_startup_limit_used >= 1u && g_ld_pw_startup_limit_used <= 4u, "the start-up limit is clamped to the compile-time limit");
++    for (unsigned i = 0; i < N; ++i) ld_pw_remember(&v[i], 0, 0x100u + i);
++    ld_pw_stop();
++
++    /* ---- (4) run 1: no pack yet; it is built after the warm-up is complete ---- */
++    ld_pw_start(dev, NULL, root, root, argv[1]);
++    check(g_ld_pw.entry_count == N, "run 1 discovers every recipe");
++    wait_complete(N);
++    for (unsigned waited = 0; !exists(pack) && waited < 5000; ++waited) Sleep(1);
++    check(exists(pack), "run 1: the pack file appears after the warm-up completed");
++    for (unsigned waited = 0; g_ld_pw_pack_cands && waited < 5000; ++waited) Sleep(1);
++    ld_pw_stop();
++    check(!exists(pack_tmp), "run 1: no temporary pack file is left");
++
++    /* run 2: the pack is mapped for the warm-up, then unmapped */
++    ld_pw_start(dev, NULL, root, root, argv[1]);
++    check(g_ld_pw.entry_count == N, "run 2 discovers every recipe");
++    wait_complete(N);
++    unsigned waited = 0;
++    for (; waited < 5000; ++waited) {
++        unsigned clear = 0;
++        for (unsigned i = 0; i < g_ld_pw.entry_count; ++i) clear += !g_ld_pw.entries[i].startup && !g_ld_pw.entries[i].packed;
++        if (!g_ld_pw_pack.base && clear == g_ld_pw.entry_count) break;
++        Sleep(1);
++    }
++    fprintf(stderr, "== run 2: unmapped after about %u ms of polling\n", waited);
++    check(g_ld_pw_pack.base == NULL, "run 2: the pack is unmapped after the warm-up");
++    for (unsigned i = 0; i < g_ld_pw.entry_count; ++i) {
++        check(g_ld_pw.entries[i].packed == NULL && g_ld_pw.entries[i].packed_size == 0u, "run 2: no entry points into the mapping any more");
++        check(g_ld_pw.entries[i].startup == 0u, "run 2: every start-up entry is finished");
++    }
++    check(g_ld_pw.pack_hits == (LONG)N, "run 2: every recipe was read from the pack");
++    check(MoveFileExA(pack, pack_moved, 0) != 0, "run 2: the pack file can be renamed (nothing holds it)");
++    check(MoveFileExA(pack_moved, pack, 0) != 0, "run 2: the pack file is put back");
++    check(g_ld_pw.ready == (LONG)N, "run 2: every recipe is ready");
++    for (unsigned i = 0; i < g_ld_pw.entry_count; ++i) {
++        ld_pw_entry* e = &g_ld_pw.entries[i];
++        check(e->state == 2 && e->pso != NULL, "run 2: the entry is ready");
++        check(e->record != NULL, "run 2: the identity header stays");
++        if (keep) check(!e->dxbc_released && e->shaders[0] && e->shaders[1], "LD_PSO_KEEP_DXBC=1: the DXBC payload stays");
++        else check(e->dxbc_released == 1u && !e->shaders[0] && !e->shaders[1] && !e->shaders[2], "the DXBC payload is released once the state exists");
++    }
++    if (!keep) {
++        check(g_ld_pw.unique_blobs == 0u, "no shader blob is retained");
++        check(g_ld_pw.retained == (uint64_t)N * sizeof(ld_pw_record), "only the identity headers are retained");
++        uint8_t want[32];
++        { ld_pw_identity id; check(ld_pw_identity_make(&id, &v[0], 0), "identity of recipe 0");
++          ld_pw_entry* e = ld_pw_find(ld_pw_key(&id, &v[0])); check(e != NULL, "recipe 0 is in the table");
++          check(ld_pw_sha256(pd.VS.pShaderBytecode, pd.VS.BytecodeLength, want) && !memcmp(want, e->sha[0], 32), "the kept VS digest is the SHA-256 of the VS");
++          check(ld_pw_sha256(pd.PS.pShaderBytecode, pd.PS.BytecodeLength, want) && !memcmp(want, e->sha[1], 32), "the kept PS digest is the SHA-256 of the PS");
++          check(ld_pw_sha256(NULL, 0, want) && !memcmp(want, e->sha[2], 32), "an absent GS keeps 32 zero bytes");
++          const uint64_t hits0 = g_ld_pw.hits; const uint64_t col0 = g_ld_pw.collisions;
++          ID3D12PipelineState* got = ld_pw_take(&v[0], 0);
++          check(got != NULL && got == e->pso, "take of a known recipe returns its state (digest path)");
++          if (got) got->lpVtbl->Release(got);
++          check(g_ld_pw.hits == hits0 + 1 && g_ld_pw.collisions == col0, "the take is a hit, not a collision");
++          e->sha[0][0] ^= 1u;
++          check(ld_pw_take(&v[0], 0) == NULL, "a wrong VS digest: take returns NULL");
++          check(g_ld_pw.collisions == col0 + 1, "a wrong VS digest counts one collision");
++          e->sha[0][0] ^= 1u;
++          e->sha[1][31] ^= 0x80u;
++          check(ld_pw_take(&v[0], 0) == NULL, "a wrong PS digest: take returns NULL");
++          check(g_ld_pw.collisions == col0 + 2, "a wrong PS digest counts one more collision");
++          e->sha[1][31] ^= 0x80u;
++          got = ld_pw_take(&v[0], 0);
++          check(got != NULL && got == e->pso, "digests restored: the take works again");
++          if (got) got->lpVtbl->Release(got); }
++        { ld_pw_identity id; D3D12_GRAPHICS_PIPELINE_STATE_DESC other = v[1];
++          check(ld_pw_identity_make(&id, &other, 0), "identity of recipe 1");
++          ID3D12PipelineState* got = ld_pw_take(&v[1], 0);
++          check(got != NULL, "recipe 1 is handed out as well"); if (got) got->lpVtbl->Release(got); }
++    } else {
++        ID3D12PipelineState* got = ld_pw_take(&v[0], 0);
++        check(got != NULL, "LD_PSO_KEEP_DXBC=1: the byte comparison path hands out the state");
++        if (got) got->lpVtbl->Release(got);
++    }
++    ld_pw_stop();
++
++    /* ---- LD_PSO_PREWARM_LIMIT wins over the tier (and stays clamped) ---- */
++    _putenv_s("LD_PSO_PREWARM_LIMIT", "2");
++    ld_pw_start(dev, NULL, root, root, argv[1]);
++    check(g_ld_pw.entry_count == 2u, "LD_PSO_PREWARM_LIMIT=2 limits the start-up recipes to 2");
++    wait_complete(2u);
++    ld_pw_stop();
++    check(g_ld_pw_startup_limit_used == 2u, "the limit that was used is remembered for the capacity line");
++    _putenv_s("LD_PSO_PREWARM_LIMIT", "1000000");
++    check(ld_pw_startup_limit() == 4u, "a huge LD_PSO_PREWARM_LIMIT is clamped to the compile-time limit");
++    _putenv_s("LD_PSO_PREWARM_LIMIT", "");
++
++    /* ---- (2, last) LD_PSO_TEST_RAM_MB is read by ld_pw_ram_mb ---- */
++    _putenv_s("LD_PSO_TEST_RAM_MB", "12345");
++    check(ld_pw_ram_mb() == 12345u && ld_pw_test_ram_env() == 12345u, "LD_PSO_TEST_RAM_MB is the installed memory for the tier");
++    _putenv_s("LD_PSO_TEST_RAM_MB", saved_ram);
++    if (!saved_ram[0]) check(ld_pw_test_ram_env() == 0u && ld_pw_ram_mb() > 0u, "without the test variable the real memory is used");
++
++    printf("PSO lowmem: %u checks PASS%s\n", checks, keep ? " (KEEP_DXBC)" : "");
++    return 0;
++}

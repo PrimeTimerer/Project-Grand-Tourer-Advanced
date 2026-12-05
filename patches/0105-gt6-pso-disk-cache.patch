@@ -1,0 +1,1045 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 14cadb1..3402454 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -9900,6 +9900,35 @@ static void ld_pso_library_path(char* out, size_t cap)
+ static void ld_pso_library_atexit(void)
+ {
+     ld_pso_library_save(1);
++    ld_pw_disk_atexit();   /* [GT6 0269, Phase 6A-2] the hot keys, and the numbers once more (does nothing with the switch off) */
++}
++
++/* [GT6 0269, Phase 6A-2] Who owns the library file: the adapter and its driver. A library built for another GPU or
++ * driver is not usable (D3D12 would refuse it, or worse, load slow-path states), so it is dropped at once and rebuilt.
++ * Any step that fails -> 0, and the whole identity logic is skipped (the library then behaves as before). */
++static int ld_pso_adapter_identity(ld_pw_meta* m)
++{
++    LUID luid = {0};
++    IDXGIFactory4* factory = NULL;
++    IDXGIAdapter1* ad = NULL;
++    DXGI_ADAPTER_DESC1 desc;
++    LARGE_INTEGER umd;
++    int ok = 0;
++    g.dev->lpVtbl->GetAdapterLuid(g.dev, &luid);
++    if (SUCCEEDED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory)) && factory &&
++        SUCCEEDED(factory->lpVtbl->EnumAdapterByLuid(factory, luid, &IID_IDXGIAdapter1, (void**)&ad)) && ad &&
++        SUCCEEDED(ad->lpVtbl->GetDesc1(ad, &desc)) &&
++        SUCCEEDED(ad->lpVtbl->CheckInterfaceSupport(ad, &IID_IDXGIDevice, &umd))) {
++        memset(m, 0, sizeof *m);
++        m->magic = LD_PW_META_MAGIC; m->version = 1;
++        m->vendor_id = desc.VendorId; m->device_id = desc.DeviceId;
++        m->subsys_id = desc.SubSysId; m->revision = desc.Revision;
++        m->umd_version = (uint64_t)umd.QuadPart;
++        ok = 1;
++    }
++    if (ad) ad->lpVtbl->Release(ad);
++    if (factory) factory->lpVtbl->Release(factory);
++    return ok;
+ }
+ 
+ static void ld_pso_library_init(void)
+@@ -9912,6 +9941,20 @@ static void ld_pso_library_init(void)
+     char path[MAX_PATH];
+     ld_pso_library_path(path, sizeof path);
+     size_t size = 0;
++    /* [GT6 0269, Phase 6A-2] the adapter / driver of the file on disk against this run's, BEFORE the file is read: a
++     * different one -> the file is deleted and a new library starts. No identity file yet -> the file is kept (D3D12
++     * checks the blob itself, as before). LD_PSO_DISK_CACHE=0: none of this. */
++    ld_pw_meta meta_now, meta_old;
++    int meta_known = 0, meta_present = 0, meta_changed = 0;
++    if (ld_pw_disk_cache_on() && ld_pso_adapter_identity(&meta_now)) {
++        meta_known = 1;
++        meta_present = ld_pw_meta_load(g_ld_shader_disk_dir, &meta_old);
++        if (meta_present && !ld_pw_meta_same(&meta_old, &meta_now)) {
++            meta_changed = 1;
++            fprintf(stderr, "[pso-library] driver/adapter changed -> clean rebuild\n");
++            DeleteFileA(path);
++        }
++    }
+     FILE* f = fopen(path, "rb");
+     if (f) {
+         fseek(f, 0, SEEK_END); const long n = ftell(f); fseek(f, 0, SEEK_SET);
+@@ -9925,6 +9968,9 @@ static void ld_pso_library_init(void)
+     if (FAILED(hr)) {
+         if (size) fprintf(stderr, "[pso-library] '%s' not usable (hr=0x%08lX: driver/GPU changed?) -- starting a new one\n",
+                           path, (unsigned long)hr);
++        if (size && ld_pw_disk_cache_on() &&
++            (hr == D3D12_ERROR_DRIVER_VERSION_MISMATCH || hr == D3D12_ERROR_ADAPTER_NOT_FOUND))
++            fprintf(stderr, "[pso-library] driver/adapter changed -> clean rebuild\n");
+         free(g_pso_lib_blob); g_pso_lib_blob = NULL; g_pso_lib = NULL;
+         hr = dev1->lpVtbl->CreatePipelineLibrary(dev1, NULL, 0, &IID_ID3D12PipelineLibrary, (void**)&g_pso_lib);
+     }
+@@ -9937,6 +9983,11 @@ static void ld_pso_library_init(void)
+     g_pso_lib_state = 1;
+     atexit(ld_pso_library_atexit);
+     fprintf(stderr, "[pso-library] %s (%zu bytes) from '%s'\n", size ? "loaded" : "new", size, path);
++    if (ld_pw_disk_cache_on()) {
++        /* the workers' size cap starts from what the file holds (0 = a new library; the blob is gone when it was refused) */
++        g_ld_pw_lib_bytes = g_pso_lib_blob ? (LONGLONG)size : 0;
++        if (meta_known && (!meta_present || meta_changed)) ld_pw_meta_write(g_ld_shader_disk_dir, &meta_now);
++    }
+ }
+ 
+ /* Saving off the drawing thread [GT6 0036, block 5]. Serialising the library and writing the file took 87-142 ms
+@@ -9950,13 +10001,28 @@ static volatile LONG g_pso_lib_gen = 0;        /* stores so far */
+ static volatile LONG g_pso_lib_saved_gen = 0;  /* g_pso_lib_gen as of the last file written */
+ static volatile LONG g_pso_lib_saving = 0;     /* 1 while a save runs */
+ 
++/* [GT6 0269, Phase 6A-2] What "something to save" counts: the drawing thread's stores plus the warm-up workers' (the
++ * second term stays 0 with LD_PSO_DISK_CACHE=0). */
++static LONG ld_pso_library_gen(void)
++{
++    return g_pso_lib_gen + g_ld_pw_lib_stores;
++}
++
+ static void ld_pso_library_write(void)
+ {
+-    const LONG gen = g_pso_lib_gen;
++    /* [GT6 0269, Phase 6A-2] with the disk cache on, the size, the copy and the serialise run under the library's
++     * exclusive lock (no load or store is in flight; a store that is in the library but not counted yet only makes
++     * the next save come once more); the lock is let go BEFORE the file is written. While it is held this thread runs
++     * at normal priority (ld_pw_lib_exclusive_enter). Off: as before, no lock. */
++    const int disk = ld_pw_disk_cache_on();
++    const int prio = disk ? ld_pw_lib_exclusive_enter() : 0;
++    const LONG gen = ld_pso_library_gen();
+     const SIZE_T n = g_pso_lib->lpVtbl->GetSerializedSize(g_pso_lib);
+     void* buf = n ? malloc(n) : NULL;
++    const int serialized = buf && SUCCEEDED(g_pso_lib->lpVtbl->Serialize(g_pso_lib, buf, n));
++    if (disk) { ld_pw_lib_exclusive_leave(prio); g_ld_pw_lib_bytes = (LONGLONG)n; }
+     if (!buf) return;
+-    if (SUCCEEDED(g_pso_lib->lpVtbl->Serialize(g_pso_lib, buf, n))) {
++    if (serialized) {
+         char path[MAX_PATH], tmp[MAX_PATH + 8];
+         ld_pso_library_path(path, sizeof path);
+         snprintf(tmp, sizeof tmp, "%s.tmp", path);
+@@ -9966,9 +10032,14 @@ static void ld_pso_library_write(void)
+             fclose(fo);
+             if (ok && MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING)) {
+                 InterlockedExchange(&g_pso_lib_saved_gen, gen);
+-                g_pso_lib_dirty = g_pso_lib_gen != gen;
+-                fprintf(stderr, "[pso-library] saved %zu bytes (this run: %u loaded, %u built)\n",
+-                        (size_t)n, g_pso_lib_loaded, g_pso_lib_built);
++                g_pso_lib_dirty = ld_pso_library_gen() != gen;
++                if (disk)
++                    fprintf(stderr, "[pso-library] saved %zu bytes (this run: %u loaded, %u built) lib_mb=%u stored_by_workers=%ld\n",
++                            (size_t)n, g_pso_lib_loaded, g_pso_lib_built, (unsigned)((size_t)n / 1048576u),
++                            (long)g_ld_pw_lib_stores);
++                else
++                    fprintf(stderr, "[pso-library] saved %zu bytes (this run: %u loaded, %u built)\n",
++                            (size_t)n, g_pso_lib_loaded, g_pso_lib_built);
+             }
+         }
+     }
+@@ -10015,17 +10086,29 @@ static void ld_pso_library_save(int force)
+             if (waited >= 10000u) return;      /* a save that does not end: leave the file to it */
+             Sleep(5);
+         }
+-        if (g_pso_lib_gen != g_pso_lib_saved_gen) ld_pso_library_write();
++        if (ld_pso_library_gen() != g_pso_lib_saved_gen) ld_pso_library_write();
+         InterlockedExchange(&g_pso_lib_saving, 0);
+         return;
+     }
+-    if (g_pso_lib_gen == g_pso_lib_saved_gen) return;
++    /* [GT6 0269, Phase 6A-2] with the disk cache on, two more reasons to save at once (not waiting for the timer):
++     * 4,000 or more worker stores since the last save was started, and - once - the warm-up completing with something
++     * to save. The same single-save guard and the same background thread. */
++    static LONG stores_at_save = 0;
++    static int complete_seen = 0, complete_pending = 0;
++    const int disk = ld_pw_disk_cache_on();
++    const int have = ld_pso_library_gen() != g_pso_lib_saved_gen;
++    if (disk && !complete_seen && ld_pw_complete()) { complete_seen = 1; complete_pending = have; }
++    if (!have) return;
++    const int early = disk && (complete_pending || (LONG)(g_ld_pw_lib_stores - stores_at_save) >= 4000);
+     LARGE_INTEGER now, f; QueryPerformanceCounter(&now); QueryPerformanceFrequency(&f);
+     const LONGLONG every = ld_pso_library_save_every(f.QuadPart);
+     if (!every) return;                                                        /* at shutdown only */
+-    if (!g_pso_lib_saved_qpc) { g_pso_lib_saved_qpc = now.QuadPart; return; }  /* the first new state starts the clock */
+-    if (now.QuadPart - g_pso_lib_saved_qpc < every) return;
++    if (!early) {
++        if (!g_pso_lib_saved_qpc) { g_pso_lib_saved_qpc = now.QuadPart; return; }  /* the first new state starts the clock */
++        if (now.QuadPart - g_pso_lib_saved_qpc < every) return;
++    }
+     if (InterlockedCompareExchange(&g_pso_lib_saving, 1, 0) != 0) return;      /* the last one is still running */
++    if (disk) { stores_at_save = g_ld_pw_lib_stores; complete_pending = 0; }
+     g_pso_lib_saved_qpc = now.QuadPart;
+     HANDLE t = sync ? NULL : CreateThread(NULL, 0, ld_pso_library_save_thread, NULL, 0, NULL);
+     if (t) { SetThreadPriority(t, THREAD_PRIORITY_BELOW_NORMAL); CloseHandle(t); return; }
+@@ -10033,6 +10116,16 @@ static void ld_pso_library_save(int force)
+     InterlockedExchange(&g_pso_lib_saving, 0);
+ }
+ 
++/* [GT6 0269, Phase 6A-2] Once a frame, from the present path: the warm-up's progress line and hot-key write, and the
++ * save check (ld_pso_library_save(0) is otherwise reached only about every 5 s, from the flush statistics). With
++ * LD_PSO_DISK_CACHE=0 it does nothing. */
++static void ld_pso_disk_frame(void)
++{
++    if (!ld_pw_disk_cache_on()) return;
++    ld_pw_disk_tick();
++    ld_pso_library_save(0);
++}
++
+ /* Native D3D12 points are one pixel and do not synthesize sprite UVs. Keep
+  * one post-VS expander for all point draws; state travels through b2. */
+ static ID3DBlob* g_ld_point_gs;
+@@ -11089,7 +11182,9 @@ static ID3D12PipelineState* build_pso(
+             g.dev, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+         if (SUCCEEDED(hr) && g_pso_lib && lib_name[0]) {
+             g_pso_lib_built++;
+-            if (SUCCEEDED(g_pso_lib->lpVtbl->StorePipeline(g_pso_lib, lib_name, pso))) {
++            /* [GT6 0269, Phase 6A-2] with the disk cache on the store goes through the shared library lock (off: raw call) */
++            if (SUCCEEDED(ld_pw_disk_cache_on() ? ld_pw_library_store(g_pso_lib, lib_name, pso)
++                                                : g_pso_lib->lpVtbl->StorePipeline(g_pso_lib, lib_name, pso))) {
+                 g_pso_lib_dirty = 1;
+                 InterlockedIncrement(&g_pso_lib_gen);
+             }
+@@ -20852,6 +20947,7 @@ void rsx_live_draw_present(u32 buffer_id)
+       }
+       g_ld_sr.n = 0; g_ld_sr.skipped_at = g_ld_ap.skipped_draws; }
+     g_ld_frames++;
++    ld_pso_disk_frame();   /* [GT6 0269, Phase 6A-2] disk-cache tick + library save check, once a frame */
+     ld_ap_pump();
+     ld_surface_guard_report();
+     ld_tex_pool_report();
+diff --git a/libs/video/rsx_pso_warmup.h b/libs/video/rsx_pso_warmup.h
+index eddea5d..2793194 100644
+--- a/libs/video/rsx_pso_warmup.h
++++ b/libs/video/rsx_pso_warmup.h
+@@ -87,13 +87,19 @@ typedef struct ld_pw_entry {
+     ld_pw_record* pending; /* owned immutable in-memory recipe; only state winner reads */
+     ld_pw_blob* shaders[3];
+     ID3D12PipelineState* pso;
++    /* [GT6 0269, Phase 6A-2] A recipe taken from the read-only recipe pack is used in place: this points into the
++     * mapped pack (never freed, never written). NULL = the recipe comes from its own .gpso file or from memory. */
++    const ld_pw_record* packed;
++    uint32_t packed_size;
++    uint32_t hot_seq; /* [GT6 0269, Phase 6A-2] 0 = not handed to a draw in this run; else the order of first use */
+ } ld_pw_entry;
+ 
+ typedef struct ld_pw_job {
+     struct ld_pw_job* next;
+-    ld_pw_entry* entry; /* non-NULL: load/build. NULL: write record. */
++    ld_pw_entry* entry; /* non-NULL: load/build. NULL: write record, or (hot_write) write the hot-key file. */
+     ld_pw_record* record;
+     int urgent; /* [GT6 0266] a recipe a draw is waiting for (put at the head); never held back */
++    int hot_write; /* [GT6 0269, Phase 6A-2] entry == NULL and record == NULL: write hot_keys_v1.bin */
+ } ld_pw_job;
+ 
+ static struct {
+@@ -118,6 +124,9 @@ static struct {
+     volatile LONG ready, rejected, saved, failed_writes, library_hits, driver_builds;
+     volatile LONG rejected_file, rejected_budget, rejected_driver, cancelled;
+     volatile LONG discovered, completed, completion_reported;
++    /* [GT6 0269, Phase 6A-2] per-run statistics of the disk cache (zeroed with the rest at start) */
++    volatile LONG library_stored, store_fail, store_capped, pack_hits, pack_bad;
++    unsigned pack_count, loose_only, hot_ordered;
+     ULONGLONG start_tick;
+     uint64_t hits, waits, misses, collisions, skipped_records;
+     uint64_t runtime_submitted, runtime_full, record_quota_full;
+@@ -184,11 +193,104 @@ static int ld_pw_cpu_percent(void)
+     return pct;
+ }
+ 
++/* [GT6 0269, Phase 6A-2] The persistent disk cache: workers store the pipeline states they build into the library, the
++ * recipes are read from one memory-mapped pack file instead of tens of thousands of small files, the recipes a play
++ * session really used are started first (hot keys), and the library is dropped when the adapter or driver changed.
++ * LD_PSO_DISK_CACHE=0 turns all of it off: no worker store, no pack, no hot keys, no meta file, no extra lock, the old
++ * log lines. LD_PSO_LIB_MAX_MB (default 1024, 0 = unlimited, else clamped to 256..4096): the workers stop storing once
++ * the library's last known size reaches it. The test harness ends the game with a process kill, so everything that
++ * must survive is written during the run, atomically (a .tmp file, then MoveFileExA). */
++#define LD_PW_PACK_MAGIC 0x32575047u /* GPW2 */
++#define LD_PW_HOT_MAGIC 0x314B4847u  /* GHK1 */
++#define LD_PW_META_MAGIC 0x314D4C50u /* PLM1 */
++#define LD_PW_HOT_MAX 16384u
++#define LD_PW_PACK_MIN_LOOSE 256u /* loose recipes the pack lacks before a pack is rebuilt although one exists */
++
++/* Read once, on first use (the library init asks before ld_pw_start runs). Plain static: every first caller sees the
++ * same value, so a race on the first read is harmless. */
++static int ld_pw_disk_cache_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_PSO_DISK_CACHE"); on = (e && *e == '0') ? 0 : 1; }
++    return on;
++}
++
++/* One lock for the whole library. LoadGraphicsPipeline / StorePipeline run under it SHARED (plus their name bucket,
++ * below); serialising the library takes it EXCLUSIVE. Order: this lock first, then the bucket lock; nothing else is
++ * taken while they are held, and no thread takes either twice. Zero is SRWLOCK_INIT on Windows. */
++static SRWLOCK g_pso_lib_rwlock;
++static volatile LONG g_ld_pw_lock_waits;    /* times a load/store found the shared lock taken (a serialise was running) */
++static volatile LONG g_ld_pw_draw_waits;    /* ... of them on a thread that is not a warm-up worker: the drawing thread */
++static volatile LONG g_ld_pw_draw_wait_us;  /* ... and how long those waits took together, in microseconds */
++static __declspec(thread) int t_ld_pw_worker; /* 1 on a warm-up worker thread */
++static volatile LONG g_ld_pw_lib_stores;    /* states the workers stored into the library (the .c adds it to its save count) */
++static volatile LONGLONG g_ld_pw_lib_bytes; /* the library's last known serialised size: the .c sets it, the workers refresh it */
++static volatile LONG g_ld_pw_hot_count;     /* recipes handed to a draw in this run (drawing thread writes) */
++static LONG g_ld_pw_hot_written;            /* g_ld_pw_hot_count as of the last hot-key file written */
++static volatile LONG g_ld_pw_hot_pending;   /* a hot-key write job is queued or running */
++static ULONGLONG g_ld_pw_tick_last, g_ld_pw_hot_last;
++static LONG g_ld_pw_tick_seen;              /* the sum of the counters the tick's last progress line showed */
++static char g_ld_pw_cache_dir[MAX_PATH];
++
++static unsigned ld_pw_lib_cap_mb(void)
++{
++    static int mb = -1;
++    if (mb < 0) {
++        const char* e = getenv("LD_PSO_LIB_MAX_MB");
++        long v = (e && *e) ? atol(e) : 1024;
++        if (v != 0) { if (v < 256) v = 256; if (v > 4096) v = 4096; }
++        mb = (int)v;
++    }
++    return (unsigned)mb;
++}
++
++static int ld_pw_lib_over_cap(void)
++{
++    const unsigned mb = ld_pw_lib_cap_mb();
++    return mb && (unsigned long long)g_ld_pw_lib_bytes >= (unsigned long long)mb * 1048576ull;
++}
++
++/* The fields every disk-cache progress line carries (the tag says which line it is). */
++static void ld_pw_progress_fields(char* out, size_t cap)
++{
++    snprintf(out, cap, "ready=%ld/%u library=%ld stored=%ld builds=%ld pack_hits=%ld lib_mb=%llu/%u",
++        g_ld_pw.ready, g_ld_pw.entry_count, g_ld_pw.library_hits, g_ld_pw.library_stored, g_ld_pw.driver_builds,
++        g_ld_pw.pack_hits, (unsigned long long)g_ld_pw_lib_bytes / 1048576ull, ld_pw_lib_cap_mb());
++}
++
++static void ld_pw_print_progress(const char* tag, int with_tail)
++{
++    char fields[160];
++    ld_pw_progress_fields(fields, sizeof(fields));
++    fprintf(stderr, "[pso-prewarm] %s elapsed_ms=%llu %s", tag,
++        (unsigned long long)(GetTickCount64() - g_ld_pw.start_tick), fields);
++    if (with_tail)
++        fprintf(stderr, " hot=%ld lock_waits=%ld draw_waits=%ld draw_wait_ms=%ld store_fail=%ld capped=%ld pack_bad=%ld",
++            g_ld_pw_hot_count, g_ld_pw_lock_waits, g_ld_pw_draw_waits, g_ld_pw_draw_wait_us / 1000,
++            g_ld_pw.store_fail, g_ld_pw.store_capped, g_ld_pw.pack_bad);
++    fputc('\n', stderr);
++}
++
++/* 1 once every discovered recipe is done: what ld_pw_progress tests. */
++static int ld_pw_complete(void)
++{
++    return g_ld_pw.active && InterlockedCompareExchange(&g_ld_pw.discovered, 0, 0) &&
++        (unsigned)InterlockedCompareExchange(&g_ld_pw.completed, 0, 0) >= g_ld_pw.entry_count;
++}
++
+ static void ld_pw_progress(void)
+ {
+     if (!InterlockedCompareExchange(&g_ld_pw.discovered, 0, 0) ||
+         (unsigned)InterlockedCompareExchange(&g_ld_pw.completed, 0, 0) < g_ld_pw.entry_count ||
+         InterlockedCompareExchange(&g_ld_pw.completion_reported, 1, 0)) return;
++    if (ld_pw_disk_cache_on()) {
++        char fields[160];
++        ld_pw_progress_fields(fields, sizeof(fields));
++        fprintf(stderr, "[pso-prewarm] complete elapsed_ms=%llu %s rejected=%ld cancelled=%ld unique_dxbc=%u retained=%llu\n",
++            (unsigned long long)(GetTickCount64() - g_ld_pw.start_tick), fields,
++            g_ld_pw.rejected, g_ld_pw.cancelled, g_ld_pw.unique_blobs, (unsigned long long)g_ld_pw.retained);
++        return;
++    }
+     fprintf(stderr, "[pso-prewarm] complete elapsed_ms=%llu ready=%ld/%u rejected=%ld cancelled=%ld library=%ld builds=%ld unique_dxbc=%u retained=%llu\n",
+         (unsigned long long)(GetTickCount64() - g_ld_pw.start_tick),
+         g_ld_pw.ready, g_ld_pw.entry_count, g_ld_pw.rejected, g_ld_pw.cancelled,
+@@ -201,19 +303,224 @@ static void ld_pw_progress(void)
+  * behind every unrelated background load. Zero is SRWLOCK_INIT on Windows. */
+ static SRWLOCK g_ld_pw_library_locks[8192];
+ 
+-static HRESULT ld_pw_library_load(ID3D12PipelineLibrary* library, LPCWSTR name,
+-    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, ID3D12PipelineState** out)
++static SRWLOCK* ld_pw_library_bucket(LPCWSTR name)
+ {
+     uint32_t bucket = 2166136261u;
+     for (const WCHAR* p = name; *p; ++p) bucket = (bucket ^ (uint32_t)*p) * 16777619u;
+-    SRWLOCK* lock = &g_ld_pw_library_locks[bucket & 8191u];
++    return &g_ld_pw_library_locks[bucket & 8191u];
++}
++
++/* [GT6 0269, Phase 6A-2] The shared side of the library lock. A try first: a failed try means a serialise is running
++ * and this call has to wait; that is counted. On a thread that is not a warm-up worker (the drawing thread: a
++ * stalled frame) the wait is also timed, so a run's log says what the saves cost the picture. */
++static void ld_pw_lib_shared_enter(void)
++{
++    if (TryAcquireSRWLockShared(&g_pso_lib_rwlock)) return;
++    InterlockedIncrement(&g_ld_pw_lock_waits);
++    if (t_ld_pw_worker) { AcquireSRWLockShared(&g_pso_lib_rwlock); return; }
++    LARGE_INTEGER t0, t1, f;
++    QueryPerformanceCounter(&t0);
++    AcquireSRWLockShared(&g_pso_lib_rwlock);
++    QueryPerformanceCounter(&t1); QueryPerformanceFrequency(&f);
++    InterlockedIncrement(&g_ld_pw_draw_waits);
++    InterlockedExchangeAdd(&g_ld_pw_draw_wait_us, (LONG)((t1.QuadPart - t0.QuadPart) * 1000000 / f.QuadPart));
++}
++
++/* The exclusive side, for the serialise. The saving thread runs below normal priority: while it WAITS it must not
++ * queue behind the readers (a queued writer holds every new reader back, the drawing thread included, until the
++ * readers before it have run), so it polls; and while it HOLDS the lock it runs at normal priority, so a busy
++ * processor cannot leave it standing with the lock in its hand. ld_pw_lib_exclusive_leave puts the priority back. */
++static int ld_pw_lib_exclusive_enter(void)
++{
++    const int prio = GetThreadPriority(GetCurrentThread());
++    if (prio != THREAD_PRIORITY_ERROR_RETURN && prio < THREAD_PRIORITY_NORMAL)
++        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
++    for (unsigned tries = 0; tries < 2000u; ++tries) {
++        if (TryAcquireSRWLockExclusive(&g_pso_lib_rwlock)) return prio;
++        Sleep(1);
++    }
++    AcquireSRWLockExclusive(&g_pso_lib_rwlock); /* about 2 s of trying: take a place in the queue after all */
++    return prio;
++}
++
++static void ld_pw_lib_exclusive_leave(int prio)
++{
++    ReleaseSRWLockExclusive(&g_pso_lib_rwlock);
++    if (prio != THREAD_PRIORITY_ERROR_RETURN && prio < THREAD_PRIORITY_NORMAL)
++        SetThreadPriority(GetCurrentThread(), prio);
++}
++
++static HRESULT ld_pw_library_load(ID3D12PipelineLibrary* library, LPCWSTR name,
++    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, ID3D12PipelineState** out)
++{
++    SRWLOCK* lock = ld_pw_library_bucket(name);
++    const int shared = ld_pw_disk_cache_on();
++    if (shared) ld_pw_lib_shared_enter();
+     AcquireSRWLockExclusive(lock);
+     const HRESULT hr = library->lpVtbl->LoadGraphicsPipeline(
+         library, name, pd, &IID_ID3D12PipelineState, (void**)out);
+     ReleaseSRWLockExclusive(lock);
++    if (shared) ReleaseSRWLockShared(&g_pso_lib_rwlock);
++    return hr;
++}
++
++/* StorePipeline under the same two locks as a load of that name (the name exists already -> E_INVALIDARG). */
++static HRESULT ld_pw_library_store(ID3D12PipelineLibrary* library, LPCWSTR name, ID3D12PipelineState* pso)
++{
++    SRWLOCK* lock = ld_pw_library_bucket(name);
++    ld_pw_lib_shared_enter();
++    AcquireSRWLockExclusive(lock);
++    const HRESULT hr = library->lpVtbl->StorePipeline(library, name, pso);
++    ReleaseSRWLockExclusive(lock);
++    ReleaseSRWLockShared(&g_pso_lib_rwlock);
+     return hr;
+ }
+ 
++/* A worker built a state the library did not have: keep it for the next start (the drawing thread comes here too,
++ * when it prepares a queued recipe itself). The size is refreshed from the library once every 256 stores (not at
++ * each), under the shared lock, and only on a worker thread: the drawing thread never pays for it. */
++static void ld_pw_worker_store(LPCWSTR name, ID3D12PipelineState* pso)
++{
++    if (ld_pw_lib_over_cap()) { InterlockedIncrement(&g_ld_pw.store_capped); return; }
++    if (FAILED(ld_pw_library_store(g_ld_pw.library, name, pso))) { InterlockedIncrement(&g_ld_pw.store_fail); return; }
++    InterlockedIncrement(&g_ld_pw.library_stored);
++    const LONG total = InterlockedIncrement(&g_ld_pw_lib_stores);
++    if (!(total & 255) && t_ld_pw_worker) {
++        ld_pw_lib_shared_enter();
++        const SIZE_T bytes = g_ld_pw.library->lpVtbl->GetSerializedSize(g_ld_pw.library);
++        ReleaseSRWLockShared(&g_pso_lib_rwlock);
++        g_ld_pw_lib_bytes = (LONGLONG)bytes;
++    }
++}
++
++/* ---- adapter / driver identity: pso_library_meta.bin ---- */
++typedef struct ld_pw_meta {
++    uint32_t magic, version, vendor_id, device_id, subsys_id, revision;
++    uint64_t umd_version;
++} ld_pw_meta;
++typedef char ld_pw_meta_size_check[sizeof(ld_pw_meta) == 32 ? 1 : -1]; /* a file format */
++
++static int ld_pw_meta_path(char* out, size_t cap, const char* dir)
++{
++    const int n = snprintf(out, cap, "%s\\pso_library_meta.bin", dir);
++    return n > 0 && (size_t)n < cap;
++}
++
++/* 0 when the file is absent or malformed. */
++static int ld_pw_meta_load(const char* dir, ld_pw_meta* m)
++{
++    char path[MAX_PATH]; ld_pw_meta tmp; int ok = 0;
++    if (!ld_pw_meta_path(path, sizeof(path), dir)) return 0;
++    FILE* f = fopen(path, "rb");
++    if (!f) return 0;
++    if (fread(&tmp, 1, sizeof(tmp), f) == sizeof(tmp) && fgetc(f) == EOF &&
++        tmp.magic == LD_PW_META_MAGIC && tmp.version == 1) { *m = tmp; ok = 1; }
++    fclose(f);
++    return ok;
++}
++
++static int ld_pw_meta_same(const ld_pw_meta* a, const ld_pw_meta* b)
++{
++    return a->magic == b->magic && a->version == b->version && a->vendor_id == b->vendor_id &&
++           a->device_id == b->device_id && a->subsys_id == b->subsys_id && a->revision == b->revision &&
++           a->umd_version == b->umd_version;
++}
++
++static int ld_pw_meta_write(const char* dir, const ld_pw_meta* m)
++{
++    char path[MAX_PATH], tmp[MAX_PATH + 8]; int ok = 0;
++    if (!ld_pw_meta_path(path, sizeof(path), dir)) return 0;
++    snprintf(tmp, sizeof(tmp), "%s.tmp", path);
++    FILE* f = fopen(tmp, "wb");
++    if (!f) return 0;
++    ok = fwrite(m, 1, sizeof(*m), f) == sizeof(*m);
++    if (fclose(f)) ok = 0;
++    if (ok) ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
++    if (!ok) DeleteFileA(tmp);
++    return ok;
++}
++
++/* ---- hot keys: hot_keys_v1.bin ----
++ * { magic, version, count, reserved; uint64 keys[count] }, at most LD_PW_HOT_MAX: the keys this run's draws used, in
++ * order of first use, then the keys of the file loaded at the start that this run did not use (their old order). The
++ * start puts them first in the queue. */
++static uint64_t* g_ld_pw_hot_old;
++static unsigned g_ld_pw_hot_old_n;
++
++static int ld_pw_hot_path(char* out, size_t cap)
++{
++    const int n = snprintf(out, cap, "%s\\hot_keys_v1.bin", g_ld_pw_cache_dir);
++    return n > 0 && (size_t)n < cap;
++}
++
++static void ld_pw_hot_load(void)
++{
++    char path[MAX_PATH]; uint32_t head[4];
++    g_ld_pw_hot_old = NULL; g_ld_pw_hot_old_n = 0;
++    if (!ld_pw_hot_path(path, sizeof(path))) return;
++    FILE* f = fopen(path, "rb");
++    if (!f) return;
++    if (fread(head, sizeof(head[0]), 4, f) == 4 && head[0] == LD_PW_HOT_MAGIC && head[1] == 1 &&
++        head[2] <= LD_PW_HOT_MAX) {
++        uint64_t* keys = (uint64_t*)malloc((head[2] ? head[2] : 1u) * sizeof(uint64_t));
++        if (keys && fread(keys, sizeof(uint64_t), head[2], f) == head[2] && fgetc(f) == EOF) {
++            g_ld_pw_hot_old = keys; g_ld_pw_hot_old_n = head[2];
++        } else free(keys);
++    }
++    fclose(f);
++}
++
++/* Collects this run's used keys by walking the entries (never moved or freed while the workers run; hot_seq is written
++ * by the drawing thread, read here without a lock - a value seen late is simply written by the next file) and writes
++ * the file atomically. Runs on a worker, from stop, and from the exit hook. */
++static void ld_pw_hot_write(void)
++{
++    char path[MAX_PATH], tmp[MAX_PATH + 48];
++    if (!g_ld_pw.active || !ld_pw_hot_path(path, sizeof(path))) return;
++    const LONG seqmax = g_ld_pw_hot_count;
++    const unsigned entries = g_ld_pw.entry_count;
++    uint64_t* by_seq = (uint64_t*)calloc(seqmax > 0 ? (size_t)seqmax : 1u, sizeof(uint64_t));
++    uint64_t* out = (uint64_t*)malloc(LD_PW_HOT_MAX * sizeof(uint64_t));
++    const unsigned set_size = 2u * LD_PW_HOT_MAX; /* power of two, twice the most keys */
++    uint64_t* set = (uint64_t*)calloc(set_size, sizeof(uint64_t));
++    unsigned n = 0;
++    if (!by_seq || !out || !set) goto done;
++    for (unsigned i = 0; i < entries && i < LD_PW_LIMIT; ++i) {
++        const uint32_t s = *(volatile const uint32_t*)&g_ld_pw.entries[i].hot_seq;
++        if (s >= 1u && s <= (uint32_t)seqmax) by_seq[s - 1u] = g_ld_pw.entries[i].key;
++    }
++    for (LONG s = 0; s < seqmax && n < LD_PW_HOT_MAX; ++s) {
++        const uint64_t key = by_seq[s];
++        if (!key) continue;
++        unsigned slot = (unsigned)(key ^ (key >> 32)) & (set_size - 1u);
++        while (set[slot] && set[slot] != key) slot = (slot + 1u) & (set_size - 1u);
++        if (set[slot]) continue;
++        set[slot] = key; out[n++] = key;
++    }
++    for (unsigned i = 0; i < g_ld_pw_hot_old_n && n < LD_PW_HOT_MAX; ++i) {
++        const uint64_t key = g_ld_pw_hot_old[i];
++        if (!key) continue;
++        unsigned slot = (unsigned)(key ^ (key >> 32)) & (set_size - 1u);
++        while (set[slot] && set[slot] != key) slot = (slot + 1u) & (set_size - 1u);
++        if (set[slot]) continue;
++        set[slot] = key; out[n++] = key;
++    }
++    if (n) {
++        snprintf(tmp, sizeof(tmp), "%s.%lu.tmp", path, (unsigned long)GetCurrentThreadId());
++        FILE* f = fopen(tmp, "wb");
++        if (f) {
++            const uint32_t head[4] = {LD_PW_HOT_MAGIC, 1u, n, 0u};
++            int ok = fwrite(head, sizeof(head[0]), 4, f) == 4 && fwrite(out, sizeof(uint64_t), n, f) == n;
++            if (fclose(f)) ok = 0;
++            if (ok) ok = MoveFileExA(tmp, path, MOVEFILE_REPLACE_EXISTING) != 0;
++            if (!ok) DeleteFileA(tmp);
++            else g_ld_pw_hot_written = seqmax;
++        }
++    }
++done:
++    free(by_seq); free(out); free(set);
++}
++
+ static uint64_t ld_pw_hash(const void* data, size_t n, uint64_t h)
+ {
+     const unsigned char* p = (const unsigned char*)data;
+@@ -395,7 +702,7 @@ static ld_pw_entry* ld_pw_find(uint64_t key)
+ 
+ /* Validate before handing anything to D3D12. In particular never load a
+  * pointer from disk. Rebuild every pointer from the bounded owned allocation. */
+-static int ld_pw_unpack(ld_pw_record* r, size_t size,
++static int ld_pw_unpack(const ld_pw_record* r, size_t size,
+     D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, D3D12_INPUT_ELEMENT_DESC il[16])
+ {
+     if (size < sizeof(*r) || r->magic != LD_PW_MAGIC || r->version != 1 ||
+@@ -432,6 +739,10 @@ static void ld_pw_prepare(ld_pw_entry* e, int idle)
+ {
+     if (InterlockedCompareExchange(&e->state, 1, 0) != 0) return;
+     char path[MAX_PATH]; FILE* f = NULL; ld_pw_record* r = e->pending;
++    /* [GT6 0269, Phase 6A-2] r is the recipe this call owns and frees; rec is the one it reads. They differ only for a
++     * recipe taken in place from the mapped pack: rec points into the read-only mapping and is never freed. */
++    const ld_pw_record* rec = r;
++    WCHAR name[40] = L"";
+     e->pending = NULL;
+     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
+     D3D12_INPUT_ELEMENT_DESC il[16];
+@@ -440,7 +751,16 @@ static void ld_pw_prepare(ld_pw_entry* e, int idle)
+     const size_t queued_memory = n;
+     unsigned reject_kind = 0;
+     if (InterlockedCompareExchange(&g_ld_pw.stop, 0, 0)) { reject_kind = 3; goto done; }
+-    if (!r) {
++    int from_pack = 0;
++    if (!r && e->packed) {
++        /* the pack's copy, validated in place; one that does not validate (a damaged pack) is only counted, and the
++         * recipe's own file is read as before */
++        if (e->packed->key == e->key && ld_pw_unpack(e->packed, e->packed_size, &pd, il)) {
++            rec = e->packed; n = e->packed_size; from_pack = 1;
++            InterlockedIncrement(&g_ld_pw.pack_hits);
++        } else InterlockedIncrement(&g_ld_pw.pack_bad);
++    }
++    if (!r && !from_pack) {
+         if (!ld_pw_path(path, sizeof(path), e->key) || !(f = fopen(path, "rb"))) goto done;
+         if (fseek(f, 0, SEEK_END)) goto done;
+         const long bytes = ftell(f);
+@@ -448,15 +768,16 @@ static void ld_pw_prepare(ld_pw_entry* e, int idle)
+         n = (size_t)bytes;
+         r = (ld_pw_record*)malloc(n);
+         if (!r) goto done;
++        rec = r;
+         rewind(f);
+         if (fread(r, 1, n, f) != n) goto done;
+     }
+-    if (r->key != e->key || !ld_pw_unpack(r, n, &pd, il)) goto done;
++    if (!from_pack && (rec->key != e->key || !ld_pw_unpack(rec, n, &pd, il))) goto done;
+     if (InterlockedCompareExchange(&g_ld_pw.stop, 0, 0)) { reject_kind = 3; goto done; }
+-    if (!ld_pw_retain_payload(e, r, &pd)) { reject_kind = 1; goto done; }
++    if (!ld_pw_retain_payload(e, rec, &pd)) { reject_kind = 1; goto done; }
+     reject_kind = 2;
+     if (g_ld_pw.library) {
+-        WCHAR name[40]; swprintf(name, 40, L"p%016llX", (unsigned long long)r->library_id);
++        swprintf(name, 40, L"p%016llX", (unsigned long long)rec->library_id);
+         if (SUCCEEDED(ld_pw_library_load(g_ld_pw.library, name, &pd, &pso)))
+             InterlockedIncrement(&g_ld_pw.library_hits);
+     }
+@@ -468,6 +789,8 @@ static void ld_pw_prepare(ld_pw_entry* e, int idle)
+         g_ld_pw.device->lpVtbl->CreateGraphicsPipelineState(
+             g_ld_pw.device, &pd, &IID_ID3D12PipelineState, (void**)&pso);
+         if (idle) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++        /* [GT6 0269, Phase 6A-2] a library miss that built: keep the state in the library (a failure is only counted) */
++        if (pso && g_ld_pw.library && ld_pw_disk_cache_on()) ld_pw_worker_store(name, pso);
+     }
+ done:
+     if (f) fclose(f);
+@@ -520,6 +843,7 @@ static DWORD WINAPI ld_pw_worker(LPVOID param)
+     const unsigned index = (unsigned)(uintptr_t)param;
+     ULONGLONG last_trickle = 0; /* worker 0 only: when it last took a background recipe while the process was busy */
+     ULONGLONG last_note = 0;    /* worker 0 only: when it last wrote the [pso-lowprio] line */
++    t_ld_pw_worker = 1;         /* [GT6 0269, Phase 6A-2] tells a worker's wait for the library lock from the drawing thread's */
+     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+     for (;;) {
+         AcquireSRWLockExclusive(&g_ld_pw.lock);
+@@ -565,6 +889,10 @@ static DWORD WINAPI ld_pw_worker(LPVOID param)
+                     InterlockedIncrement(&g_ld_pw.completed); ld_pw_progress();
+                 }
+             } else { ld_pw_prepare(job->entry, idle); ld_prepare_leave(); }
++        } else if (job->hot_write) {
++            /* [GT6 0269, Phase 6A-2] not a record: the hot-key file (skipped once the run is ending; stop writes it) */
++            if (!stop) ld_pw_hot_write();
++            InterlockedExchange(&g_ld_pw_hot_pending, 0);
+         } else ld_pw_write(job->record);
+         free(job);
+     }
+@@ -596,6 +924,322 @@ static int ld_pw_enqueue(ld_pw_entry* entry, ld_pw_record* record)
+     return 1;
+ }
+ 
++/* [GT6 0269, Phase 6A-2] A hot-key write job, put at the head of the queue (it does no D3D12 work and no recipe waits
++ * for it). Drawing thread, from the tick. */
++static int ld_pw_enqueue_hot(void)
++{
++    ld_pw_job* job = (ld_pw_job*)calloc(1, sizeof(*job));
++    if (!job) return 0;
++    job->hot_write = 1;
++    AcquireSRWLockExclusive(&g_ld_pw.lock);
++    job->next = g_ld_pw.head; g_ld_pw.head = job;
++    if (!g_ld_pw.tail) g_ld_pw.tail = job;
++    WakeConditionVariable(&g_ld_pw.wake);
++    ReleaseSRWLockExclusive(&g_ld_pw.lock);
++    return 1;
++}
++
++/* ---- recipe pack: pipelines_v1.pack ----
++ * { magic GPW2, version 1, entry_count, reserved; uint64 index_offset }, the records (each byte-identical to its .gpso
++ * file, every one starting on an 8-byte boundary), then at index_offset the index { key, offset, size, flags }[count].
++ * Mapped read-only; a recipe is used in place (ld_pw_entry.packed). A pack that fails validation is ignored, never
++ * deleted. Loose .gpso files are never deleted either. */
++typedef struct ld_pw_pack_header { uint32_t magic, version, entry_count, reserved; uint64_t index_offset; } ld_pw_pack_header;
++typedef struct ld_pw_pack_row { uint64_t key, offset; uint32_t size, flags; } ld_pw_pack_row;
++typedef char ld_pw_pack_size_check[(sizeof(ld_pw_pack_header) == 24 && sizeof(ld_pw_pack_row) == 24) ? 1 : -1]; /* a file format */
++typedef struct ld_pw_pack {
++    HANDLE file, map;
++    const unsigned char* base;
++    uint64_t size;
++    const ld_pw_pack_row* rows;
++    uint32_t count;
++} ld_pw_pack;
++/* A discovered recipe: its key, the size of its .gpso file and, when the pack holds it at that size, where it is in
++ * the mapping. */
++typedef struct ld_pw_cand { uint64_t key; const ld_pw_record* packed; uint32_t packed_size, file_size; } ld_pw_cand;
++
++static ld_pw_pack g_ld_pw_pack;
++static char g_ld_pw_pack_path[MAX_PATH + 8], g_ld_pw_pack_new[MAX_PATH + 8];
++static HANDLE g_ld_pw_pack_thread;
++static ld_pw_cand* g_ld_pw_pack_cands; /* handed to the pack thread, which frees it */
++static unsigned g_ld_pw_pack_cand_n;
++
++static void ld_pw_pack_close(ld_pw_pack* p)
++{
++    if (p->base) UnmapViewOfFile(p->base);
++    if (p->map) CloseHandle(p->map);
++    if (p->file && p->file != INVALID_HANDLE_VALUE) CloseHandle(p->file);
++    memset(p, 0, sizeof(*p));
++}
++
++/* 1 = mapped and valid; 0 = no such file; -1 = present but invalid (unmapped again). */
++static int ld_pw_pack_open(const char* path, ld_pw_pack* p)
++{
++    memset(p, 0, sizeof(*p));
++    HANDLE file = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (file == INVALID_HANDLE_VALUE) return 0;
++    p->file = file;
++    LARGE_INTEGER sz;
++    if (!GetFileSizeEx(file, &sz) || sz.QuadPart < (LONGLONG)sizeof(ld_pw_pack_header)) goto bad;
++    p->size = (uint64_t)sz.QuadPart;
++    p->map = CreateFileMappingA(file, NULL, PAGE_READONLY, 0, 0, NULL);
++    if (!p->map) goto bad;
++    p->base = (const unsigned char*)MapViewOfFile(p->map, FILE_MAP_READ, 0, 0, 0);
++    if (!p->base) goto bad;
++    ld_pw_pack_header head; memcpy(&head, p->base, sizeof(head));
++    if (head.magic != LD_PW_PACK_MAGIC || head.version != 1 || (head.index_offset & 7u) ||
++        head.index_offset < sizeof(head) || head.index_offset > p->size ||
++        (uint64_t)head.entry_count * sizeof(ld_pw_pack_row) > p->size - head.index_offset) goto bad;
++    p->rows = (const ld_pw_pack_row*)(const void*)(p->base + head.index_offset); /* 8-aligned: checked above */
++    p->count = head.entry_count;
++    for (uint32_t i = 0; i < p->count; ++i) {
++        const ld_pw_pack_row* row = &p->rows[i];
++        if (row->offset < sizeof(head) || (row->offset & 7u) || row->offset > head.index_offset ||
++            row->size < sizeof(ld_pw_record) || row->size > sizeof(ld_pw_record) + 3u * LD_PW_MAX_SHADER ||
++            row->size > head.index_offset - row->offset) goto bad;
++    }
++    return 1;
++bad:
++    ld_pw_pack_close(p);
++    return -1;
++}
++
++/* A recipe file's bytes are a usable record of this key. */
++static int ld_pw_record_check(const ld_pw_record* r, size_t n, uint64_t key)
++{
++    return n >= sizeof(*r) && n <= sizeof(*r) + 3u * LD_PW_MAX_SHADER && r->magic == LD_PW_MAGIC && r->version == 1 &&
++           r->header_size == sizeof(*r) && r->payload_size == n - sizeof(*r) && r->key == key;
++}
++
++/* Reads one loose recipe file into *buf (grown as needed); returns its size or 0. */
++static size_t ld_pw_read_loose(uint64_t key, unsigned char** buf, size_t* cap)
++{
++    char path[MAX_PATH];
++    if (!ld_pw_path(path, sizeof(path), key)) return 0;
++    FILE* f = fopen(path, "rb");
++    if (!f) return 0;
++    size_t n = 0;
++    if (!fseek(f, 0, SEEK_END)) {
++        const long bytes = ftell(f);
++        if (bytes >= (long)sizeof(ld_pw_record) && bytes <= (long)(sizeof(ld_pw_record) + 3u * LD_PW_MAX_SHADER) &&
++            !fseek(f, 0, SEEK_SET)) {
++            if ((size_t)bytes > *cap) {
++                unsigned char* bigger = (unsigned char*)realloc(*buf, (size_t)bytes);
++                if (bigger) { *buf = bigger; *cap = (size_t)bytes; }
++            }
++            if ((size_t)bytes <= *cap && fread(*buf, 1, (size_t)bytes, f) == (size_t)bytes) n = (size_t)bytes;
++        }
++    }
++    fclose(f);
++    return n;
++}
++
++/* Builds the pack from the discovered recipes (the pack's own rows and the loose files it lacked), at below-normal
++ * priority, checking the stop flag between files. The result goes to <pack>.tmp and is moved into place: over the
++ * pack when nothing is mapped, to <pack>.new when a pack is mapped in this process (a mapped file cannot be replaced;
++ * the next start promotes .new). */
++static DWORD WINAPI ld_pw_pack_thread(LPVOID param)
++{
++    (void)param;
++    ld_pw_cand* cands = g_ld_pw_pack_cands;
++    const unsigned total = g_ld_pw_pack_cand_n;
++    const int to_new = g_ld_pw_pack.base != NULL;
++    const char* dst = to_new ? g_ld_pw_pack_new : g_ld_pw_pack_path;
++    char tmp[MAX_PATH + 16];
++    const ULONGLONG t0 = GetTickCount64();
++    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++    snprintf(tmp, sizeof(tmp), "%s.tmp", g_ld_pw_pack_path);
++    fprintf(stderr, "[pso-pack] building from %u recipes (%u not in the pack yet) -> %s\n",
++        total, g_ld_pw.loose_only, to_new ? "pipelines_v1.pack.new" : "pipelines_v1.pack");
++    ld_pw_pack_row* rows = (ld_pw_pack_row*)malloc((total ? total : 1u) * sizeof(*rows));
++    unsigned char* buf = NULL; size_t cap = 0;
++    FILE* f = rows ? fopen(tmp, "wb") : NULL;
++    unsigned count = 0; uint64_t pos = sizeof(ld_pw_pack_header); int ok = f != NULL;
++    static const unsigned char zeros[8] = {0};
++    if (ok) {
++        ld_pw_pack_header blank; memset(&blank, 0, sizeof(blank));
++        ok = fwrite(&blank, 1, sizeof(blank), f) == sizeof(blank);
++    }
++    for (unsigned i = 0; ok && i < total; ++i) {
++        if (InterlockedCompareExchange(&g_ld_pw.stop, 0, 0)) { ok = 0; break; }
++        const unsigned char* bytes; size_t n;
++        if (cands[i].packed) { bytes = (const unsigned char*)cands[i].packed; n = cands[i].packed_size; }
++        else {
++            n = ld_pw_read_loose(cands[i].key, &buf, &cap);
++            bytes = buf;
++            if (!n || !ld_pw_record_check((const ld_pw_record*)(const void*)buf, n, cands[i].key)) continue; /* a bad file is skipped */
++        }
++        const size_t pad = (size_t)((8u - (pos & 7u)) & 7u);
++        if (pad && fwrite(zeros, 1, pad, f) != pad) { ok = 0; break; }
++        pos += pad;
++        rows[count].key = cands[i].key; rows[count].offset = pos; rows[count].size = (uint32_t)n; rows[count].flags = 0;
++        if (fwrite(bytes, 1, n, f) != n) { ok = 0; break; }
++        pos += n; ++count;
++    }
++    if (ok) {
++        const size_t pad = (size_t)((8u - (pos & 7u)) & 7u);
++        ok = (!pad || fwrite(zeros, 1, pad, f) == pad) && count > 0;
++        pos += pad;
++    }
++    if (ok) ok = fwrite(rows, sizeof(*rows), count, f) == count;
++    if (ok) {
++        const ld_pw_pack_header head = {LD_PW_PACK_MAGIC, 1u, count, 0u, pos};
++        ok = !_fseeki64(f, 0, SEEK_SET) && fwrite(&head, 1, sizeof(head), f) == sizeof(head) && !fflush(f);
++    }
++    if (f && fclose(f)) ok = 0;
++    if (ok) ok = MoveFileExA(tmp, dst, MOVEFILE_REPLACE_EXISTING) != 0;
++    if (!ok && f) DeleteFileA(tmp);
++    if (ok)
++        fprintf(stderr, "[pso-pack] built %u recipes, %.1f MB in %llu ms -> %s\n", count,
++            (double)(pos + count * sizeof(*rows)) / 1048576.0, (unsigned long long)(GetTickCount64() - t0),
++            to_new ? "pipelines_v1.pack.new" : "pipelines_v1.pack");
++    else
++        fprintf(stderr, "[pso-pack] build not finished (stopped or failed) after %llu ms\n",
++            (unsigned long long)(GetTickCount64() - t0));
++    free(buf); free(rows); free(cands);
++    g_ld_pw_pack_cands = NULL;
++    return 0;
++}
++
++/* Candidates are discovered into one array, the loose recipe files in the directory's order; a temporary
++ * open-addressing hash of their keys finds the pack row and the hot key of each. */
++static unsigned ld_pw_cand_slot(uint64_t key, unsigned mask) { return (unsigned)(key ^ (key >> 32)) & mask; }
++
++static void ld_pw_discover_disk(void)
++{
++    /* 1. the pack: promote a finished .new first (nothing is mapped yet), then map it */
++    snprintf(g_ld_pw_pack_path, sizeof(g_ld_pw_pack_path), "%s\\pipelines_v1.pack", g_ld_pw_cache_dir);
++    snprintf(g_ld_pw_pack_new, sizeof(g_ld_pw_pack_new), "%s.new", g_ld_pw_pack_path);
++    { ld_pw_pack probe;
++      if (ld_pw_pack_open(g_ld_pw_pack_new, &probe) == 1) {
++          ld_pw_pack_close(&probe);
++          if (MoveFileExA(g_ld_pw_pack_new, g_ld_pw_pack_path, MOVEFILE_REPLACE_EXISTING))
++              fprintf(stderr, "[pso-pack] promoted pipelines_v1.pack.new\n");
++      } }
++    const int pack_state = ld_pw_pack_open(g_ld_pw_pack_path, &g_ld_pw_pack);
++    if (pack_state < 0) fprintf(stderr, "[pso-pack] pipelines_v1.pack is not valid; ignored (not deleted)\n");
++    const unsigned pack_count = pack_state == 1 ? g_ld_pw_pack.count : 0u;
++    /* 2. the hot keys */
++    ld_pw_hot_load();
++    /* 3. the catalog is the loose recipe files, as before: a recipe exists when its .gpso file exists (names and sizes
++     *    come from the directory listing, no file is opened; the listing's order is the old start's order) */
++    ld_pw_cand* cands = NULL; unsigned n = 0, cand_cap = 0;
++    { char search[MAX_PATH]; snprintf(search, sizeof(search), "%s\\*.gpso", g_ld_pw.dir);
++      WIN32_FIND_DATAA data; HANDLE find = FindFirstFileA(search, &data);
++      if (find != INVALID_HANDLE_VALUE) {
++          do {
++              if (data.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
++              if (strlen(data.cFileName) != 21 || strcmp(data.cFileName + 16, ".gpso")) continue;
++              char* end; const uint64_t key = _strtoui64(data.cFileName, &end, 16);
++              if (!key || end != data.cFileName + 16) continue;
++              if (n == cand_cap) {
++                  const unsigned bigger_cap = cand_cap ? cand_cap * 2u : 4096u;
++                  ld_pw_cand* bigger = (ld_pw_cand*)realloc(cands, bigger_cap * sizeof(*cands));
++                  if (!bigger) break;
++                  cands = bigger; cand_cap = bigger_cap;
++              }
++              cands[n].key = key; cands[n].packed = NULL; cands[n].packed_size = 0u;
++              cands[n].file_size = data.nFileSizeHigh ? 0xFFFFFFFFu : data.nFileSizeLow;
++              ++n;
++          } while (FindNextFileA(find, &data));
++          FindClose(find);
++      } }
++    /* 4. the pack only supplies a recipe's bytes, and only through a row of that key whose size is the file's size:
++     *    a file that was rewritten, truncated or deleted after the pack was built is read (or missed) as before */
++    unsigned slots = 1024u;
++    while (slots < 2u * n) slots <<= 1;
++    uint32_t* hash = (uint32_t*)calloc(slots, sizeof(*hash)); /* candidate index + 1 */
++    unsigned char* used = (unsigned char*)calloc((size_t)n + 1u, 1u);
++    unsigned loose_only = n;
++    if (cands && hash && used) {
++        for (unsigned i = 0; i < n; ++i) {
++            unsigned slot = ld_pw_cand_slot(cands[i].key, slots - 1u);
++            while (hash[slot] && cands[hash[slot] - 1u].key != cands[i].key) slot = (slot + 1u) & (slots - 1u);
++            if (!hash[slot]) hash[slot] = i + 1u;
++        }
++        for (unsigned i = 0; i < pack_count; ++i) {
++            const ld_pw_pack_row* row = &g_ld_pw_pack.rows[i];
++            unsigned slot = ld_pw_cand_slot(row->key, slots - 1u);
++            while (hash[slot] && cands[hash[slot] - 1u].key != row->key) slot = (slot + 1u) & (slots - 1u);
++            if (!hash[slot]) continue;
++            ld_pw_cand* c = &cands[hash[slot] - 1u];
++            if (c->packed || c->file_size != row->size) continue;
++            c->packed = (const ld_pw_record*)(const void*)(g_ld_pw_pack.base + row->offset);
++            c->packed_size = row->size;
++            --loose_only;
++        }
++        /* 5. order: the hot keys that are candidates first (file order), then the rest in list order */
++        for (unsigned pass = 0; pass < 2u; ++pass) {
++            const unsigned count = pass ? n : g_ld_pw_hot_old_n;
++            for (unsigned i = 0; i < count && g_ld_pw.entry_count < LD_PW_STARTUP_LIMIT; ++i) {
++                unsigned ci;
++                if (pass) ci = i;
++                else {
++                    const uint64_t key = g_ld_pw_hot_old[i];
++                    if (!key) continue;
++                    unsigned slot = ld_pw_cand_slot(key, slots - 1u);
++                    while (hash[slot] && cands[hash[slot] - 1u].key != key) slot = (slot + 1u) & (slots - 1u);
++                    if (!hash[slot]) continue;
++                    ci = hash[slot] - 1u;
++                }
++                if (used[ci]) continue;
++                used[ci] = 1;
++                if (!pass) ++g_ld_pw.hot_ordered;
++                const uint64_t key = cands[ci].key;
++                if (ld_pw_find(key)) continue;
++                ld_pw_entry* e = &g_ld_pw.entries[g_ld_pw.entry_count]; e->key = key;
++                e->packed = cands[ci].packed; e->packed_size = cands[ci].packed_size;
++                unsigned slot = (unsigned)(key ^ (key >> 32)) & (LD_PW_HASH - 1u);
++                while (g_ld_pw.index[slot]) slot = (slot + 1u) & (LD_PW_HASH - 1u);
++                g_ld_pw.index[slot] = (uint16_t)(++g_ld_pw.entry_count);
++                if (!ld_pw_enqueue(e, NULL)) {
++                    InterlockedExchange(&e->state, 3);
++                    InterlockedIncrement(&g_ld_pw.rejected); InterlockedIncrement(&g_ld_pw.rejected_budget);
++                    InterlockedIncrement(&g_ld_pw.completed);
++                }
++            }
++        }
++    }
++    g_ld_pw.pack_count = n - loose_only; g_ld_pw.loose_only = loose_only; /* recipes the pack supplies / it does not */
++    free(hash); free(used);
++    /* 6. a pack build when there is no valid pack, or the pack lacks 256 or more loose recipes */
++    const int need = cands && n && ((pack_state != 1 && loose_only) || loose_only >= LD_PW_PACK_MIN_LOOSE);
++    if (need) {
++        g_ld_pw_pack_cands = cands; g_ld_pw_pack_cand_n = n;
++        g_ld_pw_pack_thread = CreateThread(NULL, 0, ld_pw_pack_thread, NULL, 0, NULL);
++        if (!g_ld_pw_pack_thread) { g_ld_pw_pack_cands = NULL; g_ld_pw_pack_cand_n = 0; free(cands); }
++    } else free(cands);
++}
++
++/* Called once a frame by the drawing thread: one compare of the clock unless 10 s have passed. Every 10 s while the
++ * warm-up is not complete, and after that whenever one of its counters moved (the test harness ends the game with a
++ * kill, so no line is left for the exit), it prints the progress line; it also queues the hot-key write (on a
++ * worker) when the hot count changed and 20 s passed since the last one. */
++static void ld_pw_disk_tick(void)
++{
++    if (!ld_pw_disk_cache_on() || !g_ld_pw.active) return;
++    const ULONGLONG now = GetTickCount64();
++    if (now - g_ld_pw_tick_last < 10000u) return;
++    g_ld_pw_tick_last = now;
++    const LONG seen = g_ld_pw_lock_waits + g_ld_pw_draw_waits + g_ld_pw_hot_count + g_ld_pw.library_stored +
++                      g_ld_pw.store_fail + g_ld_pw.store_capped + g_ld_pw.pack_bad;
++    if (!ld_pw_complete() || seen != g_ld_pw_tick_seen) { g_ld_pw_tick_seen = seen; ld_pw_print_progress("progress", 1); }
++    if (g_ld_pw_hot_count != g_ld_pw_hot_written && now - g_ld_pw_hot_last >= 20000u &&
++        !InterlockedCompareExchange(&g_ld_pw_hot_pending, 1, 0)) {
++        g_ld_pw_hot_last = now;
++        if (!ld_pw_enqueue_hot()) InterlockedExchange(&g_ld_pw_hot_pending, 0);
++    }
++}
++
++/* The exit hook: writes the hot keys on the caller's thread and prints the numbers once more. Does nothing when the
++ * warm-up never started, has been stopped, or the switch is off. */
++static void ld_pw_disk_atexit(void)
++{
++    if (!ld_pw_disk_cache_on() || !g_ld_pw.active) return;
++    ld_pw_hot_write();
++    ld_pw_print_progress("exit", 1);
++}
++
+ static void ld_pw_start(ID3D12Device* dev, ID3D12PipelineLibrary* lib,
+     ID3D12RootSignature* root, ID3D12RootSignature* point_root, const char* cache_dir)
+ {
+@@ -604,6 +1248,12 @@ static void ld_pw_start(ID3D12Device* dev, ID3D12PipelineLibrary* lib,
+     memset(&g_ld_pw, 0, sizeof(g_ld_pw));
+     g_ld_pw.start_tick = GetTickCount64();
+     InitializeSRWLock(&g_ld_pw.lock); InitializeConditionVariable(&g_ld_pw.wake);
++    /* [GT6 0269, Phase 6A-2] per-start state of the disk cache (separate statics: g_ld_pw is zeroed above) */
++    if (ld_pw_disk_cache_on()) {
++        snprintf(g_ld_pw_cache_dir, sizeof(g_ld_pw_cache_dir), "%s", cache_dir);
++        g_ld_pw_tick_last = g_ld_pw_hot_last = g_ld_pw.start_tick;
++        g_ld_pw_hot_count = 0; g_ld_pw_hot_written = 0; g_ld_pw_hot_pending = 0; g_ld_pw_tick_seen = -1;
++    }
+     const int chars = snprintf(g_ld_pw.dir, sizeof(g_ld_pw.dir), "%s\\pipelines_v1", cache_dir);
+     if (chars < 0 || (size_t)chars >= sizeof(g_ld_pw.dir) ||
+         (!CreateDirectoryA(g_ld_pw.dir, NULL) && GetLastError() != ERROR_ALREADY_EXISTS)) return;
+@@ -636,7 +1286,9 @@ static void ld_pw_start(ID3D12Device* dev, ID3D12PipelineLibrary* lib,
+     if (point_root) point_root->lpVtbl->AddRef(point_root);
+     g_ld_pw.active = 1;
+     char search[MAX_PATH]; snprintf(search, sizeof(search), "%s\\*.gpso", g_ld_pw.dir);
+-    WIN32_FIND_DATAA data; HANDLE find = FindFirstFileA(search, &data);
++    WIN32_FIND_DATAA data; HANDLE find = INVALID_HANDLE_VALUE;
++    if (ld_pw_disk_cache_on()) ld_pw_discover_disk(); /* [GT6 0269, Phase 6A-2] pack + hot keys + loose files */
++    else find = FindFirstFileA(search, &data);
+     if (find != INVALID_HANDLE_VALUE) {
+         do {
+             if (g_ld_pw.entry_count == LD_PW_STARTUP_LIMIT) break;
+@@ -656,9 +1308,12 @@ static void ld_pw_start(ID3D12Device* dev, ID3D12PipelineLibrary* lib,
+         } while (FindNextFileA(find, &data));
+         FindClose(find);
+     }
+-    fprintf(stderr, "[pso-prewarm] queued %u exact recipes, %u workers, '%s' resident_limit=%u runtime_reserve=%u\n",
++    fprintf(stderr, "[pso-prewarm] queued %u exact recipes, %u workers, '%s' resident_limit=%u runtime_reserve=%u",
+             g_ld_pw.entry_count, g_ld_pw.thread_count, g_ld_pw.dir,
+             (unsigned)LD_PW_LIMIT, (unsigned)LD_PW_RUNTIME_RESERVE);
++    if (ld_pw_disk_cache_on())
++        fprintf(stderr, " pack=%u loose_only=%u hot=%u", g_ld_pw.pack_count, g_ld_pw.loose_only, g_ld_pw.hot_ordered);
++    fputc('\n', stderr);
+     if (g_ld_pw_lowprio_env || ld_pw_lowprio_ab())
+         fprintf(stderr, "[pso-lowprio] switch env=%d ab_mask=%d busy_percent=%d hold_ms=%u\n",
+                 g_ld_pw_lowprio_env, ld_pw_lowprio_ab(), g_ld_pw_busy_percent, (unsigned)LD_PW_HOLD_MS);
+@@ -695,6 +1350,8 @@ static ID3D12PipelineState* ld_pw_take_ex(const D3D12_GRAPHICS_PIPELINE_STATE_DE
+         g_ld_pw.collisions++; return NULL;
+     }
+     e->pso->lpVtbl->AddRef(e->pso); g_ld_pw.hits++;
++    /* [GT6 0269, Phase 6A-2] the first draw that gets this recipe: its place in this run's order of use (drawing thread) */
++    if (!e->hot_seq && ld_pw_disk_cache_on()) e->hot_seq = (uint32_t)InterlockedIncrement(&g_ld_pw_hot_count);
+     if (g_ld_pw.hits <= 4 || !(g_ld_pw.hits & 255u))
+         fprintf(stderr, "[pso-prewarm] hits=%llu ready=%ld/%u waits=%llu rejected=%ld\n",
+                 (unsigned long long)g_ld_pw.hits, g_ld_pw.ready, g_ld_pw.entry_count,
+@@ -807,6 +1464,18 @@ static void ld_pw_stop(void)
+     ld_prepare_wake();
+     WaitForMultipleObjects(g_ld_pw.thread_count, g_ld_pw.threads, TRUE, INFINITE);
+     for (unsigned i = 0; i < g_ld_pw.thread_count; ++i) CloseHandle(g_ld_pw.threads[i]);
++    if (ld_pw_disk_cache_on()) {
++        /* [GT6 0269, Phase 6A-2] the pack thread sees the stop flag between files; then the mapping can go. Nothing
++         * points into it any more: an entry keeps copies, never the mapped record. The hot keys are written last. */
++        if (g_ld_pw_pack_thread) {
++            WaitForSingleObject(g_ld_pw_pack_thread, INFINITE);
++            CloseHandle(g_ld_pw_pack_thread); g_ld_pw_pack_thread = NULL;
++        }
++        ld_pw_hot_write();
++        ld_pw_print_progress("stop", 1);
++        ld_pw_pack_close(&g_ld_pw_pack);
++        free(g_ld_pw_hot_old); g_ld_pw_hot_old = NULL; g_ld_pw_hot_old_n = 0;
++    }
+     fprintf(stderr, "[pso-prewarm] ready=%ld rejected=%ld hits=%llu waits=%llu misses=%llu collisions=%llu saved=%ld writefail=%ld skipped=%llu library=%ld builds=%ld unique_dxbc=%u retained=%llu dedup_saved=%llu\n",
+             g_ld_pw.ready, g_ld_pw.rejected, (unsigned long long)g_ld_pw.hits,
+             (unsigned long long)g_ld_pw.waits, (unsigned long long)g_ld_pw.misses,

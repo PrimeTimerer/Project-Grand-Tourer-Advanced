@@ -440,6 +440,8 @@ namespace GT6Launcher
                 screen.Children.Add(Ui.Text(L.T("이 빌드에는 전체 화면 스위치가 없습니다. Alt+Enter와 함께 다음 빌드부터 들어갑니다."), "Caption"));
             screen.Children.Add(Toggle("LowEnd", L.T("저사양 PC 모드"),
                 L.T("약한 PC에서 CPU 부담과 소리 끊김을 줄입니다: 안티에일리어싱을 끄고 소리 버퍼를 80 ms로 늘립니다. 그림에 계단이 보이고 소리가 조금 늦게 납니다. 해상도는 위에서 720p로 고르면 가장 가볍습니다. 게임을 시작할 때 적용됩니다.")));
+            screen.Children.Add(Toggle("Cap30", L.T("30 FPS 고정"),
+                L.T("화면을 초당 30장으로 고정합니다. 60 FPS를 유지하지 못하는 약한 CPU에서 프레임 간격이 고르게 되고 CPU 부담이 줄어듭니다. 게임 속 시간과 물리는 그대로입니다. 게임을 시작할 때 적용됩니다.")));
             if (build.Aa || build.FullScreen)
             {
                 var preset = Ui.Button(L.T("휴대용(UMPC) 권장 설정 적용"), delegate

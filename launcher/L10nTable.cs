@@ -559,6 +559,8 @@ namespace GT6Launcher
             {"자가 점검에 실패했던 새 버전을 건너뜀: ", "Skipped a new version whose launcher failed its self-check: "},
             {"새 런처가 자가 점검에 실패해 설치를 되돌렸습니다: ", "The new launcher failed its self-check; the install was rolled back: "},
             {"이 버전은 새 런처가 자가 점검에 실패해 설치를 되돌렸고, 건너뜁니다. 이유는 logs\\launcher\\crash.txt와 update.log에 있습니다. 다음 버전은 다시 설치합니다.", "This version's new launcher failed its self-check, so the install was rolled back and this version is skipped. The reason is in logs\\launcher\\crash.txt and update.log. The next version installs normally."},
+            {"30 FPS 고정", "30 FPS cap"},
+            {"화면을 초당 30장으로 고정합니다. 60 FPS를 유지하지 못하는 약한 CPU에서 프레임 간격이 고르게 되고 CPU 부담이 줄어듭니다. 게임 속 시간과 물리는 그대로입니다. 게임을 시작할 때 적용됩니다.", "Limits the picture to 30 frames per second. On a CPU that cannot hold 60 FPS the frames come at even intervals and the CPU load falls. The game's own clock and physics do not change. Applied when the game starts."},
         };
     }
 }

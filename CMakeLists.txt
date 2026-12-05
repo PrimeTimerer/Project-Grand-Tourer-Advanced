@@ -342,7 +342,38 @@ if(SPU_SOURCES)
     # AB = a measuring build (the in-run A/B "wrch", GT6_SPU_WRCH_INLINE=0 off), OFF = every write calls spu_wrch.
     # Default ON since 2026-11-28 (two in-run A/B: -0.83 +- 1.08 and -1.11 +- 0.61 ms a frame, NOTES [GT6 0173]).
     set(GT6_SPU_WRCH_INLINE "ON" CACHE STRING "Inline stores of the lifted SPU code's DMA argument channels: ON, AB or OFF")
+    # [GT6 0272, Phase 6B-1] four compile-time levers that shrink the machine code of the lifted SPU sources. Each is
+    # opt-in per translation unit (a file built without the macro is the program of before) and each turns OFF alone.
+    #   GT6_SPU_ASSUME_RZ    SPU_ASSUME_RZ=1 on the lifted sources: spu__x8_rz() / spu__xv_rz() are the constant 1 (no
+    #                        fnstcw + branch per float op). Needs every SPU thread to be in the SPU float mode inside
+    #                        spu_run_with_halt, so the runtime is built with SPU_FLOAT_RZ_LOCKED=1 (the mode is
+    #                        unconditional: SPU_FLOAT_RZ=0 and the A/B "rz" can no longer turn it off) and main.cpp,
+    #                        ALONE, with GT6_SPU_ASSUME_RZ=1 (it prints a warning for SPU_FLOAT_RZ=0 / ignores "rz").
+    #   GT6_SPU_NO_GS        /GS- on the lifted SPU sources (no stack cookie in their frames); clang-cl only.
+    #   GT6_SPU_CTX_TRAMPOLINE  SPU_CTX_TRAMPOLINE=1: the pending-transfer pointer is spu_context::trampoline_fn instead
+    #                        of a thread-local. Lifted sources AND runtime together or neither (with the macro the
+    #                        thread-local no longer exists, so a mixed build does not link).
+    #   GT6_SPU_NO_LS_DIAG   SPU_NO_LS_DIAG=1: no diagnostic branch per local-store quadword load / store (SPU_LS_WATCH,
+    #                        SPU_LS_LOWREAD, SPU_SMC_WATCH, SPU_WWS_PROBE no longer see the lifted code's accesses).
+    option(GT6_SPU_ASSUME_RZ "Lifted SPU code assumes the SPU float mode (MXCSR round toward zero): no mode test per float op" ON)
+    option(GT6_SPU_NO_GS "Disable stack cookies on lifted SPU TUs" ON)
+    option(GT6_SPU_CTX_TRAMPOLINE "SPU pending-transfer pointer in the context instead of a thread-local" ON)
+    option(GT6_SPU_NO_LS_DIAG "Compile out LS read/write diagnostic branches on lifted SPU TUs" ON)
+    message(STATUS "Lifted SPU 6B-1 levers: ASSUME_RZ=${GT6_SPU_ASSUME_RZ} NO_GS=${GT6_SPU_NO_GS} CTX_TRAMPOLINE=${GT6_SPU_CTX_TRAMPOLINE} NO_LS_DIAG=${GT6_SPU_NO_LS_DIAG}")
     set(_gt6_spu_defs "SPU_USE_DISPATCH_MT;SPU_CALL_FAST_PATH")
+    if(GT6_SPU_ASSUME_RZ)
+        list(APPEND _gt6_spu_defs SPU_ASSUME_RZ=1)
+        target_compile_definitions(ps3recomp_runtime PRIVATE SPU_FLOAT_RZ_LOCKED=1)
+        # main.cpp alone (APPEND: keep whatever the file already has); never target-wide on the exe, which holds the huge PPU sources.
+        set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS GT6_SPU_ASSUME_RZ=1)
+    endif()
+    if(GT6_SPU_CTX_TRAMPOLINE)
+        list(APPEND _gt6_spu_defs SPU_CTX_TRAMPOLINE=1)
+        target_compile_definitions(ps3recomp_runtime PRIVATE SPU_CTX_TRAMPOLINE=1)
+    endif()
+    if(GT6_SPU_NO_LS_DIAG)
+        list(APPEND _gt6_spu_defs SPU_NO_LS_DIAG=1)
+    endif()
     if(GT6_SPU_WRCH_INLINE STREQUAL "AB")
         list(APPEND _gt6_spu_defs SPU_WRCH_INLINE=2)
     elseif(GT6_SPU_WRCH_INLINE)
@@ -380,6 +411,9 @@ if(SPU_SOURCES)
         list(APPEND _gt6_spu_opts -msse4.1 -mavx2 -mfma)
     elseif(GT6_SPU_SIMD STREQUAL "SSE41")
         list(APPEND _gt6_spu_opts -msse4.1)
+    endif()
+    if(GT6_SPU_NO_GS AND MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+        list(APPEND _gt6_spu_opts /GS-)   # [GT6 0272, Phase 6B-1] the lifted SPU sources only (SPU_SOURCES below)
     endif()
     if(NOT MSVC OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         set_source_files_properties(${SPU_SOURCES} PROPERTIES COMPILE_OPTIONS "${_gt6_spu_opts}")
