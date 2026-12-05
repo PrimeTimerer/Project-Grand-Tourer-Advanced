@@ -1,0 +1,431 @@
+From 404cd2b38a5dee4f9024793aa37ddfcff3b94930 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Mon, 30 Nov 2026 06:09:15 +0100
+Subject: [PATCH 094/101] Honor independent RSX MRT channel masks and blending
+
+---
+ libs/video/rsx_commands.h                     |  16 +++
+ libs/video/rsx_live_draw.c                    |  78 +++++++----
+ libs/video/rsx_render_state_canonical.h       |   9 +-
+ .../tests/test_live_draw_mrt_color_state.c    |  58 ++++++++
+ libs/video/tests/test_live_mrt_state_cpu.c    | 125 ++++++++++++++++++
+ .../video/tests/test_render_state_canonical.c |   2 +
+ 6 files changed, 258 insertions(+), 30 deletions(-)
+ create mode 100644 libs/video/tests/test_live_draw_mrt_color_state.c
+ create mode 100644 libs/video/tests/test_live_mrt_state_cpu.c
+
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index bb6af34..373b11a 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -90,6 +90,20 @@ static inline u32 rsx_primary_color_target(u32 selector)
+     return selector == CELL_GCM_SURFACE_TARGET_1 ? 1u : 0u;
+ }
+ 
++/* Output 0 uses B,G,R,A bytes. Outputs 1..3 use A,R,G,B nibbles.
++ * Return a compact R,G,B,A mask (bits 0..3) for backend write masks. */
++static inline u32 rsx_color_output_mask(u32 primary, u32 mrt, u32 output)
++{
++    if (output == 0u)
++        return ((primary & 0xFF0000u) ? 1u : 0u) |
++               ((primary & 0x00FF00u) ? 2u : 0u) |
++               ((primary & 0x0000FFu) ? 4u : 0u) |
++               ((primary & 0xFF000000u) ? 8u : 0u);
++    if (output >= 4u) return 0u;
++    const u32 nibble = (mrt >> (output * 4u)) & 0xFu;
++    return (nibble >> 1u) | ((nibble & 1u) << 3u);
++}
++
+ /* Viewport (real NV4097 numbering -- the old 0x300/0x304 values actually
+  * belong to the dither/alpha-test block, so viewport rects read garbage). */
+ #define NV4097_SET_VIEWPORT_HORIZONTAL         0x00000A00
+@@ -176,6 +190,8 @@ static inline u32 rsx_primary_color_target(u32 selector)
+ 
+ /* Color mask */
+ #define NV4097_SET_COLOR_MASK                   0x00000324
++#define NV4097_SET_COLOR_MASK_MRT               0x00000370
++#define NV4097_SET_BLEND_ENABLE_MRT             0x0000036C
+ 
+ /* Alpha test */
+ #define NV4097_SET_ALPHA_TEST_ENABLE            0x00000304
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 9885e6c..cbe165f 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1894,6 +1894,8 @@ int rsx_live_draw_enabled(void)
+ #define M_FRONT_FACE         0x1834
+ #define M_CULL_FACE_ENABLE   0x183C
+ #define M_COLOR_MASK         0x0324
++#define M_BLEND_ENABLE_MRT   0x036C
++#define M_COLOR_MASK_MRT     0x0370
+ /* Stencil + scissor (raw NV4097 offsets, same convention as above; RPCS3
+  * gcm_enums.h consulted as a read-only numbering oracle). */
+ #define M_STENCIL_TEST_ENABLE 0x0328
+@@ -1992,6 +1994,7 @@ typedef struct {
+     u32 stencil_enable, stencil_two_sided;
+     u32 s_func, s_func_mask, s_write_mask, s_fail, s_zfail, s_zpass;
+     u32 bs_func, bs_fail, bs_zfail, bs_zpass;
++    u32 color_mask_mrt, blend_mrt;
+ } render_state_t;
+ #include "rsx_render_state_canonical.h"
+ 
+@@ -2064,6 +2067,12 @@ static void decode_render_state(render_state_t* rs)
+     rs->rt_fp16 = alpha_surface.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16;
+     rs->rt_count = ld_rt_count(alpha_surface.color_target);
+     rs->blend_enable = rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1;
++    if (rs->rt_count > 1u) {
++        rs->color_mask_mrt = rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT) &
++            ((1u << (rs->rt_count * 4u)) - 16u);
++        rs->blend_mrt = rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE_MRT) &
++            ((1u << rs->rt_count) - 2u);
++    }
+     const u32 sf = rsx_dsp_reg(&g.rsx, M_BLEND_SFACTOR);
+     const u32 df = rsx_dsp_reg(&g.rsx, M_BLEND_DFACTOR);
+     const u32 eq = rsx_dsp_reg(&g.rsx, M_BLEND_EQUATION);
+@@ -2126,23 +2135,21 @@ static D3D12_STENCIL_OP gcm_stencil_op(u32 op)
+ static void apply_render_state(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+                                const render_state_t* rs)
+ {
+-    D3D12_RENDER_TARGET_BLEND_DESC* b = &pd->BlendState.RenderTarget[0];
+-    /* nv40_3d COLOR_MASK byte layout (Mesa/nouveau nv40_3d.xml.h, MIT/X11):
+-     * B=[0:7] G=[8:15] R=[16:23] A=[24:31]; any nonzero byte = channel on.
+-     * (s31: was hardcoded ENABLE_ALL — the blue-character class' live twin.) */
+-    b->RenderTargetWriteMask =
+-        (((rs->color_mask       ) & 0xFF) ? D3D12_COLOR_WRITE_ENABLE_BLUE  : 0) |
+-        (((rs->color_mask >>  8 ) & 0xFF) ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0) |
+-        (((rs->color_mask >> 16 ) & 0xFF) ? D3D12_COLOR_WRITE_ENABLE_RED   : 0) |
+-        (((rs->color_mask >> 24 ) & 0xFF) ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
+-    if (rs->blend_enable) {
+-        b->BlendEnable   = TRUE;
+-        b->SrcBlend      = gcm_blend_factor(rs->sf_rgb, 0);
+-        b->DestBlend     = gcm_blend_factor(rs->df_rgb, 0);
+-        b->BlendOp       = gcm_blend_op(rs->eq_rgb);
+-        b->SrcBlendAlpha = gcm_blend_factor(rs->sf_a, 1);
+-        b->DestBlendAlpha= gcm_blend_factor(rs->df_a, 1);
+-        b->BlendOpAlpha  = gcm_blend_op(rs->eq_a);
++    const u32 count = rs->rt_count > 1u && rs->rt_count <= 4u ? rs->rt_count : 1u;
++    pd->BlendState.IndependentBlendEnable = count > 1u;
++    for (u32 r = 0; r < count; r++) {
++        D3D12_RENDER_TARGET_BLEND_DESC* b = &pd->BlendState.RenderTarget[r];
++        /* The compact RSX output mask matches D3D12's R/G/B/A bits. */
++        b->RenderTargetWriteMask = (UINT8)rsx_color_output_mask(rs->color_mask, rs->color_mask_mrt, r);
++        if (r == 0 ? rs->blend_enable : (rs->blend_mrt & (1u << r))) {
++            b->BlendEnable   = TRUE;
++            b->SrcBlend      = gcm_blend_factor(rs->sf_rgb, 0);
++            b->DestBlend     = gcm_blend_factor(rs->df_rgb, 0);
++            b->BlendOp       = gcm_blend_op(rs->eq_rgb);
++            b->SrcBlendAlpha = gcm_blend_factor(rs->sf_a, 1);
++            b->DestBlendAlpha= gcm_blend_factor(rs->df_a, 1);
++            b->BlendOpAlpha  = gcm_blend_op(rs->eq_a);
++        }
+     }
+     pd->RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+     float offset_slope, offset_units;
+@@ -9052,6 +9059,10 @@ static u64 ld_hash_structural_render_state(
+     LD_HASH_RENDER_FIELD(color_mask);
+     LD_HASH_RENDER_FIELD(rt_fp16);
+     LD_HASH_RENDER_FIELD(rt_count);
++    if (state->rt_count > 1u && state->rt_count <= 4u) {
++        LD_HASH_RENDER_FIELD(color_mask_mrt);
++        LD_HASH_RENDER_FIELD(blend_mrt);
++    }
+     LD_HASH_RENDER_FIELD(stencil_enable);
+     LD_HASH_RENDER_FIELD(stencil_two_sided);
+     LD_HASH_RENDER_FIELD(s_func);
+@@ -15983,13 +15994,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         rsx_dsp_get_surface(&g.rsx, &msf);
+         const u32 want = ld_rt_count(msf.color_target);
+         for (u32 r = 1; r < want; r++) {
+-            const u32 s = surface_get(msf.color_location[r], msf.color_offset[r],
+-                                      msf.clip_w, msf.clip_h,
+-                                      msf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+-                                          ? DXGI_FORMAT_R16G16B16A16_FLOAT
+-                                          : DXGI_FORMAT_R8G8B8A8_UNORM);
+-            if (s == LD_INVALID_SURFACE || s == target) break;
+-            mrt[n_mrt++] = s;
++            const u32 slot = ld_color_surface_get(&msf, r);
++            int duplicate = 0;
++            for (u32 k = 0; k < n_mrt; k++) duplicate |= mrt[k] == slot;
++            if (slot == LD_INVALID_SURFACE || duplicate) {
++                /* The PSO was compiled for the entire attachment set. */
++                live_draw_csv_emit(prim, n_tri, "drop_surface");
++                g_ld_stats.group_drop_surface++;
++                return;
++            }
++            mrt[n_mrt++] = slot;
+         }
+     }
+     live_draw_csv_emit(prim, n_tri, "execute");
+@@ -16736,7 +16750,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+               uses = 1;
+               if (q < 2) { if (f4[q] >= 0x8003u) rgb_alpha = 1; else rgb_colour = 1; }
+           }
+-      if (uses && (rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1u)) {
++      const u32 active_mrt_blend = n_mrt > 1u ?
++          rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE_MRT) & ((1u << n_mrt) - 2u) : 0u;
++      if (uses && ((rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1u) || active_mrt_blend)) {
+           float c[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+           if (ld_blend_constant_on()) {
+               const u32 bc = rsx_dsp_reg(&g.rsx, 0x031C);
+@@ -16853,15 +16869,19 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     }
+     /* [GT6 0119] a draw that cannot write the colour target leaves that target's surface as it was (see
+      * ld_surface_has_colour) */
+-    const int writes_colour = sf.color_target != 0u &&
+-        (rsx_dsp_reg(&g.rsx, M_COLOR_MASK) & 0x01010101u) != 0u &&
+-        sc.right > sc.left && sc.bottom > sc.top;
++    const u32 color_mask = rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
++    const u32 color_mask_mrt = n_mrt > 1u ? rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT) : 0u;
++    const int visible_scissor = sc.right > sc.left && sc.bottom > sc.top;
++    const int writes_colour = sf.color_target != CELL_GCM_SURFACE_TARGET_NONE &&
++        rsx_color_output_mask(color_mask, color_mask_mrt, 0) && visible_scissor;
+     if (writes_colour || ld_masked_draw_stamp_all())
+         ld_surface_note_write(target, LD_SURFACE_WRITE_DRAW);
+     else g_ld_masked_draws++;
+     if (writes_colour) ld_surface_mirror_note_draw(target, sc);
+     for (u32 r = 1; r < n_mrt; r++)
+-        ld_surface_note_write(mrt[r], LD_SURFACE_WRITE_DRAW);
++        if ((visible_scissor && rsx_color_output_mask(color_mask, color_mask_mrt, r)) ||
++            ld_masked_draw_stamp_all())
++            ld_surface_note_write(mrt[r], LD_SURFACE_WRITE_DRAW);
+     if (current_zslot) {
+         render_state_t depth_state;
+         decode_render_state(&depth_state);
+diff --git a/libs/video/rsx_render_state_canonical.h b/libs/video/rsx_render_state_canonical.h
+index 87d3cc9..fc1c0a0 100644
+--- a/libs/video/rsx_render_state_canonical.h
++++ b/libs/video/rsx_render_state_canonical.h
+@@ -8,7 +8,14 @@ static void ld_render_state_canonicalize(render_state_t* rs)
+ {
+     if (!rs->alpha_test_enable)
+         rs->alpha_func = rs->alpha_ref_raw = rs->alpha_ref_format = 0;
+-    if (!rs->blend_enable) {
++    if (rs->rt_count > 1u && rs->rt_count <= 4u) {
++        rs->color_mask_mrt &= (1u << (rs->rt_count * 4u)) - 16u;
++        rs->blend_mrt &= (1u << rs->rt_count) - 2u;
++    } else {
++        rs->color_mask_mrt = 0;
++        rs->blend_mrt = 0;
++    }
++    if (!rs->blend_enable && !rs->blend_mrt) {
+         rs->sf_rgb = rs->df_rgb = rs->sf_a = rs->df_a = 0;
+         rs->eq_rgb = rs->eq_a = 0;
+     }
+diff --git a/libs/video/tests/test_live_draw_mrt_color_state.c b/libs/video/tests/test_live_draw_mrt_color_state.c
+new file mode 100644
+index 0000000..d31cbd4
+--- /dev/null
++++ b/libs/video/tests/test_live_draw_mrt_color_state.c
+@@ -0,0 +1,58 @@
++/* GPU regression for independently masked/blended MRT outputs. */
++#include "live_draw_test_harness.h"
++
++#define T "test_live_draw_mrt_color_state"
++#define A 0x00010000u
++#define B 0x00020000u
++#define FP 0x00001000u
++
++static void check_rgb(u32 offset, const char* path, u8 r, u8 g, u8 b)
++{
++    uint8_t rgb[8 * 8 * 3];
++    u32 w = 0, h = 0, good = 0;
++    if (ldh_read_rgb(offset, path, rgb, 8, 8, &w, &h) == 0 && w == 8 && h == 8)
++        for (u32 i = 0; i < 64; i++)
++            good += abs((int)rgb[i*3] - r) <= 2 &&
++                    abs((int)rgb[i*3+1] - g) <= 2 &&
++                    abs((int)rgb[i*3+2] - b) <= 2;
++    ldh_check(path, good == 64);
++}
++
++int main(void)
++{
++    if (ldh_init(T) != 0) return 2;
++    ldh_surface(0x8u | (1u << 8), A, 32, 0x200000u, 32, 8, 8);
++    ldh_m(NV4097_SET_CONTEXT_DMA_COLOR_B, CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
++    ldh_m(NV4097_SET_SURFACE_COLOR_BOFFSET, B);
++    ldh_m(NV4097_SET_SURFACE_PITCH_B, 32);
++    ldh_m(NV4097_SET_COLOR_CLEAR_VALUE, 0xFFFF0000u);
++    ldh_m(NV4097_CLEAR_SURFACE, 0xF0u);
++    ldh_m(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_1);
++    ldh_m(NV4097_SET_COLOR_CLEAR_VALUE, 0xFF00FF00u);
++    ldh_m(NV4097_CLEAR_SURFACE, 0xF0u);
++    ldh_setup_quad(0, 1, 1, 0, 0);
++    rsx_test_fp_mrt_col0(ldh_main + FP, RSX_TEST_FP_SWZ_IDENT, RSX_TEST_FP_SWZ_IDENT);
++
++    ldh_m(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_MRT1);
++    ldh_m(NV4097_SET_COLOR_MASK, 0x01010101u);
++    ldh_m(NV4097_SET_COLOR_MASK_MRT, 0u);
++    ldh_draw(FP, 0x40u, 0, 0, 0x207u);
++    check_rgb(A, "mrt_a_white.ppm", 255, 255, 255);
++    check_rgb(B, "mrt_b_masked_green.ppm", 0, 255, 0);
++
++    ldh_m(NV4097_SET_COLOR_MASK, 0u);
++    ldh_m(NV4097_SET_COLOR_MASK_MRT, 0x20u); /* B: red only */
++    ldh_draw(FP, 0x40u, 0, 0, 0x207u);
++    check_rgb(A, "mrt_a_masked_white.ppm", 255, 255, 255);
++    check_rgb(B, "mrt_b_red_only_yellow.ppm", 255, 255, 0);
++
++    ldh_m(NV4097_SET_COLOR_MASK_MRT, 0xF0u);
++    ldh_m(NV4097_SET_BLEND_ENABLE, 0u);
++    ldh_m(NV4097_SET_BLEND_ENABLE_MRT, 2u);
++    ldh_m(NV4097_SET_BLEND_FUNC_SFACTOR, 0u);        /* ZERO */
++    ldh_m(NV4097_SET_BLEND_FUNC_DFACTOR, 0x00010001u); /* ONE, both lanes */
++    ldh_m(NV4097_SET_BLEND_EQUATION, 0x80068006u);   /* ADD */
++    ldh_draw(FP, 0x40u, 0, 0, 0x207u);
++    check_rgb(B, "mrt_b_blended_yellow.ppm", 255, 255, 0);
++    return ldh_done(T);
++}
+diff --git a/libs/video/tests/test_live_mrt_state_cpu.c b/libs/video/tests/test_live_mrt_state_cpu.c
+new file mode 100644
+index 0000000..d07e785
+--- /dev/null
++++ b/libs/video/tests/test_live_mrt_state_cpu.c
+@@ -0,0 +1,125 @@
++/*
++ * CPU test of exact production apply_render_state / PSO hash, using D3D12
++ * descriptor types. No device or game required. Generate render_state_fixture.inc
++ * with generate_render_state_fixture.py; on Linux use DirectX-Headers' WSL
++ * stubs and directx include directories, on Windows use the SDK.
++ */
++#ifndef _WIN32
++#define COM_NO_WINDOWS_H
++#include <unknwn.h>
++#endif
++#include <d3d12.h>
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++#include "../rsx_commands.h"
++
++static struct { void* depth; } g;
++#include "render_state_fixture.inc"
++#include "../rsx_render_state_canonical.h"
++
++static unsigned checks;
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); return 1; } checks++; } while (0)
++static u32 rng = 0xD8A391EFu;
++static u32 next(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
++
++int main(void)
++{
++    const u64 seed = 1469598103934665603ull;
++    const UINT8 channels[4] = { D3D12_COLOR_WRITE_ENABLE_ALPHA,
++        D3D12_COLOR_WRITE_ENABLE_RED, D3D12_COLOR_WRITE_ENABLE_GREEN,
++        D3D12_COLOR_WRITE_ENABLE_BLUE };
++    render_state_t s = {0};
++    s.rt_count = 1;
++    for (u32 mask = 0; mask < 16; mask++) {
++        s.color_mask = ((mask & 1u) ? 0x00010000u : 0u) |
++                       ((mask & 2u) ? 0x00000100u : 0u) |
++                       ((mask & 4u) ? 0x00000001u : 0u) |
++                       ((mask & 8u) ? 0x01000000u : 0u);
++        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
++        apply_render_state(&pd, &s);
++        CHECK(pd.BlendState.RenderTarget[0].RenderTargetWriteMask == mask);
++    }
++    s.rt_count = 4;
++    s.color_mask = 0x01010101u;
++    for (u32 output = 1; output < 4; output++) {
++        for (u32 nibble = 0; nibble < 16; nibble++) {
++            UINT8 expected = 0;
++            for (u32 channel = 0; channel < 4; channel++)
++                if (nibble & (1u << channel)) expected |= channels[channel];
++            s.color_mask_mrt = nibble << (output * 4u);
++            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
++            apply_render_state(&pd, &s);
++            CHECK(pd.BlendState.IndependentBlendEnable);
++            CHECK(pd.BlendState.RenderTarget[0].RenderTargetWriteMask == 15u);
++            for (u32 r = 1; r < 4; r++)
++                CHECK(pd.BlendState.RenderTarget[r].RenderTargetWriteMask == (r == output ? expected : 0));
++        }
++    }
++    s.rt_count = 2;
++    s.color_mask_mrt = 0xF0u;
++    s.blend_enable = 0;
++    s.blend_mrt = 2u;
++    s.sf_rgb = s.sf_a = 0x0302u; /* SRC_ALPHA */
++    s.df_rgb = s.df_a = 0x0303u; /* ONE_MINUS_SRC_ALPHA */
++    s.eq_rgb = s.eq_a = 0x8006u;
++    render_state_t canonical = s;
++    ld_render_state_canonicalize(&canonical);
++    CHECK(canonical.sf_rgb == s.sf_rgb && canonical.df_rgb == s.df_rgb);
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
++    apply_render_state(&pd, &canonical);
++    CHECK(!pd.BlendState.RenderTarget[0].BlendEnable);
++    CHECK(pd.BlendState.RenderTarget[1].BlendEnable);
++    CHECK(pd.BlendState.RenderTarget[1].SrcBlend == D3D12_BLEND_SRC_ALPHA);
++    CHECK(pd.BlendState.RenderTarget[1].DestBlend == D3D12_BLEND_INV_SRC_ALPHA);
++    const u64 key = ld_hash_structural_render_state(&canonical, seed);
++    canonical.color_mask_mrt = 0;
++    CHECK(ld_hash_structural_render_state(&canonical, seed) != key);
++    canonical = s;
++    canonical.blend_mrt = 0;
++    CHECK(ld_hash_structural_render_state(&canonical, seed) != key);
++    canonical = s;
++    canonical.color_mask_mrt |= 0xFF00u;
++    canonical.blend_mrt |= 0xCu;
++    ld_render_state_canonicalize(&canonical);
++    CHECK(ld_hash_structural_render_state(&canonical, seed) == key);
++    s.rt_count = 1;
++    s.blend_enable = 1;
++    canonical = s;
++    ld_render_state_canonicalize(&canonical);
++    CHECK(!canonical.blend_mrt && !canonical.color_mask_mrt);
++    CHECK(ld_hash_structural_render_state(&s, seed) ==
++          ld_hash_structural_render_state(&canonical, seed));
++    memset(&pd, 0, sizeof pd);
++    apply_render_state(&pd, &s);
++    CHECK(!pd.BlendState.IndependentBlendEnable);
++    CHECK(!pd.BlendState.RenderTarget[1].RenderTargetWriteMask);
++
++    /* The canonical PSO descriptor must be identical to its raw descriptor
++     * across every attachment count and independently enabled blend state. */
++    for (u32 i = 0; i < 100000; i++) {
++        render_state_t raw;
++        for (u32 j = 0; j < sizeof raw / sizeof(u32); j++)
++            ((u32*)&raw)[j] = next();
++        raw.rt_count = i % 4u + 1u;
++        raw.blend_enable &= 1u;
++        raw.alpha_test_enable &= 1u;
++        raw.depth_test &= 1u;
++        raw.depth_write &= 1u;
++        raw.cull_enable &= 1u;
++        raw.stencil_enable &= 1u;
++        raw.stencil_two_sided &= 1u;
++        g.depth = i & 1u ? (void*)1 : NULL;
++        canonical = raw;
++        ld_render_state_canonicalize(&canonical);
++        D3D12_GRAPHICS_PIPELINE_STATE_DESC a = {0}, b = {0};
++        apply_render_state(&a, &raw);
++        apply_render_state(&b, &canonical);
++        CHECK(!memcmp(&a, &b, sizeof a));
++        render_state_t again = canonical;
++        ld_render_state_canonicalize(&again);
++        CHECK(!memcmp(&again, &canonical, sizeof again));
++    }
++    printf("Live D3D12 MRT descriptors and PSO keys: %u checks PASS\n", checks);
++    return 0;
++}
+diff --git a/libs/video/tests/test_render_state_canonical.c b/libs/video/tests/test_render_state_canonical.c
+index c4c5110..e8f4a3e 100644
+--- a/libs/video/tests/test_render_state_canonical.c
++++ b/libs/video/tests/test_render_state_canonical.c
+@@ -4,6 +4,7 @@
+ #include "test_pso_warmup.c"
+ #undef main
+ #include <math.h>
++#include "../rsx_commands.h"
+ typedef uint32_t u32;
+ typedef uint64_t u64;
+ typedef uint8_t u8;
+@@ -19,6 +20,7 @@ int main(void)
+     for (unsigned i = 0; i < 100000; ++i) {
+         render_state_t raw;
+         for (unsigned n = 0; n < sizeof(raw) / 4; ++n) ((u32*)&raw)[n] = random_word();
++        raw.rt_count = raw.rt_count % 4u + 1u;
+         raw.alpha_test_enable &= 1; raw.blend_enable &= 1; raw.cull_enable &= 1;
+         raw.stencil_enable &= 1; raw.stencil_two_sided &= 1; raw.depth_test &= 1; raw.depth_write &= 1;
+         render_state_t canonical = raw;
+-- 
+2.56.1
+

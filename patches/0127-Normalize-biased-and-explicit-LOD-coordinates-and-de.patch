@@ -1,0 +1,304 @@
+From 0359c9b22183fade49c68fddac1beb1733bfddbf Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Mon, 30 Nov 2026 22:31:02 +0100
+Subject: [PATCH 127/128] Normalize biased and explicit LOD coordinates and
+ depth texture dimensions
+
+---
+ libs/video/rsx_fp_decompiler.c                | 87 +++++++++----------
+ libs/video/rsx_fp_decompiler.h                |  2 +-
+ libs/video/rsx_live_draw.c                    | 44 ++++++----
+ .../tests/generate_live_lookup_fixture.py     |  2 +-
+ libs/video/tests/test_live_lookup_cpu.c       | 27 ++++++
+ libs/video/tests/test_live_unnorm_cpu.c       | 46 ++++++++++
+ 6 files changed, 144 insertions(+), 64 deletions(-)
+ create mode 100644 libs/video/tests/test_live_unnorm_cpu.c
+
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 1c4c5434..e45e6e76 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1756,53 +1756,52 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
+         const int volume = (volume_mask >> u) & 1u;
+         if (!w || !h || (volume && !d)) continue;
+ 
+-        /* Both spellings the emitter produces for a 2D unit. */
+-        char needles[2][40];
+-        snprintf(needles[0], sizeof needles[0], "rsx_tex[%u].Sample(rsx_samp[%u],", u, u);
+-        snprintf(needles[1], sizeof needles[1], "rsx_tex%u.Sample(rsx_samp[%u],", u, u);
+-
+-        for (int nidx = 0; nidx < 2; nidx++) {
+-            const char* needle = needles[nidx];
+-            const u32 nlen = (u32)strlen(needle);
+-            for (;;) {
+-                char* at = strstr(hlsl, needle);
+-                if (!at) break;
+-                /* The '(' of Sample(, then its matching ')'. */
+-                char* open = at + nlen - 1;   /* the ',' ... step back to '(' */
+-                while (open > at && *open != '(') open--;
+-                if (*open != '(') break;
+-                int depth = 0;
+-                char* p = open;
+-                for (; *p; p++) {
+-                    if (*p == '(') depth++;
+-                    else if (*p == ')') { depth--; if (!depth) break; }
++        char scale[80];
++        if (volume)
++            snprintf(scale, sizeof scale, " * float3(%.9g, %.9g, %.9g)",
++                     1.0 / (double)w, 1.0 / (double)h, 1.0 / (double)d);
++        else
++            snprintf(scale, sizeof scale, " * float2(%.9g, %.9g)",
++                     1.0 / (double)w, 1.0 / (double)h);
++        const u32 slen = (u32)strlen(scale);
++        const char* methods[] = {"Sample", "SampleBias", "SampleLevel"};
++        for (u32 method=0; method<3; ++method) {
++            /* The emitted unit can be an element of the 2D array, or a
++             * separately declared texture when any unit is cube/volume. */
++            char needles[2][48];
++            snprintf(needles[0], sizeof needles[0], "rsx_tex[%u].%s(rsx_samp[%u],",
++                     u, methods[method], u);
++            snprintf(needles[1], sizeof needles[1], "rsx_tex%u.%s(rsx_samp[%u],",
++                     u, methods[method], u);
++            for (u32 nidx=0; nidx<2; ++nidx) {
++                const char* needle = needles[nidx];
++                const size_t nlen = strlen(needle);
++                char* search = hlsl;
++                char* at;
++                while ((at = strstr(search, needle)) != NULL) {
++                    /* Scale only the coordinate argument. TXB/TXL's bias
++                     * or level is the following argument and stays scalar. */
++                    char* end = at + nlen;
++                    unsigned parens=0, brackets=0;
++                    for (; *end; ++end) {
++                        if (*end == '(') ++parens;
++                        else if (*end == ')') {
++                            if (!parens && !brackets) break;
++                            if (parens) --parens;
++                        } else if (*end == '[') ++brackets;
++                        else if (*end == ']' && brackets) --brackets;
++                        else if (*end == ',' && !parens && !brackets) break;
++                    }
++                    if (!*end) break;
++                    const size_t used = strlen(hlsl);
++                    if (used + slen + 1u > hlsl_size) return -1;
++                    memmove(end + slen, end, used - (size_t)(end-hlsl) + 1u);
++                    memcpy(end, scale, slen);
++                    ++patched;
++                    search = at + nlen;
+                 }
+-                if (*p != ')') break;
+-
+-                char scale[80];
+-                if (volume)
+-                    snprintf(scale, sizeof scale, " * float3(%.9g, %.9g, %.9g)",
+-                             1.0 / (double)w, 1.0 / (double)h, 1.0 / (double)d);
+-                else
+-                    snprintf(scale, sizeof scale, " * float2(%.9g, %.9g)",
+-                             1.0 / (double)w, 1.0 / (double)h);
+-                const u32 slen = (u32)strlen(scale);
+-                const u32 used = (u32)strlen(hlsl);
+-                if (used + slen + 1 > hlsl_size) return -1;
+-
+-                memmove(p + slen, p, used - (u32)(p - hlsl) + 1);
+-                memcpy(p, scale, slen);
+-                patched++;
+-
+-                /* Mark this call site done so the next strstr moves past it:
+-                 * the inserted text is inside the call, so an unmarked scan
+-                 * would find the same site forever. */
+-                memcpy(at, "rsx_TEX", 7);
+             }
+         }
+-        /* Restore the marker. */
+-        for (char* q = hlsl; (q = strstr(q, "rsx_TEX")) != NULL; )
+-            memcpy(q, "rsx_tex", 7);
+     }
+     return patched;
+ }
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index 177c12a7..db00cf30 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -94,7 +94,7 @@ float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format);
+ /* Scale texel-space (RSX_TEX_FMT_UNNORM) coordinates into HLSL's 0..1 range.
+  * unnorm_mask selects the units; dim[u] gives that unit's {width, height,
+  * depth}; cube units are skipped and volume_mask units (Texture3D) are divided
+- * by their depth as well. Returns the number of Sample sites patched, or -1 if
++ * by their depth as well. Returns the number of Sample/SampleBias/SampleLevel sites patched, or -1 if
+  * the buffer would overflow. A no-op when unnorm_mask is 0. */
+ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
+                               const u32 dim[][3], u32 cube_mask, u32 volume_mask);
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index e6b1a76c..e5f4b552 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -8573,6 +8573,22 @@ static void ld_zdepth_note_draw(zdepth_t* z, int depth_write, int stencil_write)
+     if (depth_write || stencil_write) z->stencil_gen++;
+ }
+ 
++/* When a texel-addressed depth-format texture aliases a known zeta,
++ * unnormalized coordinates refer to the full live snapshot, not the
++ * smaller texture declaration. Account for the writer's host scale. */
++static void ld_zeta_unnorm_dims(const zdepth_t* z, const rsx_dsp_texture* t,
++                                int self_write, u32 dim[3])
++{
++    if (self_write || !z->snapshot || (!z->had_write && !z->snapshot_valid))
++        return;
++    const u32 w = z->ux > 0.0f ? (u32)((float)z->snapshot_w/z->ux+0.5f) : z->snapshot_w;
++    const u32 h = z->uy > 0.0f ? (u32)((float)z->snapshot_h/z->uy+0.5f) : z->snapshot_h;
++    if (w >= t->width && h >= t->height) {
++        dim[0] = w;
++        dim[1] = h;
++    }
++}
++
+ /* Preserve the last completed depth-writing pass before the guest clears or
+  * reuses its live zeta.  The replay renderer gets these bytes from its
+  * captured cross-frame memory image; live rendering must explicitly retain
+@@ -11245,26 +11261,18 @@ static ID3D12PipelineState* get_pso(
+           unnorm_mask |= 1u << uu;
+           unnorm_dim[uu][0] = ut.width;
+           unnorm_dim[uu][1] = ut.height;
+-          /* A depth texture bound to a zeta's snapshot reads that host
+-           * resource, which is as large as the largest pass that used the zeta
+-           * (bounded by the zeta), not as large as the texture. Texel
+-           * coordinates address the resource, so divide by its size: a texture
+-           * smaller than the zeta then reads its top-left corner, as it does in
+-           * VRAM, instead of a stretched copy of the whole depth buffer. */
+-          if ((ut.format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) ==
+-                  TEX_FMT_DEPTH24_D8) {
++          if (vol_mask & (1u << uu)) unnorm_dim[uu][2] = ut.depth ? ut.depth : 1u;
++          /* D24, D16 and X16 all use the same live depth resolver. The
++           * self-writing case binds guest RAM and must keep guest dimensions. */
++          if (!ut.cubemap && ut.dimension == 2 && ld_tex_reads_depth(ut.format)) {
+               const u32 zi = ld_zdepth_find(ut.location, ut.offset);
+               if (zi != LD_INVALID_SURFACE) {
+-                  const zdepth_t* z = &g.zdepths[zi];
+-                  /* Only when the bind will take the snapshot (it has, or
+-                   * will copy, a depth-writing pass); a zeta that was only
+-                   * cleared is read from guest memory at texture size. */
+-                  if (z->snapshot && (z->had_write || z->snapshot_valid) &&
+-                      z->snapshot_w >= ut.width &&
+-                      z->snapshot_h >= ut.height) {
+-                      unnorm_dim[uu][0] = z->snapshot_w;
+-                      unnorm_dim[uu][1] = z->snapshot_h;
+-                  }
++                  rsx_dsp_surface zs;
++                  rsx_dsp_get_surface(&g.rsx, &zs);
++                  const int self_write = zs.zeta_location == ut.location && zs.zeta_offset == ut.offset &&
++                      (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) &&
++                      (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u);
++                  ld_zeta_unnorm_dims(&g.zdepths[zi], &ut, self_write, unnorm_dim[uu]);
+               }
+           }
+       } }
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+index 80e53a58..3dcacf9e 100644
+--- a/libs/video/tests/generate_live_lookup_fixture.py
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -44,7 +44,7 @@ write_enum = re.search(r"enum \{\s*LD_SURFACE_WRITE_NONE\s*=.*?\};", text, re.S)
+ (dest / "live_lookup_functions.inc").write_text(
+     "\n\n".join(extract_function(name) for name in (
+         "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
+-        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "ld_zdepth_note_clear", "ld_zdepth_note_draw", "ld_zdepth_resolve", "zdepth_snapshot", "ld_zdepth_direct_window_on", "ld_zhx", "ld_zhy", "ld_zeta_view_slot", "zdepth_window", "ld_srv_compute_pack_on", "srv_compute_alloc", "zstencil_view",
++        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "ld_zdepth_note_clear", "ld_zdepth_note_draw", "ld_zeta_unnorm_dims", "ld_zdepth_resolve", "zdepth_snapshot", "ld_zdepth_direct_window_on", "ld_zhx", "ld_zhy", "ld_zeta_view_slot", "zdepth_window", "ld_srv_compute_pack_on", "srv_compute_alloc", "zstencil_view",
+         "ld_draw_surface_is_target", "ld_draw_surface_add", "ld_draw_surface_barriers",
+         "ld_feedback_note", "ld_feedback_memo_on", "surface_feedback_srv", "ld_fragment_feedback_bind",
+         "ld_surface_note_write", "ld_surface_upload")) + "\n",
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index d66e8f90..9558792f 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -587,6 +587,32 @@ static void check_direct_window(void)
+     printf("Direct depth window and budget: %u checks PASS (enabled=%d)\n",checks-before,direct);
+ }
+ 
++static void check_depth_texel_dims(void)
++{
++    const u32 before=checks;
++    zdepth_t z={0}; rsx_dsp_texture t={0};
++    t.width=4; t.height=8;
++    u32 dims[3]={t.width,t.height,0};
++    z.snapshot=&resources[0]; z.snapshot_w=16; z.snapshot_h=32;
++    ld_zeta_unnorm_dims(&z,&t,0,dims);
++    CHECK(dims[0]==4 && dims[1]==8);
++    z.had_write=1;
++    ld_zeta_unnorm_dims(&z,&t,1,dims);
++    CHECK(dims[0]==4 && dims[1]==8);
++    ld_zeta_unnorm_dims(&z,&t,0,dims);
++    CHECK(dims[0]==16 && dims[1]==32);
++    z.ux=2; z.uy=1.5f; z.snapshot_w=32; z.snapshot_h=48;
++    ld_zeta_unnorm_dims(&z,&t,0,dims);
++    CHECK(dims[0]==16 && dims[1]==32);
++    z.snapshot_valid=1; z.had_write=0;
++    ld_zeta_unnorm_dims(&z,&t,0,dims);
++    CHECK(dims[0]==16 && dims[1]==32);
++    t.width=64; dims[0]=t.width; dims[1]=t.height;
++    ld_zeta_unnorm_dims(&z,&t,0,dims);
++    CHECK(dims[0]==64 && dims[1]==8);
++    printf("Depth texel-space dimensions: %u checks PASS\n",checks-before);
++}
++
+ typedef struct { u32 loc, off, w, h; DXGI_FORMAT fmt; } lookup_query;
+ #define QUERIES 4096u
+ #define REPEATS 96u
+@@ -785,6 +811,7 @@ int main(int argc, char** argv)
+     check_allocation_and_snapshot();
+     check_zeta_views();
+     check_direct_window();
++    check_depth_texel_dims();
+     check_draw_surface_barriers();
+     check_mrt_feedback();
+     check_surface_upload_stamp();
+diff --git a/libs/video/tests/test_live_unnorm_cpu.c b/libs/video/tests/test_live_unnorm_cpu.c
+new file mode 100644
+index 00000000..e3988434
+--- /dev/null
++++ b/libs/video/tests/test_live_unnorm_cpu.c
+@@ -0,0 +1,46 @@
++/* Exercise actual FP programs and the emitted HLSL coordinate patch. */
++#include "../rsx_fp_decompiler.h"
++#include "../rsx_test_programs.h"
++#include <stdio.h>
++#include <string.h>
++static unsigned checks;
++#define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); return 1; } } while (0)
++int main(void)
++{
++    static char hlsl[65536], old[65536];
++    u32 dim[16][3]={{8,4,2}};
++    const u32 ops[]={0x17u,0x18u,0x31u,0x2Fu}; /* TEX, TXP, TXB, TXL */
++    const char* methods[]={"Sample(","Sample(","SampleBias(","SampleLevel("};
++    u8 fp[16];
++    for (u32 op=0;op<4;++op) for (u32 style=0;style<3;++style) {
++        const u32 cube=style==2 ? 1u : 0u, volume=style==1 ? 1u : 0u;
++        rsx_test_fp_instr(fp,RSX_TEST_FP_OPC(ops[op])|RSX_TEST_FP_MASK_XYZW|
++            RSX_TEST_FP_INSRC_TC0|RSX_TEST_FP_END,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);
++        CHECK(rsx_fp_decompile_buffered_shadow_color_expand_vol_ex(fp,16,0x40u,
++            cube,volume,NULL,NULL,NULL,hlsl,sizeof hlsl,NULL)>0);
++        strcpy(old,hlsl);
++        CHECK(strstr(hlsl,methods[op]));
++        const int patched=rsx_fp_apply_unnorm_scale(hlsl,sizeof hlsl,1u,dim,cube,volume);
++        CHECK(patched==(cube?0:1));
++        if (cube) CHECK(!strcmp(hlsl,old));
++        else {
++            const char* scale=volume?" * float3(0.125, 0.25, 0.5)":" * float2(0.125, 0.25)";
++            char* found=strstr(hlsl,scale);
++            CHECK(found);
++            CHECK(found[strlen(scale)]==(op>=2?',':')'));
++            /* Strip only the inserted text: every other byte remains exact,
++             * including the scalar bias/LOD and TXP divide. */
++            memmove(found,found+strlen(scale),strlen(found+strlen(scale))+1);
++            CHECK(!strcmp(hlsl,old));
++        }
++    }
++    strcpy(hlsl,"rsx_tex[0].SampleBias(rsx_samp[0], f(a,b).xy, bias) + rsx_tex0.SampleLevel(rsx_samp[0], g((a+b)).xy, lod)");
++    CHECK(rsx_fp_apply_unnorm_scale(hlsl,sizeof hlsl,1,dim,0,0)==2);
++    CHECK(strstr(hlsl,"f(a,b).xy * float2(0.125, 0.25), bias"));
++    CHECK(strstr(hlsl,"g((a+b)).xy * float2(0.125, 0.25), lod"));
++    strcpy(hlsl,"rsx_tex[0].Sample(rsx_samp[0], q.xy)");
++    strcpy(old,hlsl);
++    CHECK(rsx_fp_apply_unnorm_scale(hlsl,(u32)strlen(hlsl)+1u,1,dim,0,0)==-1 && !strcmp(hlsl,old));
++    printf("Unnormalized TEX/TXP/TXB/TXL HLSL: %u checks PASS\n",checks);
++    return 0;
++}

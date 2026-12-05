@@ -1,0 +1,291 @@
+From 1bb70c0c3b3a8eda0b5c5d9a452205b718c8dc69 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Tue, 1 Dec 2026 02:26:51 +0100
+Subject: [PATCH] Reuse per-draw texture register decode for actual bindings
+
+---
+ libs/video/rsx_live_draw.c                    | 47 +++++----
+ libs/video/rsx_live_texture_registers.h       | 31 ++++++
+ .../video/tests/test_live_texture_units_cpu.c | 99 ++++++++++++++++++-
+ 3 files changed, 154 insertions(+), 23 deletions(-)
+ create mode 100644 libs/video/rsx_live_texture_registers.h
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index a0a35914..baf7d74a 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -153,6 +153,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include "rsx_surface_key_index.h"
+ #include "rsx_texture_watch_policy.h"
+ #include "rsx_live_texture_metadata.h"
++#include "rsx_live_texture_registers.h"
+ #include <sys/stat.h>
+ 
+ #pragma comment(lib, "d3d12.lib")
+@@ -1004,6 +1005,7 @@ typedef struct {
+     u32 depth_unnorm_mask, shadow_unnorm_mask;
+     u32 input_mask, input_stride;
+     u32 packed_offsets;
++    rsx_live_texture_registers texture_registers;
+ } ld_pso_metadata;
+ 
+ static ld_pso_metadata g_ld_current_pso;
+@@ -11260,6 +11262,7 @@ static ID3D12PipelineState* get_pso(
+         dynamic_depth_uv = !(e && *e == '0');
+     }
+     u32 unnorm_dim[16][3] = {{0}};
++    g_ld_current_pso.texture_registers.decoded = 0;
+     { static int all_units = -1, unnorm_all = -1, vol = -1;
+       if (all_units < 0) { const char* e = getenv("LD_CUBE_MASK_ALL"); all_units = (e && *e == '1') ? 1 : 0; }
+       if (unnorm_all < 0) { const char* e = getenv("LD_UNNORM_ALL"); unnorm_all = (e && *e == '1') ? 1 : 0; }
+@@ -11268,31 +11271,32 @@ static ID3D12PipelineState* get_pso(
+       for (u32 scan = (all_units || unnorm_all) ? all16 : (fp_units & all16); scan; scan &= scan - 1u) {
+           const u32 uu = (u32)__builtin_ctz(scan);
+           const int sampled = (int)((fp_units >> uu) & 1u);
+-          rsx_dsp_texture ut; rsx_dsp_get_texture(&g.rsx, uu, &ut);
+-          if (!ut.enabled) continue;
++          const rsx_dsp_texture* ut = rsx_live_texture_capture(
++              &g_ld_current_pso.texture_registers, &g.rsx, uu);
++          if (!ut->enabled) continue;
+           if (sampled) {
+               rsx_fp_shadow_desc raw_shadow;
+-              rsx_live_shadow_desc_from_texture(&raw_shadow, &ut);
++              rsx_live_shadow_desc_from_texture(&raw_shadow, ut);
+               if (shadow_metadata) {
+                   shadow[uu] = raw_shadow;
+                   const u32 fallback = rsx_live_texture_shadow_filter(
+                       &shadow[uu], uu, shadow_program_units);
+                   if (shadow[uu].enabled) shadow_mask |= 1u << uu;
+-                  ld_shadow_metadata_note(uu, &ut, &shadow[uu], fallback, fp_off);
++                  ld_shadow_metadata_note(uu, ut, &shadow[uu], fallback, fp_off);
+               }
+               u8 gamma, expand;
+-              rsx_live_texture_color_masks(ut.format, ut.remap, ut.filter, ut.wrap,
+-                  ld_typed_textures_on() && ut.dimension != 3, &gamma, &expand);
++              rsx_live_texture_color_masks(ut->format, ut->remap, ut->filter, ut->wrap,
++                  ld_typed_textures_on() && ut->dimension != 3, &gamma, &expand);
+               if (!(gamma_program_units & (1u << uu))) gamma = 0;
+               if (!(expand_program_units & (1u << uu))) expand = 0;
+-              ld_texture_metadata_note(uu, &ut, gamma, expand, &raw_shadow, fp_off);
++              ld_texture_metadata_note(uu, ut, gamma, expand, &raw_shadow, fp_off);
+               if (color_metadata) {
+                   gamma_masks[uu] = gamma; expand_masks[uu] = expand;
+                   if (gamma || expand) color_units |= 1u << uu;
+               }
+           }
+-          if (ut.cubemap && (all_units || sampled)) cube_mask |= 1u << uu;
+-          if (vol && sampled && ut.dimension == 3 && !ut.cubemap) vol_mask |= 1u << uu;
++          if (ut->cubemap && (all_units || sampled)) cube_mask |= 1u << uu;
++          if (vol && sampled && ut->dimension == 3 && !ut->cubemap) vol_mask |= 1u << uu;
+           /* Shadow compare already normalizes by physical dimensions.
+            * Give UN comparisons a late-bound host/guest ratio, leaving the
+            * actual comparison and PCF tap coordinates alone. */
+@@ -11303,28 +11307,28 @@ static ID3D12PipelineState* get_pso(
+               }
+               continue;
+           }
+-          if (!(ut.format & TEX_FMT_UNNORM) || !(unnorm_all || sampled)) continue;
+-          if (!ut.width || !ut.height) continue;
++          if (!(ut->format & TEX_FMT_UNNORM) || !(unnorm_all || sampled)) continue;
++          if (!ut->width || !ut->height) continue;
+           unnorm_mask |= 1u << uu;
+-          if (sampled && dynamic_depth_uv && ld_fp_constants_buffered() && !ut.cubemap &&
+-              ut.dimension == 2 && ld_tex_reads_depth(ut.format)) {
++          if (sampled && dynamic_depth_uv && ld_fp_constants_buffered() && !ut->cubemap &&
++              ut->dimension == 2 && ld_tex_reads_depth(ut->format)) {
+               depth_unnorm_mask |= 1u << uu;
+               continue;  /* no dimensions in the PSO key for these units */
+           }
+-          unnorm_dim[uu][0] = ut.width;
+-          unnorm_dim[uu][1] = ut.height;
+-          if (vol_mask & (1u << uu)) unnorm_dim[uu][2] = ut.depth ? ut.depth : 1u;
++          unnorm_dim[uu][0] = ut->width;
++          unnorm_dim[uu][1] = ut->height;
++          if (vol_mask & (1u << uu)) unnorm_dim[uu][2] = ut->depth ? ut->depth : 1u;
+           /* D24, D16 and X16 all use the same live depth resolver. The
+            * self-writing case binds guest RAM and must keep guest dimensions. */
+-          if (!ut.cubemap && ut.dimension == 2 && ld_tex_reads_depth(ut.format)) {
+-              const u32 zi = ld_zdepth_find(ut.location, ut.offset);
++          if (!ut->cubemap && ut->dimension == 2 && ld_tex_reads_depth(ut->format)) {
++              const u32 zi = ld_zdepth_find(ut->location, ut->offset);
+               if (zi != LD_INVALID_SURFACE) {
+                   rsx_dsp_surface zs;
+                   rsx_dsp_get_surface(&g.rsx, &zs);
+-                  const int self_write = zs.zeta_location == ut.location && zs.zeta_offset == ut.offset &&
++                  const int self_write = zs.zeta_location == ut->location && zs.zeta_offset == ut->offset &&
+                       (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) &&
+                       (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u);
+-                  ld_zeta_unnorm_dims(&g.zdepths[zi], &ut, self_write, unnorm_dim[uu]);
++                  ld_zeta_unnorm_dims(&g.zdepths[zi], ut, self_write, unnorm_dim[uu]);
+               }
+           }
+       } }
+@@ -16844,7 +16848,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+      * exact same subset as the previous post-decode test, in unit order. */
+     for (u32 scan = bind_mask; scan; scan &= scan - 1u) {
+         const u32 u = (u32)__builtin_ctz(scan);
+-        rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
++        rsx_dsp_texture t;
++        rsx_live_texture_bind_read(&g_ld_current_pso.texture_registers, &g.rsx, u, &t);
+         /* LD_PS1_BUF0=1 -- DIAGNOSTIC, not a fix. Force a 24-bit PS1 VRAM
+          * bind at buffer 1 (offset 0x4003C0) to sample buffer 0 (0x400000).
+          *
+diff --git a/libs/video/rsx_live_texture_registers.h b/libs/video/rsx_live_texture_registers.h
+new file mode 100644
+index 00000000..0a9e14be
+--- /dev/null
++++ b/libs/video/rsx_live_texture_registers.h
+@@ -0,0 +1,31 @@
++#ifndef PS3RECOMP_RSX_LIVE_TEXTURE_REGISTERS_H
++#define PS3RECOMP_RSX_LIVE_TEXTURE_REGISTERS_H
++#include "rsx_dispatch.h"
++
++/* The PSO scan and the subsequent bind observe the same RSX register file.
++ * Hold exactly the units decoded by the current PSO scan. Lookahead saves
++ * this along with the rest of the per-draw metadata. A diagnostic all-unit
++ * bind can still decode a unit that was not in that scan. */
++typedef struct {
++    u32 decoded;
++    rsx_dsp_texture unit[RSX_DSP_NUM_TEXTURES];
++} rsx_live_texture_registers;
++
++static inline const rsx_dsp_texture* rsx_live_texture_capture(
++    rsx_live_texture_registers* textures, const rsx_dispatch* rsx, u32 unit)
++{
++    rsx_dsp_get_texture(rsx, unit, &textures->unit[unit]);
++    textures->decoded |= 1u << unit;
++    return &textures->unit[unit];
++}
++
++static inline void rsx_live_texture_bind_read(
++    const rsx_live_texture_registers* textures, const rsx_dispatch* rsx,
++    u32 unit, rsx_dsp_texture* out)
++{
++    if (textures->decoded & (1u << unit))
++        *out = textures->unit[unit];
++    else
++        rsx_dsp_get_texture(rsx, unit, out);
++}
++#endif
+diff --git a/libs/video/tests/test_live_texture_units_cpu.c b/libs/video/tests/test_live_texture_units_cpu.c
+index 4911b590..85cab010 100644
+--- a/libs/video/tests/test_live_texture_units_cpu.c
++++ b/libs/video/tests/test_live_texture_units_cpu.c
+@@ -11,6 +11,7 @@
+ #include "ps3emu/log_first.h"
+ #include "../rsx_commands.h"
+ #include "../rsx_dispatch.h"
++#include "../rsx_live_texture_registers.h"
+ #include "../rsx_vp_decompiler.h"
+ #include "../rsx_test_programs.h"
+ 
+@@ -245,10 +246,104 @@ static void benchmark(void)
+     }
+ }
+ 
++static u32 texture_rng=0x9e3779b9u;
++static u32 texture_random(void)
++{
++    texture_rng^=texture_rng<<13; texture_rng^=texture_rng>>17;
++    return texture_rng^=texture_rng<<5;
++}
++
++static void test_texture_registers(void)
++{
++    const u32 before=checks;
++    static rsx_live_texture_registers captures;
++    for (u32 draw=0;draw<16384;++draw) {
++        const u32 scan=texture_random()&0xffffu;
++        captures.decoded=0;
++        for (u32 u=0;u<16;++u) {
++            for (u32 word=0;word<8;++word)
++                g.rsx.regs[(NV4097_SET_TEXTURE_OFFSET+0x20u*u+4u*word)>>2]=texture_random();
++            g.rsx.regs[(NV4097_SET_TEXTURE_CONTROL3+4u*u)>>2]=texture_random();
++            if (scan&(1u<<u)) {
++                rsx_dsp_texture expected;
++                rsx_dsp_get_texture(&g.rsx,u,&expected);
++                CHECK(!memcmp(&expected,rsx_live_texture_capture(&captures,&g.rsx,u),sizeof expected));
++            }
++        }
++        CHECK(captures.decoded==scan);
++        /* Every sampled unit, disabled units, and the diagnostic
++         * all-unit path must agree with the live register decoder. */
++        for (u32 u=0;u<16;++u) {
++            rsx_dsp_texture expected, bound;
++            rsx_dsp_get_texture(&g.rsx,u,&expected);
++            rsx_live_texture_bind_read(&captures,&g.rsx,u,&bound);
++            CHECK(!memcmp(&expected,&bound,sizeof bound));
++        }
++        /* The caller can change its local copy for debugging without
++         * modifying the stored descriptor. */
++        if (scan) {
++            const u32 u=(u32)__builtin_ctz(scan);
++            rsx_dsp_texture bound;
++            rsx_live_texture_bind_read(&captures,&g.rsx,u,&bound);
++            bound.offset^=0x1234;
++            CHECK(bound.offset!=captures.unit[u].offset);
++        }
++        if (!(draw&1023u)) {
++            /* Lookahead stores both the register file and its metadata. */
++            const rsx_live_texture_registers saved=captures;
++            captures.decoded=0;
++            (void)rsx_live_texture_capture(&captures,&g.rsx,15);
++            captures=saved;
++            CHECK(captures.decoded==scan);
++        }
++    }
++    printf("Per-draw texture register capture: %u checks PASS\n",checks-before);
++}
++
++static double benchmark_capture(u32 units, int cached)
++{
++    const u32 draws=300000u;
++    static rsx_live_texture_registers captures;
++    u64 sum=0;
++    const clock_t start=clock();
++    for (u32 draw=0;draw<draws;++draw) {
++        captures.decoded=0;
++        for (u32 u=0;u<units;++u) {
++            rsx_dsp_texture t;
++            const rsx_dsp_texture* p;
++            if (cached) p=rsx_live_texture_capture(&captures,&g.rsx,u);
++            else { rsx_dsp_get_texture(&g.rsx,u,&t); p=&t; }
++            sum+=p->format+p->width+p->height+p->filter;
++        }
++        for (u32 u=0;u<units;++u) {
++            rsx_dsp_texture t;
++            if (cached) rsx_live_texture_bind_read(&captures,&g.rsx,u,&t);
++            else rsx_dsp_get_texture(&g.rsx,u,&t);
++            sum+=t.offset+t.pitch+t.remap+t.border_color+t.wrap;
++        }
++    }
++    result_sink=sum;
++    return (double)(clock()-start)*1e9/CLOCKS_PER_SEC/draws;
++}
++
++static void capture_bench(void)
++{
++    for (u32 n=1;n<=16;n*=2) {
++        double old=1e9,fast=1e9;
++        for (u32 trial=0;trial<3;++trial) {
++            const double a=benchmark_capture(n,0); const u64 expected=result_sink;
++            const double b=benchmark_capture(n,1); CHECK(expected==result_sink);
++            if (a<old) old=a;
++            if (b<fast) fast=b;
++        }
++        printf("PSO + bind decode %2u units: %.2f -> %.2f ns/draw, %.2fx\n",n,old,fast,old/fast);
++    }
++}
++
+ int main(int argc,char** argv)
+ {
+     rsx_dispatch_init(&g.rsx,NULL);
+-    test_fragment(); test_vertex(); test_vtex_cache();
+-    if (argc>1 && !strcmp(argv[1],"--bench") && !ld_bind_all_units()) benchmark();
++    test_fragment(); test_vertex(); test_vtex_cache(); test_texture_registers();
++    if (argc>1 && !strcmp(argv[1],"--bench") && !ld_bind_all_units()) { benchmark(); capture_bench(); }
+     return 0;
+ }
+-- 
+2.56.1
+

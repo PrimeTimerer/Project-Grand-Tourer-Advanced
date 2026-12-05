@@ -1,0 +1,754 @@
+From c3ce1dad3f5957a2b51856c027ae3fdc2cb944c8 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Mon, 30 Nov 2026 22:21:25 +0100
+Subject: [PATCH 124/128] Pack stencil views once and preserve all
+ simultaneously sampled zeta windows
+
+---
+ libs/video/rsx_live_draw.c                    | 256 ++++++++++--------
+ .../tests/generate_live_lookup_fixture.py     |   6 +-
+ .../video/tests/test_live_draw_replay_clear.c |  49 ++++
+ libs/video/tests/test_live_lookup_cpu.c       | 120 +++++++-
+ .../video/tests/test_live_texture_typed_cpu.c |   1 +
+ 5 files changed, 309 insertions(+), 123 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index f83928f2..f48e397b 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -224,17 +224,19 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+  * An entry is 48 bytes and one CPU descriptor a surface; a window's texture is made only when a size is first read. */
+ #define LD_SWIN_PER       128
+ #define SRV_SURF_WIN_BASE (SRV_FEEDBACK_BASE + MAX_SURFACES)
+-/* Each zeta read as an A8R8G8B8 texture (zstencil_view): its stencil plane, and the views as UAV and as SRV.
++/* Each zeta read as an A8R8G8B8 texture (zstencil_view): its stencil plane and packed-view UAVs.
+  * A view is as large as the texture that reads it; a title reads one zeta at more than one size (Gran Turismo 6:
+  * 1440x1080 and 1536x1408 in the same frame), so there are LD_ZS_VIEWS of them per zeta. */
+ /* 4 since GT6 block 6 (it was 2): in a race the same zeta is also read at 1280x720, and with two places the three
+  * sizes pushed one another out - a new 8.6 MB view (CreateCommittedResource) and a retired one each time, 630 times
+  * in a 230 s Single Race (run247). */
+-#define LD_ZS_VIEWS        4
++#define LD_ZETA_VIEW_CAP   16 /* at most sixteen fragment texture bindings per draw */
++#define LD_ZS_VIEWS        LD_ZETA_VIEW_CAP
++#define LD_ZS_VIEW_BASE_COUNT 4u
++#define LD_ZWIN_BASE_COUNT 2u
+ #define SRV_ZS_SOURCE_BASE (SRV_SURF_WIN_BASE + MAX_SURFACES * LD_SWIN_PER)
+ #define UAV_ZS_VIEW_BASE   (SRV_ZS_SOURCE_BASE + MAX_SURFACES)
+-#define SRV_ZS_VIEW_BASE   (UAV_ZS_VIEW_BASE + MAX_SURFACES * LD_ZS_VIEWS)
+-#define SRV_ZDEPTH_VIEW_BASE (SRV_ZS_VIEW_BASE + MAX_SURFACES * LD_ZS_VIEWS)
++#define SRV_ZDEPTH_VIEW_BASE (UAV_ZS_VIEW_BASE + MAX_SURFACES * LD_ZS_VIEWS)
+ /* One temporary CPU view per fragment unit, copied into each draw's GPU table. */
+ #define SRV_VERTEX_PULL (SRV_ZDEPTH_VIEW_BASE + 16)
+ #define SRV_CPU_HEAP_SLOTS (SRV_VERTEX_PULL + 1)
+@@ -358,6 +360,14 @@ typedef struct {
+     u32 mapping;
+ } ld_unit_view_t;
+ 
++typedef struct {
++    ID3D12Resource* tex;
++    u32 w, h, gen;
++    u64 last_use; /* draw serial: pin all resources selected for this draw */
++    D3D12_RESOURCE_STATES state;
++    int valid;
++} ld_zeta_view_t;
++
+ typedef struct {
+     u32 location, offset;
+     ID3D12Resource* tex;
+@@ -374,26 +384,14 @@ typedef struct {
+     u64 depth_both_draws;
+     int reject_logged;
+     u32 last_bind_frame;      /* g_ld_frames when a pass last bound it (rsx_live_draw_is_gpu_depth) */
+-    /* The zeta read as an A8R8G8B8 texture at its own address (see zstencil_view). */
+-    struct {
+-        ID3D12Resource* tex;  /* R8G8B8A8, as large as the texture that reads it */
+-        u32 w, h, remap;
+-        u32 gen;              /* stencil_gen it was filled at */
+-        u32 last_use;         /* g_ld_frames of the last bind: the older one makes room for a new size */
+-        D3D12_RESOURCE_STATES state;
+-        int valid;
+-    } sview[LD_ZS_VIEWS];
+-    ID3D12Resource* sview_src;/* the zeta resource the stencil-plane descriptor was written for */
+-    u32 stencil_gen;          /* counts the draws and clears that may have changed depth or stencil */
+-    /* The top-left part of the snapshot, as large as a smaller texture that reads it with normalised coordinates
+-     * (zdepth_window) [GT6 0057]. */
+-    struct {
+-        ID3D12Resource* tex;  /* R32F */
+-        u32 w, h;
+-        u32 serial;           /* snap_serial it was copied at */
+-        u32 last_use;         /* g_ld_frames of the last bind: the older one makes room for a new size */
+-        D3D12_RESOURCE_STATES state;
+-    } win[2];
++    /* Raw RGBA8 view of packed D24S8 bytes, remapped in the SRV. */
++    ld_zeta_view_t sview[LD_ZETA_VIEW_CAP];
++    u32 n_sview;
++    ID3D12Resource* sview_src; /* resource whose stencil plane is described */
++    u32 stencil_gen;
++    /* R32F top-left windows of the snapshot. */
++    ld_zeta_view_t win[LD_ZETA_VIEW_CAP];
++    u32 n_win;
+     u32 snap_serial;          /* counts the snapshots taken */
+     /* [GT6 0102] host scale of what it holds: that of the colour target bound when depth or stencil was last
+      * written or cleared (0 or 1 = guest pixels). Not that of the pass binding it now: Gran Turismo 6 draws the
+@@ -493,6 +491,7 @@ typedef struct {
+     u32                        srv_step, srv_ring_used;
+     rsx_srv_table_memo         srv_memo;
+     ld_unit_view_t             depth_views[16];
++    u64                        depth_bind_serial;
+     ID3D12Resource*            white_tex;
+     texcache_t                 textures[MAX_TEXTURES];
+     struct {
+@@ -8247,6 +8246,29 @@ static D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle(u32 slot)
+  * every later full-size read of that depth saw 0 outside the top-left
+  * corner. Grow the snapshot to the largest clip bound since, within the
+  * depth resource. */
++/* Keep the usual two depth / four stencil windows. Grow only when every
++ * existing slot is pinned by a distinct texture binding of this same draw.
++ * Matching views take priority over an empty/old slot. */
++static u32 ld_zeta_view_slot(const ld_zeta_view_t views[LD_ZETA_VIEW_CAP],
++                             u32 count, u32 initial, u64 serial, u32 w, u32 h)
++{
++    const u32 n = count > initial ? count : initial;
++    u32 victim = LD_ZETA_VIEW_CAP;
++    for (u32 k=0; k<n; ++k) {
++        const ld_zeta_view_t* view = &views[k];
++        if (view->tex && view->w == w && view->h == h) return k;
++        if (!view->tex) {
++            if (victim == LD_ZETA_VIEW_CAP || views[victim].tex) victim = k;
++        } else if (view->last_use != serial &&
++                   (victim == LD_ZETA_VIEW_CAP ||
++                    (views[victim].tex && view->last_use < views[victim].last_use))) {
++            victim = k;
++        }
++    }
++    if (victim != LD_ZETA_VIEW_CAP) return victim;
++    return n < LD_ZETA_VIEW_CAP ? n : LD_INVALID_SURFACE;
++}
++
+ static void zdepth_grow_snapshot(u32 i, u32 rt_w, u32 rt_h)
+ {
+     zdepth_t* z = &g.zdepths[i];
+@@ -8369,14 +8391,15 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+             retire_depth_view_resource(old->snapshot);
+             old->snapshot = NULL;
+         }
+-        for (u32 k = 0; k < 2; k++) {
+-            if (old->win[k].tex) retire_depth_view_resource(old->win[k].tex);
++        for (u32 k = 0; k < old->n_win; k++) {
++            retire_depth_view_resource(old->win[k].tex);
+             memset(&old->win[k], 0, sizeof old->win[k]);
+         }
+-        for (u32 k = 0; k < LD_ZS_VIEWS; k++) {
+-            if (old->sview[k].tex) retire_texture(old->sview[k].tex);
++        for (u32 k = 0; k < old->n_sview; k++) {
++            retire_depth_view_resource(old->sview[k].tex);
+             memset(&old->sview[k], 0, sizeof old->sview[k]);
+         }
++        old->n_win = old->n_sview = 0;
+         old->sview_src = NULL;
+     }
+     z->tex = replacement;
+@@ -8604,36 +8627,35 @@ static ID3D12Resource* zdepth_window(u32 i, const rsx_dsp_texture* t)
+     if (tw >= z->snapshot_w && th >= z->snapshot_h) return z->snapshot;
+     const u32 w = tw < z->snapshot_w ? tw : z->snapshot_w;
+     const u32 h = th < z->snapshot_h ? th : z->snapshot_h;
+-    u32 k = 0;
+-    if (!(z->win[0].tex && z->win[0].w == w && z->win[0].h == h)) {
+-        if (z->win[1].tex && z->win[1].w == w && z->win[1].h == h) k = 1;
+-        else {
+-            k = !z->win[0].tex ? 0u : !z->win[1].tex ? 1u : z->win[0].last_use <= z->win[1].last_use ? 0u : 1u;
+-            D3D12_HEAP_PROPERTIES hp = {0};
+-            hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+-            D3D12_RESOURCE_DESC rd = {0};
+-            rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+-            rd.Width = w; rd.Height = h;
+-            rd.DepthOrArraySize = 1; rd.MipLevels = 1;
+-            rd.Format = DXGI_FORMAT_R32_FLOAT;
+-            rd.SampleDesc.Count = 1;
+-            ID3D12Resource* tex = NULL;
+-            if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+-                                                              NULL, &IID_ID3D12Resource, (void**)&tex)))
+-                return z->snapshot;
+-            if (z->win[k].tex) retire_depth_view_resource(z->win[k].tex);   /* the open list may still read it */
+-            z->win[k].tex = tex; z->win[k].w = w; z->win[k].h = h;
+-            z->win[k].state = D3D12_RESOURCE_STATE_COPY_DEST;
+-            z->win[k].serial = z->snap_serial - 1u;
+-            { static u32 n = 0;
+-              if (PS3_LOG_FIRST(n, 12))
+-                  fprintf(stderr, "[zetatrack] window %ux%u of the %ux%u snapshot of %u:0x%X for a texture of that size read "
+-                                  "with normalised coordinates (fmt 0x%02X)\n", w, h, z->snapshot_w, z->snapshot_h, z->location,
+-                          z->offset, t->format & 0xFFu); }
+-        }
+-    }
+-    z->win[k].last_use = g_ld_frames;
+-    if (z->win[k].serial != z->snap_serial) {
++    const u32 k = ld_zeta_view_slot(z->win, z->n_win, LD_ZWIN_BASE_COUNT,
++                                   g.depth_bind_serial, w, h);
++    if (k == LD_INVALID_SURFACE) return z->snapshot;
++    ld_zeta_view_t* view = &z->win[k];
++    if (!view->tex || view->w != w || view->h != h) {
++        D3D12_HEAP_PROPERTIES hp = {0};
++        hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++        D3D12_RESOURCE_DESC rd = {0};
++        rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++        rd.Width = w; rd.Height = h;
++        rd.DepthOrArraySize = 1; rd.MipLevels = 1;
++        rd.Format = DXGI_FORMAT_R32_FLOAT;
++        rd.SampleDesc.Count = 1;
++        ID3D12Resource* tex = NULL;
++        if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
++                            D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&tex)))
++            return z->snapshot;
++        retire_depth_view_resource(view->tex);
++        memset(view, 0, sizeof *view);
++        view->tex = tex; view->w = w; view->h = h;
++        view->state = D3D12_RESOURCE_STATE_COPY_DEST;
++        if (k >= z->n_win) z->n_win = k+1u;
++        { static u32 n = 0;
++          if (PS3_LOG_FIRST(n, 12))
++              fprintf(stderr, "[zetatrack] window %ux%u of the %ux%u snapshot of %u:0x%X\n",
++                  w,h,z->snapshot_w,z->snapshot_h,z->location,z->offset); }
++    }
++    view->last_use = g.depth_bind_serial;
++    if (!view->valid || view->gen != z->snap_serial) {
+         D3D12_RESOURCE_BARRIER b[2] = {0};
+         u32 nb = 0;
+         b[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -8642,32 +8664,33 @@ static ID3D12Resource* zdepth_window(u32 i, const rsx_dsp_texture* t)
+         b[nb].Transition.StateBefore = z->snapshot_state;
+         b[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         nb++;
+-        if (z->win[k].state != D3D12_RESOURCE_STATE_COPY_DEST) {
++        if (view->state != D3D12_RESOURCE_STATE_COPY_DEST) {
+             b[nb].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+-            b[nb].Transition.pResource = z->win[k].tex;
++            b[nb].Transition.pResource = view->tex;
+             b[nb].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+-            b[nb].Transition.StateBefore = z->win[k].state;
++            b[nb].Transition.StateBefore = view->state;
+             b[nb].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+             nb++;
+         }
+         LDL_ResourceBarrier(nb, b);
+         D3D12_TEXTURE_COPY_LOCATION dst = {0}, src = {0};
+-        dst.pResource = z->win[k].tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        dst.pResource = view->tex; dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         src.pResource = z->snapshot;   src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+         D3D12_BOX box = {0, 0, 0, w, h, 1};
+         LDL_CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+         b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+         b[0].Transition.StateAfter = z->snapshot_state;
+         b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+-        b[1].Transition.pResource = z->win[k].tex;
++        b[1].Transition.pResource = view->tex;
+         b[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+         b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+         b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+         LDL_ResourceBarrier(2, b);
+-        z->win[k].state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-        z->win[k].serial = z->snap_serial;
++        view->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++        view->gen = z->snap_serial;
++        view->valid = 1;
+     }
+-    return z->win[k].tex;
++    return view->tex;
+ }
+ 
+ /* A zeta read as an A8R8G8B8 texture at its own address (Gran Turismo 6, 2026-11-15: no text anywhere in its
+@@ -8678,7 +8701,7 @@ static ID3D12Resource* zdepth_window(u32 i, const rsx_dsp_texture* t)
+  * stencil value and the fragment program makes the coverage out of it. Guest memory there holds nothing the draws
+  * wrote (the stencil lives in the host's depth resource), so every string came out fully transparent.
+  * The view is a host texture as large as the texture the title declares, filled by a compute pass from both planes
+- * of the zeta with the bind's remap applied (a live texture is sampled without it), and filled again when a draw or
++ * of the zeta as raw guest-order bytes. Independent unit SRVs apply remap, and the view is filled again when a draw or
+  * a clear has touched the zeta since. LD_STENCIL_VIEW=0 turns it off. */
+ static ID3D12RootSignature* g_zs_rootsig;
+ static ID3D12PipelineState* g_zs_pso;
+@@ -8693,20 +8716,14 @@ static int zstencil_pipeline(void)
+         "Texture2D<float> depth_plane : register(t0);\n"
+         "Texture2D<uint2> stencil_plane : register(t1);\n"
+         "RWTexture2D<float4> view : register(u0);\n"
+-        "cbuffer C : register(b0) { uint remap; uint w; uint h; uint pad; };\n"
+-        "float pick(uint4 s, uint comp) {\n"
+-        "    uint op = (remap >> (8 + comp * 2)) & 3;\n"
+-        "    if (op == 0) return 0.0;\n"
+-        "    if (op == 1) return 1.0;\n"
+-        "    return (float)s[(remap >> (comp * 2)) & 3] / 255.0;\n"
+-        "}\n"
++        "cbuffer C : register(b0) { uint w; uint h; uint2 pad; };\n"
+         "[numthreads(8, 8, 1)]\n"
+         "void main(uint3 id : SV_DispatchThreadID) {\n"
+         "    if (id.x >= w || id.y >= h) return;\n"
+-        "    uint d = min((uint)(saturate(depth_plane.Load(int3(id.xy, 0))) * 16777215.0 + 0.5), 0xFFFFFFu);\n"
++        "    uint d = min((uint)(round(saturate(depth_plane.Load(int3(id.xy, 0))) * 16777215.0)), 0xFFFFFFu);\n"
+         "    uint4 s = uint4((d >> 16) & 255, (d >> 8) & 255, d & 255,\n"
+         "                    stencil_plane.Load(int3(id.xy, 0)).g & 255);\n"      /* guest order A, R, G, B */
+-        "    view[id.xy] = float4(pick(s, 1), pick(s, 2), pick(s, 3), pick(s, 0));\n"
++        "    view[id.xy] = float4(s) / 255.0;\n"
+         "}\n";
+     ID3DBlob* shader = NULL; ID3DBlob* errors = NULL;
+     if (FAILED(D3DCompile(source, sizeof(source) - 1u, "zstencil_view", NULL, NULL, "main", "cs_5_0",
+@@ -8762,7 +8779,7 @@ static int zstencil_pipeline(void)
+ }
+ 
+ /* The SRV slot of zeta zi's A8R8G8B8 view for a texture of tw x th read through `remap`; 0 when there is none. */
+-static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th)
++static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th, u32 unit)
+ {
+     static int on = -1;
+     if (on < 0) { const char* e = getenv("LD_STENCIL_VIEW"); on = !(e && *e == '0'); }
+@@ -8780,17 +8797,13 @@ static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th)
+         sd.Texture2D.PlaneSlice = 1;
+         LDD_CreateShaderResourceView(z->tex, &sd, srv_cpu_write(SRV_ZS_SOURCE_BASE + zi));
+         z->sview_src = z->tex;
+-        for (u32 k = 0; k < LD_ZS_VIEWS; k++) z->sview[k].valid = 0;
++        for (u32 k = 0; k < z->n_sview; k++) z->sview[k].valid = 0;
+     }
+-    u32 vi = LD_ZS_VIEWS;
+-    for (u32 k = 0; k < LD_ZS_VIEWS; k++)
+-        if (z->sview[k].tex && z->sview[k].w == w && z->sview[k].h == h) { vi = k; break; }
+-    if (vi == LD_ZS_VIEWS) {
+-        vi = 0;                                                    /* an empty one, else the one not used longest */
+-        for (u32 k = 0; k < LD_ZS_VIEWS; k++) {
+-            if (!z->sview[k].tex) { vi = k; break; }
+-            if (z->sview[k].last_use < z->sview[vi].last_use) vi = k;
+-        }
++    const u32 vi = ld_zeta_view_slot(z->sview, z->n_sview, LD_ZS_VIEW_BASE_COUNT,
++                                    g.depth_bind_serial, w, h);
++    if (vi == LD_INVALID_SURFACE) return 0;
++    ld_zeta_view_t* entry = &z->sview[vi];
++    if (!entry->tex || entry->w != w || entry->h != h) {
+         D3D12_HEAP_PROPERTIES hp = {0};
+         hp.Type = D3D12_HEAP_TYPE_DEFAULT;
+         D3D12_RESOURCE_DESC rd = {0};
+@@ -8805,28 +8818,35 @@ static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th)
+         ID3D12Resource* view = NULL;
+         if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
+                 D3D12_RESOURCE_STATE_UNORDERED_ACCESS, NULL, &IID_ID3D12Resource, (void**)&view))) {
+-            fprintf(stderr, "[zstencil] view create failed %u:0x%X %ux%u\n", z->location, z->offset, w, h);
++            static u32 failed_views;
++            if (PS3_LOG_FIRST(failed_views, 8))
++                fprintf(stderr, "[zstencil] view create failed %u:0x%X %ux%u\n", z->location, z->offset, w, h);
+             return 0;
+         }
+-        if (z->sview[vi].tex) retire_texture(z->sview[vi].tex);   /* the open command list may still read it */
+-        memset(&z->sview[vi], 0, sizeof z->sview[vi]);
+-        z->sview[vi].tex = view;
+-        z->sview[vi].w = w;
+-        z->sview[vi].h = h;
+-        z->sview[vi].state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++        retire_depth_view_resource(entry->tex);
++        memset(entry, 0, sizeof *entry);
++        entry->tex = view;
++        entry->w = w;
++        entry->h = h;
++        entry->state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++        if (vi >= z->n_sview) z->n_sview = vi+1u;
+         D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {0};
+         ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+         ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+         LDD_CreateUnorderedAccessView(view, NULL, &ud,
+-                                                 srv_cpu_write(UAV_ZS_VIEW_BASE + zi * LD_ZS_VIEWS + vi));
+-        srv_write(SRV_ZS_VIEW_BASE + zi * LD_ZS_VIEWS + vi, view);
+-        fprintf(stderr, "[zstencil] zeta #%u %u:0x%X read as an A8R8G8B8 texture %ux%u (remap 0x%04X, view %u)\n",
+-                zi, z->location, z->offset, w, h, remap, vi);
+-    }
+-    const u32 slot = SRV_ZS_VIEW_BASE + zi * LD_ZS_VIEWS + vi;
+-    z->sview[vi].last_use = g_ld_frames;
+-    if (z->sview[vi].valid && z->sview[vi].gen == z->stencil_gen && z->sview[vi].remap == remap) return slot;
+-    if (g.srv_ring_used >= SRV_RING_TABLES) return z->sview[vi].valid ? slot : 0;
++                                     srv_cpu_write(UAV_ZS_VIEW_BASE + zi * LD_ZS_VIEWS + vi));
++        static u32 reported_views;
++        if (PS3_LOG_FIRST(reported_views, 16))
++            fprintf(stderr, "[zstencil] zeta #%u %u:0x%X raw packed view %ux%u (slot %u)\n",
++                    zi, z->location, z->offset, w, h, vi);
++    }
++    rsx_typed_texture packed;
++    rsx_typed_texture_format(0x85u, &packed);
++    const u32 mapping = rsx_typed_texture_mapping(&packed, 0x85u, remap);
++    entry->last_use = g.depth_bind_serial;
++    if (entry->valid && entry->gen == z->stencil_gen)
++        return srv_bind_unit_view(unit, entry->tex, packed.dxgi, mapping);
++    if (g.srv_ring_used >= SRV_RING_TABLES) return 0;
+ 
+     ld_ls_invalidate();   /* sets list state (compute PSO, heaps) the draw path caches */
+     const u32 base = g.srv_ring_used++ * SRV_TABLE_SIZE;
+@@ -8855,11 +8875,11 @@ static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th)
+     bars[nbar].Transition.StateBefore = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+     bars[nbar].Transition.StateAfter = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     nbar++;
+-    if (z->sview[vi].state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
++    if (entry->state != D3D12_RESOURCE_STATE_UNORDERED_ACCESS) {
+         bars[nbar].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+-        bars[nbar].Transition.pResource = z->sview[vi].tex;
++        bars[nbar].Transition.pResource = entry->tex;
+         bars[nbar].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+-        bars[nbar].Transition.StateBefore = z->sview[vi].state;
++        bars[nbar].Transition.StateBefore = entry->state;
+         bars[nbar].Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+         nbar++;
+     }
+@@ -8871,13 +8891,13 @@ static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th)
+     LDL_SetComputeRootSignature(g_zs_rootsig);
+     LDL_SetComputeRootDescriptorTable(0, source_table);
+     LDL_SetComputeRootDescriptorTable(1, destination_table);
+-    const u32 constants[4] = { remap, w, h, 0u };
++    const u32 constants[4] = { w, h, 0u, 0u };
+     LDL_SetComputeRoot32BitConstants(2, 4, constants, 0);
+     LDL_Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1);
+ 
+     D3D12_RESOURCE_BARRIER uav_done = {0};
+     uav_done.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+-    uav_done.UAV.pResource = z->sview[vi].tex;
++    uav_done.UAV.pResource = entry->tex;
+     LDL_ResourceBarrier(1, &uav_done);
+     D3D12_RESOURCE_BARRIER done[2] = {0};
+     done[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -8886,17 +8906,16 @@ static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th)
+     done[0].Transition.StateBefore = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     done[0].Transition.StateAfter = D3D12_RESOURCE_STATE_DEPTH_WRITE;
+     done[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+-    done[1].Transition.pResource = z->sview[vi].tex;
++    done[1].Transition.pResource = entry->tex;
+     done[1].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+     done[1].Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     done[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+     LDL_ResourceBarrier(2, done);
+-    z->sview[vi].state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-    z->sview[vi].valid = 1;
+-    z->sview[vi].gen = z->stencil_gen;
+-    z->sview[vi].remap = remap;
++    entry->state = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    entry->valid = 1;
++    entry->gen = z->stencil_gen;
+     g_zs_fills++;
+-    return slot;
++    return srv_bind_unit_view(unit, entry->tex, packed.dxgi, mapping);
+ }
+ 
+ /* NV3089 scaled blit out of a depth buffer the renderer keeps only on the GPU, into a colour buffer (2026-11-13,
+@@ -8924,7 +8943,7 @@ static ID3D12PipelineState* ld_depth_resolve_pso(void)
+         "    o.uv = r.xy + (r.zw - r.xy) * q; return o; }\n"
+         "float4 ps(V i) : SV_Target {\n"
+         "    float z = saturate(t0.SampleLevel(s0, i.uv, 0).r);\n"
+-        "    uint d = min((uint)(z * 16777215.0 + 0.5), 0xFFFFFFu);\n"
++        "    uint d = min((uint)round(z * 16777215.0), 0xFFFFFFu);\n"
+         "    return float4((float)((d >> 16) & 255u), (float)((d >> 8) & 255u), (float)(d & 255u), 0.0) / 255.0; }\n";
+     ID3DBlob* vs = NULL; ID3DBlob* ps = NULL; ID3DBlob* err = NULL;
+     if (FAILED(D3DCompile(src, sizeof(src) - 1u, "depth_resolve", NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err)) ||
+@@ -16632,6 +16651,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+           }
+       } }
+     g_ld_fb_bound_n = 0;
++    ++g.depth_bind_serial;
+     /* The unused slots already contain SRV_WHITE/SMP_DEFAULT. Traverse the
+      * exact same subset as the previous post-decode test, in unit order. */
+     for (u32 scan = ld_fragment_bind_mask(g_ld_fp_units); scan; scan &= scan - 1u) {
+@@ -16948,7 +16968,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                 const u32 zi = ld_zdepth_find(t.location, t.offset);
+                 if (zi != LD_INVALID_SURFACE && g.zdepths[zi].tex) {
+                     zs_slot = zstencil_view(zi, t.remap & 0xFFFFu, ld_zhx(&g.zdepths[zi], t.width),
+-                                            ld_zhy(&g.zdepths[zi], t.height));   /* [GT6 0102] host pixels */
++                                            ld_zhy(&g.zdepths[zi], t.height), u);   /* [GT6 0102] host pixels */
+                 }
+             }
+             if (sampled_depth >= 0) {
+@@ -21048,8 +21068,10 @@ void rsx_live_draw_shutdown(void)
+         if (g.zdepths[i].snapshot)
+             g.zdepths[i].snapshot->lpVtbl->Release(
+                 g.zdepths[i].snapshot);
+-        for (u32 k = 0; k < 2; k++)
++        for (u32 k = 0; k < g.zdepths[i].n_win; k++)
+             if (g.zdepths[i].win[k].tex) g.zdepths[i].win[k].tex->lpVtbl->Release(g.zdepths[i].win[k].tex);
++        for (u32 k = 0; k < g.zdepths[i].n_sview; k++)
++            if (g.zdepths[i].sview[k].tex) g.zdepths[i].sview[k].tex->lpVtbl->Release(g.zdepths[i].sview[k].tex);
+     }
+     if (g.movie_upload) g.movie_upload->lpVtbl->Release(g.movie_upload);
+     if (g.movie_overlay_readback) g.movie_overlay_readback->lpVtbl->Release(g.movie_overlay_readback);
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+index 5cdee19a..3a3b6efd 100644
+--- a/libs/video/tests/generate_live_lookup_fixture.py
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -31,7 +31,7 @@ def extract_function(name):
+ 
+ 
+ defines = []
+-for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZS_VIEWS", "LD_INVALID_SURFACE", "LD_DRAW_SURFACE_CAP"):
++for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZETA_VIEW_CAP", "LD_ZS_VIEWS", "LD_ZS_VIEW_BASE_COUNT", "LD_ZWIN_BASE_COUNT", "LD_INVALID_SURFACE", "LD_DRAW_SURFACE_CAP"):
+     match = re.search(r"^#define\s+" + name + r"[ \t]+([^\r\n]+)", text, re.M)
+     if not match:
+         raise ValueError(name)
+@@ -39,12 +39,12 @@ for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZS_VIEWS", "LD_INVALID_SURFACE",
+ 
+ write_enum = re.search(r"enum \{\s*LD_SURFACE_WRITE_NONE\s*=.*?\};", text, re.S).group()
+ (dest / "live_lookup_types.inc").write_text(
+-    "\n\n".join(defines + [extract_type("surface_t"), extract_type("zdepth_t"), write_enum]) + "\n",
++    "\n\n".join(defines + [extract_type("surface_t"), extract_type("ld_zeta_view_t"), extract_type("zdepth_t"), write_enum]) + "\n",
+     encoding="utf-8")
+ (dest / "live_lookup_functions.inc").write_text(
+     "\n\n".join(extract_function(name) for name in (
+         "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
+-        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "ld_zdepth_note_clear", "ld_zdepth_note_draw", "zdepth_snapshot",
++        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "ld_zdepth_note_clear", "ld_zdepth_note_draw", "zdepth_snapshot", "ld_zhx", "ld_zhy", "ld_zeta_view_slot", "zdepth_window", "zstencil_view",
+         "ld_draw_surface_is_target", "ld_draw_surface_add", "ld_draw_surface_barriers",
+         "ld_feedback_note", "ld_feedback_memo_on", "surface_feedback_srv", "ld_fragment_feedback_bind",
+         "ld_surface_note_write", "ld_surface_upload")) + "\n",
+diff --git a/libs/video/tests/test_live_draw_replay_clear.c b/libs/video/tests/test_live_draw_replay_clear.c
+index 62c0d71e..aa93b0cb 100644
+--- a/libs/video/tests/test_live_draw_replay_clear.c
++++ b/libs/video/tests/test_live_draw_replay_clear.c
+@@ -100,6 +100,54 @@ static void verify_zeta(void)
+ 
+ }
+ 
++static void verify_two_zeta_remaps(void)
++{
++    const u32 zeta=0x00200000u, second=0x00020000u, fp=0x1200u;
++    ldh_surface(0x8u|(1u<<8)|(2u<<5),SURF,32,zeta,32,8,8);
++    ldh_m(NV4097_SET_STENCIL_TEST_ENABLE,0u);
++    ldh_m(NV4097_SET_STENCIL_MASK,0xFFu);
++    ldh_m(NV4097_SET_ZSTENCIL_CLEAR_VALUE,0x1234567Fu);
++    ldh_m(NV4097_CLEAR_SURFACE,3u);
++    ldh_setup_quad(0,1,1,0,0);
++    ldh_texture0(zeta,0xA5u,8,8,32);
++    ldh_m(NV4097_SET_TEXTURE_CONTROL1,0xAAFFu); /* B: stencil */
++    ldh_m(NV4097_SET_TEXTURE_OFFSET+0x20u,zeta);
++    ldh_m(NV4097_SET_TEXTURE_FORMAT+0x20u,1u|(2u<<4)|(0xA5u<<8)|(1u<<16));
++    ldh_m(NV4097_SET_TEXTURE_ADDRESS+0x20u,3u|(3u<<8)|(3u<<16));
++    ldh_m(NV4097_SET_TEXTURE_CONTROL0+0x20u,0x80000000u|((12u<<8)<<7));
++    ldh_m(NV4097_SET_TEXTURE_CONTROL1+0x20u,0xAA00u); /* A: depth high byte */
++    ldh_m(NV4097_SET_TEXTURE_CONTROL3+0x4u,32u);
++    /* CONTROL3's array stride is four, unlike the interleaved other registers. */
++    ldh_m(NV4097_SET_TEXTURE_FILTER+0x20u,(1u<<16)|(1u<<24)|(1u<<13));
++    ldh_m(NV4097_SET_TEXTURE_IMAGE_RECT+0x20u,(8u<<16)|8u);
++    ldh_m(NV4097_SET_TEXTURE_BORDER_COLOR+0x20u,0u);
++    rsx_test_fp_instr(ldh_main+fp,RSX_TEST_FP_OPC(RSX_TEST_FP_OP_TEX)|
++        RSX_TEST_FP_TEXU(0)|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|
++        RSX_TEST_FP_OUTREG(0),RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_instr(ldh_main+fp+16,RSX_TEST_FP_OPC(RSX_TEST_FP_OP_TEX)|
++        RSX_TEST_FP_TEXU(1)|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0|
++        RSX_TEST_FP_OUTREG(2)|RSX_TEST_FP_END,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);
++    ldh_m(NV4097_SET_CONTEXT_DMA_COLOR_B,CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
++    ldh_m(NV4097_SET_SURFACE_COLOR_BOFFSET,second);
++    ldh_m(NV4097_SET_SURFACE_PITCH_B,32);
++    ldh_m(NV4097_SET_SURFACE_COLOR_TARGET,CELL_GCM_SURFACE_TARGET_MRT1);
++    ldh_m(NV4097_SET_COLOR_MASK,0x01010101u);
++    ldh_m(NV4097_SET_COLOR_MASK_MRT,0xF0u);
++    ldh_m(NV4097_SET_BLEND_ENABLE,0u);
++    ldh_m(NV4097_SET_BLEND_ENABLE_MRT,0u);
++    ldh_draw(fp,0x40u,0,0,0x207u);
++    const u32 offsets[]={SURF,second};
++    const int expected[]={0x7F,0x12};
++    for (u32 r=0;r<2;++r) {
++        uint8_t rgb[8u*8u*3u];
++        u32 w=0,h=0,good=0;
++        const char* path=r ? "zeta_remap_depth.ppm" : "zeta_remap_stencil.ppm";
++        if (ldh_read_rgb(offsets[r],path,rgb,8,8,&w,&h)==0 && w==8 && h==8)
++            for (u32 i=0;i<sizeof rgb;++i) good+=abs((int)rgb[i]-expected[r])<=1;
++        ldh_check(path,good==sizeof rgb);
++    }
++}
++
+ int main(void)
+ {
+     if (ldh_init(T) != 0) return 2;
+@@ -115,5 +163,6 @@ int main(void)
+     ldh_m(NV4097_CLEAR_SURFACE, 0xF0u);
+     check_pixels("empty_replay_clear.ppm");
+     verify_zeta();
++    verify_two_zeta_remaps();
+     return ldh_done(T);
+ }
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index b9ad74ac..59724944 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -19,6 +19,8 @@
+ #include <time.h>
+ #include "../rsx_dispatch.h"
+ #include "../rsx_surface_key_index.h"
++#include "../rsx_texture_typed.h"
++#include "ps3emu/log_first.h"
+ #include "../rsx_present_aa_plan.h"
+ #include "live_lookup_types.inc"
+ 
+@@ -39,6 +41,8 @@ static struct {
+     ID3D12PipelineState* depth_snapshot_pso;
+     ID3D12DescriptorHeap* srv_heap;
+     ID3D12DescriptorHeap* smp_heap;
++    u32 srv_step, srv_ring_used;
++    u64 depth_bind_serial;
+ } g;
+ 
+ static u32 g_ld_surface_generation, g_ld_frames;
+@@ -53,7 +57,7 @@ static int honor_zeta_track(void) { return 1; }
+ static unsigned create_calls, fail_call, retired, clears, grow_calls;
+ static unsigned invalidations, resolves, list_commands;
+ static int descriptors_available = 1;
+-static ID3D12Resource resources[32];
++static ID3D12Resource resources[128];
+ static ID3D12ResourceVtbl resource_vtable;
+ 
+ const IID IID_ID3D12Resource = {0};
+@@ -65,7 +69,7 @@ static HRESULT STDMETHODCALLTYPE create_resource(ID3D12Device* dev,
+ {
+     (void)dev; (void)hp; (void)flags; (void)desc; (void)state; (void)clear; (void)iid;
+     ++create_calls;
+-    if (create_calls == fail_call || create_calls >= 32u) {
++    if (create_calls == fail_call || create_calls >= 128u) {
+         *out = NULL;
+         return E_FAIL;
+     }
+@@ -167,6 +171,47 @@ static void LDL_CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x
+     ++uploaded_regions;
+ }
+ 
++#define SRV_RING_TABLES 8192u
++#define TEX_FMT_UNNORM 0x40u
++#define SRV_TABLE_SIZE 16u
++#define SRV_ZS_SOURCE_BASE 5000u
++#define UAV_ZS_VIEW_BASE 6000u
++static u32 g_zs_fills;
++static ID3D12PipelineState* g_zs_pso;
++static ID3D12RootSignature* g_zs_rootsig;
++static int zstencil_pipeline(void) { return 1; }
++#ifndef _WIN32
++static u64 GetTickCount64(void) { return 0; }
++static int QueryPerformanceCounter(LARGE_INTEGER* out) { out->QuadPart=1; return 1; }
++static int QueryPerformanceFrequency(LARGE_INTEGER* out) { out->QuadPart=1; return 1; }
++#endif
++static D3D12_CPU_DESCRIPTOR_HANDLE* STDMETHODCALLTYPE vs_cpu(ID3D12DescriptorHeap* h,D3D12_CPU_DESCRIPTOR_HANDLE* out)
++{ (void)h; out->ptr=100000; return out; }
++static D3D12_GPU_DESCRIPTOR_HANDLE* STDMETHODCALLTYPE vs_gpu(ID3D12DescriptorHeap* h,D3D12_GPU_DESCRIPTOR_HANDLE* out)
++{ (void)h; out->ptr=200000; return out; }
++static ID3D12DescriptorHeapVtbl view_heap_vtable={
++    .GetCPUDescriptorHandleForHeapStart=vs_cpu, .GetGPUDescriptorHandleForHeapStart=vs_gpu
++};
++static ID3D12DescriptorHeap view_heap={&view_heap_vtable};
++static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu(u32 slot) { D3D12_CPU_DESCRIPTOR_HANDLE h={slot}; return h; }
++static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_write(u32 slot) { return srv_cpu(slot); }
++static void LDD_CreateShaderResourceView(ID3D12Resource* tex,const D3D12_SHADER_RESOURCE_VIEW_DESC* d,D3D12_CPU_DESCRIPTOR_HANDLE h)
++{ (void)tex; (void)d; (void)h; }
++static void LDD_CreateUnorderedAccessView(ID3D12Resource* tex,ID3D12Resource* counter,const D3D12_UNORDERED_ACCESS_VIEW_DESC* d,D3D12_CPU_DESCRIPTOR_HANDLE h)
++{ (void)tex; (void)counter; (void)d; (void)h; }
++static void LDD_CopyDescriptorsSimple(UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type)
++{ (void)n; (void)dst; (void)src; (void)type; }
++static void LDL_SetComputeRoot32BitConstants(UINT root,UINT n,const void* bytes,UINT off)
++{ (void)root; (void)n; (void)bytes; (void)off; ++list_commands; }
++static ID3D12Resource* bound_views[16];
++static u32 bound_mapping[16];
++static u32 srv_bind_unit_view(u32 unit,ID3D12Resource* tex,DXGI_FORMAT fmt,u32 mapping)
++{
++    (void)fmt;
++    bound_views[unit]=tex; bound_mapping[unit]=mapping;
++    return 10000u+unit;
++}
++
+ #include "live_lookup_functions.inc"
+ 
+ static unsigned checks;
+@@ -412,6 +457,74 @@ static void check_allocation_and_snapshot(void)
+     printf("Live zeta clear and read-only generation: %u checks PASS\n",checks-before);
+ }
+ 
++static void check_zeta_views(void)
++{
++    const u32 before=checks;
++    memset(&g,0,sizeof g); g.dev=&device; g.width=g.height=64;
++    g.srv_step=1; g.srv_heap=&view_heap;
++    create_calls=fail_call=retired=g_zs_fills=resolves=uploaded_regions=0;
++    CHECK(zdepth_get(0,0x10000,64,64)==1);
++    zdepth_t* z=&g.zdepths[0];
++    z->snapshot_valid=1; z->snapshot_state=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    z->snap_serial=1;
++    g.depth_bind_serial=1;
++    /* Same size and depth/stencil bytes, different shader crossbars. */
++    CHECK(zstencil_view(0,0xAAFFu,16,16,0)==10000u);
++    CHECK(zstencil_view(0,0xAAE4u,16,16,1)==10001u);
++    CHECK(g_zs_fills==1 && bound_views[0]==bound_views[1] && bound_mapping[0]!=bound_mapping[1]);
++    for (u32 remap=0; remap<65536; ++remap) {
++        CHECK(zstencil_view(0,remap,16,16,2)==10002u);
++        CHECK(bound_views[2]==bound_views[0]);
++        const u32 order[]={1,2,3,0};
++        for (u32 lane=0;lane<4;++lane) {
++            const u32 op=(remap>>(8+2*order[lane]))&3u;
++            const u32 select=(remap>>(2*order[lane]))&3u;
++            CHECK(((bound_mapping[2]>>(3*lane))&7u)==(op==0?4u:op==1?5u:select));
++        }
++    }
++    CHECK(g_zs_fills==1);
++    ++g.depth_bind_serial;
++    ld_zdepth_note_draw(z,0,1);
++    CHECK(zstencil_view(0,0xAAFFu,16,16,0)==10000u && g_zs_fills==2);
++    CHECK(zstencil_view(0,0xAAE4u,16,16,1)==10001u && g_zs_fills==2);
++    /* 4 ordinary slots; >4 simultaneous sizes allocate only what is needed.
++     * Each previously assigned unit must still refer to distinct content. */
++    ++g.depth_bind_serial;
++    for (u32 unit=0;unit<16;++unit)
++        CHECK(zstencil_view(0,0xAAE4u,unit+1u,8,unit)==10000u+unit);
++    CHECK(z->n_sview==16 && g_zs_fills==18);
++    for (u32 a=0;a<16;++a) for (u32 b=0;b<a;++b) CHECK(bound_views[a]!=bound_views[b]);
++    CHECK(ld_zeta_view_slot(z->sview,z->n_sview,LD_ZS_VIEW_BASE_COUNT,g.depth_bind_serial,32,8)==LD_INVALID_SURFACE);
++    ++g.depth_bind_serial;
++    CHECK(zstencil_view(0,0xAAE4u,17,8,0)==10000u && z->n_sview==16 && retired==2);
++    /* Snapshot windows also need to preserve every simultaneous size. */
++    rsx_dsp_texture t={0}; t.format=0xB0u; t.height=8;
++    ++g.depth_bind_serial;
++    ID3D12Resource* windows[16];
++    for (u32 unit=0;unit<16;++unit) {
++        t.width=unit+1u;
++        windows[unit]=zdepth_window(0,&t);
++        CHECK(windows[unit]!=z->snapshot);
++        for (u32 b=0;b<unit;++b) CHECK(windows[unit]!=windows[b]);
++    }
++    CHECK(z->n_win==16 && uploaded_regions==16);
++    ++g.depth_bind_serial;
++    for (u32 unit=0;unit<16;++unit) {
++        t.width=unit+1u;
++        CHECK(zdepth_window(0,&t)==windows[unit]);
++    }
++    CHECK(uploaded_regions==16);
++    ++z->snap_serial;
++    CHECK(zdepth_window(0,&t)==windows[15] && uploaded_regions==17);
++    /* Failed allocation does not retire or overwrite the selected entry. */
++    ++g.depth_bind_serial;
++    fail_call=create_calls+1u; t.width=20;
++    CHECK(zdepth_window(0,&t)==z->snapshot);
++    fail_call=0; t.width=16;
++    CHECK(zdepth_window(0,&t)==windows[15]);
++    printf("Depth/stencil raw views and draw pinning: %u checks PASS\n",checks-before);
++}
++
+ typedef struct { u32 loc, off, w, h; DXGI_FORMAT fmt; } lookup_query;
+ #define QUERIES 4096u
+ #define REPEATS 96u
+@@ -592,7 +705,7 @@ static void check_surface_upload_stamp(void)
+     const u8 expected[8]={1,2,3,4,5,6,7,8};
+     CHECK(!ld_surface_upload(1,src,8,2,1) && s->swin_wgen==99);
+     CHECK(!ld_surface_upload(0,src,8,9,1) && s->swin_wgen==99);
+-    create_calls=0; fail_call=1;
++    create_calls=0; fail_call=1; uploaded_regions=0;
+     CHECK(!ld_surface_upload(0,src,8,2,1) && s->swin_wgen==99 && uploaded_regions==0);
+     fail_call=0;
+     CHECK(ld_surface_upload(0,src,8,2,1));
+@@ -608,6 +721,7 @@ int main(int argc, char** argv)
+     check_alias();
+     check_vertex_alias();
+     check_allocation_and_snapshot();
++    check_zeta_views();
+     check_draw_surface_barriers();
+     check_mrt_feedback();
+     check_surface_upload_stamp();
+diff --git a/libs/video/tests/test_live_texture_typed_cpu.c b/libs/video/tests/test_live_texture_typed_cpu.c
+index aaa32aa2..6368350a 100644
+--- a/libs/video/tests/test_live_texture_typed_cpu.c
++++ b/libs/video/tests/test_live_texture_typed_cpu.c
+@@ -29,6 +29,7 @@ int main(void)
+         u8 p[4]; store_depth(p,d,(u8)d);
+         const float value=rsx_depth24_unorm(p);
+         CHECK((u32)((double)value*16777215.0+0.5)==d);
++        CHECK((u32)roundf(value*16777215.0f)==d);
+     }
+     u8 padded[8*40], swizzled[8*8*4], bordered[16*16*4];
+     float decoded[64], reference[64], actual[64];

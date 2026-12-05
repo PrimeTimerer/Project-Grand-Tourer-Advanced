@@ -1,0 +1,486 @@
+From 9d3d594f3bb2263f44f6f8bbb97807212595c507 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Mon, 30 Nov 2026 21:01:34 +0100
+Subject: [PATCH 119/120] Honor partial color and stencil clear masks
+
+---
+ libs/video/rsx_dispatch.c                     |  10 +
+ libs/video/rsx_live_draw.c                    | 176 ++++++++++++++++--
+ libs/video/rsx_live_masked_clear.h            |  59 ++++++
+ .../tests/test_live_draw_mrt_color_state.c    |  32 ++++
+ .../video/tests/test_live_draw_replay_clear.c |  19 ++
+ libs/video/tests/test_live_mrt_state_cpu.c    |  53 +++++-
+ 6 files changed, 333 insertions(+), 16 deletions(-)
+ create mode 100644 libs/video/rsx_live_masked_clear.h
+
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+index 72889748..7f490a78 100644
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -174,6 +174,16 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
+      * clear consumers, mirroring COLOR_MASK/FRONT_FACE above. */
+     rsx->regs[0x1D8C >> 2] = RSX_DSP_ZSTENCIL_CLEAR_RESET;
+ 
++    /* NV40 front/back stencil reset: full read/write masks, ALWAYS,
++     * KEEP for each outcome. An explicitly written zero mask stays zero. */
++    for (u32 base = 0x032Cu; base <= 0x034Cu; base += 0x20u) {
++        rsx->regs[base >> 2] = 0xFFu;
++        rsx->regs[(base + 4u) >> 2] = 0x0207u;
++        rsx->regs[(base + 12u) >> 2] = 0xFFu;
++        for (u32 op = 16u; op <= 24u; op += 4u)
++            rsx->regs[(base + op) >> 2] = 0x1E00u;
++    }
++
+     /* Execution methods */
+     mark_class(rsx, M_VERTEX_BEGIN_END,  1, RSX_DSP_CLASS_EXEC);
+     mark_class(rsx, M_VB_VERTEX_BATCH,   1, RSX_DSP_CLASS_EXEC);
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index c39fb08b..f335480a 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -17487,6 +17487,128 @@ static void sink_end(void* user, const rsx_dispatch* r)
+ #endif
+ }
+ 
++#include "rsx_live_masked_clear.h"
++
++static struct {
++    ID3D12RootSignature* root;
++    ID3DBlob* vs;
++    ID3DBlob* ps;
++    ID3D12PipelineState* color[2][16];
++    ID3D12PipelineState* stencil[256];
++    int failed;
++} g_mask_clear;
++
++static int ld_mask_clear_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("LD_MASKED_CLEAR");
++        enabled = !(e && *e == '0');
++    }
++    return enabled;
++}
++
++static int ld_mask_clear_init(void)
++{
++    if (g_mask_clear.failed) return 0;
++    if (g_mask_clear.root) return 1;
++    static const char source[] =
++        "cbuffer C : register(b0) { float4 color; };"
++        "float4 vs(uint id : SV_VertexID) : SV_Position {"
++        "float2 p = float2((id << 1) & 2, id & 2);"
++        "return float4(p * float2(2,-2) + float2(-1,1), 0, 1); }"
++        "float4 ps() : SV_Target { return color; }";
++    ID3DBlob* sig = NULL;
++    ID3DBlob* err = NULL;
++    HRESULT hr = D3DCompile(source, sizeof source - 1u, "masked_clear", NULL, NULL,
++                            "vs", "vs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
++                            &g_mask_clear.vs, &err);
++    if (err) { err->lpVtbl->Release(err); err = NULL; }
++    if (SUCCEEDED(hr))
++        hr = D3DCompile(source, sizeof source - 1u, "masked_clear", NULL, NULL,
++                        "ps", "ps_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0,
++                        &g_mask_clear.ps, &err);
++    if (err) { err->lpVtbl->Release(err); err = NULL; }
++    D3D12_ROOT_PARAMETER param = {0};
++    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    param.Constants.Num32BitValues = 4;
++    param.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    D3D12_ROOT_SIGNATURE_DESC rd = {0};
++    rd.NumParameters = 1;
++    rd.pParameters = &param;
++    if (SUCCEEDED(hr))
++        hr = D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &err);
++    if (err) err->lpVtbl->Release(err);
++    if (SUCCEEDED(hr))
++        hr = g.dev->lpVtbl->CreateRootSignature(g.dev, 0, sig->lpVtbl->GetBufferPointer(sig),
++                    sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&g_mask_clear.root);
++    if (sig) sig->lpVtbl->Release(sig);
++    if (FAILED(hr)) {
++        g_mask_clear.failed = 1;
++        fprintf(stderr, "[masked-clear] shader/root initialization failed: 0x%08lX\n", (unsigned long)hr);
++        return 0;
++    }
++    return 1;
++}
++
++static int ld_mask_clear_draw(D3D12_CPU_DESCRIPTOR_HANDLE view, DXGI_FORMAT fmt,
++                              const D3D12_RECT* rect, const float col[4],
++                              UINT8 channels, UINT8 stencil, UINT8 ref)
++{
++    if (!ld_mask_clear_init()) return 0;
++    ID3D12PipelineState** entry = stencil ? &g_mask_clear.stencil[stencil] :
++        &g_mask_clear.color[fmt == DXGI_FORMAT_R16G16B16A16_FLOAT][channels];
++    if (!*entry) {
++        D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
++        ld_mask_clear_desc(&pd, fmt, channels, stencil);
++        pd.pRootSignature = g_mask_clear.root;
++        pd.VS.pShaderBytecode = g_mask_clear.vs->lpVtbl->GetBufferPointer(g_mask_clear.vs);
++        pd.VS.BytecodeLength = g_mask_clear.vs->lpVtbl->GetBufferSize(g_mask_clear.vs);
++        if (!stencil) {
++            pd.PS.pShaderBytecode = g_mask_clear.ps->lpVtbl->GetBufferPointer(g_mask_clear.ps);
++            pd.PS.BytecodeLength = g_mask_clear.ps->lpVtbl->GetBufferSize(g_mask_clear.ps);
++        }
++        const HRESULT hr = g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &pd,
++                                &IID_ID3D12PipelineState, (void**)entry);
++        if (FAILED(hr) || !*entry) {
++            g_mask_clear.failed = 1;
++            fprintf(stderr, "[masked-clear] PSO creation failed: 0x%08lX\n", (unsigned long)hr);
++            return 0;
++        }
++    }
++
++    /* This internal triangle must not affect guest occlusion reports. */
++    ld_zq_end_open();
++    ld_ls_invalidate();
++    LDL_OMSetRenderTargets(stencil ? 0u : 1u, stencil ? NULL : &view, FALSE, stencil ? &view : NULL);
++    LDL_SetPipelineState(*entry);
++    LDL_SetGraphicsRootSignature(g_mask_clear.root);
++    if (stencil)
++        LDL_OMSetStencilRef(ref);
++    else
++        LDL_SetGraphicsRoot32BitConstants(0, 4, col, 0);
++    const D3D12_VIEWPORT vp = {(float)rect->left, (float)rect->top,
++        (float)(rect->right - rect->left), (float)(rect->bottom - rect->top), 0.0f, 1.0f};
++    LDL_RSSetViewports(1, &vp);
++    LDL_RSSetScissorRects(1, rect);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_DrawInstanced(3, 1, 0, 0);
++    return 1;
++}
++
++static void ld_mask_clear_shutdown(void)
++{
++    for (u32 f = 0; f < 2; f++)
++        for (u32 m = 0; m < 16; m++)
++            if (g_mask_clear.color[f][m]) g_mask_clear.color[f][m]->lpVtbl->Release(g_mask_clear.color[f][m]);
++    for (u32 m = 0; m < 256; m++)
++        if (g_mask_clear.stencil[m]) g_mask_clear.stencil[m]->lpVtbl->Release(g_mask_clear.stencil[m]);
++    if (g_mask_clear.root) g_mask_clear.root->lpVtbl->Release(g_mask_clear.root);
++    if (g_mask_clear.vs) g_mask_clear.vs->lpVtbl->Release(g_mask_clear.vs);
++    if (g_mask_clear.ps) g_mask_clear.ps->lpVtbl->Release(g_mask_clear.ps);
++    memset(&g_mask_clear, 0, sizeof g_mask_clear);
++}
++
+ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+ {
+     (void)user; (void)r;
+@@ -17531,6 +17653,8 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+     if (rect.right <= rect.left || rect.bottom <= rect.top) return;
+     const UINT partial = rect.left != 0 || rect.top != 0 ||
+         rect.right < (LONG)cts->w || rect.bottom < (LONG)cts->h;
++    const int masked = ld_mask_clear_enabled();
++    const UINT8 channels = masked ? ld_clear_color_mask(mask) : 15u;
+     /* [GT6 0119] a depth-only pass has no colour target to clear. */
+     if ((sf.color_target != 0u || ld_masked_draw_stamp_all()) &&
+         (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G | RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A))) {
+@@ -17566,16 +17690,24 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+             if (color_rect.right <= color_rect.left || color_rect.bottom <= color_rect.top) continue;
+             const UINT color_partial = color_rect.left != 0 || color_rect.top != 0 ||
+                 color_rect.right < (LONG)color_surface->w || color_rect.bottom < (LONG)color_surface->h;
+-            if (color_partial) ld_surface_mirror_step(slot);
+-            LDL_ClearRenderTargetView(rtv_handle(LD_SWAP_BUFFERS + slot), col,
+-                                      color_partial, color_partial ? &color_rect : NULL);
++            if (color_partial || channels != 15u) ld_surface_mirror_step(slot);
++            if (channels == 15u)
++                LDL_ClearRenderTargetView(rtv_handle(LD_SWAP_BUFFERS + slot), col,
++                                          color_partial, color_partial ? &color_rect : NULL);
++            else if (!ld_mask_clear_draw(rtv_handle(LD_SWAP_BUFFERS + slot), color_surface->fmt,
++                                         &color_rect, col, channels, 0, 0))
++                continue;
+             ld_surface_note_write(slot, LD_SURFACE_WRITE_CLEAR);
+             /* A full clear defines the complete contents: a later draw
+              * must not reload the old guest bytes over it. */
+-            if (!color_partial) color_surface->mirror_stale = 0;
++            if (!color_partial && channels == 15u) color_surface->mirror_stale = 0;
+         }
+     }
+     if ((mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) && g.depth) {
++        const int z16 = sf.depth_format == 1u;
++        const ld_clear_zeta_plan plan = ld_plan_zeta_clear(mask, masked && z16,
++            masked ? rsx_dsp_reg(&g.rsx, M_STENCIL_MASK) : 255u);
++        if (!plan.fast && !plan.stencil) return;
+         const int cup = ld_upscaled(cts);
+         const u32 zslot = zdepth_get(sf.zeta_location, sf.zeta_offset,
+                                      cup ? ld_hx(cts, sf.clip_w) : sf.clip_w, cup ? ld_hy(cts, sf.clip_h) : sf.clip_h);
+@@ -17592,11 +17724,6 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+             z->uy = cup ? ld_fy(cts) : 1.0f;
+         }
+         D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_handle(zslot);
+-        D3D12_CLEAR_FLAGS clear_flags = (D3D12_CLEAR_FLAGS)0;
+-        if (mask & RSX_CLEAR_DEPTH)
+-            clear_flags = (D3D12_CLEAR_FLAGS)(clear_flags | D3D12_CLEAR_FLAG_DEPTH);
+-        if (mask & RSX_CLEAR_STENCIL)
+-            clear_flags = (D3D12_CLEAR_FLAGS)(clear_flags | D3D12_CLEAR_FLAG_STENCIL);
+         /* ZSTENCIL_CLEAR_VALUE is laid out as the zeta is: depth24 << 8 |
+          * stencil8 for Z24S8, a bare depth16 for Z16 (SURFACE_FORMAT depth
+          * field 1). Read as Z24S8, a Z16 surface's 0xFFFF -- its far plane --
+@@ -17606,16 +17733,34 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+          * decode as the draw engine's clear. */
+         {
+             const u32 zs = rsx_dsp_reg(&g.rsx, M_ZSTENCIL_CLEAR);
+-            const int z16 = sf.depth_format == 1u;
+             const float cd = rsx_dsp_depth_clear_value(zs, sf.depth_format);
+-            LDL_ClearDepthStencilView(dsv,
+-                clear_flags, cd, z16 ? (UINT8)0 : (UINT8)(zs & 0xFFu),
+-                partial, partial ? &depth_rect : NULL);
++            /* The shared fallback depth buffer is lazily initialized. Do
++             * so before a stencil-only clear, otherwise the next draw wipes it. */
++            if (masked && !z && !g.depth_cleared &&
++                (partial || !(plan.fast & D3D12_CLEAR_FLAG_DEPTH) ||
++                 !(plan.fast & D3D12_CLEAR_FLAG_STENCIL))) {
++                LDL_ClearDepthStencilView(dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL,
++                                          1.0f, 0, 0, NULL);
++                g.depth_cleared = 1;
++            }
++            if (plan.fast)
++                LDL_ClearDepthStencilView(dsv, plan.fast, cd, z16 ? (UINT8)0 : (UINT8)(zs & 0xFFu),
++                                          partial, partial ? &depth_rect : NULL);
++            if (plan.stencil) {
++                if (!partial) {
++                    depth_rect.left = depth_rect.top = 0;
++                    depth_rect.right = (LONG)(z ? z->w : g.width);
++                    depth_rect.bottom = (LONG)(z ? z->h : g.height);
++                }
++                if (!ld_mask_clear_draw(dsv, DXGI_FORMAT_UNKNOWN, &depth_rect, NULL,
++                                        0, plan.stencil, (UINT8)zs) && !plan.fast)
++                    return;
++            }
+         }
+         if (z) {
+             z->cleared = 1;
+             z->stencil_gen++;
+-            if (mask & RSX_CLEAR_DEPTH) {
++            if (plan.fast & D3D12_CLEAR_FLAG_DEPTH) {
+                 if (!partial) z->had_write = 0;
+                 /* Each guest zeta owns a distinct live resource.  A clear
+                  * invalidates its older published image; do not resolve it
+@@ -17624,7 +17769,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+                 z->snapshot_valid = 0;
+             }
+         } else {
+-            if (mask & RSX_CLEAR_DEPTH)
++            if (plan.fast & D3D12_CLEAR_FLAG_DEPTH)
+                 g.depth_cleared = 1;
+         }
+     }
+@@ -20618,6 +20763,7 @@ void rsx_live_draw_shutdown(void)
+     /* let the GPU drain, then release. (Best-effort; process teardown also
+      * reclaims.) */
+     ld_flush(LD_FLUSH_SHUTDOWN);
++    ld_mask_clear_shutdown();
+ #if defined(YZ_PERF_PROFILE)
+     fprintf(stderr,
+             "[rsx-perf-summary] frames=%u "
+diff --git a/libs/video/rsx_live_masked_clear.h b/libs/video/rsx_live_masked_clear.h
+new file mode 100644
+index 00000000..3ec896e7
+--- /dev/null
++++ b/libs/video/rsx_live_masked_clear.h
+@@ -0,0 +1,59 @@
++#ifndef RSX_LIVE_MASKED_CLEAR_H
++#define RSX_LIVE_MASKED_CLEAR_H
++
++/* CLEAR_SURFACE bits 4..7 are R,G,B,A, matching the D3D12 write mask. */
++static UINT8 ld_clear_color_mask(u32 mask)
++{
++    return (UINT8)((mask >> 4) & 15u);
++}
++
++typedef struct {
++    D3D12_CLEAR_FLAGS fast;
++    UINT8 stencil;
++} ld_clear_zeta_plan;
++
++static ld_clear_zeta_plan ld_plan_zeta_clear(u32 mask, int z16, u32 stencil_mask)
++{
++    ld_clear_zeta_plan plan = {0};
++    if (mask & RSX_CLEAR_DEPTH)
++        plan.fast = D3D12_CLEAR_FLAG_DEPTH;
++    if ((mask & RSX_CLEAR_STENCIL) && !z16) {
++        const UINT8 bits = (UINT8)stencil_mask;
++        if (bits == 255u)
++            plan.fast = (D3D12_CLEAR_FLAGS)(plan.fast | D3D12_CLEAR_FLAG_STENCIL);
++        else
++            plan.stencil = bits;
++    }
++    return plan;
++}
++
++/* A single triangle over the clear rect, with no sampling or blending. */
++static void ld_mask_clear_desc(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
++                               DXGI_FORMAT fmt, UINT8 write_mask, UINT8 stencil)
++{
++    memset(pd, 0, sizeof *pd);
++    pd->SampleMask = 0xFFFFFFFFu;
++    pd->RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    pd->RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++    pd->RasterizerState.DepthClipEnable = TRUE;
++    pd->PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    pd->SampleDesc.Count = 1;
++    pd->DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
++    pd->DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
++    if (stencil) {
++        pd->DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
++        pd->DepthStencilState.StencilEnable = TRUE;
++        pd->DepthStencilState.StencilReadMask = 255u;
++        pd->DepthStencilState.StencilWriteMask = stencil;
++        pd->DepthStencilState.FrontFace.StencilFunc = D3D12_COMPARISON_FUNC_ALWAYS;
++        pd->DepthStencilState.FrontFace.StencilFailOp = D3D12_STENCIL_OP_KEEP;
++        pd->DepthStencilState.FrontFace.StencilDepthFailOp = D3D12_STENCIL_OP_KEEP;
++        pd->DepthStencilState.FrontFace.StencilPassOp = D3D12_STENCIL_OP_REPLACE;
++        pd->DepthStencilState.BackFace = pd->DepthStencilState.FrontFace;
++    } else {
++        pd->NumRenderTargets = 1;
++        pd->RTVFormats[0] = fmt;
++        pd->BlendState.RenderTarget[0].RenderTargetWriteMask = write_mask;
++    }
++}
++#endif
+diff --git a/libs/video/tests/test_live_draw_mrt_color_state.c b/libs/video/tests/test_live_draw_mrt_color_state.c
+index 73caa272..23fd49af 100644
+--- a/libs/video/tests/test_live_draw_mrt_color_state.c
++++ b/libs/video/tests/test_live_draw_mrt_color_state.c
+@@ -96,5 +96,37 @@ int main(void)
+     check_rgb(B, "mrt4_clear_b_red.ppm", 255, 0, 0);
+     check_rgb(C, "mrt4_clear_c_red.ppm", 255, 0, 0);
+     check_rgb(D, "mrt4_clear_d_red.ppm", 255, 0, 0);
++    /* Green-only clear preserves red, blue and alpha in all four targets. */
++    ldh_m(NV4097_SET_COLOR_CLEAR_VALUE, 0x0000FF80u);
++    ldh_m(NV4097_CLEAR_SURFACE, 0x20u);
++    check_rgb(A, "mrt4_clear_a_yellow.ppm", 255, 255, 0);
++    check_rgb(B, "mrt4_clear_b_yellow.ppm", 255, 255, 0);
++    check_rgb(C, "mrt4_clear_c_yellow.ppm", 255, 255, 0);
++    check_rgb(D, "mrt4_clear_d_yellow.ppm", 255, 255, 0);
++    /* Read A's sampled alpha as RGB into D, avoiding feedback. */
++    rsx_test_fp_instr(ldh_main + FP_TEX,
++        RSX_TEST_FP_OPC(RSX_TEST_FP_OP_TEX) | RSX_TEST_FP_TEXU(0) |
++        RSX_TEST_FP_MASK_XYZW | RSX_TEST_FP_INSRC_TC0 | RSX_TEST_FP_OUTREG(0),
++        RSX_TEST_FP_SRC_INPUT | RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_instr(ldh_main + FP_TEX + 16,
++        RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) | RSX_TEST_FP_MASK_XYZW |
++        RSX_TEST_FP_OUTREG(0) | RSX_TEST_FP_END, RSX_TEST_FP_SWZ(3,3,3,3));
++    ldh_m(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_0);
++    ldh_m(NV4097_SET_SURFACE_COLOR_AOFFSET, D);
++    ldh_m(NV4097_SET_COLOR_MASK, 0x01010101u);
++    ldh_texture0(A, 0x85u | 0x20u, 8, 8, 32);
++    ldh_draw(FP_TEX, 0x40, 0, 0, 0x207);
++    check_rgb(D, "mrt4_green_clear_kept_alpha.ppm", 255, 255, 255);
++    ldh_m(NV4097_SET_TEXTURE_CONTROL0, 0u);
++    ldh_m(NV4097_SET_SURFACE_COLOR_AOFFSET, A);
++    ldh_m(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_MRT3);
++    ldh_m(NV4097_SET_COLOR_CLEAR_VALUE, 0x41000000u);
++    ldh_m(NV4097_CLEAR_SURFACE, 0x80u);
++    check_rgb(A, "mrt4_alpha_only_keep_rgb.ppm", 255, 255, 0);
++    ldh_m(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_0);
++    ldh_m(NV4097_SET_SURFACE_COLOR_AOFFSET, D);
++    ldh_texture0(A, 0x85u | 0x20u, 8, 8, 32);
++    ldh_draw(FP_TEX, 0x40, 0, 0, 0x207);
++    check_rgb(D, "mrt4_alpha_only_value.ppm", 65, 65, 65);
+     return ldh_done(T);
+ }
+diff --git a/libs/video/tests/test_live_draw_replay_clear.c b/libs/video/tests/test_live_draw_replay_clear.c
+index 8183f22d..62c0d71e 100644
+--- a/libs/video/tests/test_live_draw_replay_clear.c
++++ b/libs/video/tests/test_live_draw_replay_clear.c
+@@ -79,6 +79,25 @@ static void verify_zeta(void)
+     ldh_m(NV4097_SET_STENCIL_FUNC_MASK, 0xFFu);
+     ldh_draw(0x1000, 0x40, 1, 0, 0x207);
+     check_depth_stencil("stencil_replay_clear.ppm", 1);
++    /* A5 -> A3 only on the right, and a zero write mask is a no-op. */
++    ldh_m(NV4097_SET_STENCIL_TEST_ENABLE, 0u);
++    red_clear();
++    ldh_m(NV4097_SET_STENCIL_MASK, 0xFFu);
++    ldh_m(NV4097_SET_ZSTENCIL_CLEAR_VALUE, 0xFFFFFFA5u);
++    ldh_m(NV4097_CLEAR_SURFACE, 2u);
++    ldh_m(NV4097_SET_SCISSOR_HORIZONTAL, (4u << 16) | 4u);
++    ldh_m(NV4097_SET_STENCIL_MASK, 0x0Fu);
++    ldh_m(NV4097_SET_ZSTENCIL_CLEAR_VALUE, 0xFFFFFF03u);
++    ldh_m(NV4097_CLEAR_SURFACE, 2u);
++    ldh_m(NV4097_SET_SCISSOR_HORIZONTAL, 8u << 16);
++    ldh_m(NV4097_SET_STENCIL_MASK, 0u);
++    ldh_m(NV4097_SET_ZSTENCIL_CLEAR_VALUE, 0xFFFFFF00u);
++    ldh_m(NV4097_CLEAR_SURFACE, 2u);
++    ldh_m(NV4097_SET_STENCIL_TEST_ENABLE, 1u);
++    ldh_m(NV4097_SET_STENCIL_FUNC_REF, 0xA3u);
++    ldh_draw(0x1000, 0x40, 1, 0, 0x207);
++    check_depth_stencil("stencil_masked_clear.ppm", 0);
++
+ }
+ 
+ int main(void)
+diff --git a/libs/video/tests/test_live_mrt_state_cpu.c b/libs/video/tests/test_live_mrt_state_cpu.c
+index 862b76af..8fb1db0b 100644
+--- a/libs/video/tests/test_live_mrt_state_cpu.c
++++ b/libs/video/tests/test_live_mrt_state_cpu.c
+@@ -16,6 +16,7 @@
+ #include <time.h>
+ #include "../rsx_commands.h"
+ #include "../rsx_dispatch.h"
++#include "../rsx_live_masked_clear.h"
+ 
+ static struct { void* depth; rsx_dispatch rsx; } g;
+ static int g_ld_alpha_blend_factor;
+@@ -143,9 +144,59 @@ static int check_independent_alpha(void)
+     return 0;
+ }
+ 
++static int check_masked_clears(void)
++{
++    const unsigned before = checks;
++    for (u32 mask=0; mask<256; ++mask) {
++        UINT8 expected=0;
++        if (mask & RSX_CLEAR_COLOR_R) expected |= D3D12_COLOR_WRITE_ENABLE_RED;
++        if (mask & RSX_CLEAR_COLOR_G) expected |= D3D12_COLOR_WRITE_ENABLE_GREEN;
++        if (mask & RSX_CLEAR_COLOR_B) expected |= D3D12_COLOR_WRITE_ENABLE_BLUE;
++        if (mask & RSX_CLEAR_COLOR_A) expected |= D3D12_COLOR_WRITE_ENABLE_ALPHA;
++        CHECK(ld_clear_color_mask(mask)==expected);
++    }
++    const DXGI_FORMAT formats[]={DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R16G16B16A16_FLOAT};
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd;
++    for (u32 f=0; f<2; ++f) for (u32 m=1; m<16; ++m) {
++        ld_mask_clear_desc(&pd, formats[f], (UINT8)m, 0);
++        CHECK(pd.NumRenderTargets==1 && pd.RTVFormats[0]==formats[f]);
++        CHECK(pd.BlendState.RenderTarget[0].RenderTargetWriteMask==m);
++        CHECK(!pd.BlendState.RenderTarget[0].BlendEnable && !pd.DepthStencilState.DepthEnable);
++        CHECK(!pd.DepthStencilState.StencilEnable && pd.SampleDesc.Count==1);
++    }
++    for (u32 bits=0; bits<256; ++bits) {
++        for (u32 format=0; format<2; ++format) for (u32 mask=0; mask<4; ++mask) {
++            const ld_clear_zeta_plan plan=ld_plan_zeta_clear(mask, format, bits);
++            CHECK(!!(plan.fast&D3D12_CLEAR_FLAG_DEPTH)==!!(mask&RSX_CLEAR_DEPTH));
++            CHECK(!!(plan.fast&D3D12_CLEAR_FLAG_STENCIL)==(!format && (mask&RSX_CLEAR_STENCIL) && bits==255));
++            CHECK(plan.stencil==(!format && (mask&RSX_CLEAR_STENCIL) && bits!=255 ? bits : 0));
++        }
++        if (!bits || bits==255) continue;
++        ld_mask_clear_desc(&pd, DXGI_FORMAT_UNKNOWN, 0, (UINT8)bits);
++        CHECK(pd.NumRenderTargets==0 && pd.DSVFormat==DXGI_FORMAT_D32_FLOAT_S8X24_UINT);
++        CHECK(!pd.DepthStencilState.DepthEnable && pd.DepthStencilState.StencilEnable);
++        CHECK(pd.DepthStencilState.StencilWriteMask==bits);
++        CHECK(pd.DepthStencilState.FrontFace.StencilFunc==D3D12_COMPARISON_FUNC_ALWAYS);
++        CHECK(pd.DepthStencilState.FrontFace.StencilPassOp==D3D12_STENCIL_OP_REPLACE);
++        CHECK(!memcmp(&pd.DepthStencilState.FrontFace, &pd.DepthStencilState.BackFace,
++                      sizeof pd.DepthStencilState.FrontFace));
++    }
++    rsx_dispatch_init(&g.rsx,NULL);
++    for (u32 base=0x032C; base<=0x034C; base+=0x20) {
++        CHECK(rsx_dsp_reg(&g.rsx,base)==255u);
++        CHECK(rsx_dsp_reg(&g.rsx,base+4u)==0x0207u);
++        CHECK(rsx_dsp_reg(&g.rsx,base+12u)==255u);
++        for (u32 op=16; op<=24; op+=4) CHECK(rsx_dsp_reg(&g.rsx,base+op)==0x1E00u);
++        rsx_dispatch_method(&g.rsx,base,0);
++        CHECK(rsx_dsp_reg(&g.rsx,base)==0u);
++    }
++    printf("Masked color/stencil clear descriptors and plans: %u checks PASS\n", checks-before);
++    return 0;
++}
++
+ int main(int argc, char** argv)
+ {
+-    if (check_independent_alpha()) return 1;
++    if (check_independent_alpha() || check_masked_clears()) return 1;
+     const u64 seed = 1469598103934665603ull;
+     rsx_dispatch_init(&g.rsx, NULL);
+     rsx_dispatch_method(&g.rsx, NV4097_SET_COLOR_MASK, 0x01010101u);
