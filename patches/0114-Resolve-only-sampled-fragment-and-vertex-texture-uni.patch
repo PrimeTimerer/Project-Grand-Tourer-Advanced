@@ -1,0 +1,291 @@
+From 813a117987a8e4f02d7c50475337f5a94fa1200d Mon Sep 17 00:00:00 2001
+From: GT6 local research <local@invalid>
+Date: Mon, 30 Nov 2026 20:01:30 +0100
+Subject: [PATCH 114/117] Resolve only sampled fragment and vertex texture
+ units
+
+---
+ libs/video/rsx_live_draw.c                    |  33 +++-
+ .../tests/generate_live_descriptor_fixture.py |   8 +
+ .../video/tests/test_live_texture_units_cpu.c | 164 ++++++++++++++++++
+ 3 files changed, 198 insertions(+), 7 deletions(-)
+ create mode 100644 libs/video/tests/test_live_texture_units_cpu.c
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 1b2bd20..629cc20 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -3301,6 +3301,11 @@ static int ld_bind_all_units(void)
+     if (all < 0) { const char* e = getenv("LD_BIND_ALL_UNITS"); all = (e && *e == '1') ? 1 : 0; }
+     return all;
+ }
++static u32 ld_fragment_bind_mask(u32 sampled)
++{
++    const u32 all = (1u << RSX_DSP_NUM_TEXTURES) - 1u;
++    return ld_bind_all_units() ? all : sampled & all;
++}
+ 
+ /* ---- Refreshing a cached texture in place [GT6 0036] ---------------------------------------------------------
+  * A texture whose guest bytes changed used to get a NEW D3D12 resource every time (CreateCommittedResource, a new
+@@ -5725,10 +5730,11 @@ static int vertex_texture_trace_enabled(void)
+     return enabled;
+ }
+ 
+-static u32 vertex_texture_mask(void)
++static u32 vertex_texture_mask(u32 used)
+ {
+     u32 mask = 0;
+-    for (u32 u = 0; u < RSX_DSP_NUM_VERTEX_TEXTURES; u++) {
++    for (u32 scan = used & ((1u << RSX_DSP_NUM_VERTEX_TEXTURES) - 1u); scan; scan &= scan - 1u) {
++        const u32 u = (u32)__builtin_ctz(scan);
+         rsx_dsp_vertex_texture vt;
+         rsx_dsp_get_vertex_texture(&g.rsx, u, &vt);
+         if (!vt.enabled) continue;
+@@ -10976,8 +10982,11 @@ static ID3D12PipelineState* get_pso(
+               }
+           }
+       } }
+-    const u32 vtex_mask = vertex_texture_mask();
+     const u32 txl_mask = vm->txl_mask;
++    /* TXL's unit is an immediate field, just like fragment texture units.
++     * Unused, still-enabled units must not change shader identity or cause
++     * texture uploads for a shader that never samples them. */
++    const u32 vtex_mask = vertex_texture_mask(txl_mask);
+     if (txl_mask && !(txl_mask & vtex_mask)) {
+         g_ld_vtex_missing_for_txl++;
+         static u32 warned = 0;
+@@ -13955,7 +13964,13 @@ static int ld_vertex_pull_prepare(rsx_vertex_pull_plan* plan, const ld_vs_draw*
+ {
+     if (!ld_vertex_pull_on()) return 0;
+     g_vpull.candidates++;
+-    if (vertex_texture_mask() & 8u) { g_vpull.vtex++; return 0; }
++    /* Slot 3 of the vertex descriptor table doubles as the raw vertex
++     * buffer for pulling. Only a genuinely sampled TXL unit 3 conflicts. */
++    const u32 start = rsx_dsp_vp_start(&g.rsx);
++    const ld_vp_memo* vm = start < RSX_DSP_VP_INSTR ? ld_vp_facts(start) : NULL;
++    if (vertex_texture_mask(vm ? vm->txl_mask & 8u : 8u) & 8u) {
++        g_vpull.vtex++; return 0;
++    }
+     if (d->span < 32u) { g_vpull.size_guard++; return 0; }
+     if (!rsx_vertex_pull_plan_init(plan, &dc.fetch_plan, d->vmin, d->span)) {
+         g_vpull.bounds++; return 0;
+@@ -16447,7 +16462,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+           }
+       } }
+     g_ld_fb_bound_n = 0;
+-    for (u32 u = 0; u < SRV_TABLE_SIZE; u++) {
++    /* The unused slots already contain SRV_WHITE/SMP_DEFAULT. Traverse the
++     * exact same subset as the previous post-decode test, in unit order. */
++    for (u32 scan = ld_fragment_bind_mask(g_ld_fp_units); scan; scan &= scan - 1u) {
++        const u32 u = (u32)__builtin_ctz(scan);
+         rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
+         /* LD_PS1_BUF0=1 -- DIAGNOSTIC, not a fix. Force a 24-bit PS1 VRAM
+          * bind at buffer 1 (offset 0x4003C0) to sample buffer 0 (0x400000).
+@@ -16464,7 +16482,6 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+           if (fb0 && t.location == 1u && t.offset == 0x4003C0u)
+               t.offset = 0x400000u; }
+         if (!t.enabled) continue;
+-        if (!((g_ld_fp_units >> u) & 1u) && !ld_bind_all_units()) continue;   /* not sampled: see g_ld_fp_units */
+         int fw_at = -1;
+         u32 fb_x, fb_y;
+         texture_mask |= 1u << u;
+@@ -16819,7 +16836,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         }
+     }
+ 
+-    const u32 vtex_mask = vertex_texture_mask();
++    /* get_pso has already validated the sampled bindings. Its metadata is
++     * restored after lookahead and describes the PSO that this draw uses. */
++    const u32 vtex_mask = g_ld_current_pso.vtex_mask;
+     u32 vtex_slots[SRV_TABLE_SIZE];
+     for (u32 u = 0; u < SRV_TABLE_SIZE; u++)
+         vtex_slots[u] = SRV_WHITE;
+diff --git a/libs/video/tests/generate_live_descriptor_fixture.py b/libs/video/tests/generate_live_descriptor_fixture.py
+index 3c4fb80..4e14113 100644
+--- a/libs/video/tests/generate_live_descriptor_fixture.py
++++ b/libs/video/tests/generate_live_descriptor_fixture.py
+@@ -27,6 +27,14 @@ sets = {
+ for filename, names in sets.items():
+     (dest / filename).write_text("\n\n".join(map(extract, names)) + "\n")
+ 
++# Exact sampled-unit selection and vertex format checks for the CPU fixture.
++end = src.index("} vertex_texture_format_t;") + len("} vertex_texture_format_t;")
++start = src.rfind("typedef struct {", 0, end)
++(dest / "live_texture_units_fixture.inc").write_text(
++    src[start:end] + "\n\n" + "\n\n".join(map(extract, (
++        "ld_bind_all_units", "ld_fragment_bind_mask", "vertex_texture_format",
++        "vertex_texture_trace_enabled", "vertex_texture_mask", "vp_txl_unit_mask"))) + "\n")
++
+ end = src.index("} texcache_t;") + len("} texcache_t;")
+ start = src.rfind("typedef struct {", 0, end)
+ (dest / "live_texcache_type.inc").write_text(src[start:end] + "\n")
+diff --git a/libs/video/tests/test_live_texture_units_cpu.c b/libs/video/tests/test_live_texture_units_cpu.c
+new file mode 100644
+index 0000000..60acd33
+--- /dev/null
++++ b/libs/video/tests/test_live_texture_units_cpu.c
+@@ -0,0 +1,164 @@
++/* Exercise the exact live unit selection and real VP translator/RSX getters. */
++#ifndef _WIN32
++#define COM_NO_WINDOWS_H
++#include <unknwn.h>
++#endif
++#include <d3d12.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "ps3emu/log_first.h"
++#include "../rsx_commands.h"
++#include "../rsx_dispatch.h"
++#include "../rsx_vp_decompiler.h"
++#include "../rsx_test_programs.h"
++
++#define TEX_FMT_BASE_MASK 0x9Fu
++static struct { rsx_dispatch rsx; } g;
++static u64 g_ld_vtex_enabled, g_ld_vtex_unsupported;
++#include "live_texture_units_fixture.inc"
++
++static unsigned checks;
++#define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
++
++static void vertex_bindings(u32 enabled, u32 format)
++{
++    for (u32 u=0; u<4; ++u) {
++        rsx_dispatch_method(&g.rsx, NV4097_SET_VERTEX_TEXTURE_FORMAT + 0x20u*u,
++                            1u | (2u<<4) | (format<<8) | (1u<<16));
++        rsx_dispatch_method(&g.rsx, NV4097_SET_VERTEX_TEXTURE_CONTROL0 + 0x20u*u,
++                            (enabled & (1u<<u)) ? 0x80000000u : 0u);
++    }
++}
++
++/* Strip only declaration lines. The executable HLSL must remain byte-identical. */
++static void strip_declarations(char* text)
++{
++    char* src=text;
++    char* dst=text;
++    while (*src) {
++        char* end=strchr(src,'\n');
++        size_t length=end ? (size_t)(end-src)+1 : strlen(src);
++        if (strncmp(src,"Texture2D rsx_vtex",18) && strncmp(src,"SamplerState rsx_vsamp",22)) {
++            memmove(dst,src,length);
++            dst+=length;
++        }
++        src+=length;
++    }
++    *dst=0;
++}
++
++static void test_vertex(void)
++{
++    static char old_hlsl[65536], new_hlsl[65536], pull_hlsl[65536];
++    const unsigned before=checks;
++    for (u32 used=0; used<16; ++used) {
++        u8 vp[80]={0};
++        u32 n=0;
++        rsx_test_vp_mov_out(vp,0,RSX_TEST_VP_SWZ_IDENT,0,used==0);
++        ++n;
++        for (u32 u=0;u<4;++u)
++            if (used&(1u<<u)) {
++                rsx_test_vp_txl_out(vp+16*n++,8,RSX_TEST_VP_SWZ_IDENT,u,1+u,
++                                    !(used & ~((1u<<(u+1))-1u)));
++            }
++        CHECK(rsx_vp_program_size_instrs(vp, sizeof vp)==n);
++        CHECK(vp_txl_unit_mask(vp,n)==used);
++        for (u32 bound=0;bound<16;++bound) {
++            vertex_bindings(bound,RSX_TEX_FMT_W16Z16Y16X16_FLOAT);
++            const u32 old=vertex_texture_mask(15u);
++            const u32 actual=vertex_texture_mask(used);
++            CHECK(old==bound && actual==(used&bound));
++            CHECK(rsx_vp_decompile_ex(vp,n*16,old,old_hlsl,sizeof old_hlsl)>0);
++            CHECK(rsx_vp_decompile_ex(vp,n*16,actual,new_hlsl,sizeof new_hlsl)>0);
++            strip_declarations(old_hlsl); strip_declarations(new_hlsl);
++            CHECK(!strcmp(old_hlsl,new_hlsl));
++            /* If unused unit 3 was the only veto, pull can now compile. */
++            const int pull=rsx_vp_decompile_pull_ex(vp,n*16,actual,0x101u,pull_hlsl,sizeof pull_hlsl);
++            CHECK((pull>0)==!(actual&8u));
++        }
++    }
++    vertex_bindings(15u,0x85u); /* unsupported vertex format */
++    CHECK(vertex_texture_mask(15u)==0);
++    CHECK(vertex_texture_mask(0u)==0);
++    printf("Vertex texture mask/declaration/pull: %u checks PASS\n",checks-before);
++}
++
++static void test_fragment(void)
++{
++    const int all=ld_bind_all_units();
++    const unsigned before=checks;
++    for (u32 used=0;used<65536u;++used) {
++        /* Vary enabled units, making disabled, enabled and sparse combinations. */
++        const u32 enabled=(used*12347u+8191u)&0xFFFFu;
++        for (u32 u=0;u<16;++u)
++            g.rsx.regs[(NV4097_SET_TEXTURE_CONTROL0+u*0x20u)>>2]=(enabled&(1u<<u))?0x80000000u:0;
++        u32 old=0, actual=0;
++        for (u32 u=0;u<16;++u) {
++            rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx,u,&t);
++            if (t.enabled && (all || (used&(1u<<u)))) old|=1u<<u;
++        }
++        for (u32 scan=ld_fragment_bind_mask(used);scan;scan&=scan-1u) {
++            const u32 u=(u32)__builtin_ctz(scan);
++            rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx,u,&t);
++            if (t.enabled) actual|=1u<<u;
++        }
++        CHECK(actual==old);
++    }
++    printf("Fragment bind mask (all=%d): %u checks PASS\n",all,checks-before);
++}
++
++static volatile u64 result_sink;
++static double bench(u32 mask,int fast)
++{
++    const u32 n=1000000;
++    u64 sum=0;
++    const clock_t start=clock();
++    if (fast) {
++        for (u32 i=0;i<n;++i)
++            for (u32 scan=ld_fragment_bind_mask(mask);scan;scan&=scan-1u) {
++                const u32 u=(u32)__builtin_ctz(scan);
++                rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx,u,&t);
++                if (t.enabled) sum+=t.offset+t.pitch+t.format+t.width+t.height;
++            }
++    } else {
++        for (u32 i=0;i<n;++i)
++            for (u32 u=0;u<16;++u) {
++                rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx,u,&t);
++                if (t.enabled && ((mask&(1u<<u)) || ld_bind_all_units()))
++                    sum+=t.offset+t.pitch+t.format+t.width+t.height;
++            }
++    }
++    result_sink=sum;
++    return (double)(clock()-start)*1e9/CLOCKS_PER_SEC/n;
++}
++
++static void benchmark(void)
++{
++    for (u32 u=0;u<16;++u) {
++        rsx_dispatch_method(&g.rsx,NV4097_SET_TEXTURE_OFFSET+0x20u*u,0x10000u*u);
++        rsx_dispatch_method(&g.rsx,NV4097_SET_TEXTURE_CONTROL0+0x20u*u,0x80000000u);
++        rsx_dispatch_method(&g.rsx,NV4097_SET_TEXTURE_FORMAT+0x20u*u,0x00018521u);
++        rsx_dispatch_method(&g.rsx,NV4097_SET_TEXTURE_IMAGE_RECT+0x20u*u,0x04000400u);
++    }
++    for (u32 k=1;k<=16;k*=2) {
++        const u32 mask=(1u<<k)-1u;
++        double old=1e9,fast=1e9;
++        for (u32 trial=0;trial<3;++trial) {
++            const double a=bench(mask,0); const u64 expected=result_sink;
++            const double b=bench(mask,1); CHECK(expected==result_sink);
++            if (a<old) old=a;
++            if (b<fast) fast=b;
++        }
++        printf("Bind decode %2u/16: %.2f -> %.2f ns/draw, %.2fx\n",k,old,fast,old/fast);
++    }
++}
++
++int main(int argc,char** argv)
++{
++    rsx_dispatch_init(&g.rsx,NULL);
++    test_fragment(); test_vertex();
++    if (argc>1 && !strcmp(argv[1],"--bench") && !ld_bind_all_units()) benchmark();
++    return 0;
++}
