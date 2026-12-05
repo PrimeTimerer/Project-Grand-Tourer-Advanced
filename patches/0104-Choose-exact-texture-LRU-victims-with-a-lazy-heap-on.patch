@@ -1,0 +1,118 @@
+From aee6b97e864cdd936de68ab3eedef8df28a937e0 Mon Sep 17 00:00:00 2001
+From: GT6 research <local@example.invalid>
+Date: Mon, 30 Nov 2026 09:55:48 +0100
+Subject: [PATCH 104/105] Choose exact texture LRU victims with a lazy heap on
+ saturated cache misses
+
+---
+ libs/video/rsx_live_draw.c | 80 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 75 insertions(+), 5 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 2bc3d3d..79053ea 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -488,6 +488,10 @@ typedef struct {
+         u64 entered, returned, reset, direct_hashes;
+     } texture_watch;
+     u32                        n_textures;
++    /* Lazy LRU selection: hits still update only last_use_serial. */
++    u16                        tex_lru_heap[MAX_TEXTURES];
++    u64                        tex_lru_stamps[MAX_TEXTURES];
++    u32                        tex_lru_count;
+     vtexcache_t                vtex[MAX_VTEX];
+     u32                        n_vtex;
+     ID3D12Resource*            retired_textures[MAX_RETIRED_TEXTURES];
+@@ -5257,6 +5261,76 @@ static void ld_tex_ww_adaptive_note(texcache_t* entry,
+     }
+ }
+ 
++/* The cache's original LRU policy scans every large record on each miss
++ * once full. Keep a min-heap of lower bounds on use serials instead. Hits
++ * retain exactly their existing work; only victim selection repairs the
++ * heap. A root that has not been touched since its snapshot is the exact
++ * oldest slot. Equal serials keep the original lowest-index tie break. */
++static int ld_tex_lru_less(u32 a, u32 b)
++{
++    const u64 sa = g.tex_lru_stamps[a], sb = g.tex_lru_stamps[b];
++    return sa < sb || (sa == sb && a < b);
++}
++
++static void ld_tex_lru_sift(u32 at)
++{
++    const u32 count = g.tex_lru_count;
++    const u16 slot = g.tex_lru_heap[at];
++    for (u32 child = at * 2u + 1u; child < count; child = at * 2u + 1u) {
++        if (child + 1u < count &&
++            ld_tex_lru_less(g.tex_lru_heap[child + 1u], g.tex_lru_heap[child]))
++            child++;
++        if (!ld_tex_lru_less(g.tex_lru_heap[child], slot)) break;
++        g.tex_lru_heap[at] = g.tex_lru_heap[child];
++        at = child;
++    }
++    g.tex_lru_heap[at] = slot;
++}
++
++static void ld_tex_lru_rebuild(void)
++{
++    g.tex_lru_count = g.n_textures;
++    for (u32 i = 0; i < g.n_textures; ++i) {
++        g.tex_lru_heap[i] = (u16)i;
++        g.tex_lru_stamps[i] = g.textures[i].last_use_serial;
++    }
++    for (u32 i = g.tex_lru_count / 2u; i > 0; --i)
++        ld_tex_lru_sift(i - 1u);
++}
++
++static u32 ld_tex_lru_linear(void)
++{
++    u32 index = 0;
++    for (u32 i = 1; i < g.n_textures; ++i)
++        if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
++            index = i;
++    return index;
++}
++
++static u32 ld_tex_lru_victim(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("LD_TEX_LRU_HEAP");
++        enabled = !(e && e[0] == '0' && !e[1]);
++    }
++    if (!enabled || g.n_textures <= 128u)
++        return ld_tex_lru_linear();
++    if (g.tex_lru_count != g.n_textures)
++        ld_tex_lru_rebuild();
++    /* A long period of hits can stale every snapshot. Bound the repair
++     * work before refreshing all lower bounds in one linear heap build. */
++    for (u32 repair = 0; repair < 128u; ++repair) {
++        const u32 slot = g.tex_lru_heap[0];
++        const u64 current = g.textures[slot].last_use_serial;
++        if (current == g.tex_lru_stamps[slot]) return slot;
++        g.tex_lru_stamps[slot] = current;
++        ld_tex_lru_sift(0);
++    }
++    ld_tex_lru_rebuild();
++    return g.tex_lru_heap[0];
++}
++
+ /* Decode a guest texture descriptor into a cached SRV slot.  Unlike the old
+  * descriptor-only cache, re-hash the source once per frame and refresh the
+  * D3D resource when the game rewrites the same guest address. */
+@@ -5439,11 +5513,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
+          * so rewriting this CPU cache slot cannot alter earlier draws.
+          */
+         g_ld_texture_cache_full++;
+-        index = 0;
+-        for (u32 i = 1; i < g.n_textures; i++)
+-            if (g.textures[i].last_use_serial <
+-                g.textures[index].last_use_serial)
+-                index = i;
++        index = ld_tex_lru_victim();
+         evicted = g.textures[index].tex;
+         g_ld_texture_cache_evictions++;
+         if (g_ld_texture_cache_full <= 16 ||
+-- 
+2.56.1
+
