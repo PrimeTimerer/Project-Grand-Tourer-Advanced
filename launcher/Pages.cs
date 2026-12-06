@@ -438,6 +438,44 @@ namespace GT6Launcher
                     L.T("게임 창을 테두리 없는 전체 화면으로 엽니다. 게임 중에는 Alt+Enter로 바꿉니다. 화면이 16:9가 아니면 비율을 지키고 남는 곳은 검게 둡니다.")));
             else if (build.Available)
                 screen.Children.Add(Ui.Text(L.T("이 빌드에는 전체 화면 스위치가 없습니다. Alt+Enter와 함께 다음 빌드부터 들어갑니다."), "Caption"));
+            if (build.Monitor)
+            {
+                string currentMonitor = Launcher.Setting("Monitor");
+                string selectedMonitor = currentMonitor;
+                var monitorChoices = new List<string> { "", L.T("기본 모니터 (자동)") };
+                bool foundCurrent = string.IsNullOrEmpty(currentMonitor);
+                try
+                {
+                    System.Windows.Forms.Screen[] screens = System.Windows.Forms.Screen.AllScreens;
+                    for (int i = 0; i < screens.Length; i++)
+                    {
+                        System.Windows.Forms.Screen s = screens[i];
+                        string label = L.T("모니터 ") + (i + 1) + " (" + s.Bounds.Width + "x" + s.Bounds.Height + (s.Primary ? L.T(", 기본") : "") + ")";
+                        monitorChoices.Add(s.DeviceName);
+                        monitorChoices.Add(label);
+                        if (string.Equals(s.DeviceName, currentMonitor, StringComparison.OrdinalIgnoreCase))
+                        {
+                            foundCurrent = true;
+                            selectedMonitor = s.DeviceName;
+                        }
+                    }
+                }
+                catch (Exception)
+                {
+                }
+                if (!foundCurrent)
+                {
+                    monitorChoices.Add(currentMonitor);
+                    monitorChoices.Add(currentMonitor + L.T(" (연결 안 됨)"));
+                }
+                FrameworkElement monitorSetting = Ui.Setting(L.T("표시 모니터"),
+                    L.T("게임을 열 모니터를 고릅니다. 창 모드와 전체 화면 모두 선택한 모니터에서 열립니다. 게임을 시작할 때 적용됩니다."),
+                    Ui.Choices(selectedMonitor, delegate(string v) { Launcher.SetSetting("Monitor", v); }, monitorChoices.ToArray()));
+                monitorSetting.Margin = new Thickness(0, 8, 0, 14);
+                screen.Children.Add(monitorSetting);
+            }
+            else if (build.Available)
+                screen.Children.Add(Ui.Text(L.T("이 빌드에는 모니터 선택 스위치가 없습니다. 다음 빌드부터 들어갑니다."), "Caption"));
             screen.Children.Add(Toggle("LowEnd", L.T("저사양 PC 모드"),
                 L.T("약한 PC에서 CPU 부담과 소리 끊김을 줄입니다: 안티에일리어싱을 끄고 소리 버퍼를 80 ms로 늘립니다. 그림에 계단이 보이고 소리가 조금 늦게 납니다. 해상도는 위에서 720p로 고르면 가장 가볍습니다. 게임을 시작할 때 적용됩니다.")));
             screen.Children.Add(Toggle("Cap30", L.T("30 FPS 고정"),

@@ -1,0 +1,248 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 02d6930..1a7adea 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2004,7 +2004,7 @@ typedef struct {
+     u32 alpha_coverage_samples;
+     u32 polygon_offset_factor, polygon_offset_units;
+     u32 blend_enable, sf_rgb, df_rgb, sf_a, df_a, eq_rgb, eq_a;
+-    u32 depth_test, depth_write, depth_func;
++    u32 depth_test, depth_write, depth_func, depth_clip;
+     u32 cull_enable, cull_face, front_face;
+     u32 color_mask;
+     /* TM: this title renders HDR into FP16 (SURFACE_FORMAT 0xB) targets;
+@@ -2067,6 +2067,33 @@ static int ld_pso_cen_add(u64* set, u64 k)
+     return 0;
+ }
+ 
++static int ld_depth_clip_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_DEPTH_CLIP"); on = !(e && *e == '0'); }
++    return on;
++}
++static int ld_clip_depth_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_CLIP_DEPTH"); on = !(e && *e == '0'); }
++    return on;
++}
++static float ld_bias_scale(void)
++{
++    static float scale = -1.0f;
++    if (scale < 0.0f) {
++        const char* e = getenv("LD_BIAS_SCALE");
++        if (e && *e) {
++            const float v = (float)atof(e);
++            scale = (isfinite(v) && v >= 0.0f && v <= 16.0f) ? v : 0.5f;
++        } else {
++            scale = 0.5f;
++        }
++    }
++    return scale;
++}
++
+ static void decode_render_state(render_state_t* rs)
+ {
+     memset(rs, 0, sizeof(*rs));
+@@ -2081,10 +2108,12 @@ static void decode_render_state(render_state_t* rs)
+      * emulate coverage in the fragment shader at the guest sample positions. */
+     if (rsx_dsp_reg(&g.rsx, 0x1D7C) & 0x10u)
+         rs->alpha_coverage_samples = alpha_surface.aa_sx * alpha_surface.aa_sy;
+-    if (rsx_dsp_reg(&g.rsx, 0x0A68) & 1u) {
+-        rs->polygon_offset_factor = rsx_dsp_reg(&g.rsx, 0x0A78);
+-        rs->polygon_offset_units = rsx_dsp_reg(&g.rsx, 0x0A7C);
+-    }
++    { const u32 prim = g.rsx.current_primitive;
++      const u32 po_reg = (prim >= 2u && prim <= 4u) ? 0x0A64u : 0x0A68u;
++      if (rsx_dsp_reg(&g.rsx, po_reg) & 1u) {
++          rs->polygon_offset_factor = rsx_dsp_reg(&g.rsx, 0x0A78);
++          rs->polygon_offset_units = rsx_dsp_reg(&g.rsx, 0x0A7C);
++      } }
+     { static int no_coverage = -1, no_offset = -1;
+       if (no_coverage < 0) no_coverage = getenv("LD_NO_ALPHA_COVERAGE") != NULL;
+       if (no_offset < 0) no_offset = getenv("LD_NO_POLYGON_OFFSET") != NULL;
+@@ -2106,6 +2135,12 @@ static void decode_render_state(render_state_t* rs)
+     { static int nd = -1; if (nd < 0) nd = getenv("LD_NO_DEPTH") ? 1 : 0; if (nd) rs->depth_test = 0; }
+     rs->depth_write = rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1;
+     rs->depth_func  = rsx_dsp_reg(&g.rsx, M_DEPTH_FUNC);
++    if (ld_depth_clip_on()) {
++        const u32 zmm = rsx_dsp_reg(&g.rsx, 0x1D78u);
++        rs->depth_clip = g.rsx.seen[0x1D78u >> 2] ? (((zmm & 0x01u) && !(zmm & 0x10u)) ? 1u : 0u) : 1u;
++    } else {
++        rs->depth_clip = 0u;
++    }
+     rs->cull_enable = rsx_dsp_reg(&g.rsx, M_CULL_FACE_ENABLE) & 1;
+     rs->cull_face   = rsx_dsp_reg(&g.rsx, M_CULL_FACE);
+     rs->front_face  = rsx_dsp_reg(&g.rsx, M_FRONT_FACE);
+@@ -2174,8 +2209,10 @@ static void apply_render_state(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+     memcpy(&offset_slope, &rs->polygon_offset_factor, sizeof offset_slope);
+     memcpy(&offset_units, &rs->polygon_offset_units, sizeof offset_units);
+     pd->RasterizerState.SlopeScaledDepthBias = isfinite(offset_slope) ? offset_slope : 0.0f;
+-    pd->RasterizerState.DepthBias = isfinite(offset_units)
+-        ? (INT)fmaxf(-16777216.0f, fminf(16777216.0f, offset_units)) : 0;
++    const float units_scaled = offset_units * ld_bias_scale();
++    pd->RasterizerState.DepthBias = isfinite(units_scaled)
++        ? (INT)fmaxf(-16777216.0f, fminf(16777216.0f, units_scaled)) : 0;
++    pd->RasterizerState.DepthClipEnable = rs->depth_clip ? TRUE : FALSE;
+     if (rs->cull_enable && rs->cull_face) {
+         const u32 f = rs->cull_face;
+         pd->RasterizerState.CullMode = (f == 0x0404) ? D3D12_CULL_MODE_FRONT
+@@ -6981,6 +7018,20 @@ static void ld_sync_req_service(void)
+         const u32 span = s->pitch * (s->h - 1u) + s->w * 4u;
+         const u8* h0 = guest_ptr(s->location, s->offset, span);
+         if (!h0 || h0 >= hi || h0 + span <= lo) continue;
++        if (s->fmt == DXGI_FORMAT_R8G8B8A8_UNORM && !ld_upscaled(s) &&
++            s->mx1 > s->mx0 && s->my1 > s->my0) {
++            if (s->gx1 <= s->gx0 || s->gy1 <= s->gy0) {
++                s->gx0 = s->mx0; s->gy0 = s->my0;
++                s->gx1 = s->mx1; s->gy1 = s->my1;
++            } else {
++                if (s->mx0 < s->gx0) s->gx0 = s->mx0;
++                if (s->my0 < s->gy0) s->gy0 = s->my0;
++                if (s->mx1 > s->gx1) s->gx1 = s->mx1;
++                if (s->my1 > s->gy1) s->gy1 = s->my1;
++            }
++            s->mx0 = s->my0 = s->mx1 = s->my1 = 0;
++            ld_mirror_bounds();
++        }
+         const u32 olo = s->offset + (lo > h0 ? (u32)(lo - h0) : 0u), ohi = s->offset + (u32)(hi - h0);
+         if (s->gx1 > s->gx0 && s->gy1 > s->gy0) {          /* the lazy mirror holds newer pixels than guest memory */
+             const u32 before = (u32)g_ld_mirror_syncs;
+@@ -7925,17 +7976,16 @@ static int ld_mirror_aa_on(void)
+     if (enabled < 0) {
+         const char* e = getenv("LD_MIRROR_AA");
+         if (!e || !*e) e = getenv("GT6_MIRROR_AA");
+-        enabled = e && *e == '1';
++        enabled = !(e && *e == '0');
+     }
+     return enabled && ld_gpu_aa_on();
+ }
+ 
+-static void ld_mirror_aa_leave(u32 slot)
++static void ld_mirror_aa_filter_rect(u32 slot, u32 x0, u32 y0, u32 w, u32 h)
+ {
+     if (!ld_mirror_aa_on() || slot >= g.n_surfaces) return;
+     surface_t* s = &g.surfaces[slot];
+-    if (!s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || ld_upscaled(s) || s->mx1 <= s->mx0 || s->my1 <= s->my0) return;
+-    const u32 x0 = s->mx0, y0 = s->my0, w = s->mx1 - s->mx0, h = s->my1 - s->my0;
++    if (!s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || ld_upscaled(s)) return;
+     if (w < 200u || w > 700u || h < 40u || h > 200u || w < 3u * h || w > 8u * h) return;
+     if (x0 + w > s->w || y0 + h > s->h) return;
+     ID3D12PipelineState* pso = ld_scaled_blit_pso_mode(s->fmt, 1);
+@@ -7968,6 +8018,14 @@ static void ld_mirror_aa_leave(u32 slot)
+                 w, h, x0, y0, s->location, s->offset, s->w, s->h, g_ld_frames); }
+ }
+ 
++static void ld_mirror_aa_leave(u32 slot)
++{
++    if (!ld_mirror_aa_on() || slot >= g.n_surfaces) return;
++    const surface_t* s = &g.surfaces[slot];
++    if (s->mx1 <= s->mx0 || s->my1 <= s->my0) return;
++    ld_mirror_aa_filter_rect(slot, s->mx0, s->my0, s->mx1 - s->mx0, s->my1 - s->my0);
++}
++
+ /* [GT6 0102] an upscaled surface whose top-left w x h was just filled 1:1 with a guest-size picture (one the title
+  * wrote into guest memory): drawn up to the host size from a snapshot, as the GPU AA above draws from one. */
+ static void ld_surface_stretch_top_left(u32 slot, u32 w, u32 h)
+@@ -9667,6 +9725,7 @@ static u64 ld_hash_structural_render_state(
+     LD_HASH_RENDER_FIELD(depth_test);
+     LD_HASH_RENDER_FIELD(depth_write);
+     LD_HASH_RENDER_FIELD(depth_func);
++    LD_HASH_RENDER_FIELD(depth_clip);
+     LD_HASH_RENDER_FIELD(cull_enable);
+     LD_HASH_RENDER_FIELD(cull_face);
+     LD_HASH_RENDER_FIELD(front_face);
+@@ -11972,7 +12031,8 @@ static ID3D12PipelineState* get_pso(
+         memcpy(&slope, &rs.polygon_offset_factor, sizeof slope);
+         memcpy(&units, &rs.polygon_offset_units, sizeof units);
+         g_ld_draw_bias_slope = isfinite(slope) ? slope : 0.0f;
+-        g_ld_draw_bias_units = isfinite(units) ? fmaxf(-16777216.0f, fminf(16777216.0f, units)) : 0.0f;
++        const float units_scaled = units * ld_bias_scale();
++        g_ld_draw_bias_units = isfinite(units_scaled) ? fmaxf(-16777216.0f, fminf(16777216.0f, units_scaled)) : 0.0f;
+         g_ld_draw_bias_on = 1;
+         rs.polygon_offset_factor = LD_DYN_BIAS_MARK;
+         rs.polygon_offset_units = 0;
+@@ -16844,7 +16904,7 @@ static inline int ld_mh_census_now(void)
+  * went off is still followed to its end) */
+ static inline int ld_mh_watch(void)
+ {
+-    return ld_mh_on() || g_mh.open || ld_mh_census_now();
++    return ld_mh_on() || ld_mirror_aa_on() || g_mh.open || ld_mh_census_now();
+ }
+ static inline int ld_mh_inside(D3D12_RECT r, D3D12_RECT p)
+ {
+@@ -16973,6 +17033,12 @@ static void ld_mh_pass_end(int on)
+     e->last_draws = e->cnt;
+     e->dirty = 0;                                           /* its rect holds this mirror's picture */
+     if (g_ld_frames - g_mh.frame > 2u) { e->have = 0; return; }     /* open for frames: not one pass's picture */
++    if (!g_mh.skip && g_mh.draws >= ld_mh_min() &&
++        g_mh.rect.right > g_mh.rect.left && g_mh.rect.bottom > g_mh.rect.top) {
++        ld_mirror_aa_filter_rect(g_mh.slot, (u32)g_mh.rect.left, (u32)g_mh.rect.top,
++                                 (u32)(g_mh.rect.right - g_mh.rect.left),
++                                 (u32)(g_mh.rect.bottom - g_mh.rect.top));
++    }
+     if (!on) return;
+     ID3D12Resource* keep = ld_mh_keep_tex(e, s, (u32)(g_mh.rect.right - g_mh.rect.left), (u32)(g_mh.rect.bottom - g_mh.rect.top));
+     if (!keep) return;
+@@ -18292,6 +18358,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+      * samples (aa_sx x aa_sy per pixel), so map NDC over the pixel extent. */
+     const float Wv = W / (float)sf.aa_sx;
+     const float Hv = H / (float)sf.aa_sy;
++    float dvp_min = 0.0f, dvp_max = 1.0f;
+     float xf[8] = {1, 1, 1, 0, 0, 0, 0, 0};
+     if (vp.scale[0] != 0.0f || vp.translate[0] != 0.0f) {
+         xf[0] = vp.scale[0] / (Wv * 0.5f);
+@@ -18300,6 +18367,25 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         xf[4] = (vp.translate[0] - Wv * 0.5f) / (Wv * 0.5f);
+         xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
+         xf[6] = vp.translate[2];
++        if (ld_clip_depth_on() && g.rsx.seen[0x0394u >> 2] && g.rsx.seen[0x0398u >> 2]) {
++            float cmin = 0.0f, cmax = 1.0f;
++            const u32 rmin = rsx_dsp_reg(&g.rsx, 0x0394u);
++            const u32 rmax = rsx_dsp_reg(&g.rsx, 0x0398u);
++            memcpy(&cmin, &rmin, sizeof cmin);
++            memcpy(&cmax, &rmax, sizeof cmax);
++            if (isfinite(cmin) && isfinite(cmax) && cmin >= 0.0f && cmax <= 1.0f &&
++                (cmax - cmin) > 1e-6f && (cmin > 0.0f || cmax < 1.0f)) {
++                dvp_min = cmin;
++                dvp_max = cmax;
++                const float inv_span = 1.0f / (cmax - cmin);
++                xf[2] = vp.scale[2] * inv_span;
++                xf[6] = (vp.translate[2] - cmin) * inv_span;
++                static u32 said = 0;
++                if (PS3_LOG_FIRST(said, 6))
++                    fprintf(stderr, "[live-draw] clip depth range [%.4f, %.4f] (vp.z scale=%.4f trans=%.4f)\n",
++                            dvp_min, dvp_max, vp.scale[2], vp.translate[2]);
++            }
++        }
+     }
+     u8* cbdst = g.cb_mapped + g.cb_used;
+     /* Upload only the constants this draw's vertex program can read (its
+@@ -18363,7 +18449,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ 
+     LONG win_x, win_y;
+     const D3D12_RECT sc = ld_surface_scissor(&sf, &g.surfaces[target], &win_x, &win_y);
+-    D3D12_VIEWPORT dvp = {(FLOAT)win_x, (FLOAT)win_y, W * tux, H * tuy, 0.0f, 1.0f};
++    D3D12_VIEWPORT dvp = {(FLOAT)win_x, (FLOAT)win_y, W * tux, H * tuy, dvp_min, dvp_max};
+     if (!ls_ok || memcmp(&g_ls.vp, &dvp, sizeof dvp) != 0) {
+         LDL_RSSetViewports(1, &dvp);
+         g_ls.vp = dvp;
+@@ -19379,6 +19465,9 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+                       : offered ? "off (no ID3D12GraphicsCommandList9)" : "off (not offered by this device)",
+               g.list9 ? "" : getenv("LD_BIAS_EXACT") ? " - offsets exact in the pipeline states (LD_BIAS_EXACT)"
+                                                      : " - offsets rounded up to 5 bits in the pipeline states ([GT6 0157])"); }
++    fprintf(stderr, "[live-draw] depth clip (0x1D78): %s\n",
++            ld_depth_clip_on() ? "on (LD_DEPTH_CLIP)" : "off (LD_DEPTH_CLIP=0)");
++    fprintf(stderr, "[live-draw] polygon offset units scale: %.3f (LD_BIAS_SCALE)\n", ld_bias_scale());
+     /* Runs of method words in one call (rsx_live_draw_method_run). LD_METHOD_RUN=0 = word by word, as before. */
+     { const char* e = getenv("LD_METHOD_RUN");
+       g_gcm_live_method_run = (e && *e == '0') ? NULL : rsx_live_draw_method_run; }
+@@ -20458,6 +20547,7 @@ static void ld_vertex_diag_emit(const char* reason, int dump_surface)
+ void rsx_live_draw_present(u32 buffer_id)
+ {
+     if (!g.ready) return;
++    ld_sync_req_service();
+     ld_rec_update();   /* [GT6 0183] the recording thread on or off, as the switch says (at a frame's start) */
+ 
+     /* LD_SURF_DUMP=<dir>: dump EVERY live surface once, with its non-black

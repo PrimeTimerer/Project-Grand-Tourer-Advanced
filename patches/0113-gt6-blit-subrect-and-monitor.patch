@@ -1,0 +1,203 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 1142aaa..02d6930 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -8246,6 +8246,59 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
+     const int si = surface_containing(src_loc, src_abs, src_pitch, w, h, &sx, &sy);
+     if (si < 0) return -1;            /* source is not a live surface */
+     int di = surface_containing(dst_loc, dst_abs, dst_pitch, w, h, &dx, &dy);
++    if (di < 0) {
++        /* [GT6 #54] A blit into a registered display buffer can overshoot its guest width/height
++         * by 1+ pixels (e.g., 1111 + 330 = 1441 into a 1440x1080 display buffer). Do not spawn an
++         * orphan live surface at dst_abs; clamp into the display buffer's live surface instead. */
++        for (u32 b = 0; b < 8; b++) {
++            const display_buffer_t* d = &g.display_buffers[b];
++            if (!d->valid || d->location != dst_loc || !d->pitch || d->pitch != dst_pitch ||
++                dst_abs < d->offset)
++                continue;
++            const u32 rel = dst_abs - d->offset;
++            if ((u64)rel >= (u64)d->pitch * (u64)d->height)
++                continue;
++            const u32 cand_dx = (rel % d->pitch) / 4u;
++            const u32 cand_dy = rel / d->pitch;
++            if (cand_dx >= d->width || cand_dy >= d->height)
++                continue;
++            int found = -1;
++            for (u32 i = 0; i < g.n_surfaces; i++) {
++                const surface_t* s = &g.surfaces[i];
++                if (!s->tex || s->location != d->location || s->offset != d->offset ||
++                    s->fmt != g.surfaces[si].fmt)
++                    continue;
++                if (s->gw > cand_dx && s->gh > cand_dy) {
++                    if (found < 0 ||
++                        (s->gw >= d->width && s->gh >= d->height &&
++                         (g.surfaces[found].gw < d->width || g.surfaces[found].gh < d->height)))
++                        found = (int)i;
++                }
++            }
++            if (found < 0) {
++                const u32 slot = surface_get(d->location, d->offset, d->width, d->height,
++                                             g.surfaces[si].fmt);
++                if (slot == LD_INVALID_SURFACE) return -2;
++                found = (int)slot;
++            }
++            di = found;
++            dx = cand_dx;
++            dy = cand_dy;
++            if (dx >= g.surfaces[di].gw || dy >= g.surfaces[di].gh) return -3;
++            const u32 orig_w = w, orig_h = h;
++            if (w > g.surfaces[di].gw - dx) w = g.surfaces[di].gw - dx;
++            if (h > g.surfaces[di].gh - dy) h = g.surfaces[di].gh - dy;
++            if (!w || !h) return -3;
++            static u32 said = 0;
++            if (PS3_LOG_FIRST(said, 4))
++                fprintf(stderr,
++                        "[live-draw] blit into display buffer %u (%u:0x%X %ux%u) at %u,%u: "
++                        "clamped %ux%u -> %ux%u (surface %d %ux%u)\n",
++                        b, d->location, d->offset, d->width, d->height, dx, dy,
++                        orig_w, orig_h, w, h, di, g.surfaces[di].gw, g.surfaces[di].gh);
++            break;
++        }
++    }
+     if (di < 0) {
+         const u32 slot = surface_get(dst_loc, dst_abs, dst_pitch / 4u, h,
+                                      g.surfaces[si].fmt);
+diff --git a/libs/video/rsx_null_backend.c b/libs/video/rsx_null_backend.c
+index 8980931..a9c6a7c 100644
+--- a/libs/video/rsx_null_backend.c
++++ b/libs/video/rsx_null_backend.c
+@@ -449,6 +449,81 @@ static rsx_backend s_null_backend = {
+     .bind_texture      = NULL,
+ };
+ 
++/* ---------------------------------------------------------------------------
++ * Target monitor selection (GT6_MONITOR) [GT6 #48]
++ * -----------------------------------------------------------------------*/
++
++typedef struct {
++    int         by_index;
++    unsigned    target_idx;
++    const char* target_dev;
++    unsigned    cur_idx;
++    int         found;
++    RECT        work;
++    char*       out_dev;
++    size_t      out_dev_sz;
++} MonitorSelectCtx;
++
++static BOOL CALLBACK select_monitor_enum_cb(HMONITOR hmon, HDC hdc, LPRECT lprc, LPARAM lparam)
++{
++    (void)hdc;
++    (void)lprc;
++    MonitorSelectCtx* ctx = (MonitorSelectCtx*)lparam;
++    MONITORINFOEXA mi;
++    memset(&mi, 0, sizeof(mi));
++    mi.cbSize = sizeof(mi);
++    if (!GetMonitorInfoA(hmon, (MONITORINFO*)&mi))
++        return TRUE;
++    ctx->cur_idx++;
++    const int match = ctx->by_index
++        ? (ctx->cur_idx == ctx->target_idx)
++        : (_stricmp(mi.szDevice, ctx->target_dev) == 0);
++    if (!match)
++        return TRUE;
++    ctx->work = mi.rcWork;
++    if (ctx->out_dev && ctx->out_dev_sz > 0)
++        snprintf(ctx->out_dev, ctx->out_dev_sz, "%s", mi.szDevice);
++    ctx->found = 1;
++    return FALSE;
++}
++
++/* Select a monitor by 1-based index ("1", "2", ...) or Win32 device name ("\\.\DISPLAY2").
++ * Returns 0 for default primary behavior (NULL, "", "0"), 1 on match, -1 if not found. */
++static int select_target_monitor(const char* spec, RECT* out_work, char* out_dev, size_t out_dev_sz)
++{
++    if (out_dev && out_dev_sz > 0)
++        out_dev[0] = '\0';
++    if (!spec || !*spec || strcmp(spec, "0") == 0)
++        return 0;
++
++    int by_index = 1;
++    unsigned long target_idx = 0;
++    for (const char* p = spec; *p; p++) {
++        if (*p < '0' || *p > '9' || target_idx > 1000000UL) {
++            by_index = 0;
++            break;
++        }
++        target_idx = target_idx * 10UL + (unsigned long)(*p - '0');
++    }
++    if (by_index && target_idx == 0)
++        return 0;
++
++    MonitorSelectCtx ctx;
++    memset(&ctx, 0, sizeof(ctx));
++    ctx.by_index = by_index;
++    ctx.target_idx = (unsigned)target_idx;
++    ctx.target_dev = spec;
++    ctx.out_dev = out_dev;
++    ctx.out_dev_sz = out_dev_sz;
++
++    EnumDisplayMonitors(NULL, NULL, select_monitor_enum_cb, (LPARAM)&ctx);
++    if (!ctx.found)
++        return -1;
++    if (out_work)
++        *out_work = ctx.work;
++    return 1;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Public API
+  * -----------------------------------------------------------------------*/
+@@ -473,21 +548,44 @@ int rsx_null_backend_init(u32 width, u32 height, const char* title)
+     RegisterClassExA(&wc);
+ 
+     /* Compute window size from client area. [GT6 0104] In real pixels, 1:1 with the picture; when that window would not
+-     * fit the primary monitor's work area, the biggest client area of the picture's shape that does, centred there. */
++     * fit the target/primary monitor's work area, the biggest client area of the picture's shape that does, centred there. */
+     LONG fw = 0, fh = 0;
+     frame_extra(NULL, WS_OVERLAPPEDWINDOW, 0, &fw, &fh);
+     LONG cw = (LONG)width, ch = (LONG)height;
+     int wx = CW_USEDEFAULT, wy = CW_USEDEFAULT;
+     { RECT work;
+-      if (width && height && SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0)) {
+-          const LONG aw = (work.right - work.left) - fw, ah = (work.bottom - work.top) - fh;
+-          if (aw > 64 && ah > 64 && (cw > aw || ch > ah)) {
+-              if ((long long)aw * height <= (long long)ah * width) { cw = aw; ch = (LONG)((long long)aw * height / width); }
+-              else { ch = ah; cw = (LONG)((long long)ah * width / height); }
++      const char* mon_env = getenv("GT6_MONITOR");
++      char mon_dev[64] = {0};
++      const int mon_rc = select_target_monitor(mon_env, &work, mon_dev, sizeof(mon_dev));
++      int have_work = (mon_rc == 1);
++      if (mon_rc == 1) {
++          fprintf(stderr, "[window] monitor %s (work %ldx%ld at %ld,%ld)\n",
++                  mon_dev, (long)(work.right - work.left), (long)(work.bottom - work.top),
++                  (long)work.left, (long)work.top);
++      } else {
++          if (mon_rc == -1)
++              fprintf(stderr, "[window] GT6_MONITOR='%s' not found; using primary monitor\n", mon_env);
++          have_work = (width && height && SystemParametersInfoA(SPI_GETWORKAREA, 0, &work, 0));
++      }
++      if (have_work) {
++          if (width && height) {
++              const LONG aw = (work.right - work.left) - fw, ah = (work.bottom - work.top) - fh;
++              if (aw > 64 && ah > 64 && (cw > aw || ch > ah)) {
++                  if ((long long)aw * height <= (long long)ah * width) { cw = aw; ch = (LONG)((long long)aw * height / width); }
++                  else { ch = ah; cw = (LONG)((long long)ah * width / height); }
++                  if (mon_rc != 1) {
++                      wx = work.left + ((work.right - work.left) - (cw + fw)) / 2;
++                      wy = work.top + ((work.bottom - work.top) - (ch + fh)) / 2;
++                  }
++                  fprintf(stderr, "[window] %ux%u does not fit the work area %ldx%ld: client area %ldx%ld\n", width, height,
++                          (long)(work.right - work.left), (long)(work.bottom - work.top), (long)cw, (long)ch);
++              }
++          }
++          if (mon_rc == 1) {
+               wx = work.left + ((work.right - work.left) - (cw + fw)) / 2;
+               wy = work.top + ((work.bottom - work.top) - (ch + fh)) / 2;
+-              fprintf(stderr, "[window] %ux%u does not fit the work area %ldx%ld: client area %ldx%ld\n", width, height,
+-                      (long)(work.right - work.left), (long)(work.bottom - work.top), (long)cw, (long)ch);
++              if (wx < work.left) wx = work.left;
++              if (wy < work.top) wy = work.top;
+           }
+       } }
+ 

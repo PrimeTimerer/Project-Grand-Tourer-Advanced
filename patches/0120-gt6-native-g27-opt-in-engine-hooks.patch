@@ -1,0 +1,972 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 594dedb..94912a1 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -67,6 +67,11 @@ static double pad_clock(unsigned long long t0_ms)
+ 
+ #if PAD_BACKEND_SDL2
+   #include <SDL2/SDL.h>
++  #if defined(GT6_NATIVE_G27_INTEGRATION)
++    #include "gt6_native_runtime.h"
++    #include "perf_metrics.h"
++    #include "sdl_ffb_backend.h"
++  #endif
+ #endif
+ 
+ /* ---------------------------------------------------------------------------
+@@ -106,6 +111,26 @@ static PadHostState  s_host_state[PAD_MAX_HOST_PORTS];
+ /* Per-port "a report has arrived since your last read" flag; see cellPadGetData. */
+ static int s_data_fresh[PAD_MAX_HOST_PORTS];
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++/* A logical pad belongs to the guest's native USB driver. It receives
++ * CellPadData from that driver rather than mapping host wheel axes. */
++typedef struct {
++    int used;
++    int changed;
++    int fresh;
++    CellPadData data;
++} PadLogicalDevice;
++static PadLogicalDevice s_ldd[CELL_PAD_MAX_PORT_NUM];
++
++static int pad_is_ldd(u32 port)
++{
++    return port < CELL_PAD_MAX_PORT_NUM &&
++           __atomic_load_n(&s_ldd[port].used, __ATOMIC_ACQUIRE);
++}
++#define GT6_LDD_CAPS (CELL_PAD_CAPABILITY_PS3_CONFORMITY | \
++                      CELL_PAD_CAPABILITY_PRESS_MODE | CELL_PAD_CAPABILITY_SENSOR_MODE)
++#endif
++
+ /* [GT6 0212] Presses shorter than a read interval (see pad_latch.h); PAD_LATCH=0 turns it off. */
+ static PadLatch s_latch[PAD_MAX_HOST_PORTS];
+ static int pad_latch_enabled(void)
+@@ -152,9 +177,28 @@ static void pad_host_release(PadHostState* hs)
+ #endif
+ static volatile char s_poll_lock;
+ static int  pad_lock_try(void) { return !__atomic_test_and_set(&s_poll_lock, __ATOMIC_ACQUIRE); }
+-static void pad_lock(void)     { while (!pad_lock_try()) pad_yield(); }
++static void pad_lock(void)
++{
++#if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
++    GT6_PERF_BEGIN(lock_begin);
++#endif
++    while (!pad_lock_try()) pad_yield();
++#if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
++    GT6_PERF_END(GT6_PERF_PAD_LOCK_WAIT, lock_begin);
++#endif
++}
+ static void pad_unlock(void)   { __atomic_clear(&s_poll_lock, __ATOMIC_RELEASE); }
+ 
++#if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
++/* Dedicated FFB mutex, strictly disjoint from s_poll_lock: never nest them.
++ * DirectInput / G HUB stalls inside SDL_Haptic* serialize only this lock so
++ * cellPadGetData() on the PPU thread never stalls on motor driver I/O. */
++static volatile char s_ffb_lock;
++static int  ffb_lock_try(void) { return !__atomic_test_and_set(&s_ffb_lock, __ATOMIC_ACQUIRE); }
++static void ffb_lock(void)     { while (!ffb_lock_try()) pad_yield(); }
++static void ffb_unlock(void)   { __atomic_clear(&s_ffb_lock, __ATOMIC_RELEASE); }
++#endif
++
+ /* CELL_PAD_STATUS_ASSIGN_CHANGES: a port whose reported connection changed
+  * since the title last asked (cellPadGetInfo/GetInfo2/PeriphGetInfo), as
+  * libpad reports a controller plugged in or taken away. */
+@@ -169,9 +213,17 @@ static void pad_track_assign(void)
+ }
+ static u32 pad_status_take(u32 port)
+ {
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    int changed = port < CELL_PAD_MAX_PORT_NUM &&
++          __atomic_exchange_n(&s_ldd[port].changed, 0, __ATOMIC_RELAXED);
++    if (port < PAD_MAX_HOST_PORTS)
++        changed |= __atomic_exchange_n(&s_port_changed[port], 0, __ATOMIC_RELAXED);
++    return changed ? CELL_PAD_STATUS_ASSIGN_CHANGES : 0;
++#else
+     if (port >= PAD_MAX_HOST_PORTS) return 0;
+     const int ch = __atomic_exchange_n(&s_port_changed[port], 0, __ATOMIC_RELAXED);
+     return ch ? CELL_PAD_STATUS_ASSIGN_CHANGES : 0;
++#endif
+ }
+ 
+ /* ---------------------------------------------------------------------------
+@@ -671,6 +723,36 @@ typedef struct {
+     u8             log_hat;
+ } PadRig;
+ static PadRig     s_rig[PAD_RIG_MAX];
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++static SDL_Joystick* s_native_g29;
++static Gt6SdlFfbBackend s_native_haptic;
++static int s_native_owns_haptic_init;
++static int s_native_throttle_ready;
++static int s_native_brake_ready;
++static int s_native_clutch_ready;
++static uint64_t s_native_last_sample;
++static SDL_Joystick* s_native_closing_joy;
++static int s_native_joy_refs;
++static int s_native_detach_pending;
++
++typedef struct {
++    int have_sample;
++    int need_attach;
++    int need_torque;
++    SDL_Joystick* joy;
++    Gt6G29RawInput raw;
++    uint64_t sample_now;
++} PadNativePollPlan;
++
++static inline uint64_t rig_native_clock_ms(void)
++{
++#if defined(GT6_PERF) || defined(GT6_USB_QPC_CLOCK)
++    return gt6_perf_ms_clock();
++#else
++    return pad_now_ms();
++#endif
++}
++#endif
+ static PadRigMap  s_rig_file[PAD_RIG_SECTIONS];
+ static int        s_rig_file_n, s_rig_file_read, s_rig_file_exists;
+ static int        s_rig_virtual = -1;     /* device index of the self-test wheel */
+@@ -905,6 +987,149 @@ static int rig_on(const PadRig* r, PadRigSrc s)
+     }
+ }
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++/* Real G29 -> virtual G27 USB input, not a synthesized DualShock pad.
++ * Only the exact 046d:c24f model confirmed on hardware is activated.
++ * Phase 1 (called under pad_lock): samples SDL joystick state and schedules
++ * attach/poll without touching SDL_Haptic or gt6_usb_sync_ffb_tick. */
++static int rig_native_sample_locked(PadRig* r, PadNativePollPlan* plan)
++{
++    if (!gt6_native_g27_enabled() ||
++        SDL_JoystickGetVendor(r->joy) != 0x046d ||
++        SDL_JoystickGetProduct(r->joy) != 0xc24f) return 0;
++    if (s_native_g29 && s_native_g29 != r->joy) return 1;
++    if (!s_native_g29) {
++        __atomic_store_n(&s_native_g29, r->joy, __ATOMIC_RELEASE);
++        if (plan) {
++            plan->need_attach = 1;
++            plan->need_torque = gt6_native_g27_torque_requested();
++            plan->joy = r->joy;
++            ++s_native_joy_refs;
++        }
++    }
++    if (!plan) return 1;
++
++    const uint64_t sample_now = rig_native_clock_ms();
++    if (s_native_last_sample && sample_now - s_native_last_sample < 8u) return 1;
++    s_native_last_sample = sample_now;
++    static const uint32_t buttons[16] = {
++        GT6_G27_SELECT, GT6_G27_L3, GT6_G27_R3, GT6_G27_START,
++        0, 0, 0, 0, GT6_G27_L1, GT6_G27_R1, GT6_G27_L2,
++        GT6_G27_R2, GT6_G27_TRIANGLE, GT6_G27_CIRCLE,
++        GT6_G27_CROSS, GT6_G27_SQUARE
++    };
++    const PadRigMap* m = &r->map;
++    Gt6G29RawInput* raw = &plan->raw;
++    memset(raw, 0, sizeof *raw);
++    GT6_PERF_BEGIN(getters_begin);
++    /* Explicit mapping from the user's G29 wheel. Never use pad deadzone,
++     * speed-sensitive stick conversion, or right-stick pedal emulation. */
++    raw->steer = SDL_JoystickGetAxis(r->joy, 0);
++    raw->throttle = SDL_JoystickNumAxes(r->joy) > 1 ? SDL_JoystickGetAxis(r->joy, 1) : 32767;
++    /* Confirmed with the 0.7.8 Windows tester: brake is axis 2,
++     * clutch is axis 3. The previous source-only patch reversed them. */
++    raw->brake = SDL_JoystickNumAxes(r->joy) > 2 ? SDL_JoystickGetAxis(r->joy, 2) : 32767;
++    raw->throttle_rests_high = 1;
++    raw->brake_rests_high = 1;
++    /* Preserve 0.7.8's independent pedal calibration: an uncalibrated
++     * pedal must stay released even when another axis is already ready. */
++    if (!s_native_throttle_ready && raw->throttle > 28000)
++        s_native_throttle_ready = 1;
++    if (!s_native_brake_ready && raw->brake > 28000)
++        s_native_brake_ready = 1;
++    if (!s_native_throttle_ready) raw->throttle = 32767;
++    if (!s_native_brake_ready) raw->brake = 32767;
++    /* SDL/G HUB exposes the clutch as axis 3, but it also initially
++     * reports zero before calibration. Require its released endpoint to be
++     * seen once, otherwise leave the G27 clutch RELEASED (not half-held). */
++    if (SDL_JoystickNumAxes(r->joy) > 3) {
++        const int16_t clutch_axis = SDL_JoystickGetAxis(r->joy, 3);
++        if (!s_native_clutch_ready && clutch_axis > 28000) {
++            s_native_clutch_ready = 1;
++            fprintf(stderr, "[gt6-native-usb] G29 clutch axis 3 released endpoint observed\n");
++        }
++        if (s_native_clutch_ready) {
++            raw->clutch_present = 1;
++            raw->clutch = clutch_axis;
++            raw->clutch_rests_high = 1;
++        }
++    }
++    if (SDL_JoystickNumHats(r->joy) > 0)
++        raw->hat_bits = SDL_JoystickGetHat(r->joy, 0);
++    for (int i = 0; i < 16; ++i)
++        if (buttons[i] && rig_on(r, m->btn[i])) raw->g27_buttons |= buttons[i];
++    uint32_t extended = 0;
++    for (int i = 12; i < SDL_JoystickNumButtons(r->joy) && i < 23; i++)
++        if (SDL_JoystickGetButton(r->joy, i)) extended |= 1u << i;
++    GT6_PERF_END(GT6_PERF_SDL_GETTERS, getters_begin);
++    gt6_g29_decode_buttons(raw, extended);
++    plan->sample_now = sample_now;
++    plan->have_sample = 1;
++    return 1;
++}
++
++/* Phase 2 (called AFTER pad_unlock()): runs SDL_Haptic* / gt6_native_g27_poll
++ * under the separate s_ffb_lock so driver stalls never block cellPadGetData(). */
++static void rig_native_finish_unlocked(const PadNativePollPlan* plan, int do_detach)
++{
++    const int need_work = do_detach || (plan && (plan->need_attach || plan->have_sample));
++    if (!need_work) return;
++
++    ffb_lock();
++    if (do_detach) {
++        /* Order matters: disarm guest-report pump before haptic resources vanish. */
++        gt6_native_g27_detach();
++        gt6_sdl_ffb_close(&s_native_haptic);
++        if (s_native_owns_haptic_init) SDL_QuitSubSystem(SDL_INIT_HAPTIC);
++        s_native_owns_haptic_init = 0;
++    }
++    if (plan && plan->need_attach && plan->joy &&
++        __atomic_load_n(&s_native_g29, __ATOMIC_ACQUIRE) == plan->joy) {
++        Gt6FfbPumpSend send = NULL;
++        Gt6FfbPumpStop stop = NULL;
++        if (plan->need_torque) {
++            if (!SDL_WasInit(SDL_INIT_HAPTIC) && SDL_InitSubSystem(SDL_INIT_HAPTIC) == 0)
++                s_native_owns_haptic_init = 1;
++            if (SDL_WasInit(SDL_INIT_HAPTIC) &&
++                gt6_sdl_ffb_open(&s_native_haptic, plan->joy) == 0) {
++                send = gt6_sdl_ffb_send;
++                stop = gt6_sdl_ffb_stop;
++            } else {
++                fprintf(stderr, "[gt6-native-usb] Haptic unavailable: %s; FFB muted\n",
++                        SDL_GetError());
++            }
++        }
++        gt6_native_g27_attach(&s_native_haptic, send, stop);
++    }
++    if (plan && plan->have_sample &&
++        __atomic_load_n(&s_native_g29, __ATOMIC_ACQUIRE) != NULL) {
++        GT6_PERF_BEGIN(wheel_begin);
++        gt6_native_g27_poll(&plan->raw, plan->sample_now);
++        GT6_PERF_END(GT6_PERF_WHEEL_SAMPLE, wheel_begin);
++    }
++    ffb_unlock();
++
++    if (do_detach || (plan && plan->need_attach)) {
++        pad_lock();
++        if (do_detach) {
++            s_native_throttle_ready = 0;
++            s_native_brake_ready = 0;
++            s_native_clutch_ready = 0;
++            s_native_last_sample = 0;
++            if (s_native_detach_pending > 0) --s_native_detach_pending;
++        }
++        if (plan && plan->need_attach && s_native_joy_refs > 0)
++            --s_native_joy_refs;
++        if (s_native_closing_joy && s_native_joy_refs == 0 && s_native_detach_pending == 0) {
++            SDL_Joystick* j = s_native_closing_joy;
++            s_native_closing_joy = NULL;
++            SDL_JoystickClose(j);
++        }
++        pad_unlock();
++    }
++}
++#endif
++
+ /* A pedal: 0 = released .. 1 = on the floor. Which end of its axis it rests at
+  * is what the table says (invert / direct) or, unsaid, the end it is first
+  * seen near - a pedal at rest is at an end of its range, and a foot is not on
+@@ -1010,11 +1235,22 @@ static void pad_rig_merge(void)
+     for (int k = 0; k < PAD_RIG_MAX; k++) {
+         PadRig* r = &s_rig[k];
+         if (!r->joy) continue;
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++        /* Native G29 attach/poll/detach is owned by the host USB worker so the
++         * PPU pad path never touches SDL_Haptic or merges G29 axes into port 0. */
++        if (r->joy == s_native_g29) continue;
++#endif
+         if (!SDL_JoystickGetAttached(r->joy)) {
+             fprintf(stderr, "[cellPad] wheel disconnected (instance %d)\n", (int)r->id);
+             SDL_JoystickClose(r->joy); r->joy = NULL;
+             continue;
+         }
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++        if (gt6_native_g27_enabled() &&
++            SDL_JoystickGetVendor(r->joy) == 0x046d &&
++            SDL_JoystickGetProduct(r->joy) == 0xc24f)
++            continue;
++#endif
+         any = 1;
+         if (log) rig_log_changes(r, k);
+         const PadRigMap* m = &r->map;
+@@ -1190,6 +1426,17 @@ static void pad_sdl_scan(void)
+ {
+     const int n = SDL_NumJoysticks();   /* also refreshes sdl2-compat's index list */
+     for (int idx = 0; idx < n; idx++) {
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++        /* An external SDL controller mapping can classify a G29 as a pad.
++         * Native USB must claim the exact tested device first, otherwise
++         * SDL_IsGameController routes it past the wheel detection entirely. */
++        if (gt6_native_g27_enabled() &&
++            SDL_JoystickGetDeviceVendor(idx) == 0x046d &&
++            SDL_JoystickGetDeviceProduct(idx) == 0xc24f) {
++            pad_rig_consider(idx);
++            continue;
++        }
++#endif
+         if (!SDL_IsGameController(idx)) { pad_rig_consider(idx); continue; }   /* a wheel, perhaps */
+         const SDL_JoystickID id = SDL_JoystickGetDeviceInstanceID(idx);
+         if (id < 0 || pad_sdl_port_of(id) >= 0) continue;
+@@ -1252,8 +1499,26 @@ static void pad_sdl_hotplug(int force)
+     pad_sdl_scan();
+ }
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++static int native_sdl_update(void)
++{
++    static uint64_t last;
++    const uint64_t now = rig_native_clock_ms();
++    if (last && now - last < 8u) return 0;
++    GT6_PERF_BEGIN(sdl_begin);
++    SDL_JoystickUpdate();
++    GT6_PERF_END(GT6_PERF_SDL_UPDATE, sdl_begin);
++    last = now;
++    return 1;
++}
++#endif
++
+ static void pad_poll_sdl2(void)
+ {
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    if (gt6_native_g27_enabled()) (void)native_sdl_update();
++    else
++#endif
+     SDL_GameControllerUpdate();
+     pad_sdl_hotplug(0);
+ 
+@@ -1439,6 +1704,97 @@ static void pad_poll_backend(void)
+     pad_unlock();
+ }
+ 
++#if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
++/* The native USB path must keep sampling its physical wheel even if the
++ * guest never initializes cellPad, or stops polling it after selecting G27.
++ * This flag means the host tick (or preserved ownership across cellPadEnd)
++ * owns the shared SDL backend. Protected by pad_lock. */
++static int s_native_host_backend_owned;
++
++/* Called by the native USB input worker, independently of rendering/cellPad.
++ * pad_lock is held ONLY to sample SDL joystick state and manage s_rig[];
++ * pad_lock is released BEFORE gt6_native_g27_poll / gt6_usb_sync_ffb_tick /
++ * SDL_Haptic* so DirectInput/G HUB stalls can never block cellPadGetData(). */
++void gt6_native_g27_host_tick(void)
++{
++    if (!gt6_native_g27_enabled()) return;
++    if (!pad_lock_try()) {
++        GT6_PERF_EVENT(GT6_PERF_HOST_LOCK_SKIP);
++        return; /* never block the frame clock on guest input */
++    }
++    GT6_PERF_BEGIN(host_begin);
++    if (!s_pad_initialized && !s_native_host_backend_owned) {
++        pad_init_backend();
++        s_native_host_backend_owned = 1;
++        fprintf(stderr, "[gt6-native-usb] host wheel sampler active (independent of cellPad)\n");
++    }
++    if (!native_sdl_update()) {
++        GT6_PERF_END(GT6_PERF_PAD_SERVICE, host_begin);
++        pad_unlock();
++        return;
++    }
++    pad_sdl_hotplug(0);
++    PadNativePollPlan plan;
++    memset(&plan, 0, sizeof plan);
++    int do_detach = 0;
++    for (int i = 0; i < PAD_RIG_MAX; ++i) {
++        PadRig* r = &s_rig[i];
++        if (!r->joy) continue;
++        if (!SDL_JoystickGetAttached(r->joy)) {
++            if (r->joy == s_native_g29) {
++                s_native_closing_joy = r->joy;
++                __atomic_store_n(&s_native_g29, NULL, __ATOMIC_RELEASE);
++                ++s_native_detach_pending;
++                do_detach = 1;
++                r->joy = NULL;
++            } else {
++                SDL_JoystickClose(r->joy);
++                r->joy = NULL;
++            }
++            continue;
++        }
++        (void)rig_native_sample_locked(r, &plan);
++    }
++    GT6_PERF_END(GT6_PERF_PAD_SERVICE, host_begin);
++    pad_unlock();
++
++    rig_native_finish_unlocked(&plan, do_detach);
++}
++
++/* Normal process shutdown is independent of the guest's cellPadEnd or USB
++ * device removal. Disarm the motor while the joystick and SDL haptic handle
++ * still exist. The input worker must be joined before calling this function. */
++void gt6_native_g27_host_shutdown(void)
++{
++    pad_lock();
++    SDL_Joystick* const detach_joy = s_native_g29;
++    pad_unlock();
++
++    if (detach_joy) {
++        ffb_lock();
++        gt6_native_g27_detach();
++        gt6_sdl_ffb_close(&s_native_haptic);
++        if (s_native_owns_haptic_init) SDL_QuitSubSystem(SDL_INIT_HAPTIC);
++        s_native_owns_haptic_init = 0;
++        ffb_unlock();
++    }
++
++    pad_lock();
++    if (detach_joy && s_native_g29 == detach_joy) {
++        s_native_throttle_ready = 0;
++        s_native_brake_ready = 0;
++        s_native_clutch_ready = 0;
++        s_native_last_sample = 0;
++        __atomic_store_n(&s_native_g29, NULL, __ATOMIC_RELEASE);
++    }
++    if (!s_pad_initialized && s_native_host_backend_owned) {
++        pad_shutdown_backend();
++        s_native_host_backend_owned = 0;
++    }
++    pad_unlock();
++}
++#endif
++
+ /* ---------------------------------------------------------------------------
+  * API implementations
+  * -----------------------------------------------------------------------*/
+@@ -1447,9 +1803,6 @@ s32 cellPadInit(u32 max_connect)
+ {
+     printf("[cellPad] Init(max_connect=%u)\n", max_connect);
+ 
+-    if (s_pad_initialized)
+-        return CELL_PAD_ERROR_ALREADY_OPENED;
+-
+     /* The bound is the 127-slot pad table, not the 7 ports: larger requests
+      * are accepted and clamped. Resistance: Fall of Man asks for 8; rejected,
+      * the library stayed closed, every GetInfo failed and the title never
+@@ -1457,14 +1810,25 @@ s32 cellPadInit(u32 max_connect)
+     if (max_connect == 0 || max_connect > 127)
+         return CELL_PAD_ERROR_INVALID_PARAMETER;
+ 
++    pad_lock();
++    if (s_pad_initialized) {
++        pad_unlock();
++        return CELL_PAD_ERROR_ALREADY_OPENED;
++    }
++
+     s_pad_initialized = 1;
+     s_max_connect = max_connect > CELL_PAD_MAX_PORT_NUM ? CELL_PAD_MAX_PORT_NUM : max_connect;
+     memset(s_port_setting, 0, sizeof(s_port_setting));
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++)
+         pad_host_release(&s_host_state[i]);
+-
+-    pad_lock();
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    memset(s_ldd, 0, sizeof s_ldd);
++#endif
++#if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
++    if (!s_native_host_backend_owned) pad_init_backend();
++#else
+     pad_init_backend();
++#endif
+     pad_unlock();
+ 
+     /* Do an initial poll to detect connected controllers */
+@@ -1483,15 +1847,31 @@ s32 cellPadEnd(void)
+ {
+     printf("[cellPad] End()\n");
+ 
+-    if (!s_pad_initialized)
++    pad_lock();
++    if (!s_pad_initialized) {
++        pad_unlock();
+         return CELL_PAD_ERROR_NOT_OPENED;
++    }
+ 
+-    pad_lock();
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    memset(s_ldd, 0, sizeof s_ldd);
++#endif
++#if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
++    if (s_native_host_backend_owned || gt6_native_g27_enabled() || s_native_g29 != NULL) {
++        /* Keep SDL and s_rig alive while the native G27 worker owns or actively
++         * references it; only close host controller pads. */
++        s_native_host_backend_owned = 1;
++        for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) pad_sdl_close(i, 0);
++    } else {
++        pad_shutdown_backend();
++    }
++#else
+     pad_shutdown_backend();
+-    pad_unlock();
+-
++#endif
+     s_pad_initialized = 0;
+     s_max_connect = 0;
++    pad_unlock();
++
+     return CELL_OK;
+ }
+ 
+@@ -1522,6 +1902,22 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
+     CellPadData _d; CellPadData* data = &_d;
+     memset(data, 0, sizeof(CellPadData));
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    /* Deliver the guest driver's exact report once, then len=0 until a
++     * subsequent DataInsert. Never derive this logical device from SDL. */
++    if (pad_is_ldd(port_no)) {
++        pad_lock();
++        if (pad_is_ldd(port_no)) {
++            *data = s_ldd[port_no].data;
++            if (!s_ldd[port_no].fresh) data->len = 0;
++            s_ldd[port_no].fresh = 0;
++            pad_unlock();
++            goto emit;
++        }
++        pad_unlock();
++    }
++#endif
++
+     /* Poll fresh state */
+     pad_poll_backend();
+ 
+@@ -1923,8 +2319,14 @@ s32 cellPadGetInfo(CellPadInfo2* info)
+      * it ever finished booting. Both entry points describe the same hardware
+      * and have to answer the same way. */
+     u32 connected = 0;
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    for (u32 i = 0; i < s_max_connect && i < CELL_PAD_MAX_PORT_NUM; i++)
++        if (pad_is_ldd(i) || (i < PAD_MAX_HOST_PORTS &&
++            (s_host_state[i].connected || i == 0))) connected++;
++#else
+     for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++)
+         if (s_host_state[i].connected || i == 0) connected++;
++#endif
+ 
+     vm_write32(gaddr + 0x00, s_max_connect);
+     vm_write32(gaddr + 0x04, connected);
+@@ -1934,10 +2336,19 @@ s32 cellPadGetInfo(CellPadInfo2* info)
+      * Packed for 7 ports, status landed at 0x28 and GH3 -- which reads
+      * info+0x208+port -- saw port 0 disconnected and never polled the pad. */
+     for (u32 i = 0; i < CELL_PAD_MAX_PORT_NUM; i++) {
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++        const int logical = i < s_max_connect && pad_is_ldd(i);
++        int host = i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
++                   (s_host_state[i].connected || i == 0);
++        int on = logical || host;
++        vm_write16(gaddr + 0x00C + i * 2, host && !logical ? 0x054C : 0);
++        vm_write16(gaddr + 0x10A + i * 2, host && !logical ? 0x0268 : 0);
++#else
+         int on = (i < s_max_connect && i < PAD_MAX_HOST_PORTS &&
+                   (s_host_state[i].connected || i == 0));
+         vm_write16(gaddr + 0x00C + i * 2, on ? 0x054C : 0);   /* vendor: Sony  */
+         vm_write16(gaddr + 0x10A + i * 2, on ? 0x0268 : 0);   /* product: DS3  */
++#endif
+         vm_write8(gaddr + 0x208 + i, (u8)((on ? CELL_PAD_STATUS_CONNECTED : 0) | pad_status_take(i)));
+     }
+     return CELL_OK;
+@@ -1960,7 +2371,23 @@ s32 cellPadGetInfo2(CellPadInfo2* info_guest)
+     info->max_connect = s_max_connect;
+ 
+     u32 connected = 0;
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    for (u32 i = 0; i < s_max_connect && i < CELL_PAD_MAX_PORT_NUM; i++) {
++        if (pad_is_ldd(i)) {
++            info->port_status[i] = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
++            info->port_setting[i] = s_port_setting[i];
++            info->device_capability[i] = GT6_LDD_CAPS;
++            info->device_type[i] = CELL_PAD_DEV_TYPE_LDD;
++            connected++;
++            continue;
++        }
++        if (i >= PAD_MAX_HOST_PORTS) {
++            info->port_status[i] = pad_status_take(i);
++            continue;
++        }
++#else
+     for (u32 i = 0; i < s_max_connect && i < PAD_MAX_HOST_PORTS; i++) {
++#endif
+         /* Always present a virtual pad on port 0 (standard emulator behavior) so
+          * boot flows that block until a controller is connected can proceed even
+          * with no physical device attached. */
+@@ -2017,6 +2444,17 @@ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info_guest)
+ 
+     u32 connected = 0;
+     for (u32 i = 0; i < s_max_connect && i < CELL_PAD_MAX_PORT_NUM; i++) {
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++        if (pad_is_ldd(i)) {
++            info->port_status[i] = CELL_PAD_STATUS_CONNECTED | pad_status_take(i);
++            info->port_setting[i] = s_port_setting[i];
++            info->device_capability[i] = GT6_LDD_CAPS;
++            info->device_type[i] = CELL_PAD_DEV_TYPE_LDD;
++            info->pclass_type[i] = CELL_PAD_PCLASS_TYPE_STANDARD;
++            connected++;
++            continue;
++        }
++#endif
+         /* Same virtual-pad-on-port-0 rule as cellPadGetInfo2, so both views of
+          * the ports agree (a game that cross-checks them must see one truth). */
+         if ((i < PAD_MAX_HOST_PORTS && s_host_state[i].connected) || i == 0) {
+@@ -2141,6 +2579,12 @@ s32 cellPadGetCapabilityInfo(u32 port_no, CellPadCapabilityInfo* info)
+     for (u32 i = 0; i < CELL_PAD_MAX_CODES; i++)
+         vm_write32(info_ea + i * 4, 0);
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    if (pad_is_ldd(port_no)) {
++        vm_write32(info_ea, GT6_LDD_CAPS);
++        return CELL_OK;
++    }
++#endif
+     /* Report standard DualShock 3 capabilities */
+     vm_write32(info_ea, CELL_PAD_CAPABILITY_PS3_CONFORMITY
+                         | CELL_PAD_CAPABILITY_PRESS_MODE
+@@ -2161,8 +2605,13 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+ 
+     param = GUEST_PTR(param, CellPadActParam*);
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    if (port_no >= PAD_MAX_HOST_PORTS || pad_is_ldd(port_no))
++        return CELL_OK; /* native wheel effects travel over USB OUT */
++#else
+     if (port_no >= PAD_MAX_HOST_PORTS)
+         return CELL_OK;
++#endif
+ 
+     u16 lo, hi;
+     pad_rumble_levels(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+@@ -2197,6 +2646,111 @@ s32 cellPadClearBuf(u32 port_no)
+     if (port_no >= CELL_PAD_MAX_PORT_NUM)
+         return CELL_PAD_ERROR_INVALID_PARAMETER;
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    pad_lock();
++    if (pad_is_ldd(port_no)) s_ldd[port_no].fresh = 0;
++    pad_unlock();
++#endif
+     /* Nothing to clear in our implementation -- state is polled fresh */
+     return CELL_OK;
+ }
++
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++/* PS3 logical-device-driver API. The port/handle model and preference for
++ * unused high ports agree with the GT5 native wheel implementation.
++ * The data itself comes exclusively from the guest driver over CellPadData. */
++#ifndef CELL_PAD_ERROR_TOO_MANY_DEVICES
++#define CELL_PAD_ERROR_TOO_MANY_DEVICES (CELL_ERROR_BASE_PAD | 0x09)
++#endif
++s32 cellPadLddRegisterController(void)
++{
++    pad_lock();
++    if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
++    int chosen = -1;
++    for (int p = PAD_MAX_HOST_PORTS; p < (int)s_max_connect; p++)
++        if (!pad_is_ldd((u32)p)) { chosen = p; break; }
++    for (int p = (int)s_max_connect - 1; chosen < 0 && p >= 1; p--)
++        if (!pad_is_ldd((u32)p) && (p >= PAD_MAX_HOST_PORTS || !s_host_state[p].connected))
++            chosen = p;
++    if (chosen < 0) {
++        pad_unlock();
++        return CELL_PAD_ERROR_TOO_MANY_DEVICES;
++    }
++    PadLogicalDevice* ld = &s_ldd[chosen];
++    memset(&ld->data, 0, sizeof ld->data);
++    ld->fresh = 0;
++    s_port_setting[chosen] = 0;
++    __atomic_store_n(&ld->used, 1, __ATOMIC_RELEASE);
++    __atomic_store_n(&ld->changed, 1, __ATOMIC_RELEASE);
++    pad_unlock();
++    return chosen;
++}
++
++s32 cellPadLddUnregisterController(s32 handle)
++{
++    if (handle < 0 || handle >= CELL_PAD_MAX_PORT_NUM) return CELL_PAD_ERROR_INVALID_PARAMETER;
++    pad_lock();
++    if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
++    if (!pad_is_ldd((u32)handle)) { pad_unlock(); return CELL_PAD_ERROR_NO_DEVICE; }
++    PadLogicalDevice* ld = &s_ldd[handle];
++    __atomic_store_n(&ld->used, 0, __ATOMIC_RELEASE);
++    __atomic_store_n(&ld->changed, 1, __ATOMIC_RELEASE);
++    ld->fresh = 0;
++    memset(&ld->data, 0, sizeof ld->data);
++    s_port_setting[handle] = 0;
++    pad_unlock();
++    return CELL_OK;
++}
++
++s32 cellPadLddDataInsert(s32 handle, CellPadData* data_guest)
++{
++    if (handle < 0 || handle >= CELL_PAD_MAX_PORT_NUM || !data_guest)
++        return CELL_PAD_ERROR_INVALID_PARAMETER;
++    const u32 ea = (u32)(uintptr_t)data_guest;
++    const s32 len = (s32)vm_read32(ea);
++    if (len < 0 || len > CELL_PAD_MAX_CODES) return CELL_PAD_ERROR_INVALID_PARAMETER;
++    pad_lock();
++    if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
++    if (!pad_is_ldd((u32)handle)) { pad_unlock(); return CELL_PAD_ERROR_NO_DEVICE; }
++    PadLogicalDevice* ld = &s_ldd[handle];
++    ld->data.len = len;
++    for (unsigned i = 0; i < CELL_PAD_MAX_CODES; i++)
++        ld->data.button[i] = vm_read16(ea + 4 + 2 * i);
++    ld->fresh = len != 0;
++    pad_unlock();
++    return CELL_OK;
++}
++
++s32 cellPadLddGetPortNo(s32 handle)
++{
++    pad_lock();
++    if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
++    if (handle < 0 || !pad_is_ldd((u32)handle)) { pad_unlock(); return CELL_PAD_ERROR_INVALID_PARAMETER; }
++    pad_unlock();
++    return handle;
++}
++#else
++s32 cellPadLddRegisterController(void)
++{
++    return CELL_PAD_ERROR_NO_DEVICE;
++}
++
++s32 cellPadLddUnregisterController(s32 handle)
++{
++    (void)handle;
++    return CELL_PAD_ERROR_NO_DEVICE;
++}
++
++s32 cellPadLddDataInsert(s32 handle, CellPadData* data_guest)
++{
++    (void)handle;
++    (void)data_guest;
++    return CELL_PAD_ERROR_NO_DEVICE;
++}
++
++s32 cellPadLddGetPortNo(s32 handle)
++{
++    (void)handle;
++    return CELL_PAD_ERROR_INVALID_PARAMETER;
++}
++#endif
+diff --git a/libs/input/cellPad.h b/libs/input/cellPad.h
+index b35fcb6..285301c 100644
+--- a/libs/input/cellPad.h
++++ b/libs/input/cellPad.h
+@@ -179,6 +179,11 @@ s32 cellPadEnd(void);
+ /* NID: 0x8B72CBA1 */
+ s32 cellPadGetData(u32 port_no, CellPadData* data);
+ 
++s32 cellPadLddRegisterController(void);
++s32 cellPadLddUnregisterController(s32 handle);
++s32 cellPadLddDataInsert(s32 handle, CellPadData* data);
++s32 cellPadLddGetPortNo(s32 handle);
++
+ /* NID: 0x8B8013DA */
+ s32 cellPadGetInfo2(CellPadInfo2* info);
+ s32 cellPadPeriphGetInfo(CellPadPeriphInfo* info);
+diff --git a/runtime/ppu/ppu_hle.cpp b/runtime/ppu/ppu_hle.cpp
+index ed06ea4..d51a6d2 100644
+--- a/runtime/ppu/ppu_hle.cpp
++++ b/runtime/ppu/ppu_hle.cpp
+@@ -26,6 +26,10 @@
+ #include <stdlib.h>       /* getenv */
+ #include <stdint.h>
+ #include <stdio.h>
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++#include "gt6_usb_hle_trace.h"
++static volatile int g_gt6_native_g27_active = 0;
++#endif
+ #include <stdlib.h>       /* getenv, atoi (boot trace) */
+ 
+ /* Single flat NID -> handler table (all modules share it; resolution is by
+@@ -288,6 +292,10 @@ static void hle_top_note(uint32_t nid, const char* name, const ppu_context* ctx,
+ extern "C" uint32_t ppu_prof_resolve_host(void* ra);
+ extern "C" void ps3_hle_call(uint32_t nid, ppu_context* ctx)
+ {
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    if (g_gt6_native_g27_active)
++        gt6_usb_hle_trace(nid, ctx);
++#endif
+     if (const hle_fast_fn f = hle_fast(nid))
+         if (f(ctx)) return;
+ 
+@@ -906,6 +914,12 @@ extern "C" void ppu_hle_register_all(void) {}
+ 
+ extern "C" void ppu_hle_init(void)
+ {
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    {
++        const char* t = getenv("GT6_USB_HLE_TRACE");
++        g_gt6_native_g27_active = (t && *t && !(t[0] == '0' && t[1] == '\0')) ? 1 : 0;
++    }
++#endif
+     ppu_hle_register_all();
+ 
+     /* The generated registration unit is per-game and easy to leave out: the
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+index 3dfca55..55f26ec 100644
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -4676,6 +4676,56 @@ extern "C" uint64_t ppu_guest_call(uint32_t opd_addr,
+     return ctx.gpr[3];
+ }
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++/* GT6 native USB callback adapter. The existing ppu_guest_call returns 0
++ * both when a guest callback returned 0 and when its OPD was unregistered.
++ * Never confuse those conditions when probing a guest wheel driver.
++ *
++ * This function is only called by GT6's opt-in, ABI-complete HLE integration.
++ * It must run on a valid guest/HLE thread, not the SDL polling thread. */
++extern "C" int gt6_ppu_guest_call_checked(uint32_t opd, const uint64_t args[8],
++                                            uint64_t* result_r3)
++{
++    if (!args || !result_r3) return 0;
++    *result_r3 = 0;
++    if (!vm_base || opd < 0x10000u || opd > UINT32_MAX - 8u ||
++        (ppu_vm_size && (uint64_t)opd + 8u > ppu_vm_size)) return 0;
++#ifdef _WIN32
++    /* ppu_vm_size == 0 on Windows: reserved 4 GB is NOT proof that this
++     * particular OPD is backed by readable committed pages. */
++    const uintptr_t end = (uintptr_t)(vm_base + opd) + 8u;
++    uintptr_t at = (uintptr_t)(vm_base + opd);
++    while (at < end) {
++        MEMORY_BASIC_INFORMATION mem;
++        if (!VirtualQuery((const void*)at, &mem, sizeof mem) ||
++            mem.State != MEM_COMMIT ||
++            (mem.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
++        const DWORD protect = mem.Protect & 0xffu;
++        const int readable = protect == PAGE_READONLY ||
++                             protect == PAGE_READWRITE ||
++                             protect == PAGE_WRITECOPY ||
++                             protect == PAGE_EXECUTE_READ ||
++                             protect == PAGE_EXECUTE_READWRITE ||
++                             protect == PAGE_EXECUTE_WRITECOPY;
++        if (!readable) return 0;
++        const uintptr_t next = (uintptr_t)mem.BaseAddress + mem.RegionSize;
++        if (next <= at) return 0;
++        at = next;
++    }
++#else
++    /* Guest-page commitment is not verified on non-Windows builds. */
++    return 0;
++#endif
++    uint32_t code = 0, toc = 0;
++    if (!ppu_opd_resolve(opd, &code, &toc) || !ppu_lookup(code)) return 0;
++    /* Resolve successful, registered guest OPD before interpreting r3.
++     * Reject unknown functions instead of silently returning CELL_OK. */
++    *result_r3 = ppu_guest_call(opd, args[0], args[1], args[2], args[3],
++                               args[4], args[5], args[6], args[7]);
++    return 1;
++}
++#endif
++
+ /* Call a guest function by an already-resolved {code, toc} pair. Used for
+  * callbacks whose OPD is captured at registration time and may later be
+  * clobbered in guest memory (e.g. the GCM flip/vblank handler OPDs). Same
+diff --git a/runtime/syscalls/lv2_register.c b/runtime/syscalls/lv2_register.c
+index b904d04..1273b72 100644
+--- a/runtime/syscalls/lv2_register.c
++++ b/runtime/syscalls/lv2_register.c
+@@ -24,6 +24,9 @@
+ #include "sys_memory.h"
+ #include "sys_vm.h"
+ #include "sys_fs.h"
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++#include "gt6_native_runtime.h"
++#endif
+ extern void sys_rsx_init(lv2_syscall_table* tbl);   /* libs/video/sys_rsx.c */
+ extern void sys_raw_spu_init(lv2_syscall_table* tbl);   /* runtime/spu/spu_raw.c */
+ extern void spu_raw_note_image(uint32_t src_ea, uint32_t entry);
+@@ -3083,6 +3086,11 @@ void lv2_register_all_syscalls(lv2_syscall_table* tbl)
+ 
+     /* USB daemon event receive -- blocking on hardware; see the handler. */
+     lv2_syscall_register(tbl, 540, sys_usbd_receive_event_handler);
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    /* GT6-specific opt-in replaces ONLY selected USB syscalls. Other titles
++     * and the ps1_netemu #540 workaround keep their original behaviour. */
++    gt6_native_g27_register_syscalls(tbl);
++#endif
+ 
+     /* SPU syscalls — we don't execute SPU code but the PPU-side wrappers
+      * need consistent IDs and out-params. See the stateful group tracker
+diff --git a/runtime/syscalls/sys_memory.c b/runtime/syscalls/sys_memory.c
+index 9ce9e25..ec8866c 100644
+--- a/runtime/syscalls/sys_memory.c
++++ b/runtime/syscalls/sys_memory.c
+@@ -102,34 +102,52 @@ static uint32_t user_address(uint32_t size, uint32_t alignment)
+     }
+ }
+ 
+-int64_t sys_memory_allocate(ppu_context* ctx)
++/* Existing allocation accounting and ELF-range checks shared with the GT6
++ * virtual USB descriptor page. Call only with s_bump_lock held. */
++static uint32_t user_allocate_locked(uint32_t size, uint32_t alignment)
+ {
+-    uint64_t requested = LV2_ARG_U64(ctx, 0);
+-    uint32_t flags = LV2_ARG_U32(ctx, 1);
+-    uint32_t addr_out = LV2_ARG_PTR(ctx, 2);
+-    uint32_t alignment = (flags & SYS_MEMORY_PAGE_SIZE_1M) ? 0x100000u : 0x10000u;
+-    uint64_t rounded = (requested + alignment - 1u) & ~(uint64_t)(alignment - 1u);
+-    if (!requested || requested > UINT32_MAX || !rounded || rounded > UINT32_MAX)
+-        return (int64_t)(int32_t)CELL_EINVAL;
+-    uint32_t size = (uint32_t)rounded;
+-    bump_lock();
+-    if (size > SYS_MEM_USER_TOTAL - s_total_allocated) {
+-        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
+-    }
++    if (!size || size > SYS_MEM_USER_TOTAL - s_total_allocated) return 0;
+     int slot = -1;
+     for (int i = 0; i < SYS_MEMORY_ALLOC_MAX; ++i)
+         if (!g_sys_mem_allocs[i].active) { slot = i; break; }
+     uint32_t addr = slot < 0 ? 0 : user_address(size, alignment);
+-    if (!addr || vm_commit(addr, size) != CELL_OK) {
+-        bump_unlock(); return (int64_t)(int32_t)CELL_ENOMEM;
+-    }
++    if (!addr || vm_commit(addr, size) != CELL_OK) return 0;
+     memset(vm_to_host(addr), 0, size);
+     sys_mem_alloc_info* a = &g_sys_mem_allocs[slot];
+     a->active = 1; a->addr = addr; a->size = size;
+     a->container_id = 0; a->page_size = alignment;
+     s_total_allocated += size;
+     if (addr + size > g_sys_mem_bump_ptr) g_sys_mem_bump_ptr = addr + size;
++    return addr;
++}
++
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++/* GT6-only caller, invoked at cellUsbdInit after the PPU VM is ready.
++ * One 64-KiB tracked allocation stays owned for the process lifetime.
++ * IMPORTANT: Do NOT replace this with vm_commit at a hardcoded guest EA. */
++uint32_t gt6_native_guest_alloc_descriptor_page(void)
++{
++    bump_lock();
++    const uint32_t addr = user_allocate_locked(0x10000u, 0x10000u);
+     bump_unlock();
++    return addr;
++}
++#endif
++
++int64_t sys_memory_allocate(ppu_context* ctx)
++{
++    uint64_t requested = LV2_ARG_U64(ctx, 0);
++    uint32_t flags = LV2_ARG_U32(ctx, 1);
++    uint32_t addr_out = LV2_ARG_PTR(ctx, 2);
++    uint32_t alignment = (flags & SYS_MEMORY_PAGE_SIZE_1M) ? 0x100000u : 0x10000u;
++    uint64_t rounded = (requested + alignment - 1u) & ~(uint64_t)(alignment - 1u);
++    if (!requested || requested > UINT32_MAX || !rounded || rounded > UINT32_MAX)
++        return (int64_t)(int32_t)CELL_EINVAL;
++    uint32_t size = (uint32_t)rounded;
++    bump_lock();
++    const uint32_t addr = user_allocate_locked(size, alignment);
++    bump_unlock();
++    if (!addr) return (int64_t)(int32_t)CELL_ENOMEM;
+     fprintf(stderr, "[sys_memory] allocate(size=0x%X, flags=0x%X) -> 0x%08X\n", size, flags, addr);
+     if (addr_out) write_be32(addr_out, addr);
+     return CELL_OK;

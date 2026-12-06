@@ -1,0 +1,258 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 956096b..f512b00 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -495,6 +495,11 @@ typedef struct {
+         u64 entered, returned, reset, direct_hashes;
+     } texture_watch;
+     u32                        n_textures;
++    /* Lazy LRU selection: hits still update only last_use_serial. */
++    u16                        tex_lru_heap[MAX_TEXTURES];
++    u64                        tex_lru_stamps[MAX_TEXTURES];
++    u32                        tex_lru_count;
++    u64                        tex_lru_last_victim_use;
+     vtexcache_t                vtex[MAX_VTEX];
+     u32                        n_vtex;
+     ID3D12Resource*            retired_textures[MAX_RETIRED_TEXTURES];
+@@ -2525,6 +2530,7 @@ static u32 sampler_slot(const rsx_dsp_texture* t, u32 unit)
+  * + 1 in eight bits (SMP_RING_TABLES is 128). LD_SMP_LINEAR=1 = the walk. */
+ static u8  g_smp_tab_hash[512];
+ static u32 g_smp_tab_hashed;                /* how many of the ring's tables are in the hash */
++static u32 g_smp_tab_last;                  /* last matching table + 1, validated before reuse */
+ static u32 smp_tab_hash_of(const u32* slots)
+ {
+     u32 h = 2166136261u;
+@@ -2534,11 +2540,16 @@ static u32 smp_tab_hash_of(const u32* slots)
+ /* The table's place in the ring, or -1. */
+ static int sampler_table_find(const u32 slots[SMP_TABLE_SIZE])
+ {
+-    static int linear = -1;
+-    if (linear < 0) linear = getenv("LD_SMP_LINEAR") ? 1 : 0;
++    static int linear = -1, memo = -1;
++    if (linear < 0) {
++        linear = getenv("LD_SMP_LINEAR") ? 1 : 0;
++        const char* e = getenv("LD_SMP_LAST");
++        memo = !(e && *e == '0');
++    }
+     if (g_smp_tab_hashed > g.smp_ring_used) {
+         memset(g_smp_tab_hash, 0, sizeof g_smp_tab_hash);
+         g_smp_tab_hashed = 0;
++        g_smp_tab_last = 0;
+     }
+     if (g.n_samplers >= SMP_CACHE_SLOTS)
+         for (u32 i = 0; i < SMP_TABLE_SIZE; ++i)
+@@ -2548,6 +2559,12 @@ static int sampler_table_find(const u32 slots[SMP_TABLE_SIZE])
+             if (memcmp(g.smp_ring_slots[i], slots, sizeof(g.smp_ring_slots[i])) == 0) return (int)i;
+         return -1;
+     }
++    /* Consecutive draws often share the samplers. The full-ring preflight
++     * also immediately looks up the same table again. A verified row avoids
++     * hashing sixteen slots and probing; recycled slots cannot match by ID alone. */
++    if (memo && g_smp_tab_last && g_smp_tab_last <= g.smp_ring_used &&
++        memcmp(g.smp_ring_slots[g_smp_tab_last - 1u], slots, sizeof g.smp_ring_slots[0]) == 0)
++        return (int)(g_smp_tab_last - 1u);
+     for (; g_smp_tab_hashed < g.smp_ring_used; g_smp_tab_hashed++) {
+         u32 h = smp_tab_hash_of(g.smp_ring_slots[g_smp_tab_hashed]);
+         while (g_smp_tab_hash[h]) h = (h + 1u) & 511u;
+@@ -2555,7 +2572,10 @@ static int sampler_table_find(const u32 slots[SMP_TABLE_SIZE])
+     }
+     for (u32 h = smp_tab_hash_of(slots); g_smp_tab_hash[h]; h = (h + 1u) & 511u) {
+         const u32 i = (u32)g_smp_tab_hash[h] - 1u;
+-        if (memcmp(g.smp_ring_slots[i], slots, sizeof(g.smp_ring_slots[i])) == 0) return (int)i;
++        if (memcmp(g.smp_ring_slots[i], slots, sizeof(g.smp_ring_slots[i])) == 0) {
++            g_smp_tab_last = i + 1u;
++            return (int)i;
++        }
+     }
+     return -1;
+ }
+@@ -2579,6 +2599,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE sampler_table(const u32 slots[SMP_TABLE_SIZE]
+     const u32 base = g.smp_ring_used++ * SMP_TABLE_SIZE;
+     memcpy(g.smp_ring_slots[base / SMP_TABLE_SIZE], slots,
+            sizeof(g.smp_ring_slots[0]));
++    g_smp_tab_last = base / SMP_TABLE_SIZE + 1u;
+     D3D12_CPU_DESCRIPTOR_HANDLE dst;
+     D3D12_CPU_DESCRIPTOR_HANDLE src[SMP_TABLE_SIZE];
+     const UINT dst_size = SMP_TABLE_SIZE;
+@@ -5571,6 +5592,7 @@ static void ld_vram_tick(void)
+                 evicted_now++;
+             }
+             g_ld_vram_evict += evicted_now;
++            if (evicted_now) g.tex_lru_count = 0;
+         }
+     }
+ 
+@@ -5586,6 +5608,87 @@ static void ld_vram_tick(void)
+             g_ld_vram_free_n, g_ld_vram_pressure, g_ld_frames);
+ }
+ 
++/* The cache's original LRU policy scans every large record on each miss
++ * once full. Keep a min-heap of lower bounds on use serials instead. Hits
++ * retain exactly their existing work; only victim selection repairs the
++ * heap. A root that has not been touched since its snapshot is the exact
++ * oldest slot. Equal serials keep the original lowest-index tie break. */
++_Static_assert(MAX_TEXTURES <= 65535u, "tex_lru_heap u16 index capacity");
++
++static int ld_tex_lru_less(u32 a, u32 b)
++{
++    const u64 sa = g.tex_lru_stamps[a], sb = g.tex_lru_stamps[b];
++    return sa < sb || (sa == sb && a < b);
++}
++
++static void ld_tex_lru_sift(u32 at)
++{
++    const u32 count = g.tex_lru_count;
++    const u16 slot = g.tex_lru_heap[at];
++    for (u32 child = at * 2u + 1u; child < count; child = at * 2u + 1u) {
++        if (child + 1u < count &&
++            ld_tex_lru_less(g.tex_lru_heap[child + 1u], g.tex_lru_heap[child]))
++            child++;
++        if (!ld_tex_lru_less(g.tex_lru_heap[child], slot)) break;
++        g.tex_lru_heap[at] = g.tex_lru_heap[child];
++        at = child;
++    }
++    g.tex_lru_heap[at] = slot;
++}
++
++static void ld_tex_lru_rebuild(void)
++{
++    g.tex_lru_count = g.n_textures;
++    for (u32 i = 0; i < g.n_textures; ++i) {
++        g.tex_lru_heap[i] = (u16)i;
++        g.tex_lru_stamps[i] = g.textures[i].last_use_serial;
++    }
++    for (u32 i = g.tex_lru_count / 2u; i > 0; --i)
++        ld_tex_lru_sift(i - 1u);
++}
++
++static u32 ld_tex_lru_linear(void)
++{
++    u32 index = 0;
++    for (u32 i = 1; i < g.n_textures; ++i)
++        if (g.textures[i].last_use_serial < g.textures[index].last_use_serial)
++            index = i;
++    return index;
++}
++
++static u32 ld_tex_lru_victim(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("LD_TEX_LRU_HEAP");
++        enabled = !(e && e[0] == '0' && !e[1]);
++    }
++    if (!enabled || g.n_textures <= 128u)
++        return ld_tex_lru_linear();
++    const u64 use = g_ld_texture_use_serial;
++    const u64 gap = use - g.tex_lru_last_victim_use;
++    g.tex_lru_last_victim_use = use;
++    /* When misses are sparse, avoid rebuilding an index that was not
++     * needed for thousands of binds. The next burst can build it once. */
++    if (gap > g.n_textures / 2u) {
++        g.tex_lru_count = 0;
++        return ld_tex_lru_linear();
++    }
++    if (g.tex_lru_count != g.n_textures)
++        ld_tex_lru_rebuild();
++    /* A long period of hits can stale every snapshot. Bound the repair
++     * work before refreshing all lower bounds in one linear heap build. */
++    for (u32 repair = 0; repair < 128u; ++repair) {
++        const u32 slot = g.tex_lru_heap[0];
++        const u64 current = g.textures[slot].last_use_serial;
++        if (current == g.tex_lru_stamps[slot]) return slot;
++        g.tex_lru_stamps[slot] = current;
++        ld_tex_lru_sift(0);
++    }
++    ld_tex_lru_rebuild();
++    return g.tex_lru_heap[0];
++}
++
+ /* Decode a guest texture descriptor into a cached SRV slot.  Unlike the old
+  * descriptor-only cache, re-hash the source once per frame and refresh the
+  * D3D resource when the game rewrites the same guest address. */
+@@ -5772,11 +5875,7 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
+          * so rewriting this CPU cache slot cannot alter earlier draws.
+          */
+         g_ld_texture_cache_full++;
+-        index = 0;
+-        for (u32 i = 1; i < g.n_textures; i++)
+-            if (g.textures[i].last_use_serial <
+-                g.textures[index].last_use_serial)
+-                index = i;
++        index = ld_tex_lru_victim();
+         evicted = g.textures[index].tex;
+         g_ld_texture_cache_evictions++;
+         if (g_ld_texture_cache_full <= 16 ||
+@@ -11524,8 +11623,8 @@ typedef struct {
+  * entry replaced is the one holding an older state of the same program, else the set's ways in turn. */
+ #define LD_VP_MEMO_WAYS 4u
+ #define LD_VP_MEMO_N 1024u             /* LD_VP_MEMO_N / LD_VP_MEMO_WAYS sets, a power of two */
+-#define LD_FP_MEMO_WAYS 2u
+-#define LD_FP_MEMO_N 2048u             /* LD_FP_MEMO_N / LD_FP_MEMO_WAYS sets, a power of two */
++#define LD_FP_MEMO_WAYS 4u
++#define LD_FP_MEMO_N 4096u             /* LD_FP_MEMO_N / LD_FP_MEMO_WAYS sets, a power of two */
+ static ld_vp_memo g_vp_memo[LD_VP_MEMO_N];
+ static struct { u64 head[2]; u32 start, instrs; } g_vp_sig[LD_VP_MEMO_N];   /* what the search reads: 24 bytes an entry */
+ static ld_fp_memo g_fp_memo[LD_FP_MEMO_N];
+@@ -18387,7 +18486,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+          * draw anyway). In a twelve-car Gran Turismo 6 race this was a flush in nearly every frame - 10% of the
+          * drawing thread waiting inside ld_flush (run249). */
+         g.smp_ring_used = 0;
+-        ld_ls_invalidate();
++        /* SetDescriptorHeaps preserves PSO/RTV/RS/VP/SC/Blend/Topo, and sink_end_impl rebinds root tables 1/2/3 unconditionally. */
++        g_ls.heaps[1] = NULL;
+         g_ld_smp_heap_switches++;
+     } else if (srv_full || smp_full) {
+         /* Every descriptor referenced by the old command list is consumed
+diff --git a/libs/video/rsx_texture_typed.h b/libs/video/rsx_texture_typed.h
+index 97fe1e6..14165dc 100644
+--- a/libs/video/rsx_texture_typed.h
++++ b/libs/video/rsx_texture_typed.h
+@@ -12,9 +12,18 @@
+ #include <dxgiformat.h>
+ #include <string.h>
+ 
++/* Guest DEPTH24_D8 is big-endian depth24 followed by an ignored byte.
++ * Preserve full 24-bit precision in typed D3D12 R32_FLOAT uploads. */
++static inline float rsx_depth24_unorm(const u8* pixel)
++{
++    const u32 depth = ((u32)pixel[0] << 16) | ((u32)pixel[1] << 8) | pixel[2];
++    return (float)depth / 16777215.0f;
++}
++
+ typedef struct {
+     DXGI_FORMAT dxgi;
+     u32 bytes, component_bytes;
++    int depth24; /* packed guest D24S8 -> normalized host float */
+     u8 argb[4]; /* source ARGB selector -> raw uploaded component, 4=0, 5=1 */
+ } rsx_typed_texture;
+ 
+@@ -34,6 +43,10 @@ static inline int rsx_typed_texture_format(u32 format, rsx_typed_texture* f)
+     case 0x8B: /* G8B8: two physical bytes, presented as G,R,G,R */
+         f->dxgi = DXGI_FORMAT_R8G8_UNORM; f->bytes = 2;
+         f->argb[0] = f->argb[2] = 1; f->argb[1] = f->argb[3] = 0; break;
++    case 0x90: /* DEPTH24_D8 */
++        f->dxgi = DXGI_FORMAT_R32_FLOAT; f->bytes = f->component_bytes = 4;
++        f->depth24 = 1;
++        memset(f->argb, 0, sizeof(f->argb)); break;
+     case 0x92: /* DEPTH16 */
+         f->dxgi = DXGI_FORMAT_R16_UNORM; f->bytes = f->component_bytes = 2;
+         memset(f->argb, 0, sizeof(f->argb)); break;
+@@ -139,9 +152,14 @@ static inline void rsx_typed_texture_decode(u8* dst, const u8* src,
+             const u8* p = src + (linear ? (size_t)y * pitch + (size_t)x * f->bytes
+                                       : (size_t)(xoff | yoff) * f->bytes);
+             u8* q = row + (size_t)x * f->bytes;
+-            for (u32 c = 0; c < f->bytes; c += f->component_bytes)
+-                for (u32 b = 0; b < f->component_bytes; ++b)
+-                    q[c + b] = p[c + f->component_bytes - 1u - b];
++            if (f->depth24) {
++                const float depth = rsx_depth24_unorm(p);
++                memcpy(q, &depth, sizeof depth);
++            } else {
++                for (u32 c = 0; c < f->bytes; c += f->component_bytes)
++                    for (u32 b = 0; b < f->component_bytes; ++b)
++                        q[c + b] = p[c + f->component_bytes - 1u - b];
++            }
+             xoff = (xoff - xmask) & xmask;
+         }
+     }

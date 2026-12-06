@@ -1,0 +1,986 @@
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index d6d48df..373b11a 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -83,6 +83,27 @@ extern "C" {
+ #define CELL_GCM_SURFACE_TARGET_MRT2  0x17   /* A + B + C */
+ #define CELL_GCM_SURFACE_TARGET_MRT3  0x1F   /* A+B+C+D   */
+ 
++/* B-only exposes physical buffer B as shader output 0. All MRT selectors
++ * start at A; NONE retains A as a placeholder for backends needing one. */
++static inline u32 rsx_primary_color_target(u32 selector)
++{
++    return selector == CELL_GCM_SURFACE_TARGET_1 ? 1u : 0u;
++}
++
++/* Output 0 uses B,G,R,A bytes. Outputs 1..3 use A,R,G,B nibbles.
++ * Return a compact R,G,B,A mask (bits 0..3) for backend write masks. */
++static inline u32 rsx_color_output_mask(u32 primary, u32 mrt, u32 output)
++{
++    if (output == 0u)
++        return ((primary & 0xFF0000u) ? 1u : 0u) |
++               ((primary & 0x00FF00u) ? 2u : 0u) |
++               ((primary & 0x0000FFu) ? 4u : 0u) |
++               ((primary & 0xFF000000u) ? 8u : 0u);
++    if (output >= 4u) return 0u;
++    const u32 nibble = (mrt >> (output * 4u)) & 0xFu;
++    return (nibble >> 1u) | ((nibble & 1u) << 3u);
++}
++
+ /* Viewport (real NV4097 numbering -- the old 0x300/0x304 values actually
+  * belong to the dither/alpha-test block, so viewport rects read garbage). */
+ #define NV4097_SET_VIEWPORT_HORIZONTAL         0x00000A00
+@@ -169,6 +190,8 @@ extern "C" {
+ 
+ /* Color mask */
+ #define NV4097_SET_COLOR_MASK                   0x00000324
++#define NV4097_SET_COLOR_MASK_MRT               0x00000370
++#define NV4097_SET_BLEND_ENABLE_MRT             0x0000036C
+ 
+ /* Alpha test */
+ #define NV4097_SET_ALPHA_TEST_ENABLE            0x00000304
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+index f0549aa..fef9403 100644
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -199,6 +199,14 @@ u32  rsx_dsp_clear_color(const rsx_dispatch* rsx);
+ /* CLEAR_DEPTH_VALUE: depth [8:31], stencil [0:7] */
+ u32  rsx_dsp_clear_zstencil(const rsx_dispatch* rsx);
+ 
++/* Decode the raw clear value in the active zeta format. Zero is a valid
++ * near-plane clear; the dispatcher and FIFO flip already seed reset state. */
++static inline float rsx_dsp_depth_clear_value(u32 value, u32 depth_format)
++{
++    return depth_format == 1u ? (float)(value & 0xFFFFu) / 65535.0f
++                              : (float)(value >> 8) / 16777215.0f;
++}
++
+ /* Surface (render target) state */
+ typedef struct rsx_dsp_surface {
+     u32 color_format;    /* SURFACE_FORMAT color field (5 = A8R8G8B8)      */
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 8dff601..1542c82 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -726,7 +726,7 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+     rsx_dsp_get_surface(&g.rsx, &sf);
+     /* SET_SURFACE_COLOR_TARGET 2 selects B alone; every other value starts at
+      * A, and the MRT selectors add B, C and D on top of it. */
+-    const u32 sel = (sf.color_target == CELL_GCM_SURFACE_TARGET_1) ? 1u : 0u;
++    const u32 sel = rsx_primary_color_target(sf.color_target);
+     const rsx_be_format fmt = eng_surface_format(sf.color_format);
+     const u32 aa_grid = sf.aa_sx | (sf.aa_sy << 8);
+     const u32 first = eng_surface_get(sf.color_location[sel], sf.color_offset[sel],
+@@ -3314,8 +3314,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+          * again gets the far plane back from the next flip, not from here. */
+         const u32 zs = rsx_dsp_reg(&g.rsx, M_ZSTENCIL_CLEAR);
+         const int z16 = sf.depth_format == 1u;
+-        const float depth = z16 ? (float)(zs & 0xFFFFu) / 65535.0f
+-                                : (float)(zs >> 8) / 16777215.0f;
++        const float depth = rsx_dsp_depth_clear_value(zs, sf.depth_format);
+         const u32 handle = g.zdepths[zslot].handle;
+         if (partial) {
+             eng_log_rect_clear("depth", rc, z->w, z->h);
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 1a7adea..956096b 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -184,7 +184,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define MAX_TEXTURES     32768
+ #define MAX_RETIRED_TEXTURES 4096
+ #define MAX_VTEX         64
+-#define MAX_SAMPLERS     128
++#define MAX_SAMPLERS     1024
+ /*
+  * A full live boot carries shader pairs from startup movies, menus, and AUTH
+  * into the orphanage.  The old 256-entry cap was already exhausted there,
+@@ -245,6 +245,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define SRV_BLACK_OPAQUE (SRV_VERTEX_PULL + 1)
+ #define SRV_CPU_HEAP_SLOTS (SRV_VERTEX_PULL + 2)
+ #define SRV_TABLE_SIZE   16
++#define LD_DRAW_SURFACE_CAP (RSX_DSP_NUM_TEXTURES + RSX_DSP_NUM_VERTEX_TEXTURES)
+ /* 8192 since [GT6 0134] (it was 4096): a draw takes one or two tables and one block of each constant ring, and a dense
+  * race start has more than 4,096 of them in a frame - then the ring is full in the middle of the frame and the draw
+  * thread waits for the GPU (ld_flush "descriptor_ring", one to six times in five seconds in the dense-start runs
+@@ -256,6 +257,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define SMP_CACHE_SLOTS  MAX_SAMPLERS
+ _Static_assert(SMP_CACHE_SLOTS <= RSX_SAMPLER_KEY_CAPACITY, "sampler key index capacity");
+ #define SMP_TABLE_SIZE   16
++#define SMP_TRANSIENT_BASE (SMP_CACHE_SLOTS + 1u)
+ /* A shader-visible SAMPLER heap is hard-capped at 2048 descriptors by D3D12
+  * (D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE). SMP_RING_TABLES*SMP_TABLE_SIZE
+  * must stay <= 2048, else CreateDescriptorHeap fails. Identical sampler
+@@ -517,7 +519,7 @@ typedef struct {
+     ID3D12DescriptorHeap*      smp_heap;
+     u32                        smp_step, smp_ring_used;
+     u32                        smp_ring_slots[SMP_RING_TABLES][SMP_TABLE_SIZE];
+-    u64                        smp_keys[SMP_CACHE_SLOTS];
++    rsx_sampler_key_value      smp_keys[SMP_CACHE_SLOTS];
+     u32                        n_samplers;
+     rsx_sampler_key_index      smp_key_index;
+ 
+@@ -1923,6 +1925,8 @@ int rsx_live_draw_enabled(void)
+ #define M_FRONT_FACE         0x1834
+ #define M_CULL_FACE_ENABLE   0x183C
+ #define M_COLOR_MASK         0x0324
++#define M_BLEND_ENABLE_MRT   0x036C
++#define M_COLOR_MASK_MRT     0x0370
+ /* Stencil + scissor (raw NV4097 offsets, same convention as above; RPCS3
+  * gcm_enums.h consulted as a read-only numbering oracle). */
+ #define M_STENCIL_TEST_ENABLE 0x0328
+@@ -1955,6 +1959,8 @@ static D3D12_COMPARISON_FUNC gcm_cmp(u32 f)
+     default:     return D3D12_COMPARISON_FUNC_ALWAYS;
+     }
+ }
++/* Immutable after device initialization. Older drivers retain the existing mapping. */
++static int g_ld_alpha_blend_factor;
+ static D3D12_BLEND gcm_blend_factor(u32 f, int alpha)
+ {
+     switch (f) {
+@@ -1971,8 +1977,8 @@ static D3D12_BLEND gcm_blend_factor(u32 f, int alpha)
+     case 0x0308: return D3D12_BLEND_SRC_ALPHA_SAT;
+     case 0x8001: return D3D12_BLEND_BLEND_FACTOR;
+     case 0x8002: return D3D12_BLEND_INV_BLEND_FACTOR;
+-    case 0x8003: return D3D12_BLEND_BLEND_FACTOR;
+-    case 0x8004: return D3D12_BLEND_INV_BLEND_FACTOR;
++    case 0x8003: return !alpha && g_ld_alpha_blend_factor ? D3D12_BLEND_ALPHA_FACTOR : D3D12_BLEND_BLEND_FACTOR;
++    case 0x8004: return !alpha && g_ld_alpha_blend_factor ? D3D12_BLEND_INV_ALPHA_FACTOR : D3D12_BLEND_INV_BLEND_FACTOR;
+     default:     return D3D12_BLEND_ONE;
+     }
+ }
+@@ -1987,8 +1993,8 @@ static D3D12_BLEND_OP gcm_blend_op(u32 e)
+     }
+ }
+ 
+-/* SURFACE_COLOR_TARGET selector -> number of colour targets written, A first.
+- * 0x02 (B alone) and anything unknown draw to A only, as before. */
++/* SURFACE_COLOR_TARGET selector -> number of bound colour targets.
++ * NONE uses one write-masked placeholder; B alone also uses one RTV. */
+ static u32 ld_rt_count(u32 sel)
+ {
+     switch (sel) {
+@@ -2021,6 +2027,7 @@ typedef struct {
+     u32 stencil_enable, stencil_two_sided;
+     u32 s_func, s_func_mask, s_write_mask, s_fail, s_zfail, s_zpass;
+     u32 bs_func, bs_fail, bs_zfail, bs_zpass;
++    u32 color_mask_mrt, blend_mrt;
+ } render_state_t;
+ #include "rsx_render_state_canonical.h"
+ 
+@@ -2122,6 +2129,12 @@ static void decode_render_state(render_state_t* rs)
+     rs->rt_fp16 = alpha_surface.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16;
+     rs->rt_count = ld_rt_count(alpha_surface.color_target);
+     rs->blend_enable = rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1;
++    if (rs->rt_count > 1u) {
++        rs->color_mask_mrt = rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT) &
++            ((1u << (rs->rt_count * 4u)) - 16u);
++        rs->blend_mrt = rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE_MRT) &
++            ((1u << rs->rt_count) - 2u);
++    }
+     const u32 sf = rsx_dsp_reg(&g.rsx, M_BLEND_SFACTOR);
+     const u32 df = rsx_dsp_reg(&g.rsx, M_BLEND_DFACTOR);
+     const u32 eq = rsx_dsp_reg(&g.rsx, M_BLEND_EQUATION);
+@@ -2148,7 +2161,8 @@ static void decode_render_state(render_state_t* rs)
+      * legitimate game-written "write no color channels" (the character
+      * shadow-mask depth-prime pass). rsx_dispatch_init seeds the nv40
+      * reset default (0x01010101), so never-written reads as all-on. */
+-    rs->color_mask  = rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
++    rs->color_mask  = alpha_surface.color_target == CELL_GCM_SURFACE_TARGET_NONE
++        ? 0u : rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
+     rs->stencil_enable    = rsx_dsp_reg(&g.rsx, M_STENCIL_TEST_ENABLE) & 1;
+     rs->stencil_two_sided = rsx_dsp_reg(&g.rsx, M_TWO_SIDED_STENCIL) & 1;
+     rs->s_func       = rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC);
+@@ -2186,23 +2200,21 @@ static D3D12_STENCIL_OP gcm_stencil_op(u32 op)
+ static void apply_render_state(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+                                const render_state_t* rs)
+ {
+-    D3D12_RENDER_TARGET_BLEND_DESC* b = &pd->BlendState.RenderTarget[0];
+-    /* nv40_3d COLOR_MASK byte layout (Mesa/nouveau nv40_3d.xml.h, MIT/X11):
+-     * B=[0:7] G=[8:15] R=[16:23] A=[24:31]; any nonzero byte = channel on.
+-     * (s31: was hardcoded ENABLE_ALL — the blue-character class' live twin.) */
+-    b->RenderTargetWriteMask =
+-        (((rs->color_mask       ) & 0xFF) ? D3D12_COLOR_WRITE_ENABLE_BLUE  : 0) |
+-        (((rs->color_mask >>  8 ) & 0xFF) ? D3D12_COLOR_WRITE_ENABLE_GREEN : 0) |
+-        (((rs->color_mask >> 16 ) & 0xFF) ? D3D12_COLOR_WRITE_ENABLE_RED   : 0) |
+-        (((rs->color_mask >> 24 ) & 0xFF) ? D3D12_COLOR_WRITE_ENABLE_ALPHA : 0);
+-    if (rs->blend_enable) {
+-        b->BlendEnable   = TRUE;
+-        b->SrcBlend      = gcm_blend_factor(rs->sf_rgb, 0);
+-        b->DestBlend     = gcm_blend_factor(rs->df_rgb, 0);
+-        b->BlendOp       = gcm_blend_op(rs->eq_rgb);
+-        b->SrcBlendAlpha = gcm_blend_factor(rs->sf_a, 1);
+-        b->DestBlendAlpha= gcm_blend_factor(rs->df_a, 1);
+-        b->BlendOpAlpha  = gcm_blend_op(rs->eq_a);
++    const u32 count = rs->rt_count > 1u && rs->rt_count <= 4u ? rs->rt_count : 1u;
++    pd->BlendState.IndependentBlendEnable = count > 1u;
++    for (u32 r = 0; r < count; r++) {
++        D3D12_RENDER_TARGET_BLEND_DESC* b = &pd->BlendState.RenderTarget[r];
++        /* The compact RSX output mask matches D3D12's R/G/B/A bits. */
++        b->RenderTargetWriteMask = (UINT8)rsx_color_output_mask(rs->color_mask, rs->color_mask_mrt, r);
++        if (r == 0 ? rs->blend_enable : (rs->blend_mrt & (1u << r))) {
++            b->BlendEnable   = TRUE;
++            b->SrcBlend      = gcm_blend_factor(rs->sf_rgb, 0);
++            b->DestBlend     = gcm_blend_factor(rs->df_rgb, 0);
++            b->BlendOp       = gcm_blend_op(rs->eq_rgb);
++            b->SrcBlendAlpha = gcm_blend_factor(rs->sf_a, 1);
++            b->DestBlendAlpha= gcm_blend_factor(rs->df_a, 1);
++            b->BlendOpAlpha  = gcm_blend_op(rs->eq_a);
++        }
+     }
+     pd->RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
+     float offset_slope, offset_units;
+@@ -2274,63 +2286,95 @@ static int ld_border_color_on(void)
+     if (on < 0) { const char* e = getenv("LD_BORDER_COLOR"); on = (e && *e == '0') ? 0 : 1; }
+     return on;
+ }
+-static D3D12_SAMPLER_DESC decode_sampler(const rsx_dsp_texture* t)
++/* Restore guest-requested anisotropy on ordinary normalized trilinear
++ * color textures. D3D12's anisotropic filter implies linear min/mag/mip;
++ * don't change point, nearest-mip, depth, unnormalized or convolution semantics.
++ * Default cap 4 bounds the additional sampling cost; 1 restores R3. */
++static u32 ld_sampler_aniso(const rsx_dsp_texture* t)
++{
++    const u32 request = (t->control0 >> 4) & 7u;
++    if (!request || t->dimension != 2u || t->cubemap || t->mipmaps <= 1u ||
++        (t->format & (TEX_FMT_UNNORM | TEX_FMT_LINEAR)) || ((t->filter >> 16) & 7u) != 6u ||
++        ((t->filter >> 24) & 7u) != 2u)
++        return 0;
++    const u32 format = t->format & TEX_FMT_BASE_MASK;
++    if (!((format >= 0x82u && format <= 0x88u) ||
++          format == 0x97u || format == 0x9Du || format == 0x9Eu))
++        return 0;
++    static int cap = -1;
++    if (cap < 0) {
++        const char* e = getenv("LD_ANISO_MAX");
++        const int v = e ? atoi(e) : 4;
++        cap = v < 1 ? 1 : v > 16 ? 16 : v;
++    }
++    if (cap == 1) return 0;
++    static const u8 levels[8] = {1, 2, 4, 6, 8, 10, 12, 16};
++    return levels[request] < (u32)cap ? levels[request] : (u32)cap;
++}
++
++/* Store effective LOD bounds and signed 5.8 guest bias for mipmapped
++ * filters. Keep the full border value separate from the packed state. */
++static rsx_sampler_key_value sampler_key(const rsx_dsp_texture* t)
++{
++    const u32 minf = (t->filter >> 16) & 7u;
++    const u32 magf = (t->filter >> 24) & 7u;
++    const u32 wrap_u = t->wrap & 15u;
++    const u32 wrap_v = (t->wrap >> 8) & 15u;
++    const u32 wrap_w = (t->wrap >> 16) & 15u;
++    const int mip_present = minf >= 3u && t->mipmaps > 1u;
++    const u32 min_lod = mip_present ? ((t->control0 >> 19) & 0xFFFu) : 0u;
++    u32 max_lod = mip_present ? ((t->control0 >> 7) & 0xFFFu) : 0u;
++    if (max_lod < min_lod) max_lod = min_lod;
++    const u32 bias = mip_present ? (t->filter & 0x1FFFu) : 0u;
++    const u32 border = ld_border_color_on() && (wrap_u == 4 || wrap_v == 4 || wrap_w == 4)
++        ? t->border_color : 0u;
++    rsx_sampler_key_value key = {
++        (u64)minf | ((u64)magf << 3) | ((u64)wrap_u << 6) |
++        ((u64)wrap_v << 10) | ((u64)wrap_w << 14) |
++        ((u64)max_lod << 18) | ((u64)min_lod << 30) | ((u64)bias << 42) |
++        ((u64)ld_sampler_aniso(t) << 55),
++        border
++    };
++    return key;
++}
++
++static D3D12_SAMPLER_DESC decode_sampler(rsx_sampler_key_value key)
+ {
+     D3D12_SAMPLER_DESC sd = {0};
+-    const u32 minf = (t->filter >> 16) & 0x7;
+-    const u32 magf = (t->filter >> 24) & 0x7;
+-    const int min_linear = (minf == 2 || minf == 4 || minf == 6);
+-    const int mag_linear = (magf == 2);
+-    const int mip_linear = (minf == 5 || minf == 6);
+-    const int mip_present = (minf >= 3);
++    const u64 state = key.state;
++    const u32 minf = state & 7u;
++    const u32 magf = (state >> 3) & 7u;
++    /* RSX convolution modes are approximated as linear (min: trilinear),
++     * matching the replay D3D12 backend. Point sampling loses the intended
++     * reconstruction entirely. No extra shader taps or forced AF. */
++    const int min_linear = (minf == 2 || minf == 4 || minf == 6 || minf == 7);
++    const int mag_linear = (magf == 2 || magf == 4);
++    const int mip_linear = (minf == 5 || minf == 6 || minf == 7);
+     D3D12_FILTER_TYPE mnf = min_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+     D3D12_FILTER_TYPE mgf = mag_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+     D3D12_FILTER_TYPE mpf = mip_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+     sd.Filter = D3D12_ENCODE_BASIC_FILTER(mnf, mgf, mpf, D3D12_FILTER_REDUCTION_TYPE_STANDARD);
+-    sd.AddressU = gcm_wrap(t->wrap);
+-    sd.AddressV = gcm_wrap(t->wrap >> 8);
+-    sd.AddressW = gcm_wrap(t->wrap >> 16);
+-    const u32 max_lod_fx = (t->control0 >> 7)  & 0xFFF;
+-    const u32 min_lod_fx = (t->control0 >> 19) & 0xFFF;
+-    sd.MinLOD = (float)min_lod_fx / 256.0f;
+-    sd.MaxLOD = mip_present ? (float)max_lod_fx / 256.0f : 0.0f;
+-    if (sd.MaxLOD < sd.MinLOD) sd.MaxLOD = sd.MinLOD;
+-    sd.MaxAnisotropy = 1;
+-    /* Border colour [GT6 0036]. The address mode BORDER was mapped but the colour never set, so every lookup
+-     * outside a texture came back transparent black. Gran Turismo 6 reads its shadow map that way: a road pixel
+-     * outside the map's area must get the border value (far = lit); with 0 its exponential shadow term
+-     * 2^(w * depth - z) is 0 and the track beyond the map was black. The register is A8R8G8B8.
+-     * LD_BORDER_COLOR=0 = black, as before. */
+-    if (ld_border_color_on() && (sd.AddressU == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+-                                 sd.AddressV == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+-                                 sd.AddressW == D3D12_TEXTURE_ADDRESS_MODE_BORDER)) {
+-        const u32 b = t->border_color;
+-        sd.BorderColor[0] = (float)((b >> 16) & 0xFFu) / 255.0f;
+-        sd.BorderColor[1] = (float)((b >> 8) & 0xFFu) / 255.0f;
+-        sd.BorderColor[2] = (float)(b & 0xFFu) / 255.0f;
+-        sd.BorderColor[3] = (float)(b >> 24) / 255.0f;
+-    }
++    sd.AddressU = gcm_wrap((u32)(state >> 6));
++    sd.AddressV = gcm_wrap((u32)(state >> 10));
++    sd.AddressW = gcm_wrap((u32)(state >> 14));
++    sd.MinLOD = (float)((state >> 30) & 0xFFFu) / 256.0f;
++    sd.MaxLOD = (float)((state >> 18) & 0xFFFu) / 256.0f;
++    int bias = (int)((state >> 42) & 0x1FFFu);
++    if (bias & 0x1000) bias -= 0x2000;
++    sd.MipLODBias = (float)bias / 256.0f;
++    if (sd.MipLODBias > D3D12_MIP_LOD_BIAS_MAX)
++        sd.MipLODBias = D3D12_MIP_LOD_BIAS_MAX;
++    const u32 aniso = (u32)((state >> 55) & 31u);
++    sd.MaxAnisotropy = aniso ? aniso : 1u;
++    if (aniso) sd.Filter = D3D12_FILTER_ANISOTROPIC;
++    sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
++    const u32 b = key.border;
++    sd.BorderColor[0] = (float)((b >> 16) & 0xFFu) / 255.0f;
++    sd.BorderColor[1] = (float)((b >> 8) & 0xFFu) / 255.0f;
++    sd.BorderColor[2] = (float)(b & 0xFFu) / 255.0f;
++    sd.BorderColor[3] = (float)(b >> 24) / 255.0f;
+     return sd;
+ }
+-/* Cache key of a sampler: exactly the fields decode_sampler reads, so two states share a descriptor only when
+- * they decode alike. The previous key kept wrap bits 0-11 (U and V, none of W at bits 16-19) and shifted the 21-bit
+- * LOD field of control0 left by 18, which drops its top seven bits: min LOD (control0 bits 19-30) above bit 20
+- * and the W address mode were lost, so states differing only there reused another state's descriptor. */
+-static u64 sampler_key(const rsx_dsp_texture* t)
+-{
+-    const u64 minf    = (t->filter >> 16) & 0x7;
+-    const u64 magf    = (t->filter >> 24) & 0x7;
+-    const u64 wrap_u  = t->wrap & 0xF;
+-    const u64 wrap_v  = (t->wrap >> 8) & 0xF;
+-    const u64 wrap_w  = (t->wrap >> 16) & 0xF;
+-    const u64 max_lod = (t->control0 >> 7) & 0xFFF;
+-    const u64 min_lod = (t->control0 >> 19) & 0xFFF;
+-    u64 key = minf | (magf << 3) | (wrap_u << 6) | (wrap_v << 10) | (wrap_w << 14) | (max_lod << 18) | (min_lod << 30);
+-    /* The border colour belongs to the state only where an axis uses it (decode_sampler). */
+-    if (ld_border_color_on() && (wrap_u == 4 || wrap_v == 4 || wrap_w == 4))
+-        key ^= ((u64)t->border_color + 1ull) * 0x9E3779B97F4A7C15ull;
+-    return key;
+-}
+ 
+ /* ---------------------------------------------------------------------------
+  * descriptor heap helpers
+@@ -2455,13 +2499,20 @@ static D3D12_CPU_DESCRIPTOR_HANDLE smp_cpu(u32 slot)
+     h.ptr += (size_t)slot * g.smp_step;
+     return h;
+ }
+-static u32 sampler_slot(const rsx_dsp_texture* t, u64 key)
++static u32 sampler_slot(const rsx_dsp_texture* t, u32 unit)
+ {
++    const rsx_sampler_key_value key = sampler_key(t);
+     const u32 cached = rsx_sampler_key_find(
+         &g.smp_key_index, g.smp_keys, g.n_samplers, key);
+     if (cached != RSX_SAMPLER_KEY_NOT_FOUND) return 1u + cached;
+-    if (g.n_samplers >= SMP_CACHE_SLOTS) return SMP_DEFAULT;
+-    D3D12_SAMPLER_DESC sd = decode_sampler(t);
++    D3D12_SAMPLER_DESC sd = decode_sampler(key);
++    if (g.n_samplers >= SMP_CACHE_SLOTS) {
++        /* One temporary CPU sampler per unit, copied to immutable GPU
++         * tables. These mutable slots must not be memoized by slot alone. */
++        const u32 slot = SMP_TRANSIENT_BASE + unit;
++        LDD_CreateSampler(&sd, smp_cpu(slot));
++        return slot;
++    }
+     const u32 slot = 1 + g.n_samplers;
+     LDD_CreateSampler(&sd, smp_cpu(slot));
+     g.smp_keys[g.n_samplers++] = key;
+@@ -2485,12 +2536,18 @@ static int sampler_table_find(const u32 slots[SMP_TABLE_SIZE])
+ {
+     static int linear = -1;
+     if (linear < 0) linear = getenv("LD_SMP_LINEAR") ? 1 : 0;
++    if (g_smp_tab_hashed > g.smp_ring_used) {
++        memset(g_smp_tab_hash, 0, sizeof g_smp_tab_hash);
++        g_smp_tab_hashed = 0;
++    }
++    if (g.n_samplers >= SMP_CACHE_SLOTS)
++        for (u32 i = 0; i < SMP_TABLE_SIZE; ++i)
++            if (slots[i] >= SMP_TRANSIENT_BASE) return -1;
+     if (linear) {
+         for (u32 i = 0; i < g.smp_ring_used; i++)
+             if (memcmp(g.smp_ring_slots[i], slots, sizeof(g.smp_ring_slots[i])) == 0) return (int)i;
+         return -1;
+     }
+-    if (g_smp_tab_hashed > g.smp_ring_used) { memset(g_smp_tab_hash, 0, sizeof g_smp_tab_hash); g_smp_tab_hashed = 0; }
+     for (; g_smp_tab_hashed < g.smp_ring_used; g_smp_tab_hashed++) {
+         u32 h = smp_tab_hash_of(g.smp_ring_slots[g_smp_tab_hashed]);
+         while (g_smp_tab_hash[h]) h = (h + 1u) & 511u;
+@@ -6297,9 +6354,19 @@ static void surface_window_copy(surface_t* s, u32 k)
+ }
+ /* The window a draw reads of its OWN render target, for a draw that has to be run a primitive at a time
+  * (ld_seq_feedback): surface index and window, or the whole-surface copy (k = LD_SWIN_PER). */
+-static struct { u32 si, k; } g_ld_fb_bound[4];
++static struct { u32 si, k; } g_ld_fb_bound[LD_DRAW_SURFACE_CAP];
+ static u32 g_ld_fb_bound_n;
+ static u32 g_ld_swin_last_k;      /* the window surface_window_at returned last */
++static void ld_feedback_note(u32 si, u32 k)
++{
++    for (u32 i = 0; i < g_ld_fb_bound_n; ++i)
++        if (g_ld_fb_bound[i].si == si && g_ld_fb_bound[i].k == k) return;
++    if (g_ld_fb_bound_n < LD_DRAW_SURFACE_CAP) {
++        g_ld_fb_bound[g_ld_fb_bound_n].si = si;
++        g_ld_fb_bound[g_ld_fb_bound_n].k = k;
++        ++g_ld_fb_bound_n;
++    }
++}
+ /* LD_SEQ_FEEDBACK (default on) [GT6 0036]: a small draw of several quads that samples its own render target is
+  * run one quad at a time, with the copy it samples refreshed in between. Gran Turismo 6 builds the nine mip
+  * levels of each face of its reflection map with ONE draw of nine quads into the face's target, each quad reading
+@@ -6549,18 +6616,37 @@ static u32 surface_feedback_srv(u32 slot)
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b[1].Transition.pResource = s->fb_tex;
+-    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
++                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+     LDL_ResourceBarrier(fresh ? 1 : 2, b);
+     LDL_CopyResource(s->fb_tex, s->tex);
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+-    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
++                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     LDL_ResourceBarrier(2, b);
+     return SRV_FEEDBACK_BASE + slot;
+ }
+ 
++/* Sample a bound colour attachment through a copy, never by changing the
++ * attachment's own resource state to shader-read while it is still an RTV. */
++static u32 ld_fragment_feedback_bind(u32 target, const rsx_dsp_texture* t)
++{
++    static int fbw = -1;
++    if (fbw < 0) { const char* e = getenv("LD_FEEDBACK_WINDOW"); fbw = (e && *e == '0') ? 0 : 1; }
++    int fw = fbw ? surface_window(target, t, LD_DIAG_ENABLED("LD_ALIAS_DBG")) : -1;
++    if (fw < 0 && ld_tiny_tex_for_surface(target, t)) fw = surface_tiny_window(target, t, 0);   /* [issue #28] */
++    if (fw >= 0) {
++        ld_feedback_note(target, g_ld_swin_last_k);
++        return (u32)fw;
++    }
++    const u32 slot = surface_feedback_srv(target);
++    if (slot != SRV_WHITE) ld_feedback_note(target, LD_SWIN_PER);
++    return slot;
++}
++
+ /* Find the live surface whose guest rows (at `pitch`) contain byte `abs`, with
+  * room for a w x h rect there. Returns the slot and the rect's origin. */
+ static int surface_containing(u32 location, u32 abs, u32 pitch, u32 w, u32 h,
+@@ -8372,19 +8458,24 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
+     return 1;
+ }
+ 
+-static u32 current_surface(void)
++static u32 ld_color_surface_get(const rsx_dsp_surface* sf, u32 index)
+ {
+-    rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
+-    const u32 slot = surface_get(sf.color_location[0], sf.color_offset[0],
+-                                 sf.clip_w, sf.clip_h,
+-                                 sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++    const u32 slot = surface_get(sf->color_location[index], sf->color_offset[index],
++                                 sf->clip_w, sf->clip_h,
++                                 sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+                                      ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                      : DXGI_FORMAT_R8G8B8A8_UNORM);
+-    if (slot != LD_INVALID_SURFACE) g.surfaces[slot].pitch = sf.color_pitch[0];
++    if (slot != LD_INVALID_SURFACE) g.surfaces[slot].pitch = sf->color_pitch[index];
+     return slot;
+ }
+ 
++static u32 current_surface(void)
++{
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    return ld_color_surface_get(&sf, rsx_primary_color_target(sf.color_target));
++}
++
+ /* On RSX each zeta (depth) address is distinct memory. The offline renderer's
+  * s31 fix proved that sharing one D3D depth resource across all of this game's
+  * shadow, scene and post-processing passes cross-contaminates later depth
+@@ -9702,6 +9793,25 @@ static void ld_scj_disk_store(unsigned stage, const char* source, uint32_t lengt
+     InterlockedIncrement(&g_ld_scj_stored);
+ }
+ 
++/* Only descriptors using the new RGB blend enums need a different PSO key. */
++static u64 ld_hash_native_alpha_factor(const render_state_t* rs, u64 key)
++{
++    if (g_ld_alpha_blend_factor &&
++        (rs->blend_enable || (rs->rt_count > 1u && rs->blend_mrt)) &&
++        ((rs->sf_rgb == 0x8003u || rs->sf_rgb == 0x8004u) ||
++         (rs->df_rgb == 0x8003u || rs->df_rgb == 0x8004u))) {
++        const u32 tag = 0x31414642u; /* BFA1 */
++        key = fnv1a(&tag, sizeof tag, key);
++    }
++    return key;
++}
++
++static void ld_blend_constant_rgb(float c[4], int rgb_alpha, int rgb_colour)
++{
++    if (!g_ld_alpha_blend_factor && rgb_alpha && !rgb_colour)
++        c[0] = c[1] = c[2] = c[3];
++}
++
+ static u64 ld_hash_structural_render_state(
+     const render_state_t* state, u64 hash)
+ {
+@@ -9732,6 +9842,10 @@ static u64 ld_hash_structural_render_state(
+     LD_HASH_RENDER_FIELD(color_mask);
+     LD_HASH_RENDER_FIELD(rt_fp16);
+     LD_HASH_RENDER_FIELD(rt_count);
++    if (state->rt_count > 1u && state->rt_count <= 4u) {
++        LD_HASH_RENDER_FIELD(color_mask_mrt);
++        LD_HASH_RENDER_FIELD(blend_mrt);
++    }
+     LD_HASH_RENDER_FIELD(stencil_enable);
+     LD_HASH_RENDER_FIELD(stencil_two_sided);
+     LD_HASH_RENDER_FIELD(s_func);
+@@ -12194,6 +12308,7 @@ static ID3D12PipelineState* get_pso(
+         key = ld_hash_structural_render_state(&rs, key);
+     else
+         key = fnv1a(&rs, sizeof(rs), key);
++    key = ld_hash_native_alpha_factor(&rs, key);
+ #if defined(YZ_PERF_PROFILE)
+     ld_profile_note_fp_variants(
+         fp_uc, fp_size, fp_ctrl_key, cube_mask, &rs);
+@@ -15424,11 +15539,12 @@ static void ld_trace_target(const char* event, u32 target, u32 mask)
+     if (!ld_target_trace_enabled()) return;
+     rsx_dsp_surface sf;
+     rsx_dsp_get_surface(&g.rsx, &sf);
++    const u32 color = rsx_primary_color_target(sf.color_target);
+     fprintf(stderr,
+             "[rsx-target] frame=%u event=%s target=%u loc=%u off=0x%08X "
+             "fmt=0x%X pitch=%u clip=%u,%u+%ux%u mask=0x%02X\n",
+-            g_ld_frames, event, target, sf.color_location[0], sf.color_offset[0],
+-            sf.color_format, sf.color_pitch[0], sf.clip_x, sf.clip_y,
++            g_ld_frames, event, target, sf.color_location[color], sf.color_offset[color],
++            sf.color_format, sf.color_pitch[color], sf.clip_x, sf.clip_y,
+             sf.clip_w, sf.clip_h, mask);
+ }
+ 
+@@ -15496,10 +15612,11 @@ static void ld_profile_note_rejected_pso(void)
+ 
+     rsx_dsp_surface rsx_surface;
+     rsx_dsp_get_surface(&g.rsx, &rsx_surface);
++    const u32 color = rsx_primary_color_target(rsx_surface.color_target);
+     u32 target = LD_INVALID_SURFACE;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+-        if (g.surfaces[i].location == rsx_surface.color_location[0] &&
+-            g.surfaces[i].offset == rsx_surface.color_offset[0]) {
++        if (g.surfaces[i].location == rsx_surface.color_location[color] &&
++            g.surfaces[i].offset == rsx_surface.color_offset[color]) {
+             target = i;
+             break;
+         }
+@@ -16820,6 +16937,23 @@ static D3D12_RECT ld_surface_scissor(const rsx_dsp_surface* sf, const surface_t*
+     return rect;
+ }
+ 
++static int ld_draw_surface_is_target(const u32 targets[4], u32 count, u32 slot)
++{
++    for (u32 i = 0; i < count; ++i)
++        if (targets[i] == slot) return 1;
++    return 0;
++}
++
++/* There can be 16 fragment and 4 vertex texture bindings in one draw.
++ * Store every unique live render surface; the vertex bindings must not be
++ * dropped when all fragment units already refer to different surfaces. */
++static void ld_draw_surface_add(u32 surfaces[LD_DRAW_SURFACE_CAP], u32* count, u32 slot)
++{
++    for (u32 k = 0; k < *count; ++k)
++        if (surfaces[k] == slot) return;
++    if (*count < LD_DRAW_SURFACE_CAP) surfaces[(*count)++] = slot;
++}
++
+ /* [GT6 0265] (LD_MIRROR_HALF=1 / GT6_MIRROR_HALF=1, the in-run switch PS3_AB_MIRROR_HALF; off unless asked) The bumper
+  * view of Gran Turismo 6 draws the scene behind the car once more for the rear-view mirror strip, every frame. With this
+  * on a mirror's pass is left out every other time - its clears and draws are dropped before any vertex, constant, texture
+@@ -17690,13 +17824,20 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         rsx_dsp_get_surface(&g.rsx, &msf);
+         const u32 want = ld_rt_count(msf.color_target);
+         for (u32 r = 1; r < want; r++) {
+-            const u32 s = surface_get(msf.color_location[r], msf.color_offset[r],
+-                                      msf.clip_w, msf.clip_h,
+-                                      msf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+-                                          ? DXGI_FORMAT_R16G16B16A16_FLOAT
+-                                          : DXGI_FORMAT_R8G8B8A8_UNORM);
+-            if (s == LD_INVALID_SURFACE || s == target) break;
+-            mrt[n_mrt++] = s;
++            const u32 slot = ld_color_surface_get(&msf, r);
++            int duplicate = 0;
++            for (u32 k = 0; k < n_mrt; k++) duplicate |= mrt[k] == slot;
++            if (slot == LD_INVALID_SURFACE || duplicate) {
++                static u32 said_mrt_dup = 0;
++                if (duplicate && PS3_LOG_FIRST(said_mrt_dup, 8))
++                    fprintf(stderr, "[live-draw] MRT duplicate drop: ct=0x%02X r=%u slot=%u cmask_mrt=0x%08X frame=%u\n",
++                            msf.color_target, r, slot, rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT), g_ld_frames);
++                /* The PSO was compiled for the entire attachment set. */
++                live_draw_csv_emit(prim, n_tri, "drop_surface");
++                g_ld_stats.group_drop_surface++;
++                return;
++            }
++            mrt[n_mrt++] = slot;
+         }
+     }
+     live_draw_csv_emit(prim, n_tri, "execute");
+@@ -17713,7 +17854,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                      tup ? ld_hy(&g.surfaces[target], sf.clip_h) : sf.clip_h, tux, tuy)
+         : 0;
+     u32 slots[SRV_TABLE_SIZE], smp_slots[SMP_TABLE_SIZE];
+-    u32 surf_used[SRV_TABLE_SIZE], n_surf_used = 0;
++    u32 surf_used[LD_DRAW_SURFACE_CAP], n_surf_used = 0;
+     u32 zdepth_used[SRV_TABLE_SIZE], n_zdepth_used = 0;
+     u32 texture_mask = 0;
+     for (u32 u = 0; u < SRV_TABLE_SIZE; u++) slots[u] = SRV_WHITE;
+@@ -17789,7 +17930,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         u32 fb_x, fb_y;
+         texture_mask |= 1u << u;
+         const char* sb_path = ld_sb_guest; int sb_found = -1;   /* LD_SHOWROOM_BINDS */
+-        smp_slots[u] = sampler_slot(&t, sampler_key(&t));
++        smp_slots[u] = sampler_slot(&t, u);
+         /* Pick WHICH surface at this offset to sample.
+          *
+          * Matching on (location, offset) alone was fine when only one surface
+@@ -17990,18 +18131,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+              * wrote, with texel coordinates; the whole-surface copy bound here put the entire surface under those
+              * coordinates, so the passes summed an almost black picture and the game's auto exposure went wrong.
+              * LD_FEEDBACK_WINDOW=0 = the whole copy, as before. */
+-            static int fbw = -1;
+-            if (fbw < 0) { const char* e = getenv("LD_FEEDBACK_WINDOW"); fbw = (e && *e == '0') ? 0 : 1; }
+-            int fw = fbw ? surface_window(target, &t, LD_DIAG_ENABLED("LD_ALIAS_DBG")) : -1;
+-            if (fw < 0 && ld_tiny_tex_for_surface(target, &t)) fw = surface_tiny_window(target, &t, 0);   /* [issue #28] */
+-            slots[u] = fw >= 0 ? (u32)fw : surface_feedback_srv(target);
+-            sb_path = fw >= 0 ? "self-feedback-window" : "self-feedback-copy";
++            slots[u] = ld_fragment_feedback_bind(target, &t);
++            sb_path = (slots[u] >= SRV_SURF_WIN_BASE && slots[u] < SRV_ZS_SOURCE_BASE)
++                ? "self-feedback-window" : "self-feedback-copy";
+             g_ld_bind_surf++;
+-            if (g_ld_fb_bound_n < 4) {
+-                g_ld_fb_bound[g_ld_fb_bound_n].si = target;
+-                g_ld_fb_bound[g_ld_fb_bound_n].k = fw >= 0 ? g_ld_swin_last_k : LD_SWIN_PER;
+-                g_ld_fb_bound_n++;
+-            }
+         } else if (!zeta_pref && ld_feedback_subrect(target, &t, sampled, &fb_x, &fb_y) &&
+                    (fw_at = surface_window_at(target, &t, LD_DIAG_ENABLED("LD_ALIAS_DBG"), fb_x, fb_y)) >= 0) {
+             /* The texture is the target's own memory from some row on (see ld_seq_feedback_on).
+@@ -18009,17 +18142,21 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             slots[u] = (u32)fw_at;
+             sb_path = "feedback-subrect";
+             g_ld_bind_surf++;
+-            if (g_ld_fb_bound_n < 4) {
+-                g_ld_fb_bound[g_ld_fb_bound_n].si = target;
+-                g_ld_fb_bound[g_ld_fb_bound_n].k = g_ld_swin_last_k;
+-                g_ld_fb_bound_n++;
+-            }
++            ld_feedback_note(target, g_ld_swin_last_k);
+             { static u32 said = 0;
+               if (PS3_LOG_FIRST(said, 6))
+                   fprintf(stderr, "[live-draw] texture %u:0x%X %ux%u reads its own render target %u:0x%X %ux%u from row %u on, "
+                                   "frame %u\n", t.location, t.offset, t.width, t.height, g.surfaces[target].location,
+                           g.surfaces[target].offset, g.surfaces[target].w, g.surfaces[target].h,
+                           (t.offset - g.surfaces[target].offset) / g.surfaces[target].pitch, g_ld_frames); }
++        } else if (sampled >= 0 && n_mrt > 1u &&
++                   ld_draw_surface_is_target(mrt, n_mrt, (u32)sampled)) {
++            /* B/C/D may also be read through an alias. Keep their RTV state
++             * and use the same feedback-copy path as for A. */
++            slots[u] = ld_fragment_feedback_bind((u32)sampled, &t);
++            sb_path = (slots[u] >= SRV_SURF_WIN_BASE && slots[u] < SRV_ZS_SOURCE_BASE)
++                ? "mrt-feedback-window" : "mrt-feedback-copy";
++            g_ld_bind_surf++;
+         } else if (sampled >= 0) {
+             /* LD_ALIAS_DBG also reports the HIT. A texture that aliases a render
+              * surface when it should not is exactly as interesting as one that
+@@ -18047,9 +18184,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             slots[u] = SRV_SURFACE_BASE + sampled;
+             sb_path = "surface";
+             g_ld_bind_surf++;
+-            int seen = 0;
+-            for (u32 k = 0; k < n_surf_used; k++) if (surf_used[k] == (u32)sampled) seen = 1;
+-            if (!seen && n_surf_used < SRV_TABLE_SIZE) surf_used[n_surf_used++] = (u32)sampled;
++            ld_draw_surface_add(surf_used, &n_surf_used, (u32)sampled);
+         } else {
+             int sampled_depth = -1;
+             const u32 texture_base_fmt =
+@@ -18208,12 +18343,15 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+               }
+           }
+           if (vsurf >= 0) {
+-              vtex_slots[u] = SRV_SURFACE_BASE + (u32)vsurf;
++              if (n_mrt > 1u && ld_draw_surface_is_target(mrt, n_mrt, (u32)vsurf)) {
++                  vtex_slots[u] = surface_feedback_srv((u32)vsurf);
++                  if (vtex_slots[u] != SRV_WHITE) ld_feedback_note((u32)vsurf, LD_SWIN_PER);
++              } else {
++                  vtex_slots[u] = SRV_SURFACE_BASE + (u32)vsurf;
++                  ld_draw_surface_add(surf_used, &n_surf_used, (u32)vsurf);
++              }
+               g_ld_vtex_binds++;
+               g_ld_vtex_surface_binds++;
+-              int seen = 0;
+-              for (u32 k = 0; k < n_surf_used; k++) if (surf_used[k] == (u32)vsurf) seen = 1;
+-              if (!seen && n_surf_used < SRV_TABLE_SIZE) surf_used[n_surf_used++] = (u32)vsurf;
+               static u32 said = 0;
+               if (PS3_LOG_FIRST(said, 8))
+                   fprintf(stderr, "[vtex] unit %u %u:0x%08X fmt=0x%02X %ux%u -> render surface[%d] %ux%u\n",
+@@ -18473,7 +18611,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+      * The colour is NV4097_SET_BLEND_COLOR (0x031C): A8R8G8B8 for an 8-bit target. For a 16-bit float target the
+      * title writes four HALF FLOATS (its own setter FUN_00c3f1e0 converts each float with a float-to-half routine):
+      * red in the low and green in the high half of 0x031C, blue and alpha in those of 0x037C.
+-     * D3D12 has one factor for the colour channels: where they ask for the constant ALPHA, alpha goes into all four.
++     * With Options13, D3D12 supports independent constant alpha and colour factors.
++     * Older devices retain the legacy alpha broadcast when only constant alpha is used.
+      * LD_BLEND_CONSTANT=0: as before. LD_BLEND_CONSTANT_GATE=<file>: only while that file exists (an A/B in one run). */
+     { const u32 sfac = rsx_dsp_reg(&g.rsx, 0x0314), dfac = rsx_dsp_reg(&g.rsx, 0x0318);
+       const u32 f4[4] = { sfac & 0xFFFFu, dfac & 0xFFFFu, sfac >> 16, dfac >> 16 };
+@@ -18483,7 +18622,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+               uses = 1;
+               if (q < 2) { if (f4[q] >= 0x8003u) rgb_alpha = 1; else rgb_colour = 1; }
+           }
+-      if (uses && (rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1u)) {
++      const u32 active_mrt_blend = n_mrt > 1u ?
++          rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE_MRT) & ((1u << n_mrt) - 2u) : 0u;
++      if (uses && ((rsx_dsp_reg(&g.rsx, M_BLEND_ENABLE) & 1u) || active_mrt_blend)) {
+           float c[4] = { 1.0f, 1.0f, 1.0f, 1.0f };
+           if (ld_blend_constant_on()) {
+               const u32 bc = rsx_dsp_reg(&g.rsx, 0x031C);
+@@ -18496,7 +18637,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                   c[2] = (float)(bc & 0xFFu) / 255.0f; c[3] = (float)(bc >> 24) / 255.0f;
+               }
+               for (int q = 0; q < 4; q++) if (!(c[q] == c[q])) c[q] = 0.0f;       /* (a half NaN) */
+-              if (rgb_alpha && !rgb_colour) c[0] = c[1] = c[2] = c[3];
++              ld_blend_constant_rgb(c, rgb_alpha, rgb_colour);
+               g_ld_blend_const.draws++;
+               if (g_ld_sr.n < 8u) { g_ld_sr.first[g_ld_sr.n][0] = c[0]; g_ld_sr.first[g_ld_sr.n][1] = c[1]; g_ld_sr.first[g_ld_sr.n][2] = c[2]; }
+               g_ld_sr.n++;
+@@ -18602,15 +18743,19 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     }
+     /* [GT6 0119] a draw that cannot write the colour target leaves that target's surface as it was (see
+      * ld_surface_has_colour) */
+-    const int writes_colour = sf.color_target != 0u &&
+-        (rsx_dsp_reg(&g.rsx, M_COLOR_MASK) & 0x01010101u) != 0u &&
+-        sc.right > sc.left && sc.bottom > sc.top;
++    const u32 color_mask = rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
++    const u32 color_mask_mrt = n_mrt > 1u ? rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT) : 0u;
++    const int visible_scissor = sc.right > sc.left && sc.bottom > sc.top;
++    const int writes_colour = sf.color_target != CELL_GCM_SURFACE_TARGET_NONE &&
++        rsx_color_output_mask(color_mask, color_mask_mrt, 0) && visible_scissor;
+     if (writes_colour || ld_masked_draw_stamp_all())
+         ld_surface_note_write(target, LD_SURFACE_WRITE_DRAW);
+     else g_ld_masked_draws++;
+     if (writes_colour) ld_surface_mirror_note_draw(target, sc);
+     for (u32 r = 1; r < n_mrt; r++)
+-        ld_surface_note_write(mrt[r], LD_SURFACE_WRITE_DRAW);
++        if ((visible_scissor && rsx_color_output_mask(color_mask, color_mask_mrt, r)) ||
++            ld_masked_draw_stamp_all())
++            ld_surface_note_write(mrt[r], LD_SURFACE_WRITE_DRAW);
+     if (current_zslot) {
+         render_state_t depth_state;
+         decode_render_state(&depth_state);
+@@ -18864,8 +19009,6 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+     /* [GT6 0119] a depth-only pass has no colour target to clear. */
+     if ((sf.color_target != 0u || ld_masked_draw_stamp_all()) &&
+         (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G | RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A))) {
+-        D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_handle(LD_SWAP_BUFFERS + target);
+-        if (partial) ld_surface_mirror_step(target);
+         const u32 c = rsx_dsp_clear_color(&g.rsx);
+         float col[4] = { ((c >> 16) & 0xFF) / 255.0f, ((c >> 8) & 0xFF) / 255.0f,
+                          (c & 0xFF) / 255.0f, ((c >> 24) & 0xFF) / 255.0f };
+@@ -18880,12 +19023,32 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+         { static int ct = -1;
+           if (ct < 0) ct = getenv("LD_CLEAR_TEST") ? 1 : 0;
+           if (ct) { col[0] = 1.0f; col[1] = 0.0f; col[2] = 1.0f; col[3] = 1.0f; } }
+-        LDL_ClearRenderTargetView(rtv, col, partial, partial ? &rect : NULL);
+-        ld_surface_note_write(target, LD_SURFACE_WRITE_CLEAR);
+-        /* LD_SURFACE_MIRROR: the title has just defined this target's content; what guest memory holds under
+-         * it must not be loaded over the clear. GT6 clears a reflection-map face to (0,0,0,1) and then draws
+-         * with dst-alpha blending: loading guest memory (alpha 0) there turned every face black. */
+-        if (!partial) cts->mirror_stale = 0;
++        /* CLEAR_SURFACE affects every selected color attachment, regardless
++         * of its draw write mask. Resolve each physical surface and stamp
++         * the one that was actually cleared. */
++        u32 cleared[4], n_cleared = 0;
++        for (u32 r = 0, count = ld_rt_count(sf.color_target); r < count; r++) {
++            const u32 slot = r == 0 ? target : ld_color_surface_get(&sf, r);
++            if (slot == LD_INVALID_SURFACE) { g_ld_stats.clear_drop_surface++; continue; }
++            int duplicate = 0;
++            for (u32 k = 0; k < n_cleared; k++) duplicate |= cleared[k] == slot;
++            if (duplicate) continue;
++            cleared[n_cleared++] = slot;
++            surface_t* color_surface = &g.surfaces[slot];
++            LONG color_win_x, color_win_y;
++            const D3D12_RECT color_rect = r == 0 ? rect :
++                ld_surface_scissor(&sf, color_surface, &color_win_x, &color_win_y);
++            if (color_rect.right <= color_rect.left || color_rect.bottom <= color_rect.top) continue;
++            const UINT color_partial = color_rect.left != 0 || color_rect.top != 0 ||
++                color_rect.right < (LONG)color_surface->w || color_rect.bottom < (LONG)color_surface->h;
++            if (color_partial) ld_surface_mirror_step(slot);
++            LDL_ClearRenderTargetView(rtv_handle(LD_SWAP_BUFFERS + slot), col,
++                                      color_partial, color_partial ? &color_rect : NULL);
++            ld_surface_note_write(slot, LD_SURFACE_WRITE_CLEAR);
++            /* A full clear defines the complete contents: a later draw
++             * must not reload the old guest bytes over it. */
++            if (!color_partial) color_surface->mirror_stale = 0;
++        }
+     }
+     if (ld_ss_on())      /* LD_SHOWROOM_STEPS */
+         ld_ss_note_clear(target, mask, sf.color_target, rsx_dsp_clear_color(&g.rsx),
+@@ -18924,9 +19087,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+         {
+             const u32 zs = rsx_dsp_reg(&g.rsx, M_ZSTENCIL_CLEAR);
+             const int z16 = sf.depth_format == 1u;
+-            const float cd = !zs ? 1.0f
+-                           : z16 ? (float)(zs & 0xFFFFu) / 65535.0f
+-                                 : (float)(zs >> 8) / 16777215.0f;
++            const float cd = rsx_dsp_depth_clear_value(zs, sf.depth_format);
+             LDL_ClearDepthStencilView(dsv,
+                 clear_flags, cd, z16 ? (UINT8)0 : (UINT8)(zs & 0xFFu),
+                 partial, partial ? &depth_rect : NULL);
+@@ -19448,6 +19609,14 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+                                      &IID_ID3D12GraphicsCommandList, (void**)&g.list);
+     if (g.queue) g.queue->lpVtbl->SetName(g.queue, L"rsx-live-queue");
+     if (g.list) g.list->lpVtbl->SetName(g.list, L"rsx-live-list");
++    { const char* e = getenv("LD_ALPHA_BLEND_FACTOR");
++      D3D12_FEATURE_DATA_D3D12_OPTIONS13 options = {0};
++      g_ld_alpha_blend_factor = !(e && *e == '0') &&
++          SUCCEEDED(g.dev->lpVtbl->CheckFeatureSupport(g.dev, D3D12_FEATURE_D3D12_OPTIONS13,
++                                                      &options, sizeof options)) &&
++          options.AlphaBlendFactorSupported;
++      fprintf(stderr, "[blend-constant] independent hardware constant alpha: %s\n",
++              g_ld_alpha_blend_factor ? "on" : "legacy mapping"); }
+     /* Depth bias as command-list state (ld_dynamic_depth_bias): the device has to offer it and the list has to be
+      * the version that carries RSSetDepthBias. LD_DYNAMIC_DEPTH_BIAS=0 = not used. */
+     g.list9 = NULL;
+@@ -19557,7 +19726,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     /* sampler heaps */
+     D3D12_DESCRIPTOR_HEAP_DESC shd = {0};
+     shd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+-    shd.NumDescriptors = SMP_CACHE_SLOTS + 1; shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
++    shd.NumDescriptors = SMP_TRANSIENT_BASE + SMP_TABLE_SIZE; shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+     g.dev->lpVtbl->CreateDescriptorHeap(g.dev, &shd, &IID_ID3D12DescriptorHeap, (void**)&g.smp_cpu_heap);
+     shd.NumDescriptors = SMP_RING_TABLES * SMP_TABLE_SIZE;
+     shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+@@ -19785,6 +19954,7 @@ static int ld_zq_report(int main_mem, u32 off)
+  * While commands keep coming nothing is done here: the counts arrive with the ordinary submits. */
+ void rsx_live_draw_reports_tick(void)
+ {
++    if (g.ready) ld_sync_req_service();
+     if (!zq.n_rep) { zq.idle_since = 0; return; }
+     if (!g.ready || g_ld_movie_mode || g_ld_debug_layer_enabled || ld_movie_composite_ui_enabled()) return;
+     if (zq.n_resolved) { ld_zq_poll(); if (!zq.n_rep) { zq.idle_since = 0; return; } }
+@@ -20447,10 +20617,11 @@ static void ld_vertex_diag_emit(const char* reason, int dump_surface)
+         return;
+     rsx_dsp_surface state_surface;
+     rsx_dsp_get_surface(&g.rsx, &state_surface);
++    const u32 color = rsx_primary_color_target(state_surface.color_target);
+     u32 current = LD_INVALID_SURFACE;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+-        if (g.surfaces[i].location == state_surface.color_location[0] &&
+-            g.surfaces[i].offset == state_surface.color_offset[0]) {
++        if (g.surfaces[i].location == state_surface.color_location[color] &&
++            g.surfaces[i].offset == state_surface.color_offset[color]) {
+             current = i;
+             break;
+         }
+diff --git a/libs/video/rsx_render_state_canonical.h b/libs/video/rsx_render_state_canonical.h
+index 87d3cc9..fc1c0a0 100644
+--- a/libs/video/rsx_render_state_canonical.h
++++ b/libs/video/rsx_render_state_canonical.h
+@@ -8,7 +8,14 @@ static void ld_render_state_canonicalize(render_state_t* rs)
+ {
+     if (!rs->alpha_test_enable)
+         rs->alpha_func = rs->alpha_ref_raw = rs->alpha_ref_format = 0;
+-    if (!rs->blend_enable) {
++    if (rs->rt_count > 1u && rs->rt_count <= 4u) {
++        rs->color_mask_mrt &= (1u << (rs->rt_count * 4u)) - 16u;
++        rs->blend_mrt &= (1u << rs->rt_count) - 2u;
++    } else {
++        rs->color_mask_mrt = 0;
++        rs->blend_mrt = 0;
++    }
++    if (!rs->blend_enable && !rs->blend_mrt) {
+         rs->sf_rgb = rs->df_rgb = rs->sf_a = rs->df_a = 0;
+         rs->eq_rgb = rs->eq_a = 0;
+     }
+diff --git a/libs/video/rsx_sampler_key_index.h b/libs/video/rsx_sampler_key_index.h
+index b52ddce..605df0a 100644
+--- a/libs/video/rsx_sampler_key_index.h
++++ b/libs/video/rsx_sampler_key_index.h
+@@ -6,19 +6,32 @@
+ 
+ /* The live sampler key array is append-only until its device state is reset.
+  * Buckets contain array index + 1, not truncated keys: collisions still compare
+- * all 64 bits and duplicate keys retain the first slot, as the linear walk did.
++ * the complete key and duplicate keys retain the first slot, as the linear walk did.
+  */
+-#define RSX_SAMPLER_KEY_CAPACITY 128u
+-#define RSX_SAMPLER_KEY_BUCKETS 256u
++#define RSX_SAMPLER_KEY_CAPACITY 1024u
++#define RSX_SAMPLER_KEY_BUCKETS 2048u
+ #define RSX_SAMPLER_KEY_NOT_FOUND UINT32_MAX
+ 
++/* Border color is a separate 32-bit register, not a hash of the color. */
++typedef struct rsx_sampler_key_value {
++    uint64_t state;
++    uint32_t border;
++} rsx_sampler_key_value;
++
++static inline int rsx_sampler_key_equal(rsx_sampler_key_value a,
++                                        rsx_sampler_key_value b)
++{
++    return a.state == b.state && a.border == b.border;
++}
++
+ typedef struct rsx_sampler_key_index {
+     uint16_t buckets[RSX_SAMPLER_KEY_BUCKETS];
+     uint32_t indexed;
+ } rsx_sampler_key_index;
+ 
+-static inline uint32_t rsx_sampler_key_hash(uint64_t key)
++static inline uint32_t rsx_sampler_key_hash(rsx_sampler_key_value value)
+ {
++    uint64_t key = value.state ^ ((uint64_t)value.border * UINT64_C(0x9e3779b97f4a7c15));
+     key ^= key >> 33;
+     key *= UINT64_C(0xff51afd7ed558ccd);
+     key ^= key >> 33;
+@@ -26,8 +39,8 @@ static inline uint32_t rsx_sampler_key_hash(uint64_t key)
+ }
+ 
+ static inline uint32_t rsx_sampler_key_find(
+-    rsx_sampler_key_index* index, const uint64_t* keys,
+-    uint32_t count, uint64_t key)
++    rsx_sampler_key_index* index, const rsx_sampler_key_value* keys,
++    uint32_t count, rsx_sampler_key_value key)
+ {
+     if (count > RSX_SAMPLER_KEY_CAPACITY)
+         return RSX_SAMPLER_KEY_NOT_FOUND;
+@@ -38,7 +51,7 @@ static inline uint32_t rsx_sampler_key_find(
+         const uint32_t at = index->indexed;
+         uint32_t bucket = rsx_sampler_key_hash(keys[at]);
+         while (index->buckets[bucket] &&
+-               keys[index->buckets[bucket] - 1u] != keys[at])
++               !rsx_sampler_key_equal(keys[index->buckets[bucket] - 1u], keys[at]))
+             bucket = (bucket + 1u) & (RSX_SAMPLER_KEY_BUCKETS - 1u);
+         if (!index->buckets[bucket])
+             index->buckets[bucket] = (uint16_t)(at + 1u);
+@@ -46,7 +59,7 @@ static inline uint32_t rsx_sampler_key_find(
+     uint32_t bucket = rsx_sampler_key_hash(key);
+     while (index->buckets[bucket]) {
+         const uint32_t at = index->buckets[bucket] - 1u;
+-        if (keys[at] == key) return at;
++        if (rsx_sampler_key_equal(keys[at], key)) return at;
+         bucket = (bucket + 1u) & (RSX_SAMPLER_KEY_BUCKETS - 1u);
+     }
+     return RSX_SAMPLER_KEY_NOT_FOUND;

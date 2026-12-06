@@ -561,6 +561,13 @@ namespace GT6Launcher
             {"이 버전은 새 런처가 자가 점검에 실패해 설치를 되돌렸고, 건너뜁니다. 이유는 logs\\launcher\\crash.txt와 update.log에 있습니다. 다음 버전은 다시 설치합니다.", "This version's new launcher failed its self-check, so the install was rolled back and this version is skipped. The reason is in logs\\launcher\\crash.txt and update.log. The next version installs normally."},
             {"30 FPS 고정", "30 FPS cap"},
             {"화면을 초당 30장으로 고정합니다. 60 FPS를 유지하지 못하는 약한 CPU에서 프레임 간격이 고르게 되고 CPU 부담이 줄어듭니다. 게임 속 시간과 물리는 그대로입니다. 게임을 시작할 때 적용됩니다.", "Limits the picture to 30 frames per second. On a CPU that cannot hold 60 FPS the frames come at even intervals and the CPU load falls. The game's own clock and physics do not change. Applied when the game starts."},
+            {"기본 모니터 (자동)", "Primary monitor (auto)"},
+            {"모니터 ", "Monitor "},
+            {", 기본", ", primary"},
+            {" (연결 안 됨)", " (disconnected)"},
+            {"표시 모니터", "Display monitor"},
+            {"게임을 열 모니터를 고릅니다. 창 모드와 전체 화면 모두 선택한 모니터에서 열립니다. 게임을 시작할 때 적용됩니다.", "Choose which monitor opens the game. Both windowed mode and full screen open on the chosen monitor. Applied when the game starts."},
+            {"이 빌드에는 모니터 선택 스위치가 없습니다. 다음 빌드부터 들어갑니다.", "This build has no monitor selection switch. It will be included from the next build."},
         };
     }
 }

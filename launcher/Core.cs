@@ -301,6 +301,7 @@ namespace GT6Launcher
             { "UseGhCli", "0" },        // a private repository: the GitHub CLI's login of this PC when no token was pasted
             { "AA", "" },               // anti-aliasing of a run: "" = the game's own default (GPU filter), "off", "spu" (GT6_AA)
             { "Fullscreen", "0" },      // start in borderless full screen (GT6_FULLSCREEN=1)
+            { "Monitor", "" },          // "" = default/auto primary monitor; otherwise DeviceName (GT6_MONITOR)
             { "LowEnd", "0" },          // low-end PC mode: GT6_AA=off + PS3_AUDIO_BUF_MS=80 (only switches that cannot break anything)
             { "Cap30", "0" },           // 30 FPS cap: LD_PRESENT_MAX_FPS=30 (the host's present limit; the game's own clock is unchanged)
         };
@@ -337,6 +338,9 @@ namespace GT6Launcher
             }
             if (launcher.On("Fullscreen"))
                 env["GT6_FULLSCREEN"] = "1";                         // an exe that does not know it ignores it
+            string monitor = launcher.Setting("Monitor");
+            if (!string.IsNullOrEmpty(monitor))
+                env["GT6_MONITOR"] = monitor;                        // an exe that does not know it ignores it
             return env;
         }
     }
@@ -349,7 +353,7 @@ namespace GT6Launcher
         public readonly Dictionary<string, string> Env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> Unset = new List<string>();
         public readonly List<KeyValuePair<string, string>> Copies = new List<KeyValuePair<string, string>>();   // the bat's log rotation
-        public bool FullHd, Overlay, Aa, FullScreen, RealRes;   // what this exe knows (looked for in the exe itself)
+        public bool FullHd, Overlay, Aa, FullScreen, RealRes, Monitor;   // what this exe knows (looked for in the exe itself)
 
         public bool Available { get { return Problem == null && Exe != null && File.Exists(Exe); } }
         public string ExeName { get { return Exe == null ? "" : Path.GetFileName(Exe); } }
@@ -430,12 +434,12 @@ namespace GT6Launcher
             try
             {
                 var file = new FileInfo(b.Exe);
-                string stamp = "3:" + file.Length + ":" + file.LastWriteTimeUtc.Ticks;   // (3: the list of names grew; an older record is looked up again)
+                string stamp = "4:" + file.Length + ":" + file.LastWriteTimeUtc.Ticks;   // (4: the list of names grew; an older record is looked up again)
                 string[] known = launcher.Value("Exe", b.ExeName, "").Split('|');
                 if (known.Length != 2 || known[0] != stamp)
                 {
-                    bool[] found = Scan(b.Exe, "MenuFullHd", "PS3_USRDIR_OVERLAY", "GT6_AA", "GT6_FULLSCREEN", "ScreenRealRes");
-                    known = new[] { stamp, (found[0] ? "F" : "") + (found[1] ? "O" : "") + (found[2] ? "A" : "") + (found[3] ? "S" : "") + (found[4] ? "R" : "") };
+                    bool[] found = Scan(b.Exe, "MenuFullHd", "PS3_USRDIR_OVERLAY", "GT6_AA", "GT6_FULLSCREEN", "ScreenRealRes", "GT6_MONITOR");
+                    known = new[] { stamp, (found[0] ? "F" : "") + (found[1] ? "O" : "") + (found[2] ? "A" : "") + (found[3] ? "S" : "") + (found[4] ? "R" : "") + (found[5] ? "M" : "") };
                     launcher.Set("Exe", b.ExeName, known[0] + "|" + known[1]);
                 }
                 b.FullHd = known[1].Contains("F");
@@ -443,6 +447,7 @@ namespace GT6Launcher
                 b.Aa = known[1].Contains("A");
                 b.FullScreen = known[1].Contains("S");
                 b.RealRes = known[1].Contains("R");   // [GT6 0102] the F2 menu's real resolution ("ScreenRealRes")
+                b.Monitor = known[1].Contains("M");
             }
             catch (Exception)
             {

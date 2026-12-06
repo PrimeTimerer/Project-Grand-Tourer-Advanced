@@ -1,0 +1,394 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index a6bed94..304516c 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -241,6 +241,52 @@ static int s_io_mapping_count = 0;
+  * still reaches every mapping that stays active. */
+ static int s_io_mapping_hw = 0;
+ 
++/* [Phase 6D-1] O(1) index for gcm_ea2io_range(): one u16 per 1 MB page of the 32-bit space, derived ONLY from
++ * s_io_mappings[]. 0 = no active mapping covers the page, 1..MAX = slot + 1 (exactly one covers it),
++ * 0xFFFF = several overlap or a map/unmap is in flight -> the reader falls back to the linear scan. */
++static u16 s_ea_page_slot[4096];
++
++/* Pages [*p0, *p1] covered by [ea, ea + size); 0 when size == 0. 64-bit end, clamped to the last page. */
++static int gcm_ea_page_range(u32 ea, u32 size, u32* p0, u32* p1)
++{
++    if (size == 0) return 0;
++    *p0 = ea >> 20;
++    *p1 = (u32)(((u64)ea + (u64)size - 1ull) >> 20);
++    if (*p1 >= 4096u) *p1 = 4095u;
++    return 1;
++}
++
++/* Recomputes one page's tag from the mapping table. */
++static void gcm_ea_page_recompute(u32 page)
++{
++    const int hw = __atomic_load_n(&s_io_mapping_hw, __ATOMIC_ACQUIRE);
++    int cnt = 0, idx = 0;
++    for (int i = 0; i < hw; i++) {
++        const IoMapping* m = &s_io_mappings[i];
++        if (!(__atomic_load_n(&m->active, __ATOMIC_ACQUIRE) && m->size)) continue;
++        if (page >= (m->ea >> 20) && page <= (u32)(((u64)m->ea + (u64)m->size - 1ull) >> 20)) {
++            if (cnt++ == 0) idx = i;
++        }
++    }
++    const u16 val = cnt == 0 ? (u16)0u : cnt == 1 ? (u16)(idx + 1u) : (u16)0xFFFFu;
++    __atomic_store_n(&s_ea_page_slot[page], val, __ATOMIC_RELEASE);
++}
++
++static void gcm_ea_page_recompute_range(u32 ea, u32 size)
++{
++    u32 p0, p1;
++    if (!gcm_ea_page_range(ea, size, &p0, &p1)) return;
++    for (u32 p = p0; p <= p1; p++) gcm_ea_page_recompute(p);
++}
++
++/* Unmap step 1: send concurrent readers of every covered page to the linear scan while the slot goes inactive. */
++static void gcm_ea_page_mark_fallback(u32 ea, u32 size)
++{
++    u32 p0, p1;
++    if (!gcm_ea_page_range(ea, size, &p0, &p1)) return;
++    for (u32 p = p0; p <= p1; p++) __atomic_store_n(&s_ea_page_slot[p], 0xFFFFu, __ATOMIC_RELEASE);
++}
++
+ /* Callback handlers — these are GUEST OPD addresses passed by the
+  * recompiled game, not host function pointers. Stored as uint32_t and
+  * invoked through g_ps3_guest_caller (see ps3emu/guest_call.h). */
+@@ -494,7 +540,7 @@ static IoMapping* find_free_mapping(void)
+             /* Raised before the caller activates the slot; a caller that then
+              * fails leaves it one slot high, which only costs a visit. */
+             if (i >= __atomic_load_n(&s_io_mapping_hw, __ATOMIC_RELAXED))
+-                __atomic_store_n(&s_io_mapping_hw, i + 1, __ATOMIC_RELAXED);
++                __atomic_store_n(&s_io_mapping_hw, i + 1, __ATOMIC_RELEASE);
+             return &s_io_mappings[i];
+         }
+     }
+@@ -532,6 +578,7 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
+     memset(&s_control, 0, sizeof(s_control));
+     memset(s_io_mappings, 0, sizeof(s_io_mappings));
+     __atomic_store_n(&s_io_mapping_hw, 0, __ATOMIC_RELAXED);
++    memset(s_ea_page_slot, 0, sizeof(s_ea_page_slot));   /* [Phase 6D-1] */
+     memset(s_tiles, 0, sizeof(s_tiles));
+     memset(s_zcull, 0, sizeof(s_zcull));
+     memset(s_report_data, 0, sizeof(s_report_data));
+@@ -586,8 +633,9 @@ s32 cellGcmInit(u32 cmdSize, u32 ioSize, u32 ioAddress)
+         s_io_mappings[0].ea     = ioAddress;
+         s_io_mappings[0].io     = 0;
+         s_io_mappings[0].size   = ioSize;
+-        __atomic_store_n(&s_io_mapping_hw, 1, __ATOMIC_RELAXED);
+-        s_io_mappings[0].active = 1;
++        __atomic_store_n(&s_io_mapping_hw, 1, __ATOMIC_RELEASE);
++        __atomic_store_n(&s_io_mappings[0].active, 1, __ATOMIC_RELEASE);
++        gcm_ea_page_recompute_range(s_io_mappings[0].ea, s_io_mappings[0].size);   /* [Phase 6D-1] */
+         s_io_mapping_count = 1;
+     }
+ 
+@@ -1847,13 +1895,28 @@ static u32 gcm_ea2io_range(u32 ea, u32* room)
+     /* Called for every SPU PUT. The table has CELL_GCM_MAX_IO_MAPPINGS slots
+      * and a title uses a handful, all below the high-water mark; the first
+      * match in slot order is the one a full scan returns. */
++    /* [Phase 6D-1] O(1) path first: the page tag names the only mapping that can cover this 1 MB page. */
++    const u16 tag = __atomic_load_n(&s_ea_page_slot[ea >> 20], __ATOMIC_ACQUIRE);
++    if (tag == 0u) return 0xFFFFFFFFu;
++    if (tag != 0xFFFFu) {
++        const IoMapping* m = &s_io_mappings[tag - 1u];
++        if (__atomic_load_n(&m->active, __ATOMIC_ACQUIRE) && m->size && ea >= m->ea) {
++            const u32 off = ea - m->ea;
++            if (off < m->size) {
++                if (room) *room = m->size - off;
++                return m->io + off;
++            }
++        }
++    }
++    /* Fallback (overlap, map/unmap in flight, or the unmapped margin of a sub-megabyte mapping): linear scan. */
+     const int n = __atomic_load_n(&s_io_mapping_hw, __ATOMIC_RELAXED);
+     for (int i = 0; i < n; i++) {
+         IoMapping* m = &s_io_mappings[i];
+         if (!m->active || !m->size) continue;
+-        if (ea >= m->ea && ea < m->ea + m->size) {
+-            if (room) *room = m->ea + m->size - ea;
+-            return m->io + (ea - m->ea);
++        const u32 off = ea - m->ea;
++        if (ea >= m->ea && off < m->size) {
++            if (room) *room = m->size - off;
++            return m->io + off;
+         }
+     }
+     return 0xFFFFFFFFu;
+@@ -4376,7 +4439,9 @@ s32 cellGcmAddressToOffset(u32 address, u32* offset)
+          * is mapped. */
+         IoMapping* m = find_free_mapping();
+         if (m) {
+-            m->ea = ea_page; m->io = io; m->size = 0x100000u; m->active = 1;
++            m->ea = ea_page; m->io = io; m->size = 0x100000u;
++            __atomic_store_n(&m->active, 1, __ATOMIC_RELEASE);
++            gcm_ea_page_recompute_range(m->ea, m->size);   /* [Phase 6D-1] */
+             s_io_mapping_count++;
+         } else {
+             printf("[cellGcmSys] WARNING: auto-map has no free IO mapping slot; "
+@@ -4478,7 +4543,8 @@ s32 cellGcmMapMainMemory(u32 ea, u32 size, u32* offset)
+     mapping->ea     = ea;
+     mapping->io     = io_offset;
+     mapping->size   = size;
+-    mapping->active = 1;
++    __atomic_store_n(&mapping->active, 1, __ATOMIC_RELEASE);
++    gcm_ea_page_recompute_range(mapping->ea, mapping->size);   /* [Phase 6D-1] */
+     s_io_mapping_count++;
+ 
+     populate_offset_table(ea, io_offset, size);
+@@ -4517,7 +4583,8 @@ s32 cellGcmMapEaIoAddress(u32 ea, u32 io, u32 size)
+     mapping->ea     = ea;
+     mapping->io     = io;
+     mapping->size   = size;
+-    mapping->active = 1;
++    __atomic_store_n(&mapping->active, 1, __ATOMIC_RELEASE);
++    gcm_ea_page_recompute_range(mapping->ea, mapping->size);   /* [Phase 6D-1] */
+     s_io_mapping_count++;
+ 
+     populate_offset_table(ea, io, size);
+@@ -4566,7 +4633,12 @@ s32 cellGcmUnmapEaIoAddress(u32 ea)
+     printf("[cellGcmSys] UnmapEaIoAddress(ea=0x%08X)\n", ea);
+ 
+     clear_offset_table(mapping->ea, mapping->io, mapping->size);
+-    mapping->active = 0;
++    {   /* [Phase 6D-1] fallback marks -> inactive -> final recompute */
++        const u32 um_ea = mapping->ea, um_size = mapping->size;
++        gcm_ea_page_mark_fallback(um_ea, um_size);
++        __atomic_store_n(&mapping->active, 0, __ATOMIC_RELEASE);
++        gcm_ea_page_recompute_range(um_ea, um_size);
++    }
+     s_io_mapping_count--;
+ 
+     return CELL_OK;
+@@ -4582,7 +4654,12 @@ s32 cellGcmUnmapIoAddress(u32 io)
+     printf("[cellGcmSys] UnmapIoAddress(io=0x%08X)\n", io);
+ 
+     clear_offset_table(mapping->ea, mapping->io, mapping->size);
+-    mapping->active = 0;
++    {   /* [Phase 6D-1] fallback marks -> inactive -> final recompute */
++        const u32 um_ea = mapping->ea, um_size = mapping->size;
++        gcm_ea_page_mark_fallback(um_ea, um_size);
++        __atomic_store_n(&mapping->active, 0, __ATOMIC_RELEASE);
++        gcm_ea_page_recompute_range(um_ea, um_size);
++    }
+     s_io_mapping_count--;
+ 
+     return CELL_OK;
+@@ -5020,6 +5097,7 @@ void cellGcmTerminate(void)
+     memset(&s_control, 0, sizeof(s_control));
+     memset(s_io_mappings, 0, sizeof(s_io_mappings));
+     __atomic_store_n(&s_io_mapping_hw, 0, __ATOMIC_RELAXED);
++    memset(s_ea_page_slot, 0, sizeof(s_ea_page_slot));   /* [Phase 6D-1] */
+     memset(s_tiles, 0, sizeof(s_tiles));
+     memset(s_zcull, 0, sizeof(s_zcull));
+     memset(s_report_data, 0, sizeof(s_report_data));
+@@ -5384,7 +5462,9 @@ void cellGcm_syscall_iomap(u32 ea, u32 io, u32 size)
+      * count then indexes a live slot. */
+     IoMapping* m = find_free_mapping();
+     if (m) {
+-        m->ea = ea; m->io = io; m->size = size; m->active = 1;
++        m->ea = ea; m->io = io; m->size = size;
++        __atomic_store_n(&m->active, 1, __ATOMIC_RELEASE);
++        gcm_ea_page_recompute_range(m->ea, m->size);   /* [Phase 6D-1] */
+         s_io_mapping_count++;
+     }
+     if (!s_config.ioSize) { s_config.ioAddress = ea; s_config.ioSize = size; }
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 620a333..ec34e3f 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1098,8 +1098,11 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+         { extern uint32_t g_barrier_sync_watch;
+           uint32_t b = g_barrier_sync_watch;
+           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
+-        spu_lockline_lock();
+-        if (ctx->resv_valid && ctx->resv_ea == ea &&
++        /* [Phase 6D-1] D1: a context with no live reservation can only fail. Skip the global lock-line lock for it;
++         * every statement of the failure path below still runs (resv_valid == 1 with another ea stays under the lock). */
++        const int d1_nores = !__atomic_load_n(&ctx->resv_valid, __ATOMIC_RELAXED);
++        if (!d1_nores) spu_lockline_lock();
++        if (!d1_nores && ctx->resv_valid && ctx->resv_ea == ea &&
+             memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+               spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
+@@ -1190,7 +1193,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+         if (ring_rec) ring_rec->verdict = (uint8_t)ctx->atomic_stat;
+         ctx->resv_valid = 0;                           /* reservation consumed */
+         spu_coh_live_end(ctx);                         /* [GT6 0166] its live-holder count ends here */
+-        spu_lockline_unlock();
++        if (!d1_nores) spu_lockline_unlock();
+         if (ctx->atomic_stat == 0) {
+             spu_taskset_line_committed(ea & ~127u);
+             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
+@@ -2306,6 +2309,9 @@ typedef struct { uint32_t src_ea; int image_id; uint8_t sig[16]; int has_sig; ui
+ #define SPU_OVL_SRC_MAX 128
+ static spu_ovl_src s_ovl_src[SPU_OVL_SRC_MAX];
+ static int s_ovl_src_count = 0;
++/* [Phase 6D-1] number of signature (has_sig) sources; monotonic like s_ovl_src_count. Gates the scan in
++ * spu_overlay_note_get: with none, only an EA-keyed source can match. */
++static int s_ovl_sig_count = 0;
+ static int s_ovl_unlifted_calls;
+ 
+ /* ---- [GT6 0270, Phase 6A-3] SPU job profiler: where the CPU of the SPU host threads goes ----------------------------
+@@ -3705,7 +3711,9 @@ void spu_overlay_register_sig(const uint8_t sig[16], int image_id)
+         s_ovl_src[s_ovl_src_count].image_id = image_id;
+         memcpy(s_ovl_src[s_ovl_src_count].sig, sig, 16);
+         s_ovl_src[s_ovl_src_count].has_sig = 1;
+-        s_ovl_src_count++;
++        /* [Phase 6D-1] count the signature source before the release store that publishes it. */
++        __atomic_store_n(&s_ovl_sig_count, s_ovl_sig_count + 1, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_ovl_src_count, s_ovl_src_count + 1, __ATOMIC_RELEASE);
+     }
+ }
+ 
+@@ -3835,7 +3843,8 @@ void spu_overlay_note_get(spu_context* ctx, uint32_t ea, const uint8_t* ls, uint
+         }
+     }
+     int nsrc = __atomic_load_n(&s_ovl_src_count, __ATOMIC_ACQUIRE);
+-    if (size < 512 && !spu_ovl_ea_known(ea)) return;
++    /* [Phase 6D-1] no signature source (or a small GET) and an EA no source has: the scan below cannot match. */
++    if ((!__atomic_load_n(&s_ovl_sig_count, __ATOMIC_RELAXED) || size < 512) && !spu_ovl_ea_known(ea)) return;
+     for (int i = 0; i < nsrc; i++) {
+         const spu_ovl_src* o = &s_ovl_src[i];
+         int hit = o->has_sig ? (size >= 512 && memcmp(ls, o->sig, 16) == 0)
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index 54f4ba1..74af1b1 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -252,7 +252,7 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+         spu_coh_mark_added(ea & ~127u);
+     }
+     if (!g_spu_coh_bits)
+-        g_spu_coh_bits = s_coh_bitmap;
++        __atomic_store_n(&g_spu_coh_bits, s_coh_bitmap, __ATOMIC_RELEASE);   /* [Phase 6D-1] pairs with the acquire load in spu_dma.h */
+ 
+     if (!ctx) return;
+     spu_coh_live_begin(ctx, ea);   /* [GT6 0166] counted before the caller reads the line */
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+index 90324f0..956223f 100644
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -19,6 +19,7 @@
+ #include "../../include/ps3emu/log_first.h"
+ #include "../../include/ps3emu/ps3_ftrace.h"   /* park-write probe (PS3_FTRACE) */
+ #include "spu_coherency.h"
++#include "spu_coh_bitmap.h"   /* [Phase 6D-1] inline reserved-line bitmap */
+ #include "spu_job_stat.h"   /* [GT6 0270, Phase 6A-3] opt-in SPU job profiler: DMA bytes and copy time */
+ #include <stdint.h>
+ #include <string.h>
+@@ -33,6 +34,37 @@ extern "C" {
+ 
+ extern uint8_t* vm_base;
+ 
++/* [Phase 6D-1] The PUT path asks whether any line of a span is reserved, once
++ * before and once after its copy. Scanning the bitmap here a byte at a time
++ * replaces one out-of-line call per line. Every bitmap byte is read with an
++ * atomic relaxed load because spu_coherency.c sets bits from other threads;
++ * the plain reads of spu_coh_line_reserved would be a data race. */
++static inline int spu_coh_line_reserved_atomic(const unsigned char* bits, uint32_t addr)
++{
++    const uint32_t line = addr >> SPU_COH_LINE_SHIFT;
++    return (__atomic_load_n(&bits[line >> 3u], __ATOMIC_RELAXED) >> (line & 7u)) & 1;
++}
++
++/* 1 if any 128-byte line in [a0, a1] is reserved. a0 <= a1, both 128-aligned.
++ * The pointer is loaded on every call (acquire): it is NULL until the first
++ * reservation, and a copy kept across the memcpy would miss that publication. */
++static inline int spu_coh_span_reserved(uint32_t a0, uint32_t a1)
++{
++    const unsigned char* bits = __atomic_load_n(&g_spu_coh_bits, __ATOMIC_ACQUIRE);
++    if (!bits) return 0;
++    const uint32_t line0 = a0 >> 7u, line1 = a1 >> 7u;
++    const uint32_t b0 = line0 >> 3u, b1 = line1 >> 3u;
++    const uint8_t m0 = (uint8_t)(0xFFu << (line0 & 7u));
++    const uint8_t m1 = (uint8_t)((2u << (line1 & 7u)) - 1u);
++    /* One byte holds both ends: the two masks must be combined, not applied apart. */
++    if (b0 == b1)
++        return (__atomic_load_n(&bits[b0], __ATOMIC_RELAXED) & (uint8_t)(m0 & m1)) != 0;
++    if (__atomic_load_n(&bits[b0], __ATOMIC_RELAXED) & m0) return 1;
++    for (uint32_t b = b0 + 1u; b < b1; b++)
++        if (__atomic_load_n(&bits[b], __ATOMIC_RELAXED) != 0) return 1;
++    return (__atomic_load_n(&bits[b1], __ATOMIC_RELAXED) & m1) != 0;
++}
++
+ /* Guard against a guest DMA whose effective address lands in reserved-but-
+  * uncommitted guest memory (the 4 GB VM is MEM_RESERVE; only main mem / RSX /
+  * SPU / lv2-heap / stack pages are committed). A garbage EA must be treated
+@@ -707,25 +739,24 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+             spu_lockguard_check(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size, "PUT");
+             uint32_t a0 = (uint32_t)ea & ~127u;
+             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
+-            int span_reserved = 0;
+-            for (uint32_t a = a0; ; a += 128u) {
+-                if (spu_coh_is_reserved(a)) { span_reserved = 1; break; }
+-                if (a == a1) break;
+-            }
++            /* [Phase 6D-1] Pass 1: one inline scan of the whole span. */
++            int span_reserved = spu_coh_span_reserved(a0, a1);
+             /* Lines the unlocked pass left for the locked one: a 16 KiB
+              * transfer spans at most 129 lines. */
+             uint64_t locked_lines[3] = {0, 0, 0};
+             if (span_reserved && a0 != a1 && ((a1 - a0) >> 7) < 64u * 3u) {
+                 const uint32_t ea32 = (uint32_t)ea;
+                 uint32_t i = 0;
++                const unsigned char* bits = __atomic_load_n(&g_spu_coh_bits, __ATOMIC_ACQUIRE);   /* [Phase 6D-1] */
+                 for (uint32_t a = a0; ; a += 128u, i++) {
+                     const uint32_t lo = a > ea32 ? a - ea32 : 0u;
+                     const uint32_t hi = a + 128u - ea32 < size ? a + 128u - ea32 : size;
+-                    if (spu_coh_is_reserved(a)) locked_lines[i >> 6] |= 1ull << (i & 63u);
++                    if (spu_coh_line_reserved_atomic(bits, a)) locked_lines[i >> 6] |= 1ull << (i & 63u);
+                     else memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
+                     if (a == a1) break;
+                 }
+                 spu_lockline_lock();
++                bits = __atomic_load_n(&g_spu_coh_bits, __ATOMIC_ACQUIRE);   /* [Phase 6D-1] reload under the lock */
+                 i = 0;
+                 for (uint32_t a = a0; ; a += 128u, i++) {
+                     const uint32_t lo = a > ea32 ? a - ea32 : 0u;
+@@ -733,7 +764,7 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                     if ((locked_lines[i >> 6] >> (i & 63u)) & 1u) {
+                         memcpy(ea_ptr + lo, ls_ptr + lo, hi - lo);
+                         spu_coh_notify_write_except(a, spu);
+-                    } else if (spu_coh_is_reserved(a)) {
++                    } else if (spu_coh_line_reserved_atomic(bits, a)) {
+                         spu_coh_notify_write_except(a, spu);   /* reserved after its copy */
+                     }
+                     if (a == a1) break;
+@@ -741,21 +772,29 @@ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                 spu_lockline_unlock();
+             } else if (span_reserved) {
+                 spu_lockline_lock();
++                const unsigned char* bits = __atomic_load_n(&g_spu_coh_bits, __ATOMIC_ACQUIRE);   /* [Phase 6D-1] reload under the lock */
+                 memcpy(ea_ptr, ls_ptr, size);
+                 for (uint32_t a = a0; ; a += 128u) {
+-                    if (spu_coh_is_reserved(a)) spu_coh_notify_write_except(a, spu);
++                    if (spu_coh_line_reserved_atomic(bits, a)) spu_coh_notify_write_except(a, spu);
+                     if (a == a1) break;
+                 }
+                 spu_lockline_unlock();
+             } else {
+                 memcpy(ea_ptr, ls_ptr, size);
+-                for (uint32_t a = a0; ; a += 128u) {
+-                    if (spu_coh_is_reserved(a)) {
+-                        spu_lockline_lock();
+-                        spu_coh_notify_write_except(a, spu);
+-                        spu_lockline_unlock();
++                /* [Phase 6D-1] Pass 2 stays a separate read after the copy; the
++                 * signal fence stops the compiler hoisting it above the memcpy
++                 * or merging it with Pass 1. It emits no instruction. */
++                __atomic_signal_fence(__ATOMIC_SEQ_CST);
++                if (spu_coh_span_reserved(a0, a1)) {
++                    const unsigned char* bits = __atomic_load_n(&g_spu_coh_bits, __ATOMIC_ACQUIRE);
++                    for (uint32_t a = a0; ; a += 128u) {
++                        if (spu_coh_line_reserved_atomic(bits, a)) {
++                            spu_lockline_lock();
++                            spu_coh_notify_write_except(a, spu);
++                            spu_lockline_unlock();
++                        }
++                        if (a == a1) break;
+                     }
+-                    if (a == a1) break;
+                 }
+             }
+         }
