@@ -85,7 +85,7 @@ int main(void)
     pad_sdl_scan();
     assert(wheel_opens==1 && pad_opens==0);
     assert(s_rig[0].joy==fake_wheel && !s_sdl_controllers[0]);
-    assert(s_rig[0].map.throttle.rests_high==1 && s_rig[0].map.brake.rests_high==1);
+    assert(s_rig[0].map.throttle.invert==1 && s_rig[0].map.brake.invert==1);
     assert(s_rig[0].map.btn[15].index==1 && s_rig[0].map.btn[13].index==2); /* PS layout */
 
     reset_devices();
@@ -93,7 +93,7 @@ int main(void)
     pad_sdl_scan();
     assert(wheel_opens==1 && pad_opens==0);
     assert(s_rig[0].joy==fake_wheel && !s_sdl_controllers[0]);
-    assert(s_rig[0].map.throttle.rests_high==1 && s_rig[0].map.brake.rests_high==1);
+    assert(s_rig[0].map.throttle.invert==1 && s_rig[0].map.brake.invert==1);
     assert(s_rig[0].map.btn[13].index==1 && s_rig[0].map.btn[15].index==2); /* Xbox layout */
 
     reset_devices();

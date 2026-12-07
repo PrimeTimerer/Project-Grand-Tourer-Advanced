@@ -27,6 +27,7 @@ static Gt6UsbSync *s_usb;
 static Gt6FfbPump s_pump;
 static Gt6G29Motion s_motion;
 static int s_attached;
+static int s_trace_enabled;
 static uint64_t s_last_log_ms;
 static uint64_t s_last_guest_ffb_ms;
 #ifdef GT6_NATIVE_G27_HLE_ABI_COMPLETE
@@ -59,16 +60,31 @@ static int env_equals(const char *key, const char *value)
     return env && strcmp(env, value) == 0;
 }
 
-/* The motor stays OFF unless GT6_NATIVE_G27_TORQUE=EXPERIMENTAL.
- * This is a configurable gain, not a hard clamp on native game physics. */
+static const char *env_either(const char *primary, const char *alias)
+{
+    const char *env = getenv(primary);
+    if (env && *env) return env;
+    env = getenv(alias);
+    return (env && *env) ? env : NULL;
+}
+
+static int env_either_equals(const char *primary, const char *alias,
+                             const char *value)
+{
+    return env_equals(primary, value) || env_equals(alias, value);
+}
+
+/* The motor stays OFF unless GT6_NATIVE_G27_TORQUE=EXPERIMENTAL (or
+ * GT6_NATIVE_WHEEL_TORQUE=EXPERIMENTAL). This is a configurable gain,
+ * not a hard clamp on native game physics. */
 static float native_motor_gain(void)
 {
-    const char *raw = getenv("GT6_NATIVE_G27_GAIN");
+    const char *raw = env_either("GT6_NATIVE_G27_GAIN", "GT6_NATIVE_WHEEL_GAIN");
     if (!raw || !*raw) return .30f; /* preserve the tested v0.7.8 gain */
     char *end = NULL;
     const long percent = strtol(raw, &end, 10);
     if (end == raw || *end || percent < 0 || percent > 100) {
-        fprintf(stderr, "[gt6-native-usb] invalid GT6_NATIVE_G27_GAIN; using 30%%\n");
+        fprintf(stderr, "[gt6-native-usb] invalid GT6_NATIVE_G27_GAIN/GT6_NATIVE_WHEEL_GAIN; using 30%%\n");
         return .30f;
     }
     return (float)percent / 100.f;
@@ -76,13 +92,15 @@ static float native_motor_gain(void)
 
 int gt6_native_g27_enabled(void)
 {
-    return s_usb != NULL && env_equals("GT6_NATIVE_G27", "1");
+    return s_usb != NULL &&
+           env_either_equals("GT6_NATIVE_G27", "GT6_NATIVE_WHEEL", "1");
 }
 
 int gt6_native_g27_torque_requested(void)
 {
     return gt6_native_g27_enabled() &&
-           env_equals("GT6_NATIVE_G27_TORQUE", "EXPERIMENTAL");
+           env_either_equals("GT6_NATIVE_G27_TORQUE",
+                             "GT6_NATIVE_WHEEL_TORQUE", "EXPERIMENTAL");
 }
 
 /* The runtime reserves a broad guest virtual space; checking only its size
@@ -160,7 +178,7 @@ static int64_t native_dispatch(ppu_context *ctx, uint32_t number)
         fprintf(stderr, "[gt6-native-usb] unhandled/invalid syscall %u result=%d wait=%u\n",
                 number, result.value, (unsigned)result.must_wait);
     }
-    if (env_equals("GT6_NATIVE_G27_TRACE", "1") &&
+    if (s_trace_enabled &&
         (number != 540 || result.value < 0)) {
         static unsigned trace_count;
         if (trace_count++ < 500) {
@@ -185,7 +203,7 @@ int32_t gt6_native_g27_hle_dispatch(Gt6HleUsbOp op, const uint64_t args[8])
         return (int32_t)0x80110001u; /* cellUsbd not initialized */
     const int32_t result = gt6_usb_sync_hle_call_prepared(s_usb, op, args,
                               host_now_ms(), prepare_guest_usb_session, NULL);
-    if (env_equals("GT6_NATIVE_G27_TRACE", "1")) {
+    if (s_trace_enabled) {
         static unsigned counts[GT6_HLE_USB_OP_COUNT];
         if ((unsigned)op < sizeof counts / sizeof counts[0] &&
             counts[op]++ < 32)
@@ -222,7 +240,8 @@ static void native_perf_report_if_due(void)
 {
     static int enabled=-1;
     static uint64_t last_ms;
-    if (enabled<0) enabled=env_equals("GT6_NATIVE_G27_PERF","1");
+    if (enabled<0) enabled=env_either_equals("GT6_NATIVE_G27_PERF",
+                                             "GT6_NATIVE_WHEEL_PERF","1");
     if (!enabled) return;
     const uint64_t now_ms=host_now_ms();
     if (!last_ms) { last_ms=now_ms; return; }
@@ -357,7 +376,7 @@ static int native_invoke_usb_guest(void *opaque, uint32_t opd,
         return 0;
     }
     *guest_result = (int32_t)(uint32_t)r3;
-    if (env_equals("GT6_NATIVE_G27_TRACE", "1")) {
+    if (s_trace_enabled) {
         static unsigned log_n;
         if (log_n++ < 32)
             fprintf(stderr, "[gt6-native-usb] LDD callback OPD=%08X "
@@ -391,7 +410,7 @@ static int native_invoke_usb_done(void *opaque, uint32_t opd,
     if (!invoked)
         fprintf(stderr, "[gt6-native-usb] USB DoneCallback rejected: "
                         "unregistered/unreadable OPD=%08X\n", opd);
-    else if (env_equals("GT6_NATIVE_G27_TRACE", "1")) {
+    else if (s_trace_enabled) {
         static unsigned log_n;
         if (log_n++ < 32)
             fprintf(stderr, "[gt6-native-usb] DoneCallback OPD=%08X "
@@ -503,7 +522,9 @@ USB_HANDLER(559)
 
 void gt6_native_g27_register_syscalls(lv2_syscall_table *tbl)
 {
-    if (!tbl || !env_equals("GT6_NATIVE_G27", "1")) return;
+    if (!tbl || !env_either_equals("GT6_NATIVE_G27", "GT6_NATIVE_WHEEL", "1")) return;
+    s_trace_enabled = env_either_equals("GT6_NATIVE_G27_TRACE",
+                                        "GT6_NATIVE_WHEEL_TRACE", "1");
 #ifndef GT6_NATIVE_G27_HLE_ABI_COMPLETE
     /* Do not consume the G29 as a pad-bypassed 'native wheel' in a binary
      * that cannot announce it through the game's real cellUsbd imports. */
@@ -539,33 +560,42 @@ void gt6_native_g27_register_syscalls(lv2_syscall_table *tbl)
 #endif
 }
 
-void gt6_native_g27_attach(void *motor_ctx, Gt6FfbPumpSend send,
-                           Gt6FfbPumpStop stop)
+void gt6_native_g27_attach_ex(void *motor_ctx, Gt6FfbPumpSend send,
+                              Gt6FfbPumpStop stop, const char *wheel_name,
+                              int force_invert)
 {
     if (!gt6_native_g27_enabled() || s_attached) return;
+    const char *name = (wheel_name && *wheel_name) ? wheel_name : "steering wheel";
+    s_trace_enabled = env_either_equals("GT6_NATIVE_G27_TRACE",
+                                        "GT6_NATIVE_WHEEL_TRACE", "1");
     gt6_g29_motion_init(&s_motion);
     gt6_ffb_pump_init(&s_pump, motor_ctx, send, stop);
     const float gain = native_motor_gain();
     gt6_usb_sync_ffb_set_gain(s_usb, gain);
     gt6_usb_sync_ffb_set_watchdog(s_usb, 0);
     (void)gt6_ffb_pump_configure_native(&s_pump, gain);
-    if (env_equals("GT6_NATIVE_G27_INVERT", "1")) s_pump.polarity = -1;
+    if (env_either_equals("GT6_NATIVE_G27_INVERT", "GT6_NATIVE_WHEEL_INVERT", "1"))
+        s_pump.polarity = -s_pump.polarity;
+    if (force_invert)
+        s_pump.polarity = -s_pump.polarity;
     (void)gt6_usb_sync_connect_motor(s_usb, &s_pump,
                                      gt6_native_g27_torque_requested() && send && stop);
     s_attached = 1;
-    fprintf(stderr, "[gt6-native-usb] physical G29 attached; pad mapping bypassed; FFB %s; gain=%d%%; invert=%d\n",
+    fprintf(stderr, "[gt6-native-usb] physical wheel (%s) attached; pad mapping bypassed; FFB %s; gain=%d%%; invert=%d\n",
+            name,
             s_pump.enabled ? "ARMED (guest reports only)" : "MUTED",
             (int)(gain * 100.f + .5f), s_pump.polarity < 0);
 }
 
-void gt6_native_g27_poll(const Gt6G29RawInput *raw, uint64_t now_ms)
+void gt6_native_g27_attach(void *motor_ctx, Gt6FfbPumpSend send,
+                           Gt6FfbPumpStop stop)
 {
-    if (!s_attached || !raw || !s_usb) return;
-    Gt6G27Input g27;
-    gt6_g29_to_g27(raw, &g27);
-    gt6_usb_sync_set_input(s_usb, &g27);
-    gt6_g29_motion_update(&s_motion, raw->steer, now_ms);
-    if (env_equals("GT6_NATIVE_G27_TRACE", "1")) {
+    gt6_native_g27_attach_ex(motor_ctx, send, stop, "Logitech G29/G923", 0);
+}
+
+static void native_poll_finish(const Gt6G27Input *g27, uint64_t now_ms)
+{
+    if (s_trace_enabled) {
         const uint64_t report = gt6_usb_sync_last_ffb_report_ms(s_usb);
         if (report && report != s_last_guest_ffb_ms) {
             static unsigned reports;
@@ -585,13 +615,33 @@ void gt6_native_g27_poll(const Gt6G29RawInput *raw, uint64_t now_ms)
             fprintf(stderr, "[gt6-native-usb] motor output FAULT: latched OFF\n");
         }
     }
-    if (env_equals("GT6_NATIVE_G27_TRACE", "1") &&
+    if (s_trace_enabled &&
         (!s_last_log_ms || now_ms - s_last_log_ms >= 3000)) {
         fprintf(stderr, "[gt6-native-usb] input steer=%u throttle=%u brake=%u clutch=%u\n",
-                (unsigned)g27.steering, (unsigned)g27.throttle,
-                (unsigned)g27.brake, (unsigned)g27.clutch);
+                (unsigned)g27->steering, (unsigned)g27->throttle,
+                (unsigned)g27->brake, (unsigned)g27->clutch);
         s_last_log_ms = now_ms;
     }
+}
+
+void gt6_native_g27_poll(const Gt6G29RawInput *raw, uint64_t now_ms)
+{
+    if (!s_attached || !raw || !s_usb) return;
+    Gt6G27Input g27;
+    gt6_g29_to_g27(raw, &g27);
+    gt6_usb_sync_set_input(s_usb, &g27);
+    gt6_g29_motion_update(&s_motion, raw->steer, now_ms);
+    native_poll_finish(&g27, now_ms);
+}
+
+void gt6_native_g27_poll_generic(const Gt6GenericWheelInput *in, uint64_t now_ms)
+{
+    if (!s_attached || !in || !s_usb) return;
+    Gt6G27Input g27;
+    gt6_generic_wheel_to_g27(in, &g27);
+    gt6_usb_sync_set_input(s_usb, &g27);
+    gt6_g29_motion_update_norm(&s_motion, in->steer, now_ms);
+    native_poll_finish(&g27, now_ms);
 }
 
 void gt6_native_g27_detach(void)
@@ -602,5 +652,5 @@ void gt6_native_g27_detach(void)
     s_attached = 0;
     s_last_guest_ffb_ms = 0;
     gt6_g29_motion_init(&s_motion);
-    fprintf(stderr, "[gt6-native-usb] G29 detached: motor STOP + USB detach\n");
+    fprintf(stderr, "[gt6-native-usb] wheel detached: motor STOP + USB detach\n");
 }

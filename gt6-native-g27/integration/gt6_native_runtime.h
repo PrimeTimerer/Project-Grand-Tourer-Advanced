@@ -20,7 +20,12 @@ int gt6_native_g27_enabled(void);
 int gt6_native_g27_torque_requested(void);
 void gt6_native_g27_attach(void *motor_ctx, Gt6FfbPumpSend send,
                            Gt6FfbPumpStop stop);
+void gt6_native_g27_attach_ex(void *motor_ctx, Gt6FfbPumpSend send,
+                              Gt6FfbPumpStop stop, const char *wheel_name,
+                              int force_invert);
 void gt6_native_g27_poll(const Gt6G29RawInput *input, uint64_t now_ms);
+void gt6_native_g27_poll_generic(const Gt6GenericWheelInput *in,
+                                 uint64_t now_ms);
 void gt6_native_g27_detach(void);
 /* ps3recomp's HLE cellUsbd functions use distinct ABIs from LV2 syscalls.
  * Raw guest addresses arrive as unsigned integer register arguments.

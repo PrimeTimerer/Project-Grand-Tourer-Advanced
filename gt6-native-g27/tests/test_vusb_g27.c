@@ -68,7 +68,7 @@ static void input_report_test(void)
     size_t n = 0;
     assert(gt6_vusb_g27_interrupt_in(&d, GT6_G27_EP_IN, b, sizeof b, &n) == GT6_USB_OK);
     assert(n == 11);
-    const uint8_t neutral[11] = { 8, 0, 0, 0, 0x80, 0xff, 0xff, 0xff, 0x80, 0x80, 0x9c };
+    const uint8_t neutral[11] = { 8, 0, 0, 0, 0x80, 0xff, 0xff, 0xff, 0x80, 0x80, 0x9e };
     assert(!memcmp(neutral, b, sizeof neutral));
 
     Gt6G27Input in = d.input;
@@ -91,7 +91,16 @@ static void input_report_test(void)
     assert(b[2] == ((1 << 3) | 0xc0));
     assert(b[3] == 0xff && b[4] == 0xff);
     assert(b[5] == 0 && b[6] == 127 && b[7] == 191);
-    assert(b[10] == (0x9c | 0x40 | 1));
+    assert(b[10] == (0x9e | 0x40 | 1));
+
+    /* STICK_DOWN alone sets bit 6 (0x40) and must NOT set bit 0 (0x01 = Reverse). */
+    in.reverse = 0;
+    in.gear = 0;
+    in.buttons = GT6_G27_STICK_DOWN;
+    gt6_vusb_g27_set_input(&d, &in);
+    assert(gt6_vusb_g27_interrupt_in(&d, GT6_G27_EP_IN, b, sizeof b, &n) == GT6_USB_OK);
+    assert(b[10] == (0x9e | 0x40));
+    assert((b[10] & 0x01) == 0);
 
     /* Endpoint extrema alone hid the original 6-bit packing bug.
      * Decode each steer value as the G27 driver's 14-bit LE field. */

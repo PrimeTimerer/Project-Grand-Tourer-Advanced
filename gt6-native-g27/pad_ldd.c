@@ -159,7 +159,17 @@ int32_t gt6_pad_call(Gt6PadLdd *pad,Gt6PadOp op,uint64_t a,uint64_t b,
             pad->read(pad->opaque,(uint32_t)b,report,sizeof report) ||
             get32(report)>64) return GT6_PAD_INVALID;
         memcpy(ld->report,report,sizeof report);
-        ld->fresh=get32(report)!=0;
+        uint32_t eff_len=get32(report);
+        if (eff_len==0) {
+            const uint16_t hdr=(uint16_t)(((uint16_t)report[6]<<8)|report[7]);
+            if (((hdr>>4)&0xFu)==7u) {
+                uint32_t words=(uint32_t)((hdr&0x0Fu)*2u);
+                if (words==0 || words>64u) words=8u;
+                eff_len=words;
+                put32(ld->report,eff_len);
+            }
+        }
+        ld->fresh=eff_len!=0;
         pad->inserts++;
         return GT6_PAD_OK;
     }

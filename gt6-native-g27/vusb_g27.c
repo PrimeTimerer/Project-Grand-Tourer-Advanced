@@ -143,9 +143,9 @@ static void make_input(const Gt6VirtualG27 *device, uint8_t dst[GT6_G27_INPUT_LE
     dst[7] = (uint8_t)(255 - in->clutch);
     dst[8] = in->shifter_x;
     dst[9] = in->shifter_y;
-    dst[10] = (uint8_t)(0x1c | (range > 360 ? 0x80 : 0) |
+    dst[10] = (uint8_t)(0x1e | (range > 360 ? 0x80 : 0) |
                          (in->reverse ? 0x41 : 0) |
-                         ((b & GT6_G27_STICK_DOWN) ? 1 : 0));
+                         ((b & GT6_G27_STICK_DOWN) ? 0x40 : 0));
 }
 
 Gt6UsbStatus gt6_vusb_g27_interrupt_in(const Gt6VirtualG27 *device,

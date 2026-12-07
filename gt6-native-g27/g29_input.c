@@ -34,6 +34,29 @@ void gt6_g29_decode_buttons(Gt6G29RawInput *raw, uint32_t pressed)
             if (pressed&(1u<<(12+i))) { raw->gear=(uint8_t)(i+1); break; }
 }
 
+/* GIMX/GT5/RPCS3 native report includes the analog lever coordinates. */
+static const uint8_t k_shifter_xy[8][2] = {
+    {128,128},{0x30,0xb7},{0x30,0x32},{0x80,0xb7},
+    {0x80,0x32},{0xb3,0xb7},{0xb3,0x32},{0xaa,0x32}
+};
+
+static const uint32_t k_g27_button_mask = ((uint32_t)GT6_G27_STICK_DOWN << 1) - 1u;
+
+static float clamp_unit(float x)
+{
+    if (!(x == x)) return 0.f;
+    if (x < -1.f) return -1.f;
+    if (x > 1.f) return 1.f;
+    return x;
+}
+
+static float clamp01(float x)
+{
+    if (!(x >= 0.f)) return 0.f;
+    if (x > 1.f) return 1.f;
+    return x;
+}
+
 void gt6_g29_to_g27(const Gt6G29RawInput *raw, Gt6G27Input *out)
 {
     if (!out) return;
@@ -49,16 +72,40 @@ void gt6_g29_to_g27(const Gt6G29RawInput *raw, Gt6G27Input *out)
     out->clutch = raw->clutch_present ? pedal(raw->clutch, raw->clutch_rests_high) : 0;
     out->hat = hat_direction(raw->hat_bits);
     out->buttons = raw->g27_buttons;
-    /* GIMX/GT5/RPCS3 native report includes the analog lever coordinates. */
-    static const uint8_t shifter_xy[8][2]={
-        {128,128},{0x30,0xb7},{0x30,0x32},{0x80,0xb7},
-        {0x80,0x32},{0xb3,0xb7},{0xb3,0x32},{0xaa,0x32}
-    };
     out->gear=raw->reverse || raw->gear>6 ? 0 : raw->gear;
     out->reverse=!!raw->reverse;
     const unsigned lever=out->reverse ? 7u : out->gear;
-    out->shifter_x=shifter_xy[lever][0];
-    out->shifter_y=shifter_xy[lever][1];
+    out->shifter_x=k_shifter_xy[lever][0];
+    out->shifter_y=k_shifter_xy[lever][1];
+}
+
+void gt6_generic_wheel_to_g27(const Gt6GenericWheelInput *in, Gt6G27Input *out)
+{
+    if (!out) return;
+    memset(out, 0, sizeof *out);
+    out->steering = 8192;
+    out->hat = 8;
+    out->shifter_x = out->shifter_y = 128;
+    if (!in) return;
+    const float s = clamp_unit(in->steer);
+    if (s == 0.f) {
+        out->steering = 8192u;
+    } else {
+        const double scaled = ((double)s + 1.0) * 0.5 * 16383.0;
+        uint32_t u = (uint32_t)(scaled + 0.5);
+        if (u > 16383u) u = 16383u;
+        out->steering = (uint16_t)u;
+    }
+    out->throttle = (uint8_t)(clamp01(in->throttle) * 255.f + 0.5f);
+    out->brake = (uint8_t)(clamp01(in->brake) * 255.f + 0.5f);
+    out->clutch = (uint8_t)(clamp01(in->clutch) * 255.f + 0.5f);
+    out->hat = in->hat <= 7u ? in->hat : 8u;
+    out->buttons = in->buttons & k_g27_button_mask;
+    out->reverse = in->reverse ? 1u : 0u;
+    out->gear = (out->reverse || in->gear > 6u) ? 0u : in->gear;
+    const unsigned lever = out->reverse ? 7u : out->gear;
+    out->shifter_x = k_shifter_xy[lever][0];
+    out->shifter_y = k_shifter_xy[lever][1];
 }
 
 void gt6_g29_motion_init(Gt6G29Motion *m)
@@ -66,10 +113,10 @@ void gt6_g29_motion_init(Gt6G29Motion *m)
     if (m) memset(m,0,sizeof *m);
 }
 
-void gt6_g29_motion_update(Gt6G29Motion *m, int16_t steering, uint64_t now_ms)
+void gt6_g29_motion_update_norm(Gt6G29Motion *m, float steer_norm, uint64_t now_ms)
 {
     if (!m) return;
-    const float pos = (float)steering / (steering < 0 ? 32768.f : 32767.f);
+    const float pos = clamp_unit(steer_norm);
     float velocity = 0.f;
     if (m->seen && now_ms > m->last_time_ms) {
         const uint64_t dt = now_ms - m->last_time_ms;
@@ -85,4 +132,10 @@ void gt6_g29_motion_update(Gt6G29Motion *m, int16_t steering, uint64_t now_ms)
     m->last_position = pos;
     m->last_time_ms = now_ms;
     m->seen = 1;
+}
+
+void gt6_g29_motion_update(Gt6G29Motion *m, int16_t steering, uint64_t now_ms)
+{
+    const float pos = (float)steering / (steering < 0 ? 32768.f : 32767.f);
+    gt6_g29_motion_update_norm(m, pos, now_ms);
 }

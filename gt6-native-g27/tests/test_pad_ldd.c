@@ -99,6 +99,20 @@ int main(void)
     assert(!memcmp(f.vm+DATA,f.vm+OUT,132));
     assert(f.calls[GT6_PAD_DATA]==0);
     assert(gt6_pad_call(&p,GT6_PAD_DATA,4,OUT,0)==0 && get32(f.vm+OUT)==0);
+    /* Regression: liblgff inserts len=0 with button[1]=0x74 (header nibble 7, 4*2=8 words). */
+    memset(f.vm+DATA,0,132);
+    put32(f.vm+DATA,0);
+    f.vm[DATA+6]=0x00;f.vm[DATA+7]=0x74;
+    f.vm[DATA+8]=0x00;f.vm[DATA+9]=0x10;
+    f.vm[DATA+10]=0x00;f.vm[DATA+11]=0x40;
+    assert(gt6_pad_call(&p,GT6_PAD_LDD_INSERT,4,DATA,0)==0);
+    memset(f.vm+OUT,0,132);
+    assert(gt6_pad_call(&p,GT6_PAD_DATA,4,OUT,0)==0);
+    assert(get32(f.vm+OUT)==8);
+    assert(f.vm[OUT+6]==0x00 && f.vm[OUT+7]==0x74);
+    assert(f.vm[OUT+9]==0x10 && f.vm[OUT+11]==0x40);
+    assert(gt6_pad_call(&p,GT6_PAD_DATA,4,OUT,0)==0 && get32(f.vm+OUT)==0);
+    put32(f.vm+DATA,8);
     assert(gt6_pad_call(&p,GT6_PAD_DATA,0,OUT,0)==0);
     assert(f.vm[OUT+5]==0x5a && f.calls[GT6_PAD_DATA]==1);
     assert(gt6_pad_call(&p,GT6_PAD_SETTING,4,2,0)==0);

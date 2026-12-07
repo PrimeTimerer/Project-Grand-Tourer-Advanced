@@ -1,0 +1,1796 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 36988d2..7e827a1 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -768,15 +768,18 @@ static int pad_sdl_is_extra_button(int b)
+  * (SDL_HAT_* bits). The whole path from SDL to the pad data, without a wheel.
+  * -------------------------------------------------------------------------*/
+ #define PAD_RIG_MAX      4
+-#define PAD_RIG_SECTIONS 24
++#define PAD_RIG_SECTIONS 64
+ enum { RIG_NONE = 0, RIG_AXIS, RIG_BUTTON, RIG_HAT };
+ typedef struct { u8 kind, index, arg, invert; } PadRigSrc;   /* arg: a hat's direction (SDL_HAT_*); invert: 1 invert, 2 direct */
+ typedef struct {
+     u16       vendor, product;      /* 0:0 = any device */
+-    PadRigSrc steer, throttle, brake;
++    PadRigSrc steer, throttle, brake, clutch;
+     PadRigSrc btn[16];              /* by CELL_PAD_CTRL bit number */
++    PadRigSrc gear[7];              /* 0..5 = gears 1..6, 6 = reverse */
+     u8        pedals;               /* 0 right stick, 1 cross / square pressure, 2 R2 / L2 */
+     u8        deadzone, range;      /* per cent */
++    u8        ffb_invert;           /* 0 = default, 1 = invert native FFB sign */
++    u8        from_file;            /* 1 when matched an explicit [vid:pid] section in GT6Wheel.txt */
+ } PadRigMap;
+ typedef struct {
+     SDL_Joystick*  joy;
+@@ -784,7 +787,7 @@ typedef struct {
+     PadRigMap      map;
+     signed char    axis_rest[16];   /* a pedal's axis: 0 not known yet, 1 rests at its maximum, -1 at its minimum */
+     Sint16         log_axis[16];
+-    u32            log_buttons;
++    u64            log_buttons[2];  /* 128 buttons */
+     u8             log_hat;
+ } PadRig;
+ static PadRig     s_rig[PAD_RIG_MAX];
+@@ -792,6 +795,7 @@ static PadRig     s_rig[PAD_RIG_MAX];
+ static SDL_Joystick* s_native_g29;
+ static Gt6SdlFfbBackend s_native_haptic;
+ static int s_native_owns_haptic_init;
++static int s_native_haptic_ready;
+ static int s_native_throttle_ready;
+ static int s_native_brake_ready;
+ static int s_native_clutch_ready;
+@@ -799,16 +803,29 @@ static uint64_t s_native_last_sample;
+ static SDL_Joystick* s_native_closing_joy;
+ static int s_native_joy_refs;
+ static int s_native_detach_pending;
++static uint32_t s_native_btn_latch;
++static uint8_t s_native_hat_latch;
+ 
+ typedef struct {
+     int have_sample;
+     int need_attach;
+     int need_torque;
++    int use_generic;
++    int ffb_invert;
+     SDL_Joystick* joy;
++    char name[96];
+     Gt6G29RawInput raw;
++    Gt6GenericWheelInput generic;
+     uint64_t sample_now;
+ } PadNativePollPlan;
+ 
++static const uint32_t k_rig_to_g27_btn[16] = {
++    GT6_G27_SELECT, GT6_G27_L3, GT6_G27_R3, GT6_G27_START,
++    0, 0, 0, 0, GT6_G27_L1, GT6_G27_R1, GT6_G27_L2,
++    GT6_G27_R2, GT6_G27_TRIANGLE, GT6_G27_CIRCLE,
++    GT6_G27_CROSS, GT6_G27_SQUARE
++};
++
+ static inline uint64_t rig_native_clock_ms(void)
+ {
+ #if defined(GT6_PERF) || defined(GT6_USB_QPC_CLOCK)
+@@ -817,6 +834,26 @@ static inline uint64_t rig_native_clock_ms(void)
+     return pad_now_ms();
+ #endif
+ }
++
++static int pad_native_wheel_requested(void)
++{
++    if (gt6_native_g27_enabled()) return 1;
++    const char* e = getenv("GT6_NATIVE_G27");
++    if (e && !strcmp(e, "1")) return 1;
++    e = getenv("GT6_NATIVE_WHEEL");
++    if (e && !strcmp(e, "1")) return 1;
++    return 0;
++}
++
++static int pad_is_native_wheel_device(u16 vid, u16 pid, SDL_JoystickType jtype, int is_gc, int in_table)
++{
++    if (gt6_is_excluded_gamepad(vid, pid)) return 0;
++    if (gt6_g29_is_supported_wheel(vid, pid)) return 1;
++    if (gt6_is_known_universal_wheel(vid, pid)) return 1;
++    if (in_table) return 1;
++    if (jtype == SDL_JOYSTICK_TYPE_WHEEL && !is_gc) return 1;
++    return 0;
++}
+ #endif
+ static PadRigMap  s_rig_file[PAD_RIG_SECTIONS];
+ static int        s_rig_file_n, s_rig_file_read, s_rig_file_exists;
+@@ -841,10 +878,18 @@ static int rig_button_slot(const char* name)
+ 
+ static int rig_logitech_wheel(u16 product)
+ {
+-    static const u16 ids[] = { 0xC24F /* G29 */, 0xC260 /* G29, PS4 mode */, 0xC262 /* G920 */, 0xC266, 0xC267 /* G923 PlayStation */,
+-                               0xC26D, 0xC26E /* G923 Xbox */, 0xC294 /* Driving Force */, 0xC295 /* Momo Force */,
+-                               0xC298 /* Driving Force Pro */, 0xC299 /* G25 */, 0xC29A /* Driving Force GT */,
+-                               0xC29B /* G27 */, 0xC29C /* Speed Force Wireless */, 0xCA03 /* Momo Racing */, 0xC272 /* Pro Racing Wheel */ };
++    static const u16 ids[] = {
++        0xC24F /* G29 */, 0xC260 /* G29, PS4 mode */,
++        0xC261 /* G920 Xbox */, 0xC262 /* G920 */,
++        0xC266, 0xC267 /* G923 PlayStation */,
++        0xC268, 0xC269 /* G PRO PlayStation */,
++        0xC26D, 0xC26E /* G923 Xbox */,
++        0xC272 /* G PRO Xbox/PC & RS50 compat */,
++        0xC276 /* RS50 */,
++        0xC294 /* Driving Force */, 0xC295 /* Momo Force */,
++        0xC298 /* Driving Force Pro */, 0xC299 /* G25 */, 0xC29A /* Driving Force GT */,
++        0xC29B /* G27 */, 0xC29C /* Speed Force Wireless */, 0xCA03 /* Momo Racing */
++    };
+     for (unsigned i = 0; i < sizeof ids / sizeof ids[0]; i++) if (ids[i] == product) return 1;
+     return 0;
+ }
+@@ -859,13 +904,24 @@ static void rig_builtin(PadRigMap* m, u16 vendor, u16 product)
+ {
+     static const u8 ps[][2]   = { {14, 0}, {15, 1}, {13, 2}, {12, 3}, {9, 4}, {8, 5}, {11, 6}, {10, 7}, {0, 8}, {3, 9}, {2, 10}, {1, 11} };
+     static const u8 xbox[][2] = { {14, 0}, {13, 1}, {15, 2}, {12, 3}, {9, 4}, {8, 5}, {3, 6}, {0, 7}, {2, 8}, {1, 9} };
+-    const int x = vendor == 0x046D && (product == 0xC262 || product == 0xC26D || product == 0xC26E);
+-    const u8 rests_high = vendor == 0x046D ? 1 : 0;      /* Logitech: known; another make: looked for (rig_amount) */
++    const int x = vendor == 0x046D && (product == 0xC261 || product == 0xC262 ||
++                                       product == 0xC26D || product == 0xC26E ||
++                                       product == 0xC272);
++    const int logi_dd = vendor == 0x046D && (product == 0xC268 || product == 0xC269 ||
++                                             product == 0xC272 || product == 0xC276);
++    const u8 rests_high = (vendor == 0x046D && !logi_dd) ? 1 : 0;   /* classic Logitech: known; G PRO/RS50 & other makes: auto-detected */
++    const int has_clutch = vendor == 0x046D &&
++        (product == 0xC24F || product == 0xC260 || product == 0xC261 || product == 0xC262 ||
++         product == 0xC266 || product == 0xC267 || product == 0xC268 || product == 0xC269 ||
++         product == 0xC26D || product == 0xC26E || product == 0xC272 || product == 0xC276 ||
++         product == 0xC299 || product == 0xC29B);
+     memset(m, 0, sizeof *m);
+     m->vendor = vendor; m->product = product;
+     m->steer    = (PadRigSrc){ RIG_AXIS, 0, 0, 0 };
+     m->throttle = (PadRigSrc){ RIG_AXIS, 1, 0, rests_high };
+     m->brake    = (PadRigSrc){ RIG_AXIS, 2, 0, rests_high };
++    if (has_clutch)
++        m->clutch = (PadRigSrc){ RIG_AXIS, 3, 0, rests_high };
+     m->range = 100;
+     for (unsigned i = 0; i < (x ? sizeof xbox : sizeof ps) / 2; i++) {
+         const u8* e = x ? xbox[i] : ps[i];
+@@ -900,6 +956,18 @@ static int rig_parse_src(char* v, PadRigSrc* out)
+     return 0;
+ }
+ 
++/* Auxiliary sections with steer = none (standalone USB pedals or shifters)
++ * should not inherit built-in wheel pedals/buttons that were not explicitly set. */
++static void rig_finalize_file_section(PadRigMap* m, u32 explicit_mask)
++{
++    if (!m || m->steer.kind != RIG_NONE) return;
++    if (!(explicit_mask & (1u << 16))) memset(&m->throttle, 0, sizeof m->throttle);
++    if (!(explicit_mask & (1u << 17))) memset(&m->brake, 0, sizeof m->brake);
++    if (!(explicit_mask & (1u << 18))) memset(&m->clutch, 0, sizeof m->clutch);
++    for (int i = 0; i < 16; i++)
++        if (!(explicit_mask & (1u << i))) memset(&m->btn[i], 0, sizeof m->btn[i]);
++}
++
+ /* The table file, once. A section starts from the device's built-in table. */
+ static void rig_read_file(void)
+ {
+@@ -909,7 +977,7 @@ static void rig_read_file(void)
+     FILE* f = (path && *path) ? fopen(path, "r") : NULL;
+     if (!f) return;
+     s_rig_file_exists = 1;
+-    char line[256]; PadRigMap* m = NULL; int ln = 0, bad = 0;
++    char line[256]; PadRigMap* m = NULL; u32 explicit_mask = 0; int ln = 0, bad = 0;
+     while (fgets(line, sizeof line, f)) {
+         ln++;
+         char* hash = strchr(line, '#'); if (hash) *hash = 0;
+@@ -919,11 +987,18 @@ static void rig_read_file(void)
+         for (char* c = s; *c; c++) if (*c >= 'A' && *c <= 'Z') *c = (char)(*c + 32);
+         if (*s == '[') {
+             unsigned v = 0, p = 0;
+-            m = NULL;
++            rig_finalize_file_section(m, explicit_mask);
++            m = NULL; explicit_mask = 0;
+             if (s_rig_file_n >= PAD_RIG_SECTIONS) { bad++; continue; }
+-            if (!strncmp(s, "[*]", 3)) { m = &s_rig_file[s_rig_file_n++]; rig_builtin(m, 0, 0); }
+-            else if (sscanf(s, "[%x:%x]", &v, &p) == 2 && v <= 0xFFFF && p <= 0xFFFF && (v || p)) { m = &s_rig_file[s_rig_file_n++]; rig_builtin(m, (u16)v, (u16)p); }
+-            else bad++;
++            if (!strncmp(s, "[*]", 3)) {
++                m = &s_rig_file[s_rig_file_n++];
++                rig_builtin(m, 0, 0);
++                m->from_file = 0;
++            } else if (sscanf(s, "[%x:%x]", &v, &p) == 2 && v <= 0xFFFF && p <= 0xFFFF && (v || p)) {
++                m = &s_rig_file[s_rig_file_n++];
++                rig_builtin(m, (u16)v, (u16)p);
++                m->from_file = 1;
++            } else bad++;
+             continue;
+         }
+         char* eq = strchr(s, '=');
+@@ -933,14 +1008,28 @@ static void rig_read_file(void)
+         char* v = eq + 1; while (*v == ' ' || *v == '\t') v++;
+         int ok = 1;
+         if (!strcmp(k, "steer")) ok = rig_parse_src(v, &m->steer);
+-        else if (!strcmp(k, "throttle")) ok = rig_parse_src(v, &m->throttle);
+-        else if (!strcmp(k, "brake")) ok = rig_parse_src(v, &m->brake);
++        else if (!strcmp(k, "throttle")) { ok = rig_parse_src(v, &m->throttle); if (ok) explicit_mask |= 1u << 16; }
++        else if (!strcmp(k, "brake"))    { ok = rig_parse_src(v, &m->brake);    if (ok) explicit_mask |= 1u << 17; }
++        else if (!strcmp(k, "clutch"))   { ok = rig_parse_src(v, &m->clutch);   if (ok) explicit_mask |= 1u << 18; }
++        else if (!strncmp(k, "gear", 4) && k[4] >= '1' && k[4] <= '6' && k[5] == '\0')
++            ok = rig_parse_src(v, &m->gear[k[4] - '1']);
++        else if (!strcmp(k, "reverse"))  ok = rig_parse_src(v, &m->gear[6]);
++        else if (!strcmp(k, "ffb_invert")) {
++            if (!strcmp(v, "1") || !strcmp(v, "true") || !strcmp(v, "yes") || !strcmp(v, "on")) m->ffb_invert = 1;
++            else if (!strcmp(v, "0") || !strcmp(v, "false") || !strcmp(v, "no") || !strcmp(v, "off")) m->ffb_invert = 0;
++            else ok = 0;
++        }
+         else if (!strcmp(k, "pedals")) { if (!strcmp(v, "stick")) m->pedals = 0; else if (!strcmp(v, "buttons")) m->pedals = 1; else if (!strcmp(v, "triggers")) m->pedals = 2; else ok = 0; }
+         else if (!strcmp(k, "range"))    { const int r = atoi(v); if (r >= 5 && r <= 100) m->range = (u8)r; else ok = 0; }
+         else if (!strcmp(k, "deadzone")) { const int d = atoi(v); if (d >= 0 && d <= 50) m->deadzone = (u8)d; else ok = 0; }
+-        else { const int b = rig_button_slot(k); if (b < 0) ok = 0; else ok = rig_parse_src(v, &m->btn[b]); }
++        else {
++            const int b = rig_button_slot(k);
++            if (b < 0) ok = 0;
++            else { ok = rig_parse_src(v, &m->btn[b]); if (ok) explicit_mask |= 1u << b; }
++        }
+         if (!ok) { bad++; fprintf(stderr, "[cellPad] wheel table %s line %d: not understood (\"%s = %s\")\n", path, ln, k, v); }
+     }
++    rig_finalize_file_section(m, explicit_mask);
+     fclose(f);
+     fprintf(stderr, "[cellPad] wheel table %s: %d section(s)%s\n", path, s_rig_file_n, bad ? ", some lines not understood" : "");
+ }
+@@ -948,12 +1037,20 @@ static void rig_read_file(void)
+ static const PadRigMap* rig_file_section(u16 vendor, u16 product, int any)
+ {
+     rig_read_file();
++    if (!any && !vendor && !product) return NULL;
+     for (int i = 0; i < s_rig_file_n; i++)
+         if (any ? (!s_rig_file[i].vendor && !s_rig_file[i].product)
+                 : (s_rig_file[i].vendor == vendor && s_rig_file[i].product == product)) return &s_rig_file[i];
+     return NULL;
+ }
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++static int pad_rig_has_file_section(u16 vid, u16 pid)
++{
++    return (vid || pid) && rig_file_section(vid, pid, 0) != NULL;
++}
++#endif
++
+ static void rig_print_src(FILE* f, const char* key, PadRigSrc s)
+ {
+     if (s.kind == RIG_AXIS)        fprintf(f, "%-8s = axis %u%s\n", key, s.index, s.invert == 1 ? " invert" : s.invert == 2 ? " direct" : "");
+@@ -965,6 +1062,9 @@ static void rig_print_src(FILE* f, const char* key, PadRigSrc s)
+ /* No table file yet: write one that holds the table in use, to be edited. */
+ static void rig_write_file(const PadRigMap* m, const char* name)
+ {
++    static const char* const gear_names[7] = {
++        "gear1", "gear2", "gear3", "gear4", "gear5", "gear6", "reverse"
++    };
+     const char* path = getenv("PAD_WHEEL_MAP");
+     if (!path || !*path || s_rig_file_exists) return;
+     FILE* f = fopen(path, "r");
+@@ -972,28 +1072,34 @@ static void rig_write_file(const PadRigMap* m, const char* name)
+     f = fopen(path, "w");
+     if (!f) return;
+     s_rig_file_exists = 1;
+-    fprintf(f, "# How a racing wheel (or another joystick that is not a game controller) plays as controller 1.\n"
++    fprintf(f, "# How a racing wheel (or auxiliary USB pedals / shifter) maps to controller 1 or native USB wheel mode.\n"
+                "# Written once with the table in use; edit it and start the game again. Delete it to get a fresh one.\n"
+                "#\n"
+                "#   [vendor:product]   the device, in hex as the log names it; [*] = every wheel without a section of its own\n"
+-               "#   steer / throttle / brake = axis N [invert|direct] | button N | hat N up|down|left|right | none\n"
+-               "#       a pedal: invert = it rests at the axis's maximum (Logitech pedals do), direct = at its minimum,\n"
+-               "#       neither = found out from the end it is first seen resting at; steer: invert = the other way round\n"
+-               "#   pedals = stick      right stick up / down - the game's default, works without changing its settings\n"
+-               "#            buttons    cross / square by how far the pedal is pressed (both pedals at once work)\n"
+-               "#            triggers   R2 / L2 (set accelerate / brake to R2 / L2 in the game's controller settings)\n"
++               "#   steer / throttle / brake / clutch = axis N [invert|direct] | button N | hat N up|down|left|right | none\n"
++               "#       a pedal: invert = rests at axis maximum (classic Logitech), direct = rests at minimum,\n"
++               "#       neither = auto-detected from resting endpoint; steer: invert = reversed steering\n"
++               "#       for a separate USB pedal set or H-shifter, set steer = none so it merges into the primary wheel\n"
++               "#   pedals = stick      right stick up / down (controller 1 mode)\n"
++               "#            buttons    cross / square pressure (controller 1 mode)\n"
++               "#            triggers   R2 / L2 (controller 1 mode)\n"
+                "#   range = 100         per cent of the wheel's travel that is full lock (smaller = quicker)\n"
+                "#   deadzone = 0        per cent around the centre that is no steering\n"
+-               "#   select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square = the same forms\n"
+-               "# Which number a button or an axis has: start the game with PAD_WHEEL_LOG=1 set and read the log.\n"
+-               "# No force feedback. The game steers a controller its own way (speed-sensitive), so does the wheel.\n\n");
++               "#   ffb_invert = 0      set to 1 to invert native USB force feedback polarity for this wheel\n"
++               "#   select l3 r3 start up right down left l2 r2 l1 r1 triangle circle cross square = button/hat/axis/none\n"
++               "#   gear1 .. gear6, reverse = H-shifter inputs (native USB wheel mode)\n"
++               "# Which number a button or an axis has: start the game with PAD_WHEEL_LOG=1 set and read the log.\n\n");
+     fprintf(f, "[%04x:%04x]   # %s\n", m->vendor, m->product, name ? name : "?");
+     rig_print_src(f, "steer", m->steer);
+     rig_print_src(f, "throttle", m->throttle);
+     rig_print_src(f, "brake", m->brake);
+-    fprintf(f, "%-8s = %s\n%-8s = %u\n%-8s = %u\n", "pedals", m->pedals == 1 ? "buttons" : m->pedals == 2 ? "triggers" : "stick",
+-            "range", m->range, "deadzone", m->deadzone);
++    rig_print_src(f, "clutch", m->clutch);
++    fprintf(f, "%-8s = %s\n%-8s = %u\n%-8s = %u\n%-10s = %u\n",
++            "pedals", m->pedals == 1 ? "buttons" : m->pedals == 2 ? "triggers" : "stick",
++            "range", m->range, "deadzone", m->deadzone,
++            "ffb_invert", m->ffb_invert ? 1u : 0u);
+     for (int i = 0; i < 16; i++) rig_print_src(f, k_rig_buttons[i].name, m->btn[i]);
++    for (int i = 0; i < 7; i++) rig_print_src(f, gear_names[i], m->gear[i]);
+     fclose(f);
+     fprintf(stderr, "[cellPad] wheel table written: %s (edit it to change what the wheel's axes and buttons do)\n", path);
+ }
+@@ -1007,7 +1113,16 @@ static void pad_rig_consider(int idx)
+     const u16 vendor = SDL_JoystickGetDeviceVendor(idx), product = SDL_JoystickGetDeviceProduct(idx);
+     const SDL_JoystickType type = SDL_JoystickGetDeviceType(idx);
+     const PadRigMap* own = rig_file_section(vendor, product, 0);
+-    const int wheel = type == SDL_JOYSTICK_TYPE_WHEEL || (vendor == 0x046D && rig_logitech_wheel(product));
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    const int known_universal = !gt6_is_excluded_gamepad(vendor, product) &&
++                                (gt6_g29_is_supported_wheel(vendor, product) ||
++                                 gt6_is_known_universal_wheel(vendor, product));
++#else
++    const int known_universal = 0;
++#endif
++    const int wheel = type == SDL_JOYSTICK_TYPE_WHEEL ||
++                      (vendor == 0x046D && rig_logitech_wheel(product)) ||
++                      known_universal;
+     if (!own && !wheel) {
+         for (int i = 0; i < s_rig_passed_n; i++) if (s_rig_passed[i] == id) return;
+         if (s_rig_passed_n < 16) s_rig_passed[s_rig_passed_n++] = id;
+@@ -1025,13 +1140,24 @@ static void pad_rig_consider(int idx)
+     memset(r, 0, sizeof *r);
+     r->joy = joy; r->id = id;
+     const PadRigMap* any = own ? NULL : rig_file_section(0, 0, 1);
+-    if (own) r->map = *own;
+-    else if (any) { r->map = *any; r->map.vendor = vendor; r->map.product = product; }
++    if (own) { r->map = *own; r->map.from_file = 1; }
++    else if (any) { r->map = *any; r->map.vendor = vendor; r->map.product = product; r->map.from_file = 0; }
+     else rig_builtin(&r->map, vendor, product);
+     const char* nm = SDL_JoystickName(joy);
+-    fprintf(stderr, "[cellPad] wheel connected: \"%s\" (%04x:%04x), %d axes, %d buttons, %d hats; table: %s; plays as controller 1 (no force feedback)\n",
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    const int native_mode = gt6_native_g27_enabled() &&
++                            pad_is_native_wheel_device(vendor, product, type, 0, r->map.from_file);
++#else
++    const int native_mode = 0;
++#endif
++    fprintf(stderr, "[cellPad] wheel connected: \"%s\" (%04x:%04x), %d axes, %d buttons, %d hats; table: %s; %s\n",
+             nm ? nm : "?", vendor, product, SDL_JoystickNumAxes(joy), SDL_JoystickNumButtons(joy), SDL_JoystickNumHats(joy),
+-            own ? "its own section of the table file" : any ? "the [*] section of the table file" : "built in");
++            own ? "its own section of the table file" : any ? "the [*] section of the table file" : "built in",
++            native_mode
++                ? (r->map.steer.kind == RIG_NONE
++                       ? "auxiliary pedals/shifter for native USB wheel bridge (GT6_NATIVE_G27=1)"
++                       : "native USB wheel bridge (GT6_NATIVE_G27=1)")
++                : "plays as controller 1 (no force feedback)");
+     rig_write_file(&r->map, nm);
+ }
+ 
+@@ -1044,31 +1170,187 @@ static void pad_rig_close_all(void)
+ static int rig_on(const PadRig* r, PadRigSrc s)
+ {
+     switch (s.kind) {
+-    case RIG_BUTTON: return s.index < SDL_JoystickNumButtons(r->joy) && SDL_JoystickGetButton(r->joy, s.index);
+-    case RIG_HAT:    return s.index < SDL_JoystickNumHats(r->joy) && (SDL_JoystickGetHat(r->joy, s.index) & s.arg);
+-    case RIG_AXIS:   if (s.index >= SDL_JoystickNumAxes(r->joy)) return 0;
+-                     { const int v = SDL_JoystickGetAxis(r->joy, s.index); return s.invert ? v < -16384 : v > 16384; }
++    case RIG_BUTTON: return (int)s.index < SDL_JoystickNumButtons(r->joy) && SDL_JoystickGetButton(r->joy, s.index);
++    case RIG_HAT:    return (int)s.index < SDL_JoystickNumHats(r->joy) && (SDL_JoystickGetHat(r->joy, s.index) & s.arg);
++    case RIG_AXIS:   if ((int)s.index >= SDL_JoystickNumAxes(r->joy)) return 0;
++                     { const int v = SDL_JoystickGetAxis(r->joy, s.index); return s.invert == 1 ? v < -16384 : v > 16384; }
+     default:         return 0;
+     }
+ }
+ 
++static int pad_wheel_log_enabled(void)
++{
++    static int log = -1;
++    if (log < 0) { const char* e = getenv("PAD_WHEEL_LOG"); log = (e && *e && e[0] != '0') ? 1 : 0; }
++    return log;
++}
++
++static float rig_axis_steer(const PadRig* r)
++{
++    const PadRigMap* m = &r->map;
++    if (m->steer.kind != RIG_AXIS || (int)m->steer.index >= SDL_JoystickNumAxes(r->joy))
++        return 0.0f;
++    const Sint16 raw = SDL_JoystickGetAxis(r->joy, m->steer.index);
++    float f = raw < 0 ? (float)raw / 32768.0f : (float)raw / 32767.0f;
++    if (m->steer.invert == 1) f = -f;
++    const float dz = (float)m->deadzone / 100.0f;
++    const float full = (float)(m->range ? m->range : 100) / 100.0f;
++    const float mag = fabsf(f);
++    f = mag <= dz ? 0.0f : (f < 0.0f ? -1.0f : 1.0f) * ((mag - dz) / (full > dz ? full - dz : 1.0f));
++    if (f > 1.0f) f = 1.0f;
++    else if (f < -1.0f) f = -1.0f;
++    return f;
++}
++
++/* A pedal: 0 = released .. 1 = on the floor. Which end of its axis it rests at
++ * is what the table says (invert / direct) or, unsaid, the end it is first
++ * seen near - a pedal at rest is at an end of its range, and a foot is not on
++ * it when the game starts. Until then, and while an axis has reported nothing
++ * but 0 (not heard from yet), it is released: a wrong guess must never hold
++ * the throttle or the brake down. */
++static float rig_amount(PadRig* r, PadRigSrc s)
++{
++    if (s.kind == RIG_AXIS) {
++        if ((int)s.index >= SDL_JoystickNumAxes(r->joy) || s.index >= 16) return 0.0f;
++        const int v = SDL_JoystickGetAxis(r->joy, s.index);
++        signed char* rest = &r->axis_rest[s.index];
++        if (!*rest) {
++            if (s.invert == 1)      { if (v) *rest = 1; }
++            else if (s.invert == 2) { if (v) *rest = -1; }
++            else if (v > 24000) *rest = 1;
++            else if (v < -24000) *rest = -1;
++        }
++        if (!*rest) return 0.0f;
++        const float a = *rest > 0 ? (float)(32767 - v) / 65535.0f : (float)(v + 32768) / 65535.0f;
++        return a < 0.02f ? 0.0f : a > 0.98f ? 1.0f : a;
++    }
++    return rig_on(r, s) ? 1.0f : 0.0f;
++}
++
++static void rig_log_changes(PadRig* r, int slot)
++{
++    const int na = SDL_JoystickNumAxes(r->joy), nb = SDL_JoystickNumButtons(r->joy);
++    for (int a = 0; a < na && a < 16; a++) {
++        const Sint16 v = SDL_JoystickGetAxis(r->joy, a);
++        if (abs((int)v - (int)r->log_axis[a]) > 8000) {
++            r->log_axis[a] = v;
++            fprintf(stderr, "[cellPad] wheel %d: axis %d = %d\n", slot, a, (int)v);
++        }
++    }
++    u64 now[2] = { 0, 0 };
++    const int max_b = nb < 128 ? nb : 128;
++    for (int b = 0; b < max_b; b++) {
++        if (SDL_JoystickGetButton(r->joy, b))
++            now[b >> 6] |= 1ull << (b & 63);
++    }
++    for (int w = 0; w < 2; w++) {
++        const u64 diff = now[w] ^ r->log_buttons[w];
++        if (!diff) continue;
++        for (int bit = 0; bit < 64; bit++) {
++            if (diff & (1ull << bit)) {
++                const int b = (w << 6) + bit;
++                fprintf(stderr, "[cellPad] wheel %d: button %d %s\n",
++                        slot, b, ((now[w] >> bit) & 1ull) ? "down" : "up");
++            }
++        }
++        r->log_buttons[w] = now[w];
++    }
++    const u8 hat = SDL_JoystickNumHats(r->joy) > 0 ? SDL_JoystickGetHat(r->joy, 0) : 0;
++    if (hat != r->log_hat) {
++        r->log_hat = hat;
++        fprintf(stderr, "[cellPad] wheel %d: hat 0 = %u (1 up, 2 right, 4 down, 8 left)\n", slot, hat);
++    }
++}
++
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-/* Real G29/G923 -> virtual G27 USB input, not a synthesized DualShock pad.
+- * Activates only Logitech wheels accepted by gt6_g29_is_supported_wheel().
++static uint8_t rig_hat_bits_to_dir(uint8_t bits)
++{
++    static const uint8_t table[16] = {
++        8, 0, 2, 1, 4, 8, 3, 8, 6, 7, 8, 8, 5, 8, 8, 8
++    };
++    return bits < 16u ? table[bits] : 8u;
++}
++
++static uint8_t rig_sample_hat_bits(const PadRig* r, int allow_raw_fallback)
++{
++    const PadRigMap* m = &r->map;
++    if (allow_raw_fallback &&
++        m->btn[4].kind == RIG_NONE && m->btn[5].kind == RIG_NONE &&
++        m->btn[6].kind == RIG_NONE && m->btn[7].kind == RIG_NONE) {
++        return SDL_JoystickNumHats(r->joy) > 0 ? SDL_JoystickGetHat(r->joy, 0) : 0u;
++    }
++    uint8_t hat = 0;
++    if (rig_on(r, m->btn[4])) hat |= SDL_HAT_UP;
++    if (rig_on(r, m->btn[5])) hat |= SDL_HAT_RIGHT;
++    if (rig_on(r, m->btn[6])) hat |= SDL_HAT_DOWN;
++    if (rig_on(r, m->btn[7])) hat |= SDL_HAT_LEFT;
++    return hat;
++}
++
++static void rig_sample_gears(const PadRig* r, uint8_t* gear, uint8_t* reverse)
++{
++    const PadRigMap* m = &r->map;
++    if (rig_on(r, m->gear[6])) {
++        *reverse = 1;
++        *gear = 0;
++        return;
++    }
++    if (*reverse) return;
++    for (int g = 0; g < 6; g++) {
++        if (rig_on(r, m->gear[g])) {
++            *gear = (uint8_t)(g + 1);
++            return;
++        }
++    }
++}
++
++static int rig_is_native_owned_locked(const PadRig* r, SDL_JoystickID ev_id)
++{
++    SDL_Joystick* const native_joy = __atomic_load_n(&s_native_g29, __ATOMIC_ACQUIRE);
++    if (native_joy) {
++        if (r->joy == native_joy || ev_id == SDL_JoystickInstanceID(native_joy))
++            return 1;
++        if (r->map.steer.kind == RIG_NONE)
++            return 1;
++    }
++    if (gt6_native_g27_enabled() && r->map.steer.kind != RIG_NONE &&
++        pad_is_native_wheel_device(r->map.vendor, r->map.product,
++                                   SDL_JoystickGetType(r->joy), 0, r->map.from_file))
++        return 1;
++    return 0;
++}
++
++/* Native physical wheel -> virtual G27 USB input, not a synthesized DualShock pad.
++ * Legacy G29/G923 without a custom GT6Wheel.txt section stays on the exact
++ * Gt6G29RawInput fast path; all other classified wheels (and custom sections)
++ * use the universal table-driven Gt6GenericWheelInput path + auxiliary device merge.
+  * Phase 1 (called under pad_lock): samples SDL joystick state and schedules
+  * attach/poll without touching SDL_Haptic or gt6_usb_sync_ffb_tick. */
+ static int rig_native_sample_locked(PadRig* r, PadNativePollPlan* plan)
+ {
+-    if (!gt6_native_g27_enabled() ||
+-        !gt6_g29_is_supported_wheel(SDL_JoystickGetVendor(r->joy),
+-                                    SDL_JoystickGetProduct(r->joy))) return 0;
++    if (!gt6_native_g27_enabled()) return 0;
++    if (r->map.steer.kind == RIG_NONE) return 0; /* auxiliary pedal/shifter rig: merged by primary wheel */
++    const u16 vid = SDL_JoystickGetVendor(r->joy);
++    const u16 pid = SDL_JoystickGetProduct(r->joy);
++    if (!pad_is_native_wheel_device(vid, pid, SDL_JoystickGetType(r->joy), 0, r->map.from_file))
++        return 0;
+     if (s_native_g29 && s_native_g29 != r->joy) return 1;
+     if (!s_native_g29) {
+         __atomic_store_n(&s_native_g29, r->joy, __ATOMIC_RELEASE);
+         if (plan) {
++            const char* nm = SDL_JoystickName(r->joy);
+             plan->need_attach = 1;
+             plan->need_torque = gt6_native_g27_torque_requested();
+             plan->joy = r->joy;
++            plan->ffb_invert = r->map.ffb_invert ? 1 : 0;
++            if (nm && *nm) {
++                size_t len = strlen(nm);
++                if (len >= sizeof(plan->name)) len = sizeof(plan->name) - 1;
++                memcpy(plan->name, nm, len);
++                plan->name[len] = '\0';
++            } else {
++                plan->name[0] = '\0';
++            }
+             ++s_native_joy_refs;
+         }
+     }
+@@ -1077,63 +1359,124 @@ static int rig_native_sample_locked(PadRig* r, PadNativePollPlan* plan)
+     const uint64_t sample_now = rig_native_clock_ms();
+     if (s_native_last_sample && sample_now - s_native_last_sample < 8u) return 1;
+     s_native_last_sample = sample_now;
+-    static const uint32_t buttons[16] = {
+-        GT6_G27_SELECT, GT6_G27_L3, GT6_G27_R3, GT6_G27_START,
+-        0, 0, 0, 0, GT6_G27_L1, GT6_G27_R1, GT6_G27_L2,
+-        GT6_G27_R2, GT6_G27_TRIANGLE, GT6_G27_CIRCLE,
+-        GT6_G27_CROSS, GT6_G27_SQUARE
+-    };
++
++    const int wlog = pad_wheel_log_enabled();
++    if (wlog) rig_log_changes(r, (int)(r - s_rig));
++
++    const uint32_t latched_btns = s_native_btn_latch;
++    const uint8_t  latched_hat  = s_native_hat_latch;
++    s_native_btn_latch = 0;
++    s_native_hat_latch = 0;
++
+     const PadRigMap* m = &r->map;
+-    Gt6G29RawInput* raw = &plan->raw;
+-    memset(raw, 0, sizeof *raw);
+     GT6_PERF_BEGIN(getters_begin);
+-    /* Explicit mapping from the user's G29 wheel. Never use pad deadzone,
+-     * speed-sensitive stick conversion, or right-stick pedal emulation. */
+-    raw->steer = SDL_JoystickGetAxis(r->joy, 0);
+-    raw->throttle = SDL_JoystickNumAxes(r->joy) > 1 ? SDL_JoystickGetAxis(r->joy, 1) : 32767;
+-    /* Confirmed with the 0.7.8 Windows tester: brake is axis 2,
+-     * clutch is axis 3. The previous source-only patch reversed them. */
+-    raw->brake = SDL_JoystickNumAxes(r->joy) > 2 ? SDL_JoystickGetAxis(r->joy, 2) : 32767;
+-    raw->throttle_rests_high = 1;
+-    raw->brake_rests_high = 1;
+-    /* Preserve 0.7.8's independent pedal calibration: an uncalibrated
+-     * pedal must stay released even when another axis is already ready. */
+-    if (!s_native_throttle_ready && raw->throttle > 28000)
+-        s_native_throttle_ready = 1;
+-    if (!s_native_brake_ready && raw->brake > 28000)
+-        s_native_brake_ready = 1;
+-    if (!s_native_throttle_ready) raw->throttle = 32767;
+-    if (!s_native_brake_ready) raw->brake = 32767;
+-    /* SDL/G HUB exposes the clutch as axis 3, but it also initially
+-     * reports zero before calibration. Require its released endpoint to be
+-     * seen once, otherwise leave the G27 clutch RELEASED (not half-held). */
+-    if (SDL_JoystickNumAxes(r->joy) > 3) {
+-        const int16_t clutch_axis = SDL_JoystickGetAxis(r->joy, 3);
+-        if (!s_native_clutch_ready && clutch_axis > 28000) {
+-            s_native_clutch_ready = 1;
+-            fprintf(stderr, "[gt6-native-usb] G29 clutch axis 3 released endpoint observed\n");
++    if (gt6_g29_is_legacy_raw_wheel(vid, pid) && !m->from_file) {
++        Gt6G29RawInput* raw = &plan->raw;
++        plan->use_generic = 0;
++        memset(raw, 0, sizeof *raw);
++        /* Explicit mapping from the user's G29/G923 wheel. Never use pad deadzone,
++         * speed-sensitive stick conversion, or right-stick pedal emulation. */
++        raw->steer = SDL_JoystickGetAxis(r->joy, 0);
++        raw->throttle = SDL_JoystickNumAxes(r->joy) > 1 ? SDL_JoystickGetAxis(r->joy, 1) : 32767;
++        /* Confirmed with the 0.7.8 Windows tester: brake is axis 2,
++         * clutch is axis 3. The previous source-only patch reversed them. */
++        raw->brake = SDL_JoystickNumAxes(r->joy) > 2 ? SDL_JoystickGetAxis(r->joy, 2) : 32767;
++        raw->throttle_rests_high = 1;
++        raw->brake_rests_high = 1;
++        /* Preserve 0.7.8's independent pedal calibration: an uncalibrated
++         * pedal must stay released even when another axis is already ready. */
++        if (!s_native_throttle_ready && raw->throttle > 28000)
++            s_native_throttle_ready = 1;
++        if (!s_native_brake_ready && raw->brake > 28000)
++            s_native_brake_ready = 1;
++        if (!s_native_throttle_ready) raw->throttle = 32767;
++        if (!s_native_brake_ready) raw->brake = 32767;
++        /* SDL/G HUB exposes the clutch as axis 3, but it also initially
++         * reports zero before calibration. Require its released endpoint to be
++         * seen once, otherwise leave the G27 clutch RELEASED (not half-held). */
++        if (SDL_JoystickNumAxes(r->joy) > 3) {
++            const int16_t clutch_axis = SDL_JoystickGetAxis(r->joy, 3);
++            if (!s_native_clutch_ready && clutch_axis > 28000) {
++                s_native_clutch_ready = 1;
++                fprintf(stderr, "[gt6-native-usb] G29 clutch axis 3 released endpoint observed\n");
++            }
++            if (s_native_clutch_ready) {
++                raw->clutch_present = 1;
++                raw->clutch = clutch_axis;
++                raw->clutch_rests_high = 1;
++            }
++        }
++        if (SDL_JoystickNumHats(r->joy) > 0)
++            raw->hat_bits = SDL_JoystickGetHat(r->joy, 0);
++        for (int i = 0; i < 16; ++i)
++            if (k_rig_to_g27_btn[i] && rig_on(r, m->btn[i])) raw->g27_buttons |= k_rig_to_g27_btn[i];
++        uint32_t extended = 0;
++        for (int i = 12; i < SDL_JoystickNumButtons(r->joy) && i < 23; i++)
++            if (SDL_JoystickGetButton(r->joy, i)) extended |= 1u << i;
++        gt6_g29_decode_buttons(raw, extended);
++        /* Merge any auxiliary separate USB shifter/button rigs (steer = none). */
++        for (int k = 0; k < PAD_RIG_MAX; k++) {
++            PadRig* aux = &s_rig[k];
++            if (!aux->joy || aux->joy == r->joy || aux->map.steer.kind != RIG_NONE) continue;
++            if (!SDL_JoystickGetAttached(aux->joy)) continue;
++            if (wlog) rig_log_changes(aux, k);
++            for (int i = 0; i < 16; ++i)
++                if (k_rig_to_g27_btn[i] && rig_on(aux, aux->map.btn[i]))
++                    raw->g27_buttons |= k_rig_to_g27_btn[i];
++            raw->hat_bits |= rig_sample_hat_bits(aux, 0);
++            rig_sample_gears(aux, &raw->gear, &raw->reverse);
+         }
+-        if (s_native_clutch_ready) {
+-            raw->clutch_present = 1;
+-            raw->clutch = clutch_axis;
+-            raw->clutch_rests_high = 1;
++        raw->g27_buttons |= latched_btns;
++        if (!raw->hat_bits) raw->hat_bits = latched_hat;
++    } else {
++        Gt6GenericWheelInput* g = &plan->generic;
++        plan->use_generic = 1;
++        memset(g, 0, sizeof *g);
++        g->steer    = rig_axis_steer(r);
++        g->throttle = rig_amount(r, m->throttle);
++        g->brake    = rig_amount(r, m->brake);
++        g->clutch   = rig_amount(r, m->clutch);
++        uint8_t hat_bits = rig_sample_hat_bits(r, 1);
++        for (int i = 0; i < 16; ++i)
++            if (k_rig_to_g27_btn[i] && rig_on(r, m->btn[i]))
++                g->buttons |= k_rig_to_g27_btn[i];
++        rig_sample_gears(r, &g->gear, &g->reverse);
++        /* Multi-device pedal/shifter merge: merge any auxiliary steer = none rigs. */
++        for (int k = 0; k < PAD_RIG_MAX; k++) {
++            PadRig* aux = &s_rig[k];
++            if (!aux->joy || aux->joy == r->joy || aux->map.steer.kind != RIG_NONE) continue;
++            if (!SDL_JoystickGetAttached(aux->joy)) continue;
++            if (wlog) rig_log_changes(aux, k);
++            const PadRigMap* am = &aux->map;
++            if (am->throttle.kind != RIG_NONE) {
++                const float t = rig_amount(aux, am->throttle);
++                if (t > g->throttle) g->throttle = t;
++            }
++            if (am->brake.kind != RIG_NONE) {
++                const float b = rig_amount(aux, am->brake);
++                if (b > g->brake) g->brake = b;
++            }
++            if (am->clutch.kind != RIG_NONE) {
++                const float c = rig_amount(aux, am->clutch);
++                if (c > g->clutch) g->clutch = c;
++            }
++            for (int i = 0; i < 16; ++i)
++                if (k_rig_to_g27_btn[i] && rig_on(aux, am->btn[i]))
++                    g->buttons |= k_rig_to_g27_btn[i];
++            hat_bits |= rig_sample_hat_bits(aux, 0);
++            rig_sample_gears(aux, &g->gear, &g->reverse);
+         }
++        g->buttons |= latched_btns;
++        if (!hat_bits) hat_bits = latched_hat;
++        g->hat = rig_hat_bits_to_dir(hat_bits);
+     }
+-    if (SDL_JoystickNumHats(r->joy) > 0)
+-        raw->hat_bits = SDL_JoystickGetHat(r->joy, 0);
+-    for (int i = 0; i < 16; ++i)
+-        if (buttons[i] && rig_on(r, m->btn[i])) raw->g27_buttons |= buttons[i];
+-    uint32_t extended = 0;
+-    for (int i = 12; i < SDL_JoystickNumButtons(r->joy) && i < 23; i++)
+-        if (SDL_JoystickGetButton(r->joy, i)) extended |= 1u << i;
+     GT6_PERF_END(GT6_PERF_SDL_GETTERS, getters_begin);
+-    gt6_g29_decode_buttons(raw, extended);
+     plan->sample_now = sample_now;
+     plan->have_sample = 1;
+     return 1;
+ }
+ 
+-/* Phase 2 (called AFTER pad_unlock()): runs SDL_Haptic* / gt6_native_g27_poll
++/* Phase 2 (called AFTER pad_unlock()): runs SDL_Haptic* / gt6_native_g27_poll*
+  * under the separate s_ffb_lock so driver stalls never block cellPadGetData(). */
+ static void rig_native_finish_unlocked(const PadNativePollPlan* plan, int do_detach)
+ {
+@@ -1142,21 +1485,19 @@ static void rig_native_finish_unlocked(const PadNativePollPlan* plan, int do_det
+ 
+     ffb_lock();
+     if (do_detach) {
+-        /* Order matters: disarm guest-report pump before haptic resources vanish. */
++        /* Order matters: disarm guest-report pump before haptic resources vanish.
++         * SDL_INIT_HAPTIC stays initialized until gt6_native_g27_host_shutdown()
++         * to avoid cross-thread SDL_InitSubSystem/QuitSubSystem races. */
+         gt6_native_g27_detach();
+         gt6_sdl_ffb_close(&s_native_haptic);
+-        if (s_native_owns_haptic_init) SDL_QuitSubSystem(SDL_INIT_HAPTIC);
+-        s_native_owns_haptic_init = 0;
+     }
+     if (plan && plan->need_attach && plan->joy &&
+         __atomic_load_n(&s_native_g29, __ATOMIC_ACQUIRE) == plan->joy) {
+         Gt6FfbPumpSend send = NULL;
+         Gt6FfbPumpStop stop = NULL;
+         if (plan->need_torque) {
+-            if (!SDL_WasInit(SDL_INIT_HAPTIC) && SDL_InitSubSystem(SDL_INIT_HAPTIC) == 0)
+-                s_native_owns_haptic_init = 1;
+-            if (SDL_WasInit(SDL_INIT_HAPTIC) &&
+-                gt6_sdl_ffb_open(&s_native_haptic, plan->joy) == 0) {
++            if ((s_native_haptic_ready || SDL_WasInit(SDL_INIT_HAPTIC)) &&
++                gt6_sdl_ffb_open_name_fallback(&s_native_haptic, plan->joy, plan->name) == 0) {
+                 send = gt6_sdl_ffb_send;
+                 stop = gt6_sdl_ffb_stop;
+             } else {
+@@ -1164,12 +1505,15 @@ static void rig_native_finish_unlocked(const PadNativePollPlan* plan, int do_det
+                         SDL_GetError());
+             }
+         }
+-        gt6_native_g27_attach(&s_native_haptic, send, stop);
++        gt6_native_g27_attach_ex(&s_native_haptic, send, stop, plan->name, plan->ffb_invert);
+     }
+     if (plan && plan->have_sample &&
+         __atomic_load_n(&s_native_g29, __ATOMIC_ACQUIRE) != NULL) {
+         GT6_PERF_BEGIN(wheel_begin);
+-        gt6_native_g27_poll(&plan->raw, plan->sample_now);
++        if (plan->use_generic)
++            gt6_native_g27_poll_generic(&plan->generic, plan->sample_now);
++        else
++            gt6_native_g27_poll(&plan->raw, plan->sample_now);
+         GT6_PERF_END(GT6_PERF_WHEEL_SAMPLE, wheel_begin);
+     }
+     ffb_unlock();
+@@ -1181,6 +1525,8 @@ static void rig_native_finish_unlocked(const PadNativePollPlan* plan, int do_det
+             s_native_brake_ready = 0;
+             s_native_clutch_ready = 0;
+             s_native_last_sample = 0;
++            s_native_btn_latch = 0;
++            s_native_hat_latch = 0;
+             if (s_native_detach_pending > 0) --s_native_detach_pending;
+         }
+         if (plan && plan->need_attach && s_native_joy_refs > 0)
+@@ -1195,47 +1541,6 @@ static void rig_native_finish_unlocked(const PadNativePollPlan* plan, int do_det
+ }
+ #endif
+ 
+-/* A pedal: 0 = released .. 1 = on the floor. Which end of its axis it rests at
+- * is what the table says (invert / direct) or, unsaid, the end it is first
+- * seen near - a pedal at rest is at an end of its range, and a foot is not on
+- * it when the game starts. Until then, and while an axis has reported nothing
+- * but 0 (not heard from yet), it is released: a wrong guess must never hold
+- * the throttle or the brake down. */
+-static float rig_amount(PadRig* r, PadRigSrc s)
+-{
+-    if (s.kind == RIG_AXIS) {
+-        if (s.index >= SDL_JoystickNumAxes(r->joy) || s.index >= 16) return 0.0f;
+-        const int v = SDL_JoystickGetAxis(r->joy, s.index);
+-        signed char* rest = &r->axis_rest[s.index];
+-        if (!*rest) {
+-            if (s.invert == 1)      { if (v) *rest = 1; }
+-            else if (s.invert == 2) { if (v) *rest = -1; }
+-            else if (v > 24000) *rest = 1;
+-            else if (v < -24000) *rest = -1;
+-        }
+-        if (!*rest) return 0.0f;
+-        const float a = *rest > 0 ? (float)(32767 - v) / 65535.0f : (float)(v + 32768) / 65535.0f;
+-        return a < 0.02f ? 0.0f : a > 0.98f ? 1.0f : a;
+-    }
+-    return rig_on(r, s) ? 1.0f : 0.0f;
+-}
+-
+-static void rig_log_changes(PadRig* r, int slot)
+-{
+-    const int na = SDL_JoystickNumAxes(r->joy), nb = SDL_JoystickNumButtons(r->joy);
+-    for (int a = 0; a < na && a < 16; a++) {
+-        const Sint16 v = SDL_JoystickGetAxis(r->joy, a);
+-        if (abs((int)v - (int)r->log_axis[a]) > 8000) { r->log_axis[a] = v; fprintf(stderr, "[cellPad] wheel %d: axis %d = %d\n", slot, a, (int)v); }
+-    }
+-    u32 now = 0;
+-    for (int b = 0; b < nb && b < 32; b++) if (SDL_JoystickGetButton(r->joy, b)) now |= 1u << b;
+-    for (int b = 0; b < 32; b++)
+-        if ((now ^ r->log_buttons) & (1u << b)) fprintf(stderr, "[cellPad] wheel %d: button %d %s\n", slot, b, (now >> b) & 1 ? "down" : "up");
+-    r->log_buttons = now;
+-    const u8 hat = SDL_JoystickNumHats(r->joy) > 0 ? SDL_JoystickGetHat(r->joy, 0) : 0;
+-    if (hat != r->log_hat) { r->log_hat = hat; fprintf(stderr, "[cellPad] wheel %d: hat 0 = %u (1 up, 2 right, 4 down, 8 left)\n", slot, hat); }
+-}
+-
+ /* PAD_WHEEL_SELFTEST: the virtual wheel and its script. */
+ static struct { double t; char what; int n, value, done; } s_rig_ev[64];
+ static int s_rig_ev_n;
+@@ -1292,8 +1597,7 @@ static void rig_selftest_tick(void)
+ /* Every open wheel into port 0, after the pads and the keyboard have been read. */
+ static void pad_rig_merge(void)
+ {
+-    static int log = -1;
+-    if (log < 0) log = getenv("PAD_WHEEL_LOG") ? 1 : 0;
++    const int log = pad_wheel_log_enabled();
+     rig_selftest_tick();
+     PadHostState* hs = &s_host_state[0];
+     int any = 0;
+@@ -1301,9 +1605,9 @@ static void pad_rig_merge(void)
+         PadRig* r = &s_rig[k];
+         if (!r->joy) continue;
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-        /* Native G29 attach/poll/detach is owned by the host USB worker so the
+-         * PPU pad path never touches SDL_Haptic or merges G29 axes into port 0. */
+-        if (r->joy == s_native_g29) continue;
++        /* Native wheel attach/poll/detach is owned by the host USB worker so the
++         * PPU pad path never touches SDL_Haptic or merges wheel axes into port 0. */
++        if (r->joy == __atomic_load_n(&s_native_g29, __ATOMIC_ACQUIRE)) continue;
+ #endif
+         if (!SDL_JoystickGetAttached(r->joy)) {
+             fprintf(stderr, "[cellPad] wheel disconnected (instance %d)\n", (int)r->id);
+@@ -1311,22 +1615,24 @@ static void pad_rig_merge(void)
+             continue;
+         }
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-        if (gt6_native_g27_enabled() &&
+-            gt6_g29_is_supported_wheel(SDL_JoystickGetVendor(r->joy),
+-                                       SDL_JoystickGetProduct(r->joy)))
+-            continue;
++        if (gt6_native_g27_enabled()) {
++            if (r->map.steer.kind == RIG_NONE) {
++                if (__atomic_load_n(&s_native_g29, __ATOMIC_ACQUIRE) != NULL)
++                    continue;
++            } else if (pad_is_native_wheel_device(SDL_JoystickGetVendor(r->joy),
++                                                  SDL_JoystickGetProduct(r->joy),
++                                                  SDL_JoystickGetType(r->joy), 0,
++                                                  r->map.from_file)) {
++                continue;
++            }
++        }
+ #endif
+         any = 1;
+         if (log) rig_log_changes(r, k);
+         const PadRigMap* m = &r->map;
+-        if (m->steer.kind == RIG_AXIS && m->steer.index < SDL_JoystickNumAxes(r->joy)) {
+-            float f = (float)SDL_JoystickGetAxis(r->joy, m->steer.index) / 32767.0f;
+-            if (m->steer.invert) f = -f;
+-            const float dz = (float)m->deadzone / 100.0f, full = (float)(m->range ? m->range : 100) / 100.0f;
+-            const float mag = fabsf(f);
+-            f = mag <= dz ? 0.0f : (f < 0 ? -1.0f : 1.0f) * ((mag - dz) / (full > dz ? full - dz : 1.0f));
+-            if (f > 1.0f) f = 1.0f; else if (f < -1.0f) f = -1.0f;
+-            const int lx = 128 + (int)(f * (f < 0 ? 128.0f : 127.0f));
++        if (m->steer.kind == RIG_AXIS && (int)m->steer.index < SDL_JoystickNumAxes(r->joy)) {
++            const float f = rig_axis_steer(r);
++            const int lx = 128 + (int)(f * (f < 0.0f ? 128.0f : 127.0f));
+             if (abs(lx - 128) > abs((int)hs->analog_lx - 128)) hs->analog_lx = (u8)lx;
+         }
+         const float t = rig_amount(r, m->throttle), b = rig_amount(r, m->brake);
+@@ -1449,6 +1755,22 @@ static void pad_latch_sdl_event(const SDL_Event* e)
+         for (int k = 0; k < PAD_RIG_MAX; k++) {
+             const PadRig* r = &s_rig[k];
+             if (!r->joy || r->id != e->jbutton.which) continue;
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++            if (rig_is_native_owned_locked(r, e->jbutton.which)) {
++                if (e->type == SDL_JOYBUTTONDOWN) {
++                    for (int i = 0; i < 16; i++) {
++                        if (r->map.btn[i].kind == RIG_BUTTON && r->map.btn[i].index == e->jbutton.button) {
++                            if (k_rig_to_g27_btn[i]) s_native_btn_latch |= k_rig_to_g27_btn[i];
++                            else if (i == 4) s_native_hat_latch |= SDL_HAT_UP;
++                            else if (i == 5) s_native_hat_latch |= SDL_HAT_RIGHT;
++                            else if (i == 6) s_native_hat_latch |= SDL_HAT_DOWN;
++                            else if (i == 7) s_native_hat_latch |= SDL_HAT_LEFT;
++                        }
++                    }
++                }
++                continue;
++            }
++#endif
+             for (int i = 0; i < 16; i++)
+                 if (r->map.btn[i].kind == RIG_BUTTON && r->map.btn[i].index == e->jbutton.button) {
+                     if (e->type == SDL_JOYBUTTONDOWN) pad_latch_down(&s_latch[0], k_rig_buttons[i].bit);
+@@ -1460,6 +1782,28 @@ static void pad_latch_sdl_event(const SDL_Event* e)
+         for (int k = 0; k < PAD_RIG_MAX; k++) {
+             const PadRig* r = &s_rig[k];
+             if (!r->joy || r->id != e->jhat.which) continue;
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++            if (rig_is_native_owned_locked(r, e->jhat.which)) {
++                if (e->jhat.value) {
++                    int any_hat_map = 0;
++                    for (int i = 0; i < 16; i++) {
++                        if (r->map.btn[i].kind == RIG_HAT && r->map.btn[i].index == e->jhat.hat) {
++                            any_hat_map = 1;
++                            if (e->jhat.value & r->map.btn[i].arg) {
++                                if (k_rig_to_g27_btn[i]) s_native_btn_latch |= k_rig_to_g27_btn[i];
++                                else if (i == 4) s_native_hat_latch |= SDL_HAT_UP;
++                                else if (i == 5) s_native_hat_latch |= SDL_HAT_RIGHT;
++                                else if (i == 6) s_native_hat_latch |= SDL_HAT_DOWN;
++                                else if (i == 7) s_native_hat_latch |= SDL_HAT_LEFT;
++                            }
++                        }
++                    }
++                    if (!any_hat_map && e->jhat.hat == 0 && r->map.steer.kind != RIG_NONE)
++                        s_native_hat_latch |= e->jhat.value;
++                }
++                continue;
++            }
++#endif
+             for (int i = 0; i < 16; i++)
+                 if (r->map.btn[i].kind == RIG_HAT && r->map.btn[i].index == e->jhat.hat) {
+                     if (e->jhat.value & r->map.btn[i].arg) pad_latch_down(&s_latch[0], k_rig_buttons[i].bit);
+@@ -1492,14 +1836,19 @@ static void pad_sdl_scan(void)
+     const int n = SDL_NumJoysticks();   /* also refreshes sdl2-compat's index list */
+     for (int idx = 0; idx < n; idx++) {
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-        /* An external SDL controller mapping can classify a G29/G923 as a pad.
+-         * Native USB must claim supported Logitech wheels first, otherwise
+-         * SDL_IsGameController routes them past the wheel detection entirely. */
+-        if (gt6_native_g27_enabled() &&
+-            gt6_g29_is_supported_wheel(SDL_JoystickGetDeviceVendor(idx),
+-                                       SDL_JoystickGetDeviceProduct(idx))) {
+-            pad_rig_consider(idx);
+-            continue;
++        /* An external SDL controller mapping can classify a racing wheel as a pad.
++         * Native USB must classify wheels before SDL_IsGameController routes them
++         * past wheel detection, while strictly excluding ordinary gamepads. */
++        if (gt6_native_g27_enabled()) {
++            const u16 vid = SDL_JoystickGetDeviceVendor(idx);
++            const u16 pid = SDL_JoystickGetDeviceProduct(idx);
++            const SDL_JoystickType jtype = SDL_JoystickGetDeviceType(idx);
++            const int is_gc = SDL_IsGameController(idx) ? 1 : 0;
++            const int in_table = pad_rig_has_file_section(vid, pid);
++            if (pad_is_native_wheel_device(vid, pid, jtype, is_gc, in_table)) {
++                pad_rig_consider(idx);
++                continue;
++            }
+         }
+ #endif
+         if (!SDL_IsGameController(idx)) { pad_rig_consider(idx); continue; }   /* a wheel, perhaps */
+@@ -1508,9 +1857,17 @@ static void pad_sdl_scan(void)
+         const SDL_JoystickGUID guid = SDL_JoystickGetDeviceGUID(idx);
+         int port = -1, back = 0;
+         for (int p = 0; p < PAD_MAX_HOST_PORTS && port < 0; p++)
+-            if (!s_sdl_controllers[p] && s_sdl_had[p] && !memcmp(&s_sdl_last_guid[p], &guid, sizeof guid)) { port = p; back = 1; }
++            if (!s_sdl_controllers[p]
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++                && !pad_is_ldd((u32)p)
++#endif
++                && s_sdl_had[p] && !memcmp(&s_sdl_last_guid[p], &guid, sizeof guid)) { port = p; back = 1; }
+         for (int p = 0; p < PAD_MAX_HOST_PORTS && port < 0; p++)
+-            if (!s_sdl_controllers[p]) port = p;
++            if (!s_sdl_controllers[p]
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++                && !pad_is_ldd((u32)p)
++#endif
++            ) port = p;
+         if (port < 0) continue;               /* every port has a controller (a wheel further on is still looked at) */
+         SDL_GameController* gc = SDL_GameControllerOpen(idx);
+         if (!gc) {
+@@ -1680,6 +2037,17 @@ static void pad_init_backend(void)
+              * and XInput/WGI the Xbox pads; SDL_JOYSTICK_RAWINPUT=1 in the
+              * environment still turns it back on. */
+             SDL_SetHint(SDL_HINT_JOYSTICK_RAWINPUT, "0");
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++            /* Windows: when native USB wheel bridge is requested, disable WGI so
++             * Xbox-mode/GIP wheels (046d:c272 RS50/G PRO, c26e G923 Xbox, c262 G920,
++             * Thrustmaster TX/TMX, Fanatec Xbox) enumerate through DirectInput and
++             * expose SDL_Haptic instead of WGI. */
++            if (pad_native_wheel_requested()) {
++#ifdef SDL_HINT_JOYSTICK_WGI
++                SDL_SetHint(SDL_HINT_JOYSTICK_WGI, "0");
++#endif
++            }
++#endif
+             /* Steam Controllers, read directly (see PAD_EXTRA_BUTTONS above).
+              * SDL2 leaves its driver off by default, as Steam usually drives
+              * the controller; SDL3 (sdl2-compat) has it on already. Started
+@@ -1687,8 +2055,22 @@ static void pad_init_backend(void)
+              * hides the real device, so it is not read twice, and
+              * SDL_JOYSTICK_HIDAPI_STEAM=0 in the environment still wins. */
+             SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
+-            SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER);
++            SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK);
++        }
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++        /* Initialize SDL_INIT_HAPTIC once here under pad_lock instead of on the
++         * background worker thread to avoid cross-thread SDL subsystem races. */
++        if (pad_native_wheel_requested()) {
++            if (!SDL_WasInit(SDL_INIT_HAPTIC)) {
++                if (SDL_InitSubSystem(SDL_INIT_HAPTIC) == 0) {
++                    s_native_owns_haptic_init = 1;
++                    s_native_haptic_ready = 1;
++                }
++            } else {
++                s_native_haptic_ready = 1;
++            }
+         }
++#endif
+         s_sdl_inited = 1;
+         SDL_version v;
+         SDL_GetVersion(&v);
+@@ -1697,6 +2079,18 @@ static void pad_init_backend(void)
+                     ? " (sdl2-compat: the 2026 Steam Controller is supported)"
+                     : " (SDL2: no 2026 Steam Controller; ship sdl2-compat + SDL3.dll for it)");
+     }
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    else if (!s_native_haptic_ready && pad_native_wheel_requested()) {
++        if (!SDL_WasInit(SDL_INIT_HAPTIC)) {
++            if (SDL_InitSubSystem(SDL_INIT_HAPTIC) == 0) {
++                s_native_owns_haptic_init = 1;
++                s_native_haptic_ready = 1;
++            }
++        } else {
++            s_native_haptic_ready = 1;
++        }
++    }
++#endif
+     pad_extra_init();
+     memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
+@@ -1844,6 +2238,13 @@ void gt6_native_g27_host_shutdown(void)
+         gt6_sdl_ffb_close(&s_native_haptic);
+         if (s_native_owns_haptic_init) SDL_QuitSubSystem(SDL_INIT_HAPTIC);
+         s_native_owns_haptic_init = 0;
++        s_native_haptic_ready = 0;
++        ffb_unlock();
++    } else if (s_native_owns_haptic_init) {
++        ffb_lock();
++        SDL_QuitSubSystem(SDL_INIT_HAPTIC);
++        s_native_owns_haptic_init = 0;
++        s_native_haptic_ready = 0;
+         ffb_unlock();
+     }
+ 
+@@ -1853,6 +2254,8 @@ void gt6_native_g27_host_shutdown(void)
+         s_native_brake_ready = 0;
+         s_native_clutch_ready = 0;
+         s_native_last_sample = 0;
++        s_native_btn_latch = 0;
++        s_native_hat_latch = 0;
+         __atomic_store_n(&s_native_g29, NULL, __ATOMIC_RELEASE);
+     }
+     if (!s_pad_initialized && s_native_host_backend_owned) {
+@@ -2741,11 +3144,21 @@ s32 cellPadLddRegisterController(void)
+     pad_lock();
+     if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
+     int chosen = -1;
+-    for (int p = PAD_MAX_HOST_PORTS; p < (int)s_max_connect; p++)
+-        if (!pad_is_ldd((u32)p)) { chosen = p; break; }
+-    for (int p = (int)s_max_connect - 1; chosen < 0 && p >= 1; p--)
+-        if (!pad_is_ldd((u32)p) && (p >= PAD_MAX_HOST_PORTS || !s_host_state[p].connected))
+-            chosen = p;
++    /* Search unused ports 1..3 first so padPort < 4 (required by GT6's
++     * WheelAssignMode == 1 and SuperPort_SIXAXIS_Fixed1..4) while keeping
++     * port 0 untouched for keyboard / DualShock 3. */
++    for (u32 p = 1; p < PAD_MAX_HOST_PORTS && p < s_max_connect; p++) {
++        if (!pad_is_ldd(p) && !s_host_state[p].connected) {
++            chosen = (int)p;
++            break;
++        }
++    }
++    for (u32 p = PAD_MAX_HOST_PORTS; chosen < 0 && p < s_max_connect; p++) {
++        if (!pad_is_ldd(p)) {
++            chosen = (int)p;
++            break;
++        }
++    }
+     if (chosen < 0) {
+         pad_unlock();
+         return CELL_PAD_ERROR_TOO_MANY_DEVICES;
+@@ -2787,10 +3200,17 @@ s32 cellPadLddDataInsert(s32 handle, CellPadData* data_guest)
+     if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
+     if (!pad_is_ldd((u32)handle)) { pad_unlock(); return CELL_PAD_ERROR_NO_DEVICE; }
+     PadLogicalDevice* ld = &s_ldd[handle];
+-    ld->data.len = len;
+     for (unsigned i = 0; i < CELL_PAD_MAX_CODES; i++)
+         ld->data.button[i] = vm_read16(ea + 4 + 2 * i);
+-    ld->fresh = len != 0;
++    s32 eff_len = len;
++    /* Guest Logitech liblgff passes len == 0 with header word button[1] = 0x74;
++     * derive the SDK word count from the header low nibble when high nibble is 7. */
++    if (eff_len == 0 && ((ld->data.button[1] >> 4) & 0xFu) == 7u) {
++        const s32 words = (s32)((ld->data.button[1] & 0x0Fu) * 2u);
++        eff_len = (words > 0 && words <= CELL_PAD_MAX_CODES) ? words : CELL_PAD_LEN_CHANGE_DEFAULT;
++    }
++    ld->data.len = eff_len;
++    ld->fresh = eff_len != 0;
+     pad_unlock();
+     return CELL_OK;
+ }
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+new file mode 100644
+index 0000000..36fa038
+--- /dev/null
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -0,0 +1,672 @@
++/* SPDX-License-Identifier: MIT
++ * Unit tests for GT6 cellPad LDD port allocation (< 4), liblgff len == 0
++ * header-derived packet insertion (button[1] == 0x74), universal wheel
++ * scanning (046d:c272 RS50/G PRO Xbox, 046d:c268 G PRO PS, 11ff:0511 PXN VD4)
++ * with 0% gamepad hijacking, and 128-button PAD_WHEEL_LOG mask tracking.
++ */
++#ifndef _CRT_SECURE_NO_WARNINGS
++#define _CRT_SECURE_NO_WARNINGS
++#endif
++#ifndef SDL_MAIN_HANDLED
++#define SDL_MAIN_HANDLED
++#endif
++
++#if defined(_MSC_VER)
++#pragma comment(lib, "user32.lib")
++#endif
++
++#include <stddef.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++
++#ifdef GT6_PAD_SOURCE
++#include GT6_PAD_SOURCE
++#else
++#include "../cellPad.c"
++#endif
++
++/* ---- Minimal VM / PPU / SPU mocks for direct cellPad.c testing ------------- */
++static uint8_t s_vm_mem[65536];
++uint8_t *vm_base = s_vm_mem;
++uint32_t g_ww_lo = 0, g_ww_hi = 0;
++int g_resv_store_active = 0;
++
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w)
++{
++    (void)a;
++    (void)v;
++    (void)w;
++}
++void ppu_resv_break_store(uint64_t a) { (void)a; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++u32 cellGcm_flip_request_count(void) { return 0; }
++
++#ifdef GT6_PERF
++uint64_t gt6_perf_stamp(void) { return 1; }
++void gt6_perf_record(Gt6PerfMetric metric, uint64_t begin, uint64_t end)
++{
++    (void)metric;
++    (void)begin;
++    (void)end;
++}
++void gt6_perf_event(Gt6PerfMetric metric) { (void)metric; }
++#endif
++#if defined(GT6_PERF) || defined(GT6_USB_QPC_CLOCK)
++uint64_t gt6_perf_ms_clock(void) { return 1000; }
++#endif
++
++/* ---- Native runtime / FFB / SDL2 mocks ------------------------------------- */
++typedef struct {
++    Uint16 vendor;
++    Uint16 product;
++    SDL_JoystickType type;
++    SDL_bool is_gc;
++    int num_axes;
++    int num_buttons;
++    int num_hats;
++    SDL_JoystickID id;
++    const char *name;
++    Sint16 axes[16];
++    Uint8 buttons[128];
++    Uint8 hat;
++} MockDevice;
++
++static int s_native_enabled = 1;
++static int s_num_joysticks = 0;
++static MockDevice s_dev;
++static unsigned s_wheel_opens = 0;
++static unsigned s_pad_opens = 0;
++static SDL_Joystick *const s_fake_wheel = (SDL_Joystick *)(uintptr_t)0x1000u;
++static SDL_GameController *const s_fake_pad = (SDL_GameController *)(uintptr_t)0x2000u;
++
++int gt6_native_g27_enabled(void) { return s_native_enabled; }
++int gt6_native_g27_torque_requested(void) { return 0; }
++void gt6_native_g27_attach_ex(void *motor_ctx, Gt6FfbPumpSend send,
++                              Gt6FfbPumpStop stop, const char *wheel_name,
++                              int force_invert)
++{
++    (void)motor_ctx;
++    (void)send;
++    (void)stop;
++    (void)wheel_name;
++    (void)force_invert;
++}
++void gt6_native_g27_poll(const Gt6G29RawInput *input, uint64_t now_ms)
++{
++    (void)input;
++    (void)now_ms;
++}
++void gt6_native_g27_poll_generic(const Gt6GenericWheelInput *in, uint64_t now_ms)
++{
++    (void)in;
++    (void)now_ms;
++}
++void gt6_native_g27_detach(void) {}
++void gt6_g29_decode_buttons(Gt6G29RawInput *raw, uint32_t pressed)
++{
++    (void)raw;
++    (void)pressed;
++}
++int gt6_sdl_ffb_open_name_fallback(Gt6SdlFfbBackend *b,
++                                   struct _SDL_Joystick *joy,
++                                   const char *joy_name)
++{
++    (void)b;
++    (void)joy;
++    (void)joy_name;
++    return -1;
++}
++void gt6_sdl_ffb_close(Gt6SdlFfbBackend *out) { (void)out; }
++int gt6_sdl_ffb_send(void *context, int16_t level, uint32_t duration_ms)
++{
++    (void)context;
++    (void)level;
++    (void)duration_ms;
++    return 0;
++}
++void gt6_sdl_ffb_stop(void *context) { (void)context; }
++
++int SDLCALL SDL_NumJoysticks(void) { return s_num_joysticks; }
++SDL_bool SDLCALL SDL_IsGameController(int idx)
++{
++    return idx == 0 ? s_dev.is_gc : SDL_FALSE;
++}
++SDL_JoystickID SDLCALL SDL_JoystickGetDeviceInstanceID(int idx)
++{
++    return idx == 0 ? s_dev.id : -1;
++}
++Uint16 SDLCALL SDL_JoystickGetDeviceVendor(int idx)
++{
++    return idx == 0 ? s_dev.vendor : 0;
++}
++Uint16 SDLCALL SDL_JoystickGetDeviceProduct(int idx)
++{
++    return idx == 0 ? s_dev.product : 0;
++}
++SDL_JoystickType SDLCALL SDL_JoystickGetDeviceType(int idx)
++{
++    return idx == 0 ? s_dev.type : SDL_JOYSTICK_TYPE_UNKNOWN;
++}
++SDL_JoystickGUID SDLCALL SDL_JoystickGetDeviceGUID(int idx)
++{
++    SDL_JoystickGUID guid;
++    memset(&guid, 0, sizeof(guid));
++    if (idx == 0) {
++        guid.data[0] = (Uint8)(s_dev.vendor & 0xffu);
++        guid.data[1] = (Uint8)(s_dev.vendor >> 8);
++        guid.data[2] = (Uint8)(s_dev.product & 0xffu);
++        guid.data[3] = (Uint8)(s_dev.product >> 8);
++    }
++    return guid;
++}
++const char *SDLCALL SDL_JoystickNameForIndex(int idx)
++{
++    return idx == 0 && s_dev.name ? s_dev.name : "mock-device";
++}
++SDL_Joystick *SDLCALL SDL_JoystickOpen(int idx)
++{
++    if (idx != 0) return NULL;
++    ++s_wheel_opens;
++    return s_fake_wheel;
++}
++void SDLCALL SDL_JoystickClose(SDL_Joystick *joy) { (void)joy; }
++const char *SDLCALL SDL_JoystickName(SDL_Joystick *joy)
++{
++    (void)joy;
++    return s_dev.name ? s_dev.name : "mock-wheel";
++}
++Uint16 SDLCALL SDL_JoystickGetVendor(SDL_Joystick *joy)
++{
++    (void)joy;
++    return s_dev.vendor;
++}
++Uint16 SDLCALL SDL_JoystickGetProduct(SDL_Joystick *joy)
++{
++    (void)joy;
++    return s_dev.product;
++}
++SDL_JoystickType SDLCALL SDL_JoystickGetType(SDL_Joystick *joy)
++{
++    (void)joy;
++    return s_dev.type;
++}
++SDL_JoystickID SDLCALL SDL_JoystickInstanceID(SDL_Joystick *joy)
++{
++    (void)joy;
++    return s_dev.id;
++}
++SDL_bool SDLCALL SDL_JoystickGetAttached(SDL_Joystick *joy)
++{
++    return joy == s_fake_wheel ? SDL_TRUE : SDL_FALSE;
++}
++int SDLCALL SDL_JoystickNumAxes(SDL_Joystick *joy)
++{
++    (void)joy;
++    return s_dev.num_axes;
++}
++int SDLCALL SDL_JoystickNumButtons(SDL_Joystick *joy)
++{
++    (void)joy;
++    return s_dev.num_buttons;
++}
++int SDLCALL SDL_JoystickNumHats(SDL_Joystick *joy)
++{
++    (void)joy;
++    return s_dev.num_hats;
++}
++Sint16 SDLCALL SDL_JoystickGetAxis(SDL_Joystick *joy, int axis)
++{
++    (void)joy;
++    if (axis < 0 || axis >= 16) return 0;
++    return s_dev.axes[axis];
++}
++Uint8 SDLCALL SDL_JoystickGetButton(SDL_Joystick *joy, int button)
++{
++    (void)joy;
++    if (button < 0 || button >= 128) return 0;
++    return s_dev.buttons[button];
++}
++Uint8 SDLCALL SDL_JoystickGetHat(SDL_Joystick *joy, int hat)
++{
++    (void)joy;
++    return hat == 0 ? s_dev.hat : 0;
++}
++void SDLCALL SDL_JoystickUpdate(void) {}
++int SDLCALL SDL_JoystickAttachVirtualEx(const SDL_VirtualJoystickDesc *desc)
++{
++    (void)desc;
++    return -1;
++}
++int SDLCALL SDL_JoystickSetVirtualAxis(SDL_Joystick *joy, int axis, Sint16 value)
++{
++    (void)joy;
++    (void)axis;
++    (void)value;
++    return 0;
++}
++int SDLCALL SDL_JoystickSetVirtualButton(SDL_Joystick *joy, int button, Uint8 value)
++{
++    (void)joy;
++    (void)button;
++    (void)value;
++    return 0;
++}
++int SDLCALL SDL_JoystickSetVirtualHat(SDL_Joystick *joy, int hat, Uint8 value)
++{
++    (void)joy;
++    (void)hat;
++    (void)value;
++    return 0;
++}
++
++SDL_GameController *SDLCALL SDL_GameControllerOpen(int idx)
++{
++    if (idx != 0) return NULL;
++    ++s_pad_opens;
++    return s_fake_pad;
++}
++void SDLCALL SDL_GameControllerClose(SDL_GameController *pad) { (void)pad; }
++SDL_GameController *SDLCALL SDL_GameControllerFromInstanceID(SDL_JoystickID id)
++{
++    (void)id;
++    return s_fake_pad;
++}
++const char *SDLCALL SDL_GameControllerName(SDL_GameController *pad)
++{
++    (void)pad;
++    return s_dev.name ? s_dev.name : "mock-pad";
++}
++Uint16 SDLCALL SDL_GameControllerGetVendor(SDL_GameController *pad)
++{
++    (void)pad;
++    return s_dev.vendor;
++}
++Uint16 SDLCALL SDL_GameControllerGetProduct(SDL_GameController *pad)
++{
++    (void)pad;
++    return s_dev.product;
++}
++SDL_bool SDLCALL SDL_GameControllerGetAttached(SDL_GameController *pad)
++{
++    return pad == s_fake_pad ? SDL_TRUE : SDL_FALSE;
++}
++SDL_bool SDLCALL SDL_GameControllerHasRumble(SDL_GameController *pad)
++{
++    (void)pad;
++    return SDL_FALSE;
++}
++int SDLCALL SDL_GameControllerRumble(SDL_GameController *pad,
++                                     Uint16 lo, Uint16 hi, Uint32 ms)
++{
++    (void)pad;
++    (void)lo;
++    (void)hi;
++    (void)ms;
++    return 0;
++}
++Uint8 SDLCALL SDL_GameControllerGetButton(SDL_GameController *pad,
++                                          SDL_GameControllerButton b)
++{
++    (void)pad;
++    (void)b;
++    return 0;
++}
++Sint16 SDLCALL SDL_GameControllerGetAxis(SDL_GameController *pad,
++                                         SDL_GameControllerAxis a)
++{
++    (void)pad;
++    (void)a;
++    return 0;
++}
++void SDLCALL SDL_GameControllerUpdate(void) {}
++int SDLCALL SDL_PeepEvents(SDL_Event *ev, int num, SDL_eventaction act,
++                           Uint32 min_type, Uint32 max_type)
++{
++    (void)ev;
++    (void)num;
++    (void)act;
++    (void)min_type;
++    (void)max_type;
++    return 0;
++}
++Uint32 SDLCALL SDL_WasInit(Uint32 flags) { return flags; }
++int SDLCALL SDL_InitSubSystem(Uint32 flags) { (void)flags; return 0; }
++void SDLCALL SDL_QuitSubSystem(Uint32 flags) { (void)flags; }
++SDL_bool SDLCALL SDL_SetHint(const char *name, const char *value)
++{
++    (void)name;
++    (void)value;
++    return SDL_TRUE;
++}
++void SDLCALL SDL_GetVersion(SDL_version *ver)
++{
++    if (ver) {
++        ver->major = 2;
++        ver->minor = 30;
++        ver->patch = 0;
++    }
++}
++void *SDLCALL SDL_memset(void *dst, int c, size_t len)
++{
++    return memset(dst, c, len);
++}
++const char *SDLCALL SDL_GetError(void) { return "mock-sdl-error"; }
++
++/* ---- Assertion harness ----------------------------------------------------- */
++static int g_passed = 0;
++static int g_failed = 0;
++
++static void check_cond(int cond, const char *expr, int line)
++{
++    if (cond) {
++        ++g_passed;
++    } else {
++        ++g_failed;
++        fprintf(stderr, "FAIL [line %d]: %s\n", line, expr);
++    }
++}
++
++#define CHECK(expr) check_cond(!!(expr), #expr, __LINE__)
++
++static void reset_pad_and_sdl(void)
++{
++    memset(s_vm_mem, 0, sizeof(s_vm_mem));
++    memset(s_rig, 0, sizeof(s_rig));
++    memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
++    memset(s_sdl_had, 0, sizeof(s_sdl_had));
++    memset(s_host_state, 0, sizeof(s_host_state));
++    memset(s_ldd, 0, sizeof(s_ldd));
++    memset(s_port_setting, 0, sizeof(s_port_setting));
++    memset(s_rig_passed, 0, sizeof(s_rig_passed));
++    s_rig_passed_n = 0;
++    s_rig_file_read = 1; /* prevent disk PAD_WHEEL_MAP interference */
++    s_rig_file_n = 0;
++    s_rig_file_exists = 0;
++    for (int i = 0; i < PAD_MAX_HOST_PORTS; ++i) {
++        s_sdl_ids[i] = -1;
++        pad_host_release(&s_host_state[i]);
++    }
++    s_native_g29 = NULL;
++    s_num_joysticks = 0;
++    s_wheel_opens = 0;
++    s_pad_opens = 0;
++    s_pad_initialized = 0;
++    s_max_connect = 0;
++}
++
++static void configure_device(Uint16 vid, Uint16 pid, SDL_JoystickType type,
++                             SDL_bool is_gc, int axes, int buttons, int hats,
++                             const char *name)
++{
++    memset(&s_dev, 0, sizeof(s_dev));
++    s_num_joysticks = 1;
++    s_dev.vendor = vid;
++    s_dev.product = pid;
++    s_dev.type = type;
++    s_dev.is_gc = is_gc;
++    s_dev.num_axes = axes;
++    s_dev.num_buttons = buttons;
++    s_dev.num_hats = hats;
++    s_dev.id = 42;
++    s_dev.name = name;
++}
++
++/* ---- Test 1: cellPadLddRegisterController() port < 4 allocation (BUG-3) ---- */
++static void test_ldd_register_port_lt_4(void)
++{
++    reset_pad_and_sdl();
++
++    /* Reject when pad library is not open. */
++    CHECK(cellPadLddRegisterController() == (s32)CELL_PAD_ERROR_NOT_OPENED);
++
++    /* Port 0 active (keyboard/host pad); ports 1..3 free. */
++    s_pad_initialized = 1;
++    s_max_connect = CELL_PAD_MAX_PORT_NUM;
++    s_host_state[0].connected = 1;
++
++    const s32 h1 = cellPadLddRegisterController();
++    CHECK(h1 == 1);
++    CHECK(h1 > 0 && h1 < 4);
++    CHECK(cellPadLddGetPortNo(h1) == 1);
++
++    const s32 h2 = cellPadLddRegisterController();
++    CHECK(h2 == 2);
++    CHECK(h2 < 4);
++    CHECK(cellPadLddGetPortNo(h2) == 2);
++
++    const s32 h3 = cellPadLddRegisterController();
++    CHECK(h3 == 3);
++    CHECK(h3 < 4);
++    CHECK(cellPadLddGetPortNo(h3) == 3);
++
++    const s32 h4 = cellPadLddRegisterController();
++    CHECK(h4 == 4);
++    CHECK(cellPadLddGetPortNo(h4) == 4);
++
++    /* Unregister port 2 and confirm lowest free < 4 slot is reused. */
++    CHECK(cellPadLddUnregisterController(h2) == CELL_OK);
++    CHECK(cellPadLddGetPortNo(h2) == (s32)CELL_PAD_ERROR_INVALID_PARAMETER);
++    const s32 h2_reused = cellPadLddRegisterController();
++    CHECK(h2_reused == 2);
++
++    /* Verify cellPadGetInfo2 reflects LDD ports 1..4 and standard port 0. */
++    const u32 info_ea = 0x2000u;
++    CHECK(cellPadGetInfo2((CellPadInfo2 *)(uintptr_t)info_ea) == CELL_OK);
++    CHECK(vm_read32(info_ea + (u32)offsetof(CellPadInfo2, device_type) + 0u) ==
++          CELL_PAD_DEV_TYPE_STANDARD);
++    for (u32 p = 1; p <= 4; ++p) {
++        CHECK(vm_read32(info_ea + (u32)offsetof(CellPadInfo2, device_type) + 4u * p) ==
++              CELL_PAD_DEV_TYPE_LDD);
++        CHECK((vm_read32(info_ea + (u32)offsetof(CellPadInfo2, port_status) + 4u * p) &
++               CELL_PAD_STATUS_CONNECTED) != 0u);
++    }
++
++    CHECK(cellPadLddUnregisterController(h1) == CELL_OK);
++    CHECK(cellPadLddUnregisterController(h2_reused) == CELL_OK);
++    CHECK(cellPadLddUnregisterController(h3) == CELL_OK);
++    CHECK(cellPadLddUnregisterController(h4) == CELL_OK);
++
++    /* If host pad occupies port 1, first LDD skips it and takes port 2 (< 4). */
++    s_host_state[1].connected = 1;
++    const s32 h_skip = cellPadLddRegisterController();
++    CHECK(h_skip == 2);
++    CHECK(cellPadLddUnregisterController(h_skip) == CELL_OK);
++}
++
++/* ---- Test 2: cellPadLddDataInsert() len == 0, button[1] == 0x74 (BUG-2) ---- */
++static void test_ldd_data_insert_len0_header74(void)
++{
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    s_max_connect = CELL_PAD_MAX_PORT_NUM;
++    s_host_state[0].connected = 1;
++
++    const s32 port = cellPadLddRegisterController();
++    CHECK(port == 1);
++
++    const u32 in_ea = 0x1000u;
++    const u32 out_ea = 0x1200u;
++    memset(s_vm_mem + in_ea, 0, sizeof(CellPadData));
++    memset(s_vm_mem + out_ea, 0, sizeof(CellPadData));
++
++    /* Exact GT6 liblgff report: len = 0, button[1] = 0x74, D-pad UP, CROSS, centered steer. */
++    vm_write32(in_ea + 0u, 0u);
++    vm_write16(in_ea + 4u + 2u * 1u, 0x0074u);
++    vm_write16(in_ea + 4u + 2u * 2u, 0x0010u); /* D-pad UP */
++    vm_write16(in_ea + 4u + 2u * 3u, 0x0040u); /* CROSS */
++    vm_write16(in_ea + 4u + 2u * 6u, 0x0080u); /* centered ANALOG_LEFT_X */
++
++    CHECK(cellPadLddDataInsert(port, (CellPadData *)(uintptr_t)in_ea) == CELL_OK);
++    CHECK(cellPadGetData((u32)port, (CellPadData *)(uintptr_t)out_ea) == CELL_OK);
++    CHECK(vm_read32(out_ea + 0u) == 8u);
++    CHECK(vm_read16(out_ea + 4u + 2u * 1u) == 0x0074u);
++    CHECK(vm_read16(out_ea + 4u + 2u * 2u) == 0x0010u);
++    CHECK(vm_read16(out_ea + 4u + 2u * 3u) == 0x0040u);
++    CHECK(vm_read16(out_ea + 4u + 2u * 6u) == 0x0080u);
++
++    /* Second read without a new insert must return len == 0 (freshness consumed). */
++    CHECK(cellPadGetData((u32)port, (CellPadData *)(uintptr_t)out_ea) == CELL_OK);
++    CHECK(vm_read32(out_ea + 0u) == 0u);
++
++    /* PRESS_ON header (0x7A -> 20 words) with len == 0 also derives 20 cleanly. */
++    memset(s_vm_mem + in_ea, 0, sizeof(CellPadData));
++    vm_write32(in_ea + 0u, 0u);
++    vm_write16(in_ea + 4u + 2u * 1u, 0x007Au);
++    vm_write16(in_ea + 4u + 2u * 3u, 0x0020u); /* CIRCLE */
++    CHECK(cellPadLddDataInsert(port, (CellPadData *)(uintptr_t)in_ea) == CELL_OK);
++    CHECK(cellPadGetData((u32)port, (CellPadData *)(uintptr_t)out_ea) == CELL_OK);
++    CHECK(vm_read32(out_ea + 0u) == 20u);
++    CHECK(vm_read16(out_ea + 4u + 2u * 1u) == 0x007Au);
++    CHECK(vm_read16(out_ea + 4u + 2u * 3u) == 0x0020u);
++    CHECK(cellPadGetData((u32)port, (CellPadData *)(uintptr_t)out_ea) == CELL_OK);
++    CHECK(vm_read32(out_ea + 0u) == 0u);
++
++    /* Truly empty packet (len == 0 and button[1] == 0) remains non-fresh. */
++    memset(s_vm_mem + in_ea, 0, sizeof(CellPadData));
++    CHECK(cellPadLddDataInsert(port, (CellPadData *)(uintptr_t)in_ea) == CELL_OK);
++    CHECK(cellPadGetData((u32)port, (CellPadData *)(uintptr_t)out_ea) == CELL_OK);
++    CHECK(vm_read32(out_ea + 0u) == 0u);
++
++    CHECK(cellPadLddUnregisterController(port) == CELL_OK);
++}
++
++/* ---- Test 3: Wheel scanning (RS50/G PRO/PXN VD4) & 0% gamepad hijacking ---- */
++static void test_wheel_scan_and_no_gamepad_hijacking(void)
++{
++    s_native_enabled = 1;
++
++    /* 046d:c272 (RS50 / G PRO Xbox, 8 axes, 92 buttons, SDL_IsGameController=TRUE) */
++    reset_pad_and_sdl();
++    configure_device(0x046du, 0xc272u, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                     8, 92, 1, "Logitech G HUB PRO Racing Wheel for Xbox and PC");
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 1u && s_pad_opens == 0u);
++    CHECK(s_rig[0].joy == s_fake_wheel && s_sdl_controllers[0] == NULL);
++    /* Xbox button layout: Circle/B = button 1 (slot 13), Square/X = button 2 (slot 15). */
++    CHECK(s_rig[0].map.btn[13].kind == RIG_BUTTON && s_rig[0].map.btn[13].index == 1u);
++    CHECK(s_rig[0].map.btn[15].kind == RIG_BUTTON && s_rig[0].map.btn[15].index == 2u);
++    CHECK(s_rig[0].map.btn[14].kind == RIG_BUTTON && s_rig[0].map.btn[14].index == 0u);
++    CHECK(s_rig[0].map.btn[12].kind == RIG_BUTTON && s_rig[0].map.btn[12].index == 3u);
++
++    /* 046d:c268 (G PRO PS, 8 axes, 92 buttons, SDL_IsGameController=TRUE) */
++    reset_pad_and_sdl();
++    configure_device(0x046du, 0xc268u, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                     8, 92, 1, "Logitech G PRO Racing Wheel for PlayStation");
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 1u && s_pad_opens == 0u);
++    CHECK(s_rig[0].joy == s_fake_wheel && s_sdl_controllers[0] == NULL);
++    /* PlayStation layout: Square = button 1 (slot 15), Circle = button 2 (slot 13). */
++    CHECK(s_rig[0].map.btn[15].kind == RIG_BUTTON && s_rig[0].map.btn[15].index == 1u);
++    CHECK(s_rig[0].map.btn[13].kind == RIG_BUTTON && s_rig[0].map.btn[13].index == 2u);
++
++    /* 11ff:0511 (PXN VD4, SDL_JOYSTICK_TYPE_WHEEL, SDL_IsGameController=FALSE) */
++    reset_pad_and_sdl();
++    configure_device(0x11ffu, 0x0511u, SDL_JOYSTICK_TYPE_WHEEL, SDL_FALSE,
++                     4, 24, 1, "PXN VD4 Direct Drive");
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 1u && s_pad_opens == 0u);
++    CHECK(s_rig[0].joy == s_fake_wheel && s_sdl_controllers[0] == NULL);
++
++    /* 11ff:0511 even if an external SDL mapping sets SDL_IsGameController=TRUE */
++    reset_pad_and_sdl();
++    configure_device(0x11ffu, 0x0511u, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                     4, 24, 1, "PXN VD4 Direct Drive");
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 1u && s_pad_opens == 0u);
++    CHECK(s_rig[0].joy == s_fake_wheel && s_sdl_controllers[0] == NULL);
++
++    /* 046d:c260 (G29 PS3-pad mode): MUST NEVER be opened as wheel. */
++    reset_pad_and_sdl();
++    configure_device(0x046du, 0xc260u, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                     4, 23, 1, "G29 PS3-pad mode");
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 0u && s_pad_opens == 1u);
++    CHECK(s_rig[0].joy == NULL && s_sdl_controllers[0] == s_fake_pad);
++
++    /* 054c:0ce6 (DualSense): MUST NEVER be opened as wheel. */
++    reset_pad_and_sdl();
++    configure_device(0x054cu, 0x0ce6u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                     6, 16, 1, "Sony DualSense");
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 0u && s_pad_opens == 1u);
++    CHECK(s_rig[0].joy == NULL && s_sdl_controllers[0] == s_fake_pad);
++
++    /* 045e:02ea (Xbox One): MUST NEVER be opened as wheel. */
++    reset_pad_and_sdl();
++    configure_device(0x045eu, 0x02eau, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                     6, 16, 1, "Xbox One Controller");
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 0u && s_pad_opens == 1u);
++    CHECK(s_rig[0].joy == NULL && s_sdl_controllers[0] == s_fake_pad);
++
++    /* Even if DualSense or Xbox One reported SDL_JOYSTICK_TYPE_WHEEL, never hijack. */
++    reset_pad_and_sdl();
++    configure_device(0x054cu, 0x0ce6u, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                     6, 16, 1, "DualSense Spoofed Wheel Type");
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 0u && s_pad_opens == 1u);
++    CHECK(s_rig[0].joy == NULL && s_sdl_controllers[0] == s_fake_pad);
++}
++
++/* ---- Test 4: PAD_WHEEL_LOG=1 128-button mask (RS50 92-button index 91) ----- */
++static void test_wheel_log_128_button_mask(void)
++{
++    s_native_enabled = 1;
++    reset_pad_and_sdl();
++
++    /* Structural check: PadRig.log_buttons must hold 128 bits (2 x u64). */
++    CHECK(pad_wheel_log_enabled() == 1);
++    CHECK(sizeof(s_rig[0].log_buttons) == 16u);
++    CHECK(sizeof(s_rig[0].log_buttons) / sizeof(s_rig[0].log_buttons[0]) == 2u);
++
++    configure_device(0x046du, 0xc272u, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                     8, 92, 1, "Logitech RS50 92-button");
++    pad_sdl_scan();
++    CHECK(s_rig[0].joy == s_fake_wheel);
++
++    /* Press buttons across both 64-bit halves, including index 91 (92nd button). */
++    s_dev.buttons[0] = 1u;
++    s_dev.buttons[63] = 1u;
++    s_dev.buttons[64] = 1u;
++    s_dev.buttons[91] = 1u;
++    rig_log_changes(&s_rig[0], 0);
++
++    CHECK((s_rig[0].log_buttons[0] & (1ull << 0)) != 0ull);
++    CHECK((s_rig[0].log_buttons[0] & (1ull << 63)) != 0ull);
++    CHECK((s_rig[0].log_buttons[1] & (1ull << 0)) != 0ull);
++    CHECK((s_rig[0].log_buttons[1] & (1ull << (91u - 64u))) != 0ull);
++    CHECK(s_rig[0].log_buttons[0] == ((1ull << 0) | (1ull << 63)));
++    CHECK(s_rig[0].log_buttons[1] == ((1ull << 0) | (1ull << 27)));
++
++    /* Release button 91 while keeping button 64 pressed; verify exact update. */
++    s_dev.buttons[91] = 0u;
++    rig_log_changes(&s_rig[0], 0);
++    CHECK((s_rig[0].log_buttons[1] & (1ull << (91u - 64u))) == 0ull);
++    CHECK((s_rig[0].log_buttons[1] & (1ull << 0)) != 0ull);
++}
++
++int main(void)
++{
++#ifdef _WIN32
++    (void)_putenv("PAD_WHEEL_LOG=1");
++#else
++    (void)setenv("PAD_WHEEL_LOG", "1", 1);
++#endif
++    test_ldd_register_port_lt_4();
++    test_ldd_data_insert_len0_header74();
++    test_wheel_scan_and_no_gamepad_hijacking();
++    test_wheel_log_128_button_mask();
++
++    if (g_failed != 0) {
++        fprintf(stderr, "FAIL: test_pad_ldd_gt6 (%d passed, %d failed)\n",
++                g_passed, g_failed);
++        return 1;
++    }
++    printf("PASS: test_pad_ldd_gt6 (%d/%d assertions passed)\n",
++           g_passed, g_passed);
++    return 0;
++}

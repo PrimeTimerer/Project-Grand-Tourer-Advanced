@@ -15,11 +15,15 @@ extern "C" {
 struct _SDL_Haptic;
 struct _SDL_Joystick;
 
+#define GT6_SDL_NATIVE_DURATION_MS 30000u
+
 typedef struct {
     struct _SDL_Haptic *haptic;
     int effect_id;
     uint8_t ready;
     uint8_t running;
+    uint8_t direction_type;
+    int32_t direction_x;
     int16_t applied_level;
     uint32_t applied_duration_ms;
     uint32_t effect_started_ms;
@@ -29,6 +33,9 @@ typedef struct {
  * Opening never starts the motor. Returns 0 only for a working CONSTANT
  * effect. Call close before disconnecting the joystick or quitting SDL. */
 int gt6_sdl_ffb_open(Gt6SdlFfbBackend *out, struct _SDL_Joystick *joystick);
+int gt6_sdl_ffb_open_name_fallback(Gt6SdlFfbBackend *b,
+                                   struct _SDL_Joystick *joy,
+                                   const char *joy_name);
 void gt6_sdl_ffb_close(Gt6SdlFfbBackend *out);
 
 /* Pump callbacks: GT6_PUMP_INFINITE_MS in native mode, finite effects only
