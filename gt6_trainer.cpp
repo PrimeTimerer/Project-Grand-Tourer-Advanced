@@ -3,6 +3,7 @@
  * Guest PPC instructions are never patched or interpreted by this bridge. */
 #include "recompiled/ppu_recomp.h"
 #include "gt6_trainer.h"
+#include "gt6_headlight_ctrl.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <algorithm>
@@ -467,6 +468,123 @@ static void addlight_pick(ppu_context* c) {
     }
 }
 
+/* ---- [GT6 0273] L3 headlight beam cycle, ~17:00 dusk CPU auto-headlights, and unlit tunnel beam promotion (#34) ----
+ * Site 0x0039AD90 (end of func_0039A810): CarDriverHuman (vtable 0x01591DD8) rising-edge L3 (ButtonCode 0x16/0x18,
+ * pad_ctrl + 0x20 bit 6 = 0x40) cycles CarObject + 0x720 (s+0): Auto -> Low (3) -> High (4) -> Off (1) -> Low (3),
+ * keeping native passing flash (0x10 -> Impl + 0x190C) intact. GT6_HEADLIGHT_L3=0 disables.
+ * Site 0x003EF304 (after S->vtbl[0x20] brightness probe in func_003EE938): captures per-Impl brightness v = fpr[1] on
+ * the current thread so 0x003EF738 reads the genuine probe value rather than a stale/azimuth FPR.
+ * Site 0x003EF738 (after tunnel dark-zone timer, before func_003EFAD8): turns auto-mode headlights ON (Low Beam 3,
+ * Impl + 0x448 = 1) with deterministic 16:55..17:00 per-car dusk stagger (Impl + 0x18F8 clock ms), twilight brightness
+ * probe (v <= ~0.05 or vanilla level >= 1), or tunnel dark-zone promotion, while honoring L3 manual overrides.
+ * GT6_AUTO_DUSK_LIGHTS=0 disables automatic dusk/tunnel promotion. */
+struct HeadlightProbeTls { uint32_t im; float v; bool valid; };
+static thread_local HeadlightProbeTls g_hl_probe_tls = {};
+static gt6_hl::L3StateTable g_hl_l3_table;
+static std::atomic<bool>    g_hl_player_auto_on{false};
+
+static void headlight_probe_capture(ppu_context* c) {
+    g_hl_probe_tls = { (uint32_t)c->gpr[31], (float)c->fpr[1], true };
+}
+
+static void headlight_l3_site(ppu_context* c) {
+    static const bool enabled = [] {
+        const char* e = getenv("GT6_HEADLIGHT_L3");
+        return !(e && *e == '0');
+    }();
+    if (!enabled) return;
+
+    const uint32_t drv = (uint32_t)c->gpr[31];
+    const uint32_t s   = (uint32_t)c->gpr[29];
+    if (!drv || !s || !range((uint64_t)drv, 4) || !range((uint64_t)s, 8, true)) return;
+    if (r32(drv) != 0x01591DD8u) return; /* CarDriverHuman only */
+    if (!range((uint64_t)drv + 0x3128u, 4) || !range((uint64_t)drv + 0x31F1u, 1, true)) return;
+
+    const uint32_t pad_obj = r32(drv + 0x3128u);
+    if (!pad_obj || !range((uint64_t)pad_obj + 0x284u, 4)) return;
+    const uint32_t pad_base = r32(pad_obj + 0x284u);
+    if (!pad_base || !range((uint64_t)pad_base + 0x24u, 1)) return;
+
+    const uint8_t pad_flags = vm_base[pad_base + 0x24u]; /* func_0058BBDC(pad_obj) + 0x20 */
+    const auto out = gt6_hl::headlight_l3_step(
+        g_hl_l3_table,
+        gt6_hl::L3StepInput{
+            s,
+            pad_flags,
+            vm_base[s],
+            r32(s + 4),
+            vm_base[drv + 0x31F1u],
+            g_hl_player_auto_on.load(std::memory_order_relaxed),
+            (uint64_t)GetTickCount64(),
+            40u
+        });
+
+    vm_base[s] = out.out_s0;
+    w32(s + 4, out.out_s4);
+    vm_base[drv + 0x31F1u] = out.out_drv_31f1;
+}
+
+static void headlight_dusk_tunnel_site(ppu_context* c) {
+    const uint32_t im = (uint32_t)c->gpr[31];
+    const bool has_probe = g_hl_probe_tls.valid && g_hl_probe_tls.im == im;
+    const float probe_v = has_probe ? g_hl_probe_tls.v : 1.0f;
+    g_hl_probe_tls.valid = false;
+
+    static const bool dusk_enabled = [] {
+        const char* e = getenv("GT6_AUTO_DUSK_LIGHTS");
+        return !(e && *e == '0');
+    }();
+    static const bool l3_enabled = [] {
+        const char* e = getenv("GT6_HEADLIGHT_L3");
+        return !(e && *e == '0');
+    }();
+    if (!dusk_enabled && !l3_enabled) return;
+
+    const uint32_t status = (uint32_t)c->gpr[23];
+    const uint32_t vt = (status && range((uint64_t)status, 4)) ? r32(status) : 0u;
+    if (!im || !range((uint64_t)im + 0x448u, 4, true) || !range((uint64_t)im + 0x18F8u, 0x30, true)) return;
+
+    uint8_t manual_mode = 0;
+    uint8_t high_beam   = 0;
+    if (status && vt == 0x015934E0u && range((uint64_t)status + 0x14u, 4)) {
+        const uint32_t cs = r32(status + 0x14u);
+        if (cs && range((uint64_t)cs + 0xEF8u, 8)) {
+            const uint64_t f = ((uint64_t)r32(cs + 0xEF8u) << 32) | (uint64_t)r32(cs + 0xEFCu);
+            manual_mode = (uint8_t)((f >> 23) & 7u);
+            high_beam   = (uint8_t)((f >> 13) & 1u);
+        }
+    } else if (status && vt == 0x015953C8u && range((uint64_t)status + 0x10u, 4)) {
+        const uint32_t car = r32(status + 0x10u);
+        if (car && range((uint64_t)car + 0x720u, 8)) {
+            manual_mode = (uint8_t)(vm_base[car + 0x720u] & 7u);
+            high_beam   = (uint8_t)((r32(car + 0x724u) >> 19) & 1u);
+        }
+    }
+
+    const auto dec = gt6_hl::headlight_auto_decide(
+        gt6_hl::AutoDuskInput{
+            im,
+            (int32_t)r32(im + 0x18F8u),
+            has_probe,
+            probe_v,
+            rf32(im + 0x1920u),
+            vm_base[im + 0x190Du],
+            vm_base[im + 0x1911u],
+            (int32_t)r32(im + 0x1904u),
+            (int32_t)r32(im + 0x1908u),
+            vm_base[im + 0x190Cu],
+            static_cast<uint8_t>(l3_enabled ? manual_mode : 0u),
+            high_beam,
+            dusk_enabled
+        });
+
+    w32(im + 0x1904u, (uint32_t)dec.out_mode);
+    w32(im + 0x448u,  dec.out_beam_enable);
+    if ((r32(im + 0x1900u) >> 24) != 0) {
+        g_hl_player_auto_on.store(dec.auto_wants_on, std::memory_order_relaxed);
+    }
+}
+
 
 extern "C" int gt6_patch_caves_site(ppu_context* c, uint32_t site);   /* gt6_patch_caves.cpp ([GT6 0213] AlexHaust's patches with code caves) */
 
@@ -485,6 +603,12 @@ extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
     if (site == 0x003CB6EC || site == 0x003CBCB8) { gt6_ai_lights_site(site, c->gpr, vm_base, c->lr); return; }   /* [GT6 0208] the AI cars' night lights (the pool is created with four; GT6_AI_LIGHTS=0 off) */
     if (site == 0x008D1278) { addlight_pick(c); return; }   /* [GT6 0230] looking back, the light cubes go to the cars behind me (issue #24) */
     if (site == 0x002D0630) cam0_capture(c);                 /* [GT6 0230] the first camera's data (no return: later steps on this site follow) */
+    if (site == 0x0039AD90) { headlight_l3_site(c); return; }          /* [GT6 0273] L3 beam cycle (Auto -> Low -> High -> Off) */
+    if (site == 0x003EF738) { headlight_dusk_tunnel_site(c); return; } /* [GT6 0273] ~17:00 dusk CPU auto-headlights & unlit tunnels (#34) */
+    if (site == 0x003EF304) {
+        headlight_probe_capture(c);                          /* [GT6 0273] capture S->vtbl[0x20] brightness probe v for 0x003EF738 */
+        return;
+    }
     if (site == 0x000EDDF0) { name_code = (uint32_t)c->gpr[3]; w32(P + 0x40, name_code); return; }
     if (site == 0x000EDDFC) {
         std::string name;

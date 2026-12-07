@@ -136,9 +136,23 @@ int gt6_native_a8dec1_gate(spu_context* ctx, const uint32_t* pcs, unsigned npcs)
  * transform's stack frame) do not overlap: reading the inputs once and leaving out the frame's stores (the last two
  * passes make them: a vertex reads the direction its predecessor left at [sp - 288 + 0x50]) cannot change a result
  * then. tools/tests/test_native_a8dec1.c: the same states as the lifted loop. */
+/* [GT6 0185] GT6_A8DEC1_AVX2 (default OFF; =1 on; A/B "a8avx"): the loop eight vertices at once.
+ * Phase 6E: GT6_A8DEC1_SSE (default ON; =0 off): 1-vertex-at-a-time zero-spill SSE4.1 + FMA kernel for all n >= 2. */
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #include <time.h>
+
+static int s_a8s_env = -1;
+static int a8s_on(void)
+{
+    int e = s_a8s_env;
+    if (__builtin_expect(e < 0, 0)) {
+        const char* v = getenv("GT6_A8DEC1_SSE");
+        e = !(v && v[0] == '0' && v[1] == '\0');
+        s_a8s_env = e;
+    }
+    return e;
+}
 
 static int s_a8x_env = -1;
 static int a8x_on(void)
@@ -357,10 +371,321 @@ static int a8x_batch(spu_context* ctx, uint32_t rec, uint32_t out, uint32_t oc, 
 /* [a, a + n) and [b, b + m) share a byte */
 static inline int a8x_overlap(uint32_t a, uint32_t n, uint32_t b, uint32_t m) { return a < b + m && b < a + n; }
 
+/* --------------------------------------------------------------------------------------------------------------------
+ * Phase 6E: 1-vertex-at-a-time zero-spill SSE4.1 + FMA kernel (default ON; GT6_A8DEC1_SSE=0 off).
+ * Runs for ALL n >= 2 (n - 1 vertices in SSE, final vertex via lv(ctx) for exact exit GPR/LS state). */
+static inline __m128i a8s_pos0_i(__m128i s)
+{
+    return _mm_andnot_si128(_mm_cmpeq_epi32(s, _mm_set1_epi32((int)0x80000000u)), s);
+}
+
+static inline __m128 a8s_pos0(__m128 v)
+{
+    return _mm_castsi128_ps(a8s_pos0_i(_mm_castps_si128(v)));
+}
+
+static inline __m128i a8s_key(__m128i xi)
+{
+    const __m128i zero = _mm_cmpeq_epi32(_mm_and_si128(xi, _mm_set1_epi32(0x7F800000)), _mm_setzero_si128());
+    const __m128i mag  = _mm_andnot_si128(zero, _mm_and_si128(xi, _mm_set1_epi32(0x7FFFFFFF)));
+    const __m128i neg  = _mm_srai_epi32(xi, 31);
+    return _mm_sub_epi32(_mm_xor_si128(mag, neg), neg);
+}
+
+static inline __m128i a8s_fcgt(__m128i a, __m128i b)
+{
+    return _mm_cmpgt_epi32(a8s_key(a), a8s_key(b));
+}
+
+#define A8S_CHK(acc, v) do { \
+    const __m128i _ri = _mm_castps_si128(v); \
+    (acc) = _mm_or_si128((acc), _mm_cmpgt_epi32(_mm_and_si128(_ri, abs_mask), fmax_m1)); \
+} while (0)
+
+/* 0x76B0 for two angles packed in lanes 0..1 of x ([angle0, angle1, 0, 0]):
+ * returns [sin/cos_a(angle0), sin/cos_a(angle1), sin/cos_b(angle0), sin/cos_b(angle1)]. */
+static inline __m128 a8s_sincos2(__m128 x, __m128i* pbad3, __m128i* pbad4)
+{
+    const __m128 INVPI   = _mm_castsi128_ps(_mm_set1_epi32(0x3EA2F983));
+    const __m128 HALFPI  = _mm_castsi128_ps(_mm_set1_epi32(0x3FC90FDA));
+    const __m128 NHALFPI = _mm_castsi128_ps(_mm_set1_epi32((int)0xBFC90FDAu));
+    const __m128 NPI     = _mm_castsi128_ps(_mm_set1_epi32((int)0xC0490FDAu));
+    const __m128 C3      = _mm_castsi128_ps(_mm_set1_epi32((int)0xBE2AAAAA));
+    const __m128 C5      = _mm_castsi128_ps(_mm_set1_epi32(0x3C088888));
+    const __m128 C7      = _mm_castsi128_ps(_mm_set1_epi32((int)0xB9500D00u));
+    const __m128 C9      = _mm_castsi128_ps(_mm_set1_epi32(0x3638EF1D));
+    const __m128i sign_i   = _mm_set1_epi32((int)0x80000000u);
+    const __m128i one_i    = _mm_set1_epi32(1);
+    const __m128i abs_mask = _mm_set1_epi32(0x7FFFFFFF);
+    const __m128i fmax_m1  = _mm_set1_epi32(0x7F7FFFFE);
+    const __m128i cfl_max  = _mm_set1_epi32(0x4EFFFFFF);
+    __m128i bad3 = *pbad3, bad4 = *pbad4;
+
+    const __m128 r62 = _mm_mul_ps(x, INVPI);                 A8S_CHK(bad3, r62);
+    const __m128 r59 = _mm_add_ps(x, HALFPI);                A8S_CHK(bad3, r59);
+    const __m128i r54 = _mm_srli_epi32(_mm_castps_si128(x), 31);
+    bad3 = _mm_or_si128(bad3, _mm_cmpgt_epi32(_mm_and_si128(_mm_castps_si128(r62), abs_mask), cfl_max));
+    const __m128i r56 = _mm_cvttps_epi32(r62);
+
+    const __m128 r52 = _mm_mul_ps(r59, INVPI);               A8S_CHK(bad3, r52);
+    const __m128i r45 = _mm_srli_epi32(_mm_castps_si128(r59), 31);
+    const __m128 r50 = _mm_cvtepi32_ps(_mm_sub_epi32(r56, r54));
+    bad3 = _mm_or_si128(bad3, _mm_cmpgt_epi32(_mm_and_si128(_mm_castps_si128(r52), abs_mask), cfl_max));
+    const __m128i r46 = _mm_cvttps_epi32(r52);
+
+    const __m128i eq0 = _mm_cmpeq_epi32(_mm_and_si128(r56, one_i), r54);
+    const __m128 r48 = _mm_fmadd_ps(r50, NPI, x);            A8S_CHK(bad3, r48);
+    const __m128 r37 = _mm_cvtepi32_ps(_mm_sub_epi32(r46, r45));
+    const __m128i eq1 = _mm_cmpeq_epi32(_mm_and_si128(r46, one_i), r45);
+    const __m128 r39 = _mm_add_ps(r48, NHALFPI);             A8S_CHK(bad3, r39);
+    const __m128 r33 = _mm_fmadd_ps(r37, NPI, x);            A8S_CHK(bad3, r33);
+
+    const __m128 r32 = _mm_xor_ps(r39, _mm_castsi128_ps(_mm_and_si128(eq0, sign_i)));
+    const __m128 r28 = _mm_xor_ps(r33, _mm_castsi128_ps(_mm_andnot_si128(eq1, sign_i)));
+
+    /* Evaluate both odd polynomials simultaneously across all 4 lanes: [r32_0, r32_1, r28_0, r28_1] */
+    const __m128 t  = _mm_movelh_ps(r32, r28);
+    const __m128 t2 = _mm_mul_ps(t, t);                      A8S_CHK(bad4, t2);
+    const __m128 t3 = _mm_mul_ps(t, t2);                     A8S_CHK(bad4, t3);
+    const __m128 t5 = _mm_mul_ps(t2, t3);                    A8S_CHK(bad4, t5);
+    const __m128 p1 = _mm_fmadd_ps(t3, C3, t);               A8S_CHK(bad4, p1);
+    const __m128 t7 = _mm_mul_ps(t2, t5);                    A8S_CHK(bad4, t7);
+    const __m128 p2 = _mm_fmadd_ps(t5, C5, p1);              A8S_CHK(bad4, p2);
+    const __m128 t9 = _mm_mul_ps(t2, t7);                    A8S_CHK(bad4, t9);
+    const __m128 p3 = _mm_fmadd_ps(t7, C7, p2);              A8S_CHK(bad4, p3);
+    const __m128 p4 = _mm_fmadd_ps(t9, C9, p3);              A8S_CHK(bad4, p4);
+
+    *pbad3 = bad3;
+    *pbad4 = bad4;
+    return a8s_pos0(p4);
+}
+
+static inline void a8s_flush_7879(spu_context* ctx, __m128 n_vec)
+{
+    u128 r46;
+    memcpy(&r46, &n_vec, 16);
+    const u128 r56 = spu_splat_u32(0x44FFE000u);
+    const u128 r55 = spu_splat_u32(0x3F800000u);
+    const u128 r49 = spu_splat_u32(0x3F000000u);
+    const u128 r79 = spu_splat_u32(0xC4800000u);
+    const u128 r50 = spu_fms(r46, r56, r55);
+    const u128 r9  = spu_fm(r50, r49);
+    ctx->gpr[79] = r79;
+    ctx->gpr[78] = spu_fcgt(r9, r79);
+}
+
+static void a8s_loop(spu_context* ctx, void (*lv)(spu_context*), uint32_t n)
+{
+    const uint32_t sp = ctx->gpr[1]._u32[0];
+    const uint32_t r88 = ctx->gpr[88]._u32[0] & ~15u;
+    const uint32_t r89 = ctx->gpr[89]._u32[0] & ~15u;
+    const __m128i bswap    = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+    const __m128i abs_mask = _mm_set1_epi32(0x7FFFFFFF);
+    const __m128i fmax_m1  = _mm_set1_epi32(0x7F7FFFFE);
+    const __m128  ONE      = _mm_set1_ps(1.0f);
+    const __m128  HALF     = _mm_set1_ps(0.5f);
+    const __m128  SCALE    = _mm_setr_ps(2047.0f, 2047.0f, 1023.0f, 0.0f);
+    const __m128i HI_LIM   = _mm_setr_epi32(0x447FC000, 0x447FC000, 0x43FF8000, 0);
+    const __m128i LO_LIM   = _mm_setr_epi32((int)0xC4800000u, (int)0xC4800000u, (int)0xC4000000u, 0);
+    const __m128i HI_VAL   = _mm_setr_epi32(1023, 1023, 511, 0);
+    const __m128i LO_VAL   = _mm_setr_epi32(1024, 1024, 512, 0);
+    const __m128  NEG_CLIP = _mm_setr_ps(0.0f, -0.0f, -0.0f, 0.0f);
+    const __m128i MASK_3   = _mm_setr_epi32(-1, -1, -1, 0);
+    const __m128i MASK_11  = _mm_setr_epi32(-1, -1, 0, -1);
+
+    uint8_t* const ls = ctx->ls;
+    const u128 m0_u = spu_ls_read128(ctx, r89);
+    const u128 m1_u = spu_ls_read128(ctx, r89 + 0x10u);
+    const u128 m2_u = spu_ls_read128(ctx, r89 + 0x20u);
+    const u128 rsum_u = spu_fa(m2_u, spu_fa(m1_u, m0_u));
+    __m128 m0, m1, m2, rs;
+    memcpy(&m0, &m0_u, 16); memcpy(&m1, &m1_u, 16); memcpy(&m2, &m2_u, 16); memcpy(&rs, &rsum_u, 16);
+    const __m128 vp0 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + r88)), bswap));
+    const __m128 vp1 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + r88 + 16u)), bswap));
+    const __m128 vp2 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + r88 + 32u)), bswap));
+    const __m128 vp3 = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + r88 + 48u)), bswap));
+    const __m128 t   = _mm_castsi128_ps(_mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + ((sp + 32u) & ~15u))), bswap));
+    const __m128 s   = _mm_castsi128_ps(_mm_set1_epi32((int)ctx->gpr[86]._u32[0]));
+    const int rot    = spu_xsbh(spu_ceqbi(ctx->gpr[80], 0))._u16[0] == 0;
+
+    __m128 last_r46 = _mm_setzero_ps();
+    __m128 n_7879   = _mm_setzero_ps();
+    int have_r46 = 0, have_7879 = 0;
+    uint32_t done = 0;
+    uint32_t in_off  = ctx->gpr[82]._u32[0] & ~15u;
+    uint32_t out_off = ctx->gpr[83]._u32[0] & ~15u;
+    uint32_t oc      = ctx->gpr[81]._u32[0];
+    const uint32_t n_sse = n - 1u;
+
+    for (uint32_t k = 0; k < n_sse; k++, in_off += 48u, out_off += 48u, oc++) {
+        __m128i bad3 = _mm_setzero_si128(), bad = _mm_setzero_si128();
+
+        const __m128i q0 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + in_off)), bswap);
+        const __m128i q1 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + in_off + 16u)), bswap);
+        const __m128i q2 = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(ls + in_off + 32u)), bswap);
+        const __m128i d345 = _mm_alignr_epi8(q1, q0, 12);     /* [w3, w4, w5, w6] */
+        const __m128i t678 = _mm_alignr_epi8(q2, q1, 8);      /* [w6, w7, w8, w9] */
+        __m128i o9ab       = _mm_srli_si128(q2, 4);           /* [w9, w10, w11, 0] */
+
+        __m128 dx_v, dy_v, dz_v;
+        if (rot) {
+            const __m128 ang = _mm_castsi128_ps(_mm_blend_epi16(d345, _mm_setzero_si128(), 0xF0)); /* [w3, w4, 0, 0] */
+            const __m128 sc  = a8s_sincos2(ang, &bad3, &bad); /* [sa0, sa1, sb0, sb1] */
+            const __m128 sb0 = _mm_shuffle_ps(sc, sc, _MM_SHUFFLE(2, 2, 2, 2));
+            const __m128 s1  = _mm_shuffle_ps(sc, sc, _MM_SHUFFLE(0, 0, 3, 1)); /* [sa1, sb1, sa0, sa0] */
+            __m128 dxy = _mm_mul_ps(sb0, s1);                A8S_CHK(bad3, dxy);
+            dxy = a8s_pos0(dxy);
+            dx_v = _mm_shuffle_ps(dxy, dxy, _MM_SHUFFLE(0, 0, 0, 0));
+            dy_v = _mm_shuffle_ps(dxy, dxy, _MM_SHUFFLE(1, 1, 1, 1));
+            dz_v = _mm_shuffle_ps(sc, sc, _MM_SHUFFLE(0, 0, 0, 0));
+            o9ab = _mm_insert_epi32(o9ab, _mm_extract_epi32(d345, 2), 3); /* w5 */
+        } else {
+            const __m128 d_ps = _mm_castsi128_ps(d345);
+            dx_v = _mm_shuffle_ps(d_ps, d_ps, _MM_SHUFFLE(0, 0, 0, 0));
+            dy_v = _mm_shuffle_ps(d_ps, d_ps, _MM_SHUFFLE(1, 1, 1, 1));
+            dz_v = _mm_shuffle_ps(d_ps, d_ps, _MM_SHUFFLE(2, 2, 2, 2));
+        }
+
+        const __m128 p_ps = _mm_castsi128_ps(q0);
+        const __m128 px_v = _mm_shuffle_ps(p_ps, p_ps, _MM_SHUFFLE(0, 0, 0, 0));
+        const __m128 py_v = _mm_shuffle_ps(p_ps, p_ps, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m128 pz_v = _mm_shuffle_ps(p_ps, p_ps, _MM_SHUFFLE(2, 2, 2, 2));
+        const __m128 t_ps = _mm_castsi128_ps(t678);
+        const __m128 tx_v = _mm_shuffle_ps(t_ps, t_ps, _MM_SHUFFLE(0, 0, 0, 0));
+        const __m128 ty_v = _mm_shuffle_ps(t_ps, t_ps, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m128 tz_v = _mm_shuffle_ps(t_ps, t_ps, _MM_SHUFFLE(2, 2, 2, 2));
+
+        const __m128 a0 = _mm_mul_ps(m0, px_v);              A8S_CHK(bad3, a0);
+        const __m128 a1 = _mm_fmadd_ps(m1, py_v, a0);        A8S_CHK(bad3, a1);
+        const __m128 a2 = _mm_fmadd_ps(m2, pz_v, a1);        A8S_CHK(bad3, a2);
+        __m128 wv       = _mm_fmadd_ps(a2, s, t);            A8S_CHK(bad3, wv);
+        wv = a8s_pos0(wv);
+
+        const __m128 b0 = _mm_mul_ps(m0, dx_v);              A8S_CHK(bad, b0);
+        const __m128 b1 = _mm_fmadd_ps(m1, dy_v, b0);        A8S_CHK(bad, b1);
+        __m128 n_vec    = _mm_fmadd_ps(m2, dz_v, b1);        A8S_CHK(bad, n_vec);
+        n_vec = a8s_pos0(n_vec);
+
+        const __m128 c0 = _mm_mul_ps(m0, tx_v);              A8S_CHK(bad3, c0);
+        const __m128 c1 = _mm_fmadd_ps(m1, ty_v, c0);        A8S_CHK(bad3, c1);
+        __m128 tg       = _mm_fmadd_ps(m2, tz_v, c1);        A8S_CHK(bad3, tg);
+        tg = a8s_pos0(tg);
+
+        /* Direction packed 11-11-10 */
+        const __m128 vs = _mm_fmsub_ps(n_vec, SCALE, ONE);   A8S_CHK(bad3, vs);
+        const __m128 v  = _mm_mul_ps(vs, HALF);              A8S_CHK(bad3, v);
+        const __m128i fc1 = a8s_fcgt(HI_LIM, _mm_castps_si128(v));
+        const __m128i fc2 = a8s_fcgt(_mm_castps_si128(v), LO_LIM);
+        const __m128i qi  = _mm_cvttps_epi32(v);
+        const __m128i qv  = _mm_blendv_epi8(HI_VAL, _mm_blendv_epi8(LO_VAL, qi, fc2), fc1);
+        const uint32_t packed = ((uint32_t)_mm_cvtsi128_si32(qv) & 2047u)
+                              | (((uint32_t)_mm_extract_epi32(qv, 1) & 2047u) << 11)
+                              | ((uint32_t)_mm_extract_epi32(qv, 2) << 22);
+
+        /* Clip coords (lanes 0, 1, 3) & outcode */
+        __m128i bad11 = _mm_setzero_si128();
+        const __m128 wv0 = _mm_shuffle_ps(wv, wv, _MM_SHUFFLE(0, 0, 0, 0));
+        const __m128 wv1 = _mm_shuffle_ps(wv, wv, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m128 wv2 = _mm_shuffle_ps(wv, wv, _MM_SHUFFLE(2, 2, 2, 2));
+        const __m128 cl0 = _mm_mul_ps(vp0, wv0);             A8S_CHK(bad11, cl0);
+        const __m128 cl1 = _mm_fmadd_ps(vp1, wv1, vp3);      A8S_CHK(bad11, cl1);
+        const __m128 cl2 = _mm_fmadd_ps(vp2, wv2, cl0);      A8S_CHK(bad11, cl2);
+        const __m128 cl  = _mm_add_ps(cl2, cl1);             A8S_CHK(bad11, cl);
+
+        /* Determinant sign */
+        const __m128 tg_sh = _mm_shuffle_ps(tg, tg, _MM_SHUFFLE(3, 2, 0, 1)); /* [tg1, tg0, tg2, tg3] */
+        const __m128 rs_a  = _mm_shuffle_ps(rs, rs, _MM_SHUFFLE(3, 0, 1, 2)); /* [rs2, rs1, rs0, rs3] */
+        const __m128 rs_b  = _mm_shuffle_ps(rs, rs, _MM_SHUFFLE(3, 1, 2, 0)); /* [rs0, rs2, rs1, rs3] */
+        const __m128 p_a   = _mm_mul_ps(tg_sh, rs_a);        A8S_CHK(bad3, p_a); /* [t1rs2, t0rs1, t2rs0, ...] */
+        const __m128 p_b   = _mm_mul_ps(tg_sh, rs_b);        A8S_CHK(bad3, p_b); /* [t1rs0, t0rs2, t2rs1, ...] */
+
+        const __m128 n1_v = _mm_shuffle_ps(n_vec, n_vec, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m128 n2_v = _mm_shuffle_ps(n_vec, n_vec, _MM_SHUFFLE(2, 2, 2, 2));
+        const __m128 pa1  = _mm_shuffle_ps(p_a, p_a, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m128 pa2  = _mm_shuffle_ps(p_a, p_a, _MM_SHUFFLE(2, 2, 2, 2));
+        const __m128 pb1  = _mm_shuffle_ps(p_b, p_b, _MM_SHUFFLE(1, 1, 1, 1));
+        const __m128 pb2  = _mm_shuffle_ps(p_b, p_b, _MM_SHUFFLE(2, 2, 2, 2));
+
+        const __m128 d0 = _mm_mul_ss(n_vec, p_a);            A8S_CHK(bad, d0);
+        const __m128 d1 = _mm_fmadd_ss(n2_v, pa1, d0);       A8S_CHK(bad, d1);
+        const __m128 d2 = _mm_fmadd_ss(n1_v, pa2, d1);       A8S_CHK(bad, d2);
+        const __m128 d3 = _mm_fnmadd_ss(n_vec, pb2, d2);     A8S_CHK(bad, d3);
+        const __m128 d4 = _mm_fnmadd_ss(n2_v, p_b, d3);      A8S_CHK(bad, d4);
+        const __m128 d5 = _mm_fnmadd_ss(n1_v, pb1, d4);      A8S_CHK(bad, d5);
+
+        const __m128i any_bad = _mm_or_si128(
+            bad, _mm_or_si128(_mm_and_si128(bad3, MASK_3), _mm_and_si128(bad11, MASK_11)));
+        if (__builtin_expect(!_mm_testz_si128(any_bad, any_bad), 0)) {
+            if (have_r46) {
+                _mm_storeu_si128((__m128i*)(ls + ((sp - 288u + 0x50u) & SPU_LS_MASK)),
+                                 _mm_shuffle_epi8(_mm_castps_si128(last_r46), bswap));
+                have_r46 = 0;
+            }
+            if (have_7879) {
+                a8s_flush_7879(ctx, n_7879);
+                have_7879 = 0;
+            }
+            if (done) {
+                ctx->gpr[82] = spu_ai(ctx->gpr[82], (int32_t)(48u * done));
+                ctx->gpr[83] = spu_ai(ctx->gpr[83], (int32_t)(48u * done));
+                ctx->gpr[81] = spu_ai(ctx->gpr[81], (int32_t)done);
+                ctx->gpr[84] = spu_ai(ctx->gpr[84], (int32_t)done);
+                done = 0;
+            }
+            const u128 lim = ctx->gpr[90];
+            ctx->gpr[90]._u32[0] = ctx->gpr[84]._u32[0] + 1u;
+            lv(ctx);
+            ctx->gpr[90] = lim;
+            continue;
+        }
+
+        const __m128 cl_xy = _mm_xor_ps(_mm_shuffle_ps(cl, cl, _MM_SHUFFLE(1, 1, 0, 0)), NEG_CLIP);
+        const __m128 cl_w  = _mm_shuffle_ps(cl, cl, _MM_SHUFFLE(3, 3, 3, 3));
+        const __m128i cmp  = _mm_cmpgt_epi32(a8s_key(_mm_castps_si128(cl_xy)), a8s_key(_mm_castps_si128(cl_w)));
+        const int outcode  = _mm_movemask_ps(_mm_castsi128_ps(_mm_shuffle_epi32(cmp, _MM_SHUFFLE(0, 1, 2, 3))));
+
+        const uint32_t d_bits  = (uint32_t)_mm_cvtsi128_si32(a8s_pos0_i(_mm_castps_si128(d5)));
+        const uint32_t negdet  = d_bits ^ 0x80000000u;
+        const __m128i out_q0   = _mm_insert_epi32(_mm_castps_si128(wv), (int)packed, 3);
+        const __m128i out_q1   = _mm_insert_epi32(_mm_castps_si128(tg), (int)negdet, 3);
+
+        _mm_storeu_si128((__m128i*)(ls + out_off + 32u), _mm_shuffle_epi8(o9ab, bswap));
+        _mm_storeu_si128((__m128i*)(ls + out_off),       _mm_shuffle_epi8(out_q0, bswap));
+        _mm_storeu_si128((__m128i*)(ls + out_off + 16u), _mm_shuffle_epi8(out_q1, bswap));
+        ls[oc] = (uint8_t)outcode;
+
+        last_r46 = n_vec;
+        have_r46 = 1;
+        if (_mm_cvtsi128_si32(fc1) != 0) {
+            n_7879 = n_vec;
+            have_7879 = 1;
+        }
+        done++;
+    }
+
+    if (have_r46) {
+        _mm_storeu_si128((__m128i*)(ls + ((sp - 288u + 0x50u) & SPU_LS_MASK)),
+                         _mm_shuffle_epi8(_mm_castps_si128(last_r46), bswap));
+    }
+    if (have_7879) {
+        a8s_flush_7879(ctx, n_7879);
+    }
+    if (done) {
+        ctx->gpr[82] = spu_ai(ctx->gpr[82], (int32_t)(48u * done));
+        ctx->gpr[83] = spu_ai(ctx->gpr[83], (int32_t)(48u * done));
+        ctx->gpr[81] = spu_ai(ctx->gpr[81], (int32_t)done);
+        ctx->gpr[84] = spu_ai(ctx->gpr[84], (int32_t)done);
+    }
+    lv(ctx);
+}
+#undef A8S_CHK
+
 void gt6_native_a8dec1_lv(spu_context* ctx, void (*lv)(spu_context*))
 {
     const uint32_t i0 = ctx->gpr[84]._u32[0], end = ctx->gpr[90]._u32[0], n = end - i0;
-    if (n <= 9u || !a8x_on()) { lv(ctx); return; }
+    const int use_avx2 = (n > 9u) && a8x_on();
+    const int use_sse  = !use_avx2 && (n >= 2u) && a8s_on();
+    if (!use_avx2 && !use_sse) { lv(ctx); return; }
     const uint32_t sp = ctx->gpr[1]._u32[0], r82 = ctx->gpr[82]._u32[0], r83 = ctx->gpr[83]._u32[0];
     const uint32_t r81 = ctx->gpr[81]._u32[0], r88 = ctx->gpr[88]._u32[0] & ~15u, r89 = ctx->gpr[89]._u32[0] & ~15u;
     /* the reads and the writes of the whole loop (the gate has the writes inside the local store) */
@@ -376,6 +701,10 @@ void gt6_native_a8dec1_lv(spu_context* ctx, void (*lv)(spu_context*))
         for (int j = 0; j < 3; j++)
             if (a8x_overlap(ra[i][0], ra[i][1], wa[j][0], wa[j][1])) { lv(ctx); return; }
     if (a8x_overlap(o0, o1 - o0, f0, f1 - f0) || a8x_overlap(c0, c1 - c0, f0, f1 - f0)) { lv(ctx); return; }
+    if (!use_avx2) {
+        a8s_loop(ctx, lv, n);
+        return;
+    }
     /* what stays the same for the whole loop */
     a8x_inv v;
     const u128 m0 = spu_ls_read128(ctx, r89), m1 = spu_ls_read128(ctx, r89 + 0x10u), m2 = spu_ls_read128(ctx, r89 + 0x20u);

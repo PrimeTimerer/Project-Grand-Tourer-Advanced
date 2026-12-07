@@ -298,24 +298,43 @@ SCENE_INTERVAL_RULES = [
     ('else { ctx->gpr[0] = (int64_t)(int32_t)(%d); }  /* insn patch 0x%08X:' % (v, a),
      'else { ctx->gpr[0] = (int64_t)(int32_t)gt6_scene_interval(%d); /*GT6_SCENE_INTERVAL*/ }  /* insn patch 0x%08X:' % (v, a))
     for v, a in ((1, 0x001F9468), (2, 0x001F9470))]
+# [GT6 0273] Issue #18: func_005F0DB0 (Adhoc/menu FrameInterval setter at 0x005F0E3C) also writes
+# *(DAT_016ED698 + 0x1C) directly; route it through gt6_scene_interval() so 60 FPS pacing never
+# split-brains across menu/loading transitions.
+SCENE_INTERVAL_ADHOC_HEAD = 'void func_005F0DB0(ppu_context* ctx) {\n'
+SCENE_INTERVAL_ADHOC_OLD = ('        ctx->lr = 0x005F0E3C; ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+                            '        vm_write32(ctx->gpr[30] + 0x1C, ctx->gpr[3]);\n')
+SCENE_INTERVAL_ADHOC_NEW = ('        ctx->lr = 0x005F0E3C; ps3_indirect_call(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+                            '        vm_write32(ctx->gpr[30] + 0x1C, (uint64_t)(int64_t)gt6_scene_interval((int)(int32_t)ctx->gpr[3])); /*GT6_SCENE_INTERVAL*/\n')
 scene_interval_done = 0
 
 
 def apply_scene_interval(text):
-    if SCENE_INTERVAL_HEAD not in text:
-        return text, 0
-    n = 0
-    for old, new in SCENE_INTERVAL_RULES:
-        if new in text:
-            n += 1
-        elif text.count(old) == 1:
-            text = text.replace(old, new)
-            n += 1
-    if n != 2:
-        raise ValueError('GT6_SCENE_INTERVAL: the two interval values of func_001F90FC were not both found')
-    if SCENE_INTERVAL_DECL + SCENE_INTERVAL_HEAD not in text:
-        text = text.replace(SCENE_INTERVAL_HEAD, SCENE_INTERVAL_DECL + SCENE_INTERVAL_HEAD)
-    return text, n
+    total = 0
+    if SCENE_INTERVAL_HEAD in text:
+        n = 0
+        for old, new in SCENE_INTERVAL_RULES:
+            if new in text:
+                n += 1
+            elif text.count(old) == 1:
+                text = text.replace(old, new)
+                n += 1
+        if n != 2:
+            raise ValueError('GT6_SCENE_INTERVAL: the two interval values of func_001F90FC were not both found')
+        if SCENE_INTERVAL_DECL + SCENE_INTERVAL_HEAD not in text:
+            text = text.replace(SCENE_INTERVAL_HEAD, SCENE_INTERVAL_DECL + SCENE_INTERVAL_HEAD)
+        total += n
+    if SCENE_INTERVAL_ADHOC_HEAD in text:
+        if SCENE_INTERVAL_ADHOC_NEW in text:
+            total += 1
+        elif text.count(SCENE_INTERVAL_ADHOC_OLD) == 1:
+            text = text.replace(SCENE_INTERVAL_ADHOC_OLD, SCENE_INTERVAL_ADHOC_NEW)
+            total += 1
+        else:
+            raise ValueError('GT6_SCENE_INTERVAL: the interval write of func_005F0DB0 was not found exactly once')
+        if SCENE_INTERVAL_DECL + SCENE_INTERVAL_ADHOC_HEAD not in text:
+            text = text.replace(SCENE_INTERVAL_ADHOC_HEAD, SCENE_INTERVAL_DECL + SCENE_INTERVAL_ADHOC_HEAD)
+    return text, total
 
 
 def apply_spurs_spus(text):
@@ -452,8 +471,8 @@ if spurs_done != 3:
     raise SystemExit(f'GT6_SPURS_SPUS: expected the request, the clamp and the job list hook once each, found {spurs_done}')
 if crs_reloc_done != 1:
     raise SystemExit(f'GT6_CRS_RELOC: expected the one comparison of func_00C8CD90, found {crs_reloc_done}')
-if scene_interval_done != 2:
-    raise SystemExit(f'GT6_SCENE_INTERVAL: expected the two interval values of func_001F90FC, found {scene_interval_done}')
+if scene_interval_done != 3:
+    raise SystemExit(f'GT6_SCENE_INTERVAL: expected the three interval sites (func_001F90FC x2 + func_005F0DB0), found {scene_interval_done}')
 if trace - traced:
     raise SystemExit('not lifted function entries: ' + ', '.join(sorted(trace - traced)))
 if tail_calls:

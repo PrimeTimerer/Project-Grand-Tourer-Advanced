@@ -1,0 +1,371 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 5a2cb29..3ed033c 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -8775,13 +8775,171 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
+     return 1;
+ }
+ 
++/* Grow an existing live color surface at `slot` in-place to cover (new_gw, new_gh),
++ * preserving its already-drawn sub-rectangle (e.g. split-screen P1 top half before
++ * P2 arrives with clip_y > 0). */
++static void ld_surface_grow(u32 slot, u32 new_gw, u32 new_gh)
++{
++    surface_t* s = &g.surfaces[slot];
++    if (!s->tex || (s->gw >= new_gw && s->gh >= new_gh)) return;
++    if (new_gw < s->gw) new_gw = s->gw;
++    if (new_gh < s->gh) new_gh = s->gh;
++    if (new_gw > 8192u || new_gh > 8192u) return;
++    float up_x = 1.0f, up_y = 1.0f;
++    ld_up_for(new_gw, new_gh, &up_x, &up_y);
++    u32 host_w = (u32)((float)new_gw * up_x + 0.5f), host_h = (u32)((float)new_gh * up_y + 0.5f);
++    if (host_w > 16384u || host_h > 16384u) { up_x = up_y = 1.0f; host_w = new_gw; host_h = new_gh; }
++    const u32 res_w = (up_x != 1.0f || up_y != 1.0f) ? host_w : new_gw;
++    const u32 res_h = (up_x != 1.0f || up_y != 1.0f) ? host_h : new_gh;
++    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++    D3D12_RESOURCE_DESC rd = {0};
++    rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    rd.Width = res_w; rd.Height = res_h; rd.DepthOrArraySize = 1;
++    rd.MipLevels = 1; rd.Format = s->fmt; rd.SampleDesc.Count = 1;
++    rd.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    D3D12_CLEAR_VALUE cv = {0}; cv.Format = rd.Format;
++    ID3D12Resource* replacement = NULL;
++    if (FAILED(g.dev->lpVtbl->CreateCommittedResource(
++            g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd,
++            D3D12_RESOURCE_STATE_RENDER_TARGET, &cv,
++            &IID_ID3D12Resource, (void**)&replacement)))
++        return;
++    const u32 old_gw = s->gw, old_gh = s->gh, old_w = s->w, old_h = s->h;
++    const float old_ux = s->ux, old_uy = s->uy;
++    const int same_scale = (old_ux == up_x && old_uy == up_y);
++    const u32 fb_slot = (!same_scale) ? surface_feedback_srv(slot, 1) : SRV_WHITE;
++    ID3D12Resource* const old_tex = s->tex;
++    if (same_scale) {
++        D3D12_RESOURCE_BARRIER b[2] = {0};
++        b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++        b[0].Transition.pResource = old_tex;
++        b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
++        b[1] = b[0];
++        b[1].Transition.pResource = replacement;
++        b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
++        LDL_ResourceBarrier(2, b);
++        D3D12_TEXTURE_COPY_LOCATION sl = {0}, dl = {0};
++        sl.pResource = old_tex; sl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        dl.pResource = replacement; dl.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        D3D12_BOX box = { 0, 0, 0, old_w < res_w ? old_w : res_w, old_h < res_h ? old_h : res_h, 1 };
++        if (box.right > 0 && box.bottom > 0) LDL_CopyTextureRegion(&dl, 0, 0, 0, &sl, &box);
++        b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
++        b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++        b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        LDL_ResourceBarrier(2, b);
++    }
++    retire_texture(old_tex);
++    s->tex = replacement;
++    s->w = res_w; s->h = res_h; s->gw = new_gw; s->gh = new_gh; s->ux = up_x; s->uy = up_y;
++#if !defined(YZ_PERF_CLEAN)
++    s->resource_serial = ++g_ld_surface_resource_serial;
++#endif
++    LDD_CreateRenderTargetView(s->tex, NULL, rtv_handle(LD_SWAP_BUFFERS + slot));
++    ld_ls_invalidate();
++    srv_write(SRV_SURFACE_BASE + slot, s->tex);
++    if (!same_scale && fb_slot != SRV_WHITE) {
++        ID3D12PipelineState* pso = ld_scaled_blit_pso(s->fmt);
++        u32 slots[SRV_TABLE_SIZE];
++        for (u32 k = 0; k < SRV_TABLE_SIZE; k++) slots[k] = SRV_WHITE;
++        slots[0] = fb_slot;
++        const D3D12_GPU_DESCRIPTOR_HANDLE table = pso ? srv_table(slots) : (D3D12_GPU_DESCRIPTOR_HANDLE){0};
++        if (pso && table.ptr) {
++            D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_handle(LD_SWAP_BUFFERS + slot);
++            LDL_OMSetRenderTargets(1, &rtv, FALSE, NULL);
++            ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
++            LDL_SetDescriptorHeaps(2, heaps);
++            LDL_SetPipelineState(pso);
++            LDL_SetGraphicsRootSignature(g_sblit_rs);
++            const float r[4] = { 0.0f, 0.0f, 1.0f, 1.0f };
++            LDL_SetGraphicsRoot32BitConstants(0, 4, r, 0);
++            LDL_SetGraphicsRootDescriptorTable(1, table);
++            const u32 dw = ld_hx(s, old_gw), dh = ld_hy(s, old_gh);
++            D3D12_VIEWPORT vp = { 0.0f, 0.0f, (float)dw, (float)dh, 0.0f, 1.0f };
++            D3D12_RECT sc = { 0, 0, (LONG)dw, (LONG)dh };
++            LDL_RSSetViewports(1, &vp);
++            LDL_RSSetScissorRects(1, &sc);
++            LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            LDL_DrawInstanced(3, 1, 0, 0);
++        }
++    }
++    if (s->fb_tex) { retire_texture(s->fb_tex); s->fb_tex = NULL; s->fb_wgen = 0; }
++    for (u32 j = 0; j < LD_SWIN_PER; j++)
++        if (s->swin[j].tex) { retire_texture(s->swin[j].tex); s->swin[j].tex = NULL; s->swin[j].cube = 0; }
++    ld_mirror_drop_surface(s);
++    ld_surface_note_write(slot, LD_SURFACE_WRITE_COPY);
++}
++
++static void ld_surface_target_origin_and_extent(const rsx_dsp_surface* sf, u32 index, DXGI_FORMAT fmt,
++                                                u32* out_loc, u32* out_off,
++                                                u32* out_sub_x, u32* out_sub_y,
++                                                u32* out_w, u32* out_h)
++{
++    const u32 loc = sf->color_location[index];
++    u32 off = sf->color_offset[index];
++    const u32 pitch = sf->color_pitch[index];
++    const u32 sx = sf->aa_sx ? sf->aa_sx : 1u, sy = sf->aa_sy ? sf->aa_sy : 1u;
++    const u32 cw = sf->clip_w ? sf->clip_w : g.width * sx;
++    const u32 ch = sf->clip_h ? sf->clip_h : g.height * sy;
++    u32 sub_x = 0u, sub_y = 0u;
++    u32 need_w = sf->clip_x + cw, need_h = sf->clip_y + ch;
++    if (sf->color_target != 0u && fmt == DXGI_FORMAT_R8G8B8A8_UNORM) {
++        for (u32 b = 0; b < 8u; b++) {
++            const display_buffer_t* d = &g.display_buffers[b];
++            if (!d->valid || d->location != loc || !d->pitch) continue;
++            if (pitch && pitch != d->pitch) continue;
++            const u32 dw = d->width * sx, dh = d->height * sy;
++            if (off == d->offset && need_w <= dw && need_h <= dh) {
++                need_w = dw; need_h = dh; break;
++            }
++            if (off > d->offset && (u64)(off - d->offset) < (u64)d->pitch * d->height && pitch == d->pitch) {
++                const u32 rel = off - d->offset;
++                const u32 cx = (rel % d->pitch) / 4u, cy = rel / d->pitch;
++                if (cx * sx + need_w <= dw && cy * sy + need_h <= dh) {
++                    off = d->offset; sub_x = cx; sub_y = cy; need_w = dw; need_h = dh; break;
++                }
++            }
++        }
++    }
++    *out_loc = loc; *out_off = off;
++    if (out_sub_x) *out_sub_x = sub_x;
++    if (out_sub_y) *out_sub_y = sub_y;
++    *out_w = need_w; *out_h = need_h;
++}
++
+ static u32 ld_color_surface_get(const rsx_dsp_surface* sf, u32 index)
+ {
+-    const u32 slot = surface_get(sf->color_location[index], sf->color_offset[index],
+-                                 sf->clip_w, sf->clip_h,
+-                                 sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+-                                     ? DXGI_FORMAT_R16G16B16A16_FLOAT
+-                                     : DXGI_FORMAT_R8G8B8A8_UNORM);
++    const DXGI_FORMAT fmt = sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++        ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++    u32 loc, off, sub_x, sub_y, want_w, want_h;
++    ld_surface_target_origin_and_extent(sf, index, fmt, &loc, &off, &sub_x, &sub_y, &want_w, &want_h);
++    const u32 pitch = sf->color_pitch[index];
++    if (sf->color_target != 0u) {
++        for (u32 i = 0; i < g.n_surfaces; i++) {
++            const surface_t* s = &g.surfaces[i];
++            if (!s->tex || s->location != loc || s->offset != off || s->fmt != fmt) continue;
++            if (s->gw == want_w && s->gh == want_h) {
++                g.surfaces[i].pitch = pitch;
++                return i;
++            }
++            if (pitch && s->pitch == pitch && s->gw >= want_w && s->gh >= want_h &&
++                (sf->clip_x > 0u || sf->clip_y > 0u || ld_upscaled(s)))
++                return i;
++        }
++        if (sf->clip_x > 0u || sf->clip_y > 0u) {
++            for (u32 i = 0; i < g.n_surfaces; i++) {
++                surface_t* s = &g.surfaces[i];
++                if (!s->tex || s->location != loc || s->offset != off || s->fmt != fmt) continue;
++                if (pitch && s->pitch == pitch && s->gw <= want_w && s->gh <= want_h) {
++                    ld_surface_grow(i, want_w, want_h);
++                    return i;
++                }
++            }
++        }
++    }
++    const u32 slot = surface_get(loc, off, want_w, want_h, fmt);
+     if (slot != LD_INVALID_SURFACE) g.surfaces[slot].pitch = sf->color_pitch[index];
+     return slot;
+ }
+@@ -9090,8 +9248,24 @@ static u32 ld_zdepth_pick_for_draw(u32 location, u32 offset)
+     if (ld_zps_on() && (g_up_x != 1.0f || g_up_y != 1.0f)) {   /* one resource per address otherwise: nothing to tell apart */
+         rsx_dsp_surface usf;
+         rsx_dsp_get_surface(&g.rsx, &usf);
+-        float ux, uy;
+-        ld_up_for(usf.clip_w ? usf.clip_w : g.width, usf.clip_h ? usf.clip_h : g.height, &ux, &uy);
++        const DXGI_FORMAT fmt = usf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++            ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++        const u32 cidx = rsx_primary_color_target(usf.color_target);
++        u32 loc, off, sub_x, sub_y, want_w, want_h;
++        ld_surface_target_origin_and_extent(&usf, cidx, fmt, &loc, &off, &sub_x, &sub_y, &want_w, &want_h);
++        float ux = 1.0f, uy = 1.0f;
++        ld_up_for(want_w, want_h, &ux, &uy);
++        if (ux == 1.0f && uy == 1.0f && usf.color_target != 0u) {
++            const u32 pitch = usf.color_pitch[cidx];
++            for (u32 i = 0; i < g.n_surfaces; i++) {
++                const surface_t* s = &g.surfaces[i];
++                if (s->tex && s->location == loc && s->offset == off && s->fmt == fmt &&
++                    (!pitch || !s->pitch || s->pitch == pitch) &&
++                    s->gw >= want_w && s->gh >= want_h && ld_upscaled(s)) {
++                    ux = ld_fx(s); uy = ld_fy(s); break;
++                }
++            }
++        }
+         const int write_both = (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) && (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u);
+         if (write_both)
+             for (u32 i = 0; i < g.n_zdepths; i++) {
+@@ -12389,9 +12563,25 @@ static int ld_draw_target_upscaled(void)
+     if (g_up_x == 1.0f && g_up_y == 1.0f) return 0;
+     rsx_dsp_surface usf;
+     rsx_dsp_get_surface(&g.rsx, &usf);
+-    float ux, uy;
+-    ld_up_for(usf.clip_w ? usf.clip_w : g.width, usf.clip_h ? usf.clip_h : g.height, &ux, &uy);
+-    return ux != 1.0f || uy != 1.0f;
++    const DXGI_FORMAT fmt = usf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++        ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++    const u32 cidx = rsx_primary_color_target(usf.color_target);
++    u32 loc, off, sub_x, sub_y, want_w, want_h;
++    ld_surface_target_origin_and_extent(&usf, cidx, fmt, &loc, &off, &sub_x, &sub_y, &want_w, &want_h);
++    float ux = 1.0f, uy = 1.0f;
++    ld_up_for(want_w, want_h, &ux, &uy);
++    if (ux != 1.0f || uy != 1.0f) return 1;
++    if (usf.color_target != 0u) {
++        const u32 pitch = usf.color_pitch[cidx];
++        for (u32 i = 0; i < g.n_surfaces; i++) {
++            const surface_t* s = &g.surfaces[i];
++            if (s->tex && s->location == loc && s->offset == off && s->fmt == fmt &&
++                (!pitch || !s->pitch || s->pitch == pitch) &&
++                s->gw >= want_w && s->gh >= want_h && ld_upscaled(s))
++                return 1;
++        }
++    }
++    return 0;
+ }
+ 
+ static ID3D12PipelineState* get_pso(
+@@ -17432,19 +17622,39 @@ static void write_topology_indices(u32 prim, u32* indices)
+ /* NV4097's window origin moves the scissor together with the viewport.
+  * Keep clears and draws on the same sample grid, then scale their edges
+  * to host pixels. The game can clear just one view of a shared atlas. */
+-static D3D12_RECT ld_surface_scissor(const rsx_dsp_surface* sf, const surface_t* target,
+-                                      LONG* win_x, LONG* win_y)
++static D3D12_RECT ld_surface_scissor_at(const rsx_dsp_surface* sf, u32 index, const surface_t* target,
++                                         LONG* win_x, LONG* win_y)
+ {
+     static int wo = -1;
+     if (wo < 0) {
+         const char* e = getenv("LD_WINDOW_OFFSET");
+         wo = !(e && *e == '0');
+     }
++    const DXGI_FORMAT fmt = sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++        ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++    u32 loc, off, sub_x = 0, sub_y = 0, want_w, want_h;
++    ld_surface_target_origin_and_extent(sf, index, fmt, &loc, &off, &sub_x, &sub_y, &want_w, &want_h);
+     const u32 window = wo ? rsx_dsp_reg(&g.rsx, 0x02B8) : 0u;
+-    *win_x = (LONG)ld_hx(target, (window & 0xFFFFu) * sf->aa_sx);
+-    *win_y = (LONG)ld_hy(target, (window >> 16) * sf->aa_sy);
++    const u32 wo_px_x = window & 0xFFFFu, wo_px_y = window >> 16;
++    *win_x = (LONG)ld_hx(target, (wo_px_x + sub_x) * sf->aa_sx);
++    *win_y = (LONG)ld_hy(target, (wo_px_y + sub_y) * sf->aa_sy);
+     D3D12_RECT rect = {0, 0, (LONG)(target->w ? target->w : g.width),
+                             (LONG)(target->h ? target->h : g.height)};
++    const int split_sub = (sf->clip_x > 0u || sf->clip_y > 0u || sub_x > 0u || sub_y > 0u);
++    if (sf->clip_w && sf->clip_h &&
++        (split_sub || (wo_px_x == 0u && wo_px_y == 0u &&
++                       (sf->clip_w < target->gw || sf->clip_h < target->gh)))) {
++        const LONG cl = (LONG)ld_hx(target, sf->clip_x + sub_x * sf->aa_sx);
++        const LONG ct = (LONG)ld_hy(target, sf->clip_y + sub_y * sf->aa_sy);
++        const LONG cr = (LONG)ld_hx(target, sf->clip_x + sub_x * sf->aa_sx + sf->clip_w);
++        const LONG cb = (LONG)ld_hy(target, sf->clip_y + sub_y * sf->aa_sy + sf->clip_h);
++        if (cl > rect.left) rect.left = cl;
++        if (ct > rect.top) rect.top = ct;
++        if (cr < rect.right) rect.right = cr;
++        if (cb < rect.bottom) rect.bottom = cb;
++        if (rect.right < rect.left) rect.right = rect.left;
++        if (rect.bottom < rect.top) rect.bottom = rect.top;
++    }
+     if (g.rsx.seen[M_SCISSOR_HORIZONTAL >> 2] || g.rsx.seen[M_SCISSOR_VERTICAL >> 2]) {
+         /* A never-written scissor covers the target. An explicit zero size
+          * is empty and may not clear or draw anything. */
+@@ -17465,6 +17675,12 @@ static D3D12_RECT ld_surface_scissor(const rsx_dsp_surface* sf, const surface_t*
+     return rect;
+ }
+ 
++static D3D12_RECT ld_surface_scissor(const rsx_dsp_surface* sf, const surface_t* target,
++                                      LONG* win_x, LONG* win_y)
++{
++    return ld_surface_scissor_at(sf, rsx_primary_color_target(sf->color_target), target, win_x, win_y);
++}
++
+ static int ld_draw_surface_is_target(const u32 targets[4], u32 count, u32 slot)
+ {
+     for (u32 i = 0; i < count; ++i)
+@@ -18372,8 +18588,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     rsx_dsp_get_surface(&g.rsx, &sf);
+     rsx_dsp_get_viewport(&g.rsx, &vp);
+     const u32 current_zslot = g.depth
+-        ? zdepth_get(sf.zeta_location, sf.zeta_offset, tup ? ld_hx(&g.surfaces[target], sf.clip_w) : sf.clip_w,
+-                     tup ? ld_hy(&g.surfaces[target], sf.clip_h) : sf.clip_h, tux, tuy)
++        ? zdepth_get(sf.zeta_location, sf.zeta_offset,
++                     tup ? ld_hx(&g.surfaces[target], sf.clip_x + sf.clip_w) : (sf.clip_x + sf.clip_w),
++                     tup ? ld_hy(&g.surfaces[target], sf.clip_y + sf.clip_h) : (sf.clip_y + sf.clip_h), tux, tuy)
+         : 0;
+     u32 slots[SRV_TABLE_SIZE], smp_slots[SMP_TABLE_SIZE];
+     u32 surf_used[LD_DRAW_SURFACE_CAP], n_surf_used = 0;
+@@ -19047,14 +19264,31 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+      * samples (aa_sx x aa_sy per pixel), so map NDC over the pixel extent. */
+     const float Wv = W / (float)sf.aa_sx;
+     const float Hv = H / (float)sf.aa_sy;
++    const u32 cidx = rsx_primary_color_target(sf.color_target);
++    u32 dloc, doff, sub_x = 0, sub_y = 0, dw, dh;
++    const DXGI_FORMAT dfmt = sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++        ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++    ld_surface_target_origin_and_extent(&sf, cidx, dfmt, &dloc, &doff, &sub_x, &sub_y, &dw, &dh);
++    const int split_sub = (sf.clip_x > 0u || sf.clip_y > 0u || sub_x > 0u || sub_y > 0u);
++    const float clip_xv = (float)sf.clip_x / (float)sf.aa_sx;
++    const float clip_yv = (float)sf.clip_y / (float)sf.aa_sy;
++    u32 wo_on = 1u;
++    { static int wo = -1; if (wo < 0) { const char* e = getenv("LD_WINDOW_OFFSET"); wo = !(e && *e == '0'); } wo_on = (u32)wo; }
++    const u32 window = wo_on ? rsx_dsp_reg(&g.rsx, 0x02B8) : 0u;
++    const float wo_x = (float)(window & 0xFFFFu), wo_y = (float)(window >> 16);
+     float dvp_min = 0.0f, dvp_max = 1.0f;
+     float xf[8] = {1, 1, 1, 0, 0, 0, 0, 0};
+     if (vp.scale[0] != 0.0f || vp.translate[0] != 0.0f) {
+         xf[0] = vp.scale[0] / (Wv * 0.5f);
+         xf[1] = -(vp.scale[1] / (Hv * 0.5f));
+         xf[2] = vp.scale[2];
+-        xf[4] = (vp.translate[0] - Wv * 0.5f) / (Wv * 0.5f);
+-        xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
++        if (split_sub) {
++            xf[4] = ((vp.translate[0] + wo_x) - clip_xv - Wv * 0.5f) / (Wv * 0.5f);
++            xf[5] = -(((vp.translate[1] + wo_y) - clip_yv - Hv * 0.5f) / (Hv * 0.5f));
++        } else {
++            xf[4] = (vp.translate[0] - Wv * 0.5f) / (Wv * 0.5f);
++            xf[5] = -((vp.translate[1] - Hv * 0.5f) / (Hv * 0.5f));
++        }
+         xf[6] = vp.translate[2];
+         if (ld_clip_depth_on() && g.rsx.seen[0x0394u >> 2] && g.rsx.seen[0x0398u >> 2]) {
+             float cmin = 0.0f, cmax = 1.0f;
+@@ -19138,7 +19372,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ 
+     LONG win_x, win_y;
+     const D3D12_RECT sc = ld_surface_scissor(&sf, &g.surfaces[target], &win_x, &win_y);
+-    D3D12_VIEWPORT dvp = {(FLOAT)win_x, (FLOAT)win_y, W * tux, H * tuy, dvp_min, dvp_max};
++    D3D12_VIEWPORT dvp = {
++        split_sub ? (FLOAT)ld_hx(&g.surfaces[target], sf.clip_x + sub_x * sf.aa_sx) : (FLOAT)win_x,
++        split_sub ? (FLOAT)ld_hy(&g.surfaces[target], sf.clip_y + sub_y * sf.aa_sy) : (FLOAT)win_y,
++        W * tux, H * tuy, dvp_min, dvp_max};
+     if (!ls_ok || memcmp(&g_ls.vp, &dvp, sizeof dvp) != 0) {
+         LDL_RSSetViewports(1, &dvp);
+         g_ls.vp = dvp;
+@@ -19578,7 +19815,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+             surface_t* color_surface = &g.surfaces[slot];
+             LONG color_win_x, color_win_y;
+             const D3D12_RECT color_rect = r == 0 ? rect :
+-                ld_surface_scissor(&sf, color_surface, &color_win_x, &color_win_y);
++                ld_surface_scissor_at(&sf, r, color_surface, &color_win_x, &color_win_y);
+             if (color_rect.right <= color_rect.left || color_rect.bottom <= color_rect.top) continue;
+             const UINT color_partial = color_rect.left != 0 || color_rect.top != 0 ||
+                 color_rect.right < (LONG)color_surface->w || color_rect.bottom < (LONG)color_surface->h;
+@@ -19598,7 +19835,8 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+     if ((mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) && g.depth) {
+         const int cup = ld_upscaled(cts);
+         const u32 zslot = zdepth_get(sf.zeta_location, sf.zeta_offset,
+-                                     cup ? ld_hx(cts, sf.clip_w) : sf.clip_w, cup ? ld_hy(cts, sf.clip_h) : sf.clip_h,
++                                     cup ? ld_hx(cts, sf.clip_x + sf.clip_w) : (sf.clip_x + sf.clip_w),
++                                     cup ? ld_hy(cts, sf.clip_y + sf.clip_h) : (sf.clip_y + sf.clip_h),
+                                      cup ? ld_fx(cts) : 1.0f, cup ? ld_fy(cts) : 1.0f);
+         zdepth_t* const z = zslot ? &g.zdepths[zslot - 1u] : NULL;
+         D3D12_RECT depth_rect = rect;
