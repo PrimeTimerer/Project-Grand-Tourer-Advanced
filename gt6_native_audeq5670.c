@@ -82,8 +82,8 @@ EQ_INL __m256i eq_key(__m256i x)
 EQ_INL __m128 eq_lo(__m256 v) { return _mm256_castps256_ps128(v); }
 EQ_INL __m128 eq_hi(__m256 v) { return _mm256_extractf128_ps(v, 1); }
 
-/* one iteration of both chains. x = [x1 | x2]. The tracked max / min of every computed value go to *mx / *mn. */
-EQ_INL void eq_iter(const EqK* K, EqS* s, __m256 x, __m256* mx, __m256* mn, EqO* o)
+/* one iteration of both chains. x = [x1 | x2]. The tracked max abs bits of every computed value go to *vmax. */
+EQ_INL void eq_iter(const EqK* K, EqS* s, __m256 x, __m256i* vmax, EqO* o)
 {
     const __m256 P1 = _mm256_mul_ps(K->B86, s->Y2);
     const __m256 P2 = _mm256_fmadd_ps(K->D90, s->Z1, s->Z2);
@@ -105,21 +105,16 @@ EQ_INL void eq_iter(const EqK* K, EqS* s, __m256 x, __m256* mx, __m256* mn, EqO*
     const __m256 WN = _mm256_fnmadd_ps(K->F, s->W2, P10);
     const __m256 OUT = _mm256_fmadd_ps(K->I, WN, P6);
     const __m256 accout = _mm256_fmadd_ps(OUT, OUT, s->accout);
-    /* range: trees (a serial max chain would cost 4 cycles a value) */
-#define T2(f, a, b) f(a, b)
-    const __m256 h0 = _mm256_max_ps(_mm256_max_ps(P1, P2), _mm256_max_ps(P3, P4));
-    const __m256 h1 = _mm256_max_ps(_mm256_max_ps(YA, P6), _mm256_max_ps(YN, accsq));
-    const __m256 h2 = _mm256_max_ps(_mm256_max_ps(accs, P7), _mm256_max_ps(P8, ZN));
-    const __m256 h3 = _mm256_max_ps(_mm256_max_ps(P9, P10), _mm256_max_ps(WN, OUT));
-    const __m256 hh = _mm256_max_ps(_mm256_max_ps(h0, h1), _mm256_max_ps(_mm256_max_ps(h2, h3), accout));
-    *mx = _mm256_max_ps(*mx, hh);
-    const __m256 l0 = _mm256_min_ps(_mm256_min_ps(P1, P2), _mm256_min_ps(P3, P4));
-    const __m256 l1 = _mm256_min_ps(_mm256_min_ps(YA, P6), _mm256_min_ps(YN, accsq));
-    const __m256 l2 = _mm256_min_ps(_mm256_min_ps(accs, P7), _mm256_min_ps(P8, ZN));
-    const __m256 l3 = _mm256_min_ps(_mm256_min_ps(P9, P10), _mm256_min_ps(WN, OUT));
-    const __m256 ll = _mm256_min_ps(_mm256_min_ps(l0, l1), _mm256_min_ps(_mm256_min_ps(l2, l3), accout));
-    *mn = _mm256_min_ps(*mn, ll);
-#undef T2
+    /* range: integer abs-bit max tree rejects FLT_MAX, +/-Inf, and NaN reliably (unlike VMAXPS/VMINPS). */
+    const __m256i absm = _mm256_set1_epi32(0x7FFFFFFF);
+#define EQ_ABS(v) _mm256_and_si256(_mm256_castps_si256(v), absm)
+    const __m256i m0 = _mm256_max_epu32(_mm256_max_epu32(EQ_ABS(P1), EQ_ABS(P2)), _mm256_max_epu32(EQ_ABS(P3), EQ_ABS(P4)));
+    const __m256i m1 = _mm256_max_epu32(_mm256_max_epu32(EQ_ABS(YA), EQ_ABS(P6)), _mm256_max_epu32(EQ_ABS(YN), EQ_ABS(accsq)));
+    const __m256i m2 = _mm256_max_epu32(_mm256_max_epu32(EQ_ABS(accs), EQ_ABS(P7)), _mm256_max_epu32(EQ_ABS(P8), EQ_ABS(ZN)));
+    const __m256i m3 = _mm256_max_epu32(_mm256_max_epu32(EQ_ABS(P9), EQ_ABS(P10)), _mm256_max_epu32(EQ_ABS(WN), EQ_ABS(OUT)));
+    const __m256i mm = _mm256_max_epu32(_mm256_max_epu32(m0, m1), _mm256_max_epu32(_mm256_max_epu32(m2, m3), EQ_ABS(accout)));
+    *vmax = _mm256_max_epu32(*vmax, mm);
+#undef EQ_ABS
     o->P1 = P1; o->P2 = P2; o->P3 = P3; o->P4 = P4; o->YA = YA; o->YN = YN; o->P6 = P6; o->P7 = P7; o->P8 = P8; o->ZN = ZN;
     o->P9 = P9; o->P10 = P10; o->WN = WN; o->OUT = OUT; o->mnm = mnm; o->mxm = mxm;
     s->Mn = _mm256_blendv_epi8(s->Mn, xb, mnm); s->kMn = _mm256_blendv_epi8(s->kMn, kx, mnm);
@@ -167,28 +162,23 @@ int aud_try_eq5670(spu_context* ctx)
 
     const __m256i bs = _mm256_setr_epi8(3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12, 3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
     const uint8_t* src = ctx->ls + base;
-    __m256 mx = _mm256_set1_ps(-FLT_MAX), mn = _mm256_set1_ps(FLT_MAX);
-    __m256i xmax = _mm256_setzero_si256();
+    __m256i vmax = _mm256_setzero_si256();
     EqO o;
     __m256i xi = _mm256_setzero_si256();
     uint32_t i = 0;
     for (; i + 1 < N; i++) {                                                    /* all but the last iteration */
         xi = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + 32u * i)), bs);
-        xmax = _mm256_max_epu32(xmax, _mm256_and_si256(xi, absm));
-        eq_iter(&K, &s, _mm256_castsi256_ps(xi), &mx, &mn, &o);
+        vmax = _mm256_max_epu32(vmax, _mm256_and_si256(xi, absm));
+        eq_iter(&K, &s, _mm256_castsi256_ps(xi), &vmax, &o);
     }
     const __m256 Y1top = s.Y1, Z1top = s.Z1, W1top = s.W1;                     /* the last iteration's input state (r22 r20 r19 ...) */
     xi = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + 32u * i)), bs);
-    xmax = _mm256_max_epu32(xmax, _mm256_and_si256(xi, absm));
+    vmax = _mm256_max_epu32(vmax, _mm256_and_si256(xi, absm));
     const __m256 xl = _mm256_castsi256_ps(xi);
-    eq_iter(&K, &s, xl, &mx, &mn, &o);
+    eq_iter(&K, &s, xl, &vmax, &o);
 
-    /* range verdict: x words and every computed value below FLT_MAX in magnitude */
-    const __m256 fmx = _mm256_set1_ps(FLT_MAX);
-    const int bad = _mm256_movemask_ps(_mm256_cmp_ps(mx, fmx, _CMP_GE_OQ)) | _mm256_movemask_ps(_mm256_cmp_ps(mn, _mm256_set1_ps(-FLT_MAX), _CMP_LE_OQ))
-                  | (int)!_mm256_testz_si256(_mm256_cmpgt_epi32(_mm256_xor_si256(xmax, _mm256_set1_epi32((int)0x80000000u)),
-                                                                 _mm256_xor_si256(lim, _mm256_set1_epi32((int)0x80000000u))),
-                                             _mm256_set1_epi32(-1));
+    /* range verdict: x words and every computed value below FLT_MAX in magnitude (also rejects +/-Inf and NaN) */
+    const int bad = !_mm256_testz_si256(_mm256_cmpgt_epi32(vmax, lim), _mm256_set1_epi32(-1));
     if (__builtin_expect(bad != 0, 0)) { EQ_STAT(4); s_eq_skip = N - 1u; return 0; }
 
     /* commit */

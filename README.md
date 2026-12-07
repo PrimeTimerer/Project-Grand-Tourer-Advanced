@@ -61,6 +61,18 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
+## Recent Debugging & Fixes (2026-12-06 – 2026-12-07)
+
+- **Save & stability hardening (#56, #51):** Fixed 3-party SPU lock-line sweeper TOCTOU races (`spu_coh_sweep`), lock-free `MFC_GETLLAR` torn 128-byte reads, and `SPU_RdEventStat` (`ch=0` / `pc=0x011A8`) lost wakeups; hardened `cellSaveData` with atomic temp-file writes + serialization locks; fixed `cellFs` POSIX open flags, FD locking, `O_RDWR` seek barriers, overlay write isolation, and `ppu_fs` write-offset prefault/locking.
+- **Disk I/O & SSD wear (#55):** Bounded `pipelines_v1.pack` compaction to the startup working set at `IoPriorityVeryLow`, fixed clean exit shutdown with partial commit (eliminating `.tmp` infinite rebuild loops), gated `pso_library_v1.bin` exit rewrites, and added `LD_PSO_LOW_IO=1` / `LD_PSO_PACK=0`.
+- **Shadows, car paint, sun & post-race visuals (#30, #46, #9, #33, #50, #42, #41, #54, #44, #10):** Implemented RSX `OP_DDX`/`OP_DDY`, zero/NaN-safe `OP_DIVSQ`, `FP_SRC2_ABS`, FP16 glare clamping, VP `RCP`/`EX2` guards, and `rsx_fp_alpha_ref` float enum fixes; prevented 1x1 null/cubemap probes and shadow dummies at `0:0x0` from killing or shadowing Display Buffer 0; fixed road-line depth clipping, garage thumbnails, racing-gear blit bounds, and rear-view mirror AA.
+- **Headlights — L3 toggle, ~17:00 dusk auto-lights & unlit tunnels (#34):** Added L3 (`L` / `3` on keyboard; `4` for R3) `Auto -> Low -> High -> Off` cycling with passing flash (`GT6_HEADLIGHT_L3=0`), staggered 16:55–17:00 CPU dusk auto-headlights, and tunnel/twilight Low Beam + 3D road-beam promotion (`GT6_AUTO_DUSK_LIGHTS=0`).
+- **2P Split-Screen, 21:9/32:9 Ultrawide & 60 FPS consistency (#21, #2, #18):** Fixed split-screen `1440x540` sub-rect sharing on `1440x1080` surfaces, snapped F2 `21:9` / `32:9` output and 3D camera aspect to real ultrawide monitors (`LD_PRESENT_ASPECT`, 0 px side bars), and unified Adhoc/menu `FrameInterval` (`0x005F0E3C`) pacing.
+- **Gamepad steering, Logitech G923 & audio (#49, #27, #39, #46):** Added DS3 squircle stick mapping (`PAD_STICK_SQUIRCLE`), fixed SDL2/XInput centering, deadzone stacking, Y-invert wrap, and PS3 wire header (`0x7C`); added Logitech G923 PS/Xbox (`046d:c266`/`c26e`) support to native G27 HLE; added C1 soft-knee audio limiting, per-channel NaN isolation, WASAPI underrun de-clicking, and fixed SPU EQ (`audeq5670`) NaN range rejection.
+- **CPU / RSX performance (#47, #17):** Added SSE4.1+FMA zero-spill `a8dec1` vertex kernel (`GT6_A8DEC1_SSE=1`), 4-way FP memo, O(log N) texture LRU heap, SRV/feedback memoization, and rebuilt with a clean PGO profile.
+
+> **Issue tracker policy:** To keep open issues actionable after these fixes, any open issue awaiting reporter confirmation or with **no response by Sunday, December 13, 2026** (including currently unanswered threads) will be closed. You can always reopen an issue or file a new one with fresh `logs\play_err.txt` and `logs\play_out.txt` from the latest build.
+
 ## Low-end PCs
 
 The port is limited by the CPU (the game's own threads, the SPU jobs and the draw submission), not by the graphics card, so a weaker GPU or a lower resolution helps less than one would expect. Frame rates are not promised; there is no measured number here. What can be done:
@@ -154,6 +166,18 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 ### 업데이트
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
+
+### 최근 디버깅 및 수정 내역 (2026-12-06 ~ 2026-12-07)
+
+- **세이브 안정성 및 SPU 행 수정 (#56, #51):** SPU 락라인 스위퍼 TOCTOU 레이스, 비잠금 `MFC_GETLLAR` 128바이트 찢어짐, `SPU_RdEventStat`(`ch=0` / `pc=0x011A8`) 웨이크업 유실을 수정했습니다. `cellSaveData` 원자적 쓰기·직렬화, `cellFs` POSIX 플래그·FD 락·오버레이 쓰기 격리, `ppu_fs` 오프셋 쓰기 프리폴트/락을 적용했습니다.
+- **HDD 100% 점유 및 SSD 쓰기 절감 (#55):** `pipelines_v1.pack` 재빌드 상한·재사용·최하위 I/O 우선순위(`IoPriorityVeryLow`)·종료 시 정상 조인 및 부분 커밋, `pso_library_v1.bin` 재쓰기 문턱, `LD_PSO_LOW_IO=1` / `LD_PSO_PACK=0` 옵션을 추가했습니다.
+- **그림자 · 차량 도색 · 태양 · 레이스 후 검은 배경 (#30, #46, #9, #33, #50, #42, #41, #54, #44, #10):** RSX `OP_DDX`/`OP_DDY`, NaN 안전 `OP_DIVSQ`, `FP_SRC2_ABS`, FP16 글레어 클램프, VP `RCP`/`EX2` 가드, `rsx_fp_alpha_ref` 포맷 열거형을 수정하고 `0:0x0` 1x1 프로브·섀도우 더미가 디스플레이 버퍼 0을 가리지 않도록 고쳤습니다. 차선 겹침·차고 썸네일·레이싱 기어 깜빡임·룸미러 AA도 함께 보정했습니다.
+- **전조등 L3 토글 · 17시 CPU 자동 점등 · 무조명 터널 (#34):** L3(키보드 `L`/`3`, R3 `4`) `자동 → 하향등 → 상향등 → 끔` 순환과 패싱 플래시(`GT6_HEADLIGHT_L3=0`), 16:55~17:00 CPU 시차 자동 점등, 황혼·터널 하향등+3D 빔 승격(`GT6_AUTO_DUSK_LIGHTS=0`)을 추가했습니다.
+- **2인 분할화면 · 21:9/32:9 울트라와이드 · 60 FPS 일관성 (#21, #2, #18):** 분할화면 `1440x540` 서브렉트 공유·클립·뷰포트를 수정하고, F2 `21:9`/`32:9` 설정이 실제 울트라와이드 모니터에 좌우 여백 없이 맞도록(`LD_PRESENT_ASPECT`) 보정했으며 메뉴 `FrameInterval`(`0x005F0E3C`) 페이싱을 통일했습니다.
+- **게임패드 조향 · Logitech G923 · 오디오 (#49, #27, #39, #46):** DS3 스쿼클 스틱 매핑(`PAD_STICK_SQUIRCLE`), SDL2/XInput 중앙·데드존·Y반전·PS3 헤더(`0x7C`) 버그를 수정했고, 네이티브 G27 브리지에 G923(`046d:c266`/`c26e`)을 추가했습니다. 오디오 소프트리미터·NaN 격리·WASAPI 언더런 디클릭 및 SPU EQ(`audeq5670`) NaN 누출을 고쳤습니다.
+- **CPU · RSX 성능 (#47, #17):** `a8dec1` SSE4.1+FMA 커널(`GT6_A8DEC1_SSE=1`), 4-way FP 메모, O(log N) 텍스처 LRU 힙, SRV/피드백 메모와 청정 PGO 프로필을 반영했습니다.
+
+> **이슈 정리 안내:** 위 수정 사항 반영 후 트래커를 깔끔히 유지하기 위해, **2026년 12월 13일(일)까지** 제보자 확인이나 회신이 없는 이슈(기존 무응답 이슈 포함)는 일괄 종료합니다. 최신 빌드에서도 문제가 재현되면 새 `logs\play_err.txt` / `logs\play_out.txt`와 함께 언제든 다시 열거나 새 이슈로 제보해 주세요.
 
 ### 크레딧
 

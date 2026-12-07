@@ -295,7 +295,7 @@ static unsigned long long s_aud19ce4_calls, s_aud19ce4_next = 4096;
 static void aud19ce4_log(const char* what)
 {
     fprintf(stderr, "[aud19ce4] %s%llu attempts: %llu finished the loop natively; %llu iterations native (%llu silent); declined at an "
-                    "unsafe first iteration %llu, after a prefix %llu; mode / gates %llu, range %llu, code page %llu, constants %llu\n",
+                    "unsafe first iteration %llu, after a prefix %llu (big %llu, S=0 %llu, T=0 %llu); mode / gates %llu, range %llu, code page %llu, constants %llu\n",
             what, g_aud19ce4_stat[9], g_aud19ce4_stat[0], g_aud19ce4_stat[7], g_aud19ce4_stat[8], g_aud19ce4_stat[5],
             g_aud19ce4_stat[6], g_aud19ce4_why[0], g_aud19ce4_why[1], g_aud19ce4_why[2], g_aud19ce4_stat[1], g_aud19ce4_stat[2],
             g_aud19ce4_stat[3], g_aud19ce4_stat[4]);

@@ -33,6 +33,7 @@
 extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 extern "C" int gt6_real_res(void);                      /* main.cpp: 0 = off, 1 / 2 / 3 = 1080p / 1440p / 4K real resolution */
 extern "C" int rsx_live_draw_present_aspect_milli;      /* rsx_live_draw.c (aspect_present.diff): the present's picture shape x 1000, 0 = the picture's own */
+extern "C" int rsx_live_draw_client_aspect_milli(void); /* rsx_live_draw.c: current window client area aspect x 1000 */
 
 extern "C" {
 int g_gt6p_glare_scale_fix = 0;
@@ -284,7 +285,10 @@ void wheel_site(ppu_context* c, uint32_t site) {
  *  The patch also needs "Stretch To Display Area": the picture is squeezed into the 16:9 buffer and has to fill the window - the present
  *  fits the picture into the target shape (rsx_live_draw_present_aspect_milli, aspect_present.diff). */
 void aspect_site(ppu_context* c) {
-    const int milli = g_gt6p_aspect;
+    int milli = g_gt6p_aspect;
+    const int cli = rsx_live_draw_client_aspect_milli();
+    if (milli == 2333 && cli >= 2320 && cli <= 2420) milli = cli;
+    else if (milli == 3556 && cli >= 3500 && cli <= 3600) milli = cli;
     if (rsx_live_draw_present_aspect_milli != milli) rsx_live_draw_present_aspect_milli = milli;
     if (!milli) return;
     const double f1 = c->fpr[1], lo = (double)1.70f, hi = (double)1.85f;

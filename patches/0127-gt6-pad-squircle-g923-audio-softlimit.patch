@@ -1,0 +1,490 @@
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+index d574697..3f4d1e8 100644
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -577,6 +577,8 @@ static UINT32               s_wasapi_padding = 0;
+ static u64                  s_wasapi_latency_us = 0;
+ static u64                  s_wasapi_submitted_frames;
+ static u64                  s_wasapi_stream_generation;
++static float                s_wasapi_last_l = 0.0f;
++static float                s_wasapi_last_r = 0.0f;
+ 
+ /* Endpoint choice. Windows makes a newly connected DualSense/DualShock the
+  * default playback device, so the default endpoint sent the game's sound to
+@@ -766,6 +768,8 @@ static int audio_backend_init(void)
+     BYTE* prime = NULL;
+     ++s_wasapi_stream_generation;
+     s_wasapi_submitted_frames = 0;
++    s_wasapi_last_l = 0.0f;
++    s_wasapi_last_r = 0.0f;
+     hr = s_wasapi_render->lpVtbl->GetBuffer(s_wasapi_render, s_wasapi_buf_frames, &prime);
+     if (SUCCEEDED(hr)) {
+         hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, s_wasapi_buf_frames,
+@@ -808,6 +812,8 @@ static void audio_backend_shutdown(void)
+         CloseHandle(s_wasapi_event);
+         s_wasapi_event = NULL;
+     }
++    s_wasapi_last_l = 0.0f;
++    s_wasapi_last_r = 0.0f;
+ }
+ 
+ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+@@ -827,8 +833,9 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+     UINT32 padding = 0;
+     const HRESULT padding_hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+     if (trace) { out.padding_result = padding_hr; out.padding = padding; }
++    if (FAILED(padding_hr)) goto observed;
+ 
+-    UINT32 available = s_wasapi_buf_frames - padding;
++    UINT32 available = padding < s_wasapi_buf_frames ? (s_wasapi_buf_frames - padding) : 0;
+     if (num_samples > available) {
+         g_audio_dropped += num_samples - available;
+         num_samples = available;
+@@ -845,10 +852,45 @@ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+          * path. For unattended runs. */
+         static int mute = -1;
+         if (mute < 0) { const char* e = getenv("PS3_MUTE"); mute = e && *e && *e != '0'; }
+-        memcpy(buf, stereo_samples, num_samples * 2 * sizeof(float));
++        float* dst = (float*)buf;
++        int ramped = 0;
++        if (!mute && (s_wasapi_last_l != 0.0f || s_wasapi_last_r != 0.0f)) {
++            int all_zero = 1;
++            for (u32 i = 0; i < num_samples * 2; ++i) {
++                if (stereo_samples[i] != 0.0f) { all_zero = 0; break; }
++            }
++            if (all_zero) {
++                /* De-click sudden SGX underflow / producer-hold dropouts by
++                 * ramping smoothly from the previous frame to 0 over 32 frames
++                 * (~0.67 ms) instead of emitting a full-scale step impulse. */
++                const u32 ramp_total = 32;
++                const u32 ramp = num_samples < ramp_total ? num_samples : ramp_total;
++                const float start_l = s_wasapi_last_l;
++                const float start_r = s_wasapi_last_r;
++                for (u32 i = 0; i < ramp; ++i) {
++                    const float g = 1.0f - (float)(i + 1u) / (float)ramp_total;
++                    dst[i * 2 + 0] = start_l * g;
++                    dst[i * 2 + 1] = start_r * g;
++                }
++                if (num_samples > ramp)
++                    memset(dst + ramp * 2, 0, (num_samples - ramp) * 2 * sizeof(float));
++                ramped = 1;
++            }
++        }
++        if (!ramped)
++            memcpy(dst, stereo_samples, num_samples * 2 * sizeof(float));
+         hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
+                                                   mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+-        if (SUCCEEDED(hr)) s_wasapi_submitted_frames += num_samples;
++        if (SUCCEEDED(hr)) {
++            s_wasapi_submitted_frames += num_samples;
++            if (mute) {
++                s_wasapi_last_l = 0.0f;
++                s_wasapi_last_r = 0.0f;
++            } else {
++                s_wasapi_last_l = dst[(num_samples - 1u) * 2u + 0u];
++                s_wasapi_last_r = dst[(num_samples - 1u) * 2u + 1u];
++            }
++        }
+         if (trace) {
+             out.release_result = hr; out.muted = mute != 0;
+             if (SUCCEEDED(hr)) out.accepted = num_samples;
+@@ -875,7 +917,7 @@ static int audio_backend_room(void)
+         return -1;
+     }
+     s_wasapi_padding = padding;
+-    return (int)(s_wasapi_buf_frames - padding);
++    return padding < s_wasapi_buf_frames ? (int)(s_wasapi_buf_frames - padding) : 0;
+ }
+ 
+ /* Block until the device has consumed some of its buffer. */
+@@ -1271,6 +1313,30 @@ static inline float ld_be_f32(const float* p)
+ }
+ 
+ /* Mix one block from all active ports into s_mix_buffer (stereo float) */
++static inline float audio_sanitize_f32(float v)
++{
++    return isfinite(v) ? v : 0.0f;
++}
++
++/* Transparent C1 soft-knee limiter for stereo master output.
++ * Signals in [-0.80, +0.80] pass through bit-for-bit unchanged. Above 0.80
++ * (e.g. correlated 7.1->2.0 high-RPM engine peaks), smoothly compresses via
++ * T + H * (u / (1 + u)) to stay strictly in [-1.0, 1.0] without hard-clip
++ * flat-top harmonics. */
++static inline float audio_soft_limit(float x)
++{
++    if (!isfinite(x)) return 0.0f;
++    const float a = fabsf(x);
++    const float T = 0.80f;
++    if (a <= T) return x;
++    const float H = 0.20f;
++    if (a > 1e6f) return x < 0.0f ? -1.0f : 1.0f;
++    const float u = (a - T) / H;
++    float y = T + H * (u / (1.0f + u));
++    if (y > 1.0f) y = 1.0f;
++    return x < 0.0f ? -y : y;
++}
++
+ static void audio_mix_one_block(void)
+ {
+     memset(s_mix_buffer, 0, sizeof(s_mix_buffer));
+@@ -1396,21 +1462,23 @@ static void audio_mix_one_block(void)
+         for (u32 s = 0; s < CELL_AUDIO_BLOCK_SAMPLES; s++) {
+             float left, right;
+             if (nch >= 2) {
+-                left  = ld_be_f32(&src[s * nch + 0]) * level;
+-                right = ld_be_f32(&src[s * nch + 1]) * level;
++                left  = audio_sanitize_f32(ld_be_f32(&src[s * nch + 0])) * level;
++                right = audio_sanitize_f32(ld_be_f32(&src[s * nch + 1])) * level;
+             } else {
+                 /* Mono: duplicate to both channels */
+-                left = right = ld_be_f32(&src[s]) * level;
++                left = right = audio_sanitize_f32(ld_be_f32(&src[s])) * level;
+             }
+ 
+-            /* If 7.1, mix center and other channels into stereo */
++            /* If 7.1, mix center and surround channels into stereo.
++             * LFE uses 0.25 (-12 dB per side) rather than 0.5 so a +10 dB LFE
++             * channel summed to both L and R does not overdrive the stereo bus. */
+             if (nch == 8) {
+-                float center = ld_be_f32(&src[s * 8 + 2]) * level * 0.707f;
+-                float lfe    = ld_be_f32(&src[s * 8 + 3]) * level * 0.5f;
+-                float rl     = ld_be_f32(&src[s * 8 + 4]) * level * 0.5f;
+-                float rr     = ld_be_f32(&src[s * 8 + 5]) * level * 0.5f;
+-                float sl     = ld_be_f32(&src[s * 8 + 6]) * level * 0.3f;
+-                float sr     = ld_be_f32(&src[s * 8 + 7]) * level * 0.3f;
++                float center = audio_sanitize_f32(ld_be_f32(&src[s * 8 + 2])) * level * 0.70710678f;
++                float lfe    = audio_sanitize_f32(ld_be_f32(&src[s * 8 + 3])) * level * 0.25f;
++                float rl     = audio_sanitize_f32(ld_be_f32(&src[s * 8 + 4])) * level * 0.5f;
++                float rr     = audio_sanitize_f32(ld_be_f32(&src[s * 8 + 5])) * level * 0.5f;
++                float sl     = audio_sanitize_f32(ld_be_f32(&src[s * 8 + 6])) * level * 0.3f;
++                float sr     = audio_sanitize_f32(ld_be_f32(&src[s * 8 + 7])) * level * 0.3f;
+                 left  += center + lfe + rl + sl;
+                 right += center + lfe + rr + sr;
+             }
+@@ -1442,11 +1510,9 @@ static void audio_mix_one_block(void)
+ 
+     mutex_unlock(&s_audio_mutex);
+ 
+-    /* Clip to [-1.0, 1.0] */
++    /* Soft-limit stereo master bus to [-1.0, 1.0] (linear 1:1 in [-0.80, 0.80]) */
+     for (u32 i = 0; i < CELL_AUDIO_BLOCK_SAMPLES * 2; i++) {
+-        if (!isfinite(s_mix_buffer[i])) s_mix_buffer[i] = 0.0f;
+-        if (s_mix_buffer[i] > 1.0f) s_mix_buffer[i] = 1.0f;
+-        if (s_mix_buffer[i] < -1.0f) s_mix_buffer[i] = -1.0f;
++        s_mix_buffer[i] = audio_soft_limit(s_mix_buffer[i]);
+     }
+ }
+ 
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 0aa8ecd..36988d2 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -258,14 +258,104 @@ static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
+     *hi = small_on ? 0xFFFFu : 0u;
+ }
+ 
++/* Shared DualShock 3 analog stick mapping (used by both SDL2 and XInput).
++ *
++ * Modern PC gamepads (Xbox, DualSense) have a circular stick gate where natural
++ * 30..45 deg diagonal steering reaches only 0.71..0.87 on the X axis, losing up
++ * to 34% of steering lock after GT6's internal deadzone curve. Real DS3 hardware
++ * expands circular deflection onto a squircle via the smooth Fernandez-Guasti
++ * map (exact 1:1 identity on cardinal axes, center-preserving 0 -> 128).
++ * Override with PAD_STICK_SQUIRCLE in [0.0, 1.0] (0 disables squircle). */
++static float pad_stick_squircle_factor(void)
++{
++    static float s_factor = -1.0f;
++    if (s_factor < 0.0f) {
++        const char* e = getenv("PAD_STICK_SQUIRCLE");
++        if (e && *e) {
++            char* end = NULL;
++            float v = strtof(e, &end);
++            if (end != e && isfinite(v)) {
++                if (v < 0.0f) v = 0.0f;
++                if (v > 1.0f) v = 1.0f;
++                s_factor = v;
++            } else {
++                s_factor = 0.98f;
++            }
++        } else {
++            s_factor = 0.98f;
++        }
++    }
++    return s_factor;
++}
++
++static u8 pad_axis_f32_to_u8(float f)
++{
++    if (!isfinite(f)) return 128;
++    if (f <= -1.0f) return 0;
++    if (f >=  1.0f) return 255;
++    if (f ==  0.0f) return 128;
++    int val = 128 + (int)lroundf(f * (f < 0.0f ? 128.0f : 127.0f));
++    if (val < 0) val = 0;
++    if (val > 255) val = 255;
++    return (u8)val;
++}
++
++static void pad_stick_map_2d(int raw_x, int raw_y, int deadzone, int invert_y,
++                             u8* out_x, u8* out_y)
++{
++    /* Invert Y in signed space before mapping so -32768 becomes +32767 (255)
++     * rather than wrapping (u8)(256 - 0) == 0. */
++    if (invert_y)
++        raw_y = (raw_y == -32768) ? 32767 : -raw_y;
++
++    float fx = (raw_x < 0) ? ((float)raw_x / 32768.0f) : ((float)raw_x / 32767.0f);
++    float fy = (raw_y < 0) ? ((float)raw_y / 32768.0f) : ((float)raw_y / 32767.0f);
++    if (fx < -1.0f) fx = -1.0f;
++    if (fx >  1.0f) fx =  1.0f;
++    if (fy < -1.0f) fy = -1.0f;
++    if (fy >  1.0f) fy =  1.0f;
++
++    if (deadzone > 0) {
++        const float dz = (float)deadzone / 32767.0f;
++        const float r = sqrtf(fx * fx + fy * fy);
++        if (r <= dz || dz >= 1.0f) {
++            fx = 0.0f;
++            fy = 0.0f;
++        } else {
++            const float scale = (r - dz) / ((1.0f - dz) * r);
++            fx *= scale;
++            fy *= scale;
++        }
++    }
++
++    const float s = pad_stick_squircle_factor();
++    const float x2 = fx * fx;
++    const float y2 = fy * fy;
++    const float r2 = x2 + y2;
++    if (s > 0.0f && r2 > 1e-12f) {
++        const float r4 = r2 * r2;
++        float q = 4.0f * s * s * x2 * y2 / r4;
++        if (q > 1.0f) q = 1.0f;
++        float disc = 1.0f - q;
++        if (disc < 0.0f) disc = 0.0f;
++        const float t = sqrtf(2.0f / (1.0f + sqrtf(disc)));
++        fx *= t;
++        fy *= t;
++    }
++
++    *out_x = pad_axis_f32_to_u8(fx);
++    *out_y = pad_axis_f32_to_u8(fy);
++}
++
+ /* ---------------------------------------------------------------------------
+  * XInput backend
+  * -----------------------------------------------------------------------*/
+ 
+ #if PAD_BACKEND_XINPUT
+ 
+-/* Deadzone for analog sticks (same as XINPUT_GAMEPAD_LEFT_THUMB_DEADZONE) */
+-#define PAD_STICK_DEADZONE  7849
++/* Light radial deadzone (~7.6%) so resting drift stays centered without
++ * stacking with titles' own PS3 deadzones (7849 + GT6's 14% created a 35% deadzone). */
++#define PAD_STICK_DEADZONE  2500
+ #define PAD_TRIGGER_THRESHOLD 30
+ 
+ /* XInput is resolved at run time. Only XInputGetState and XInputSetState are
+@@ -301,23 +391,6 @@ static int pad_xinput_load(void)
+     return 0;
+ }
+ 
+-static u8 pad_xinput_stick_to_u8(short raw, short deadzone)
+-{
+-    float normalized;
+-    if (raw > deadzone)
+-        normalized = (float)(raw - deadzone) / (float)(32767 - deadzone);
+-    else if (raw < -deadzone)
+-        normalized = (float)(raw + deadzone) / (float)(32767 - deadzone);
+-    else
+-        normalized = 0.0f;
+-
+-    /* Map -1.0..1.0 to 0..255 with center at 128 */
+-    int val = (int)(normalized * 127.0f) + 128;
+-    if (val < 0) val = 0;
+-    if (val > 255) val = 255;
+-    return (u8)val;
+-}
+-
+ #endif /* PAD_BACKEND_XINPUT -- the keyboard fallback below serves any Windows backend */
+ 
+ /* Keyboard fallback for port 0.
+@@ -452,14 +525,13 @@ static void pad_poll_xinput(void)
+ 
+         s_host_state[i].buttons = btns;
+ 
+-        /* Analog sticks. PS3 Y axis is inverted vs XInput (up = 0). Reflect about
+-         * 128 (256 - x), NOT 255 - x: the latter turns a centered stick into 127,
+-         * whose bits (0x7F) alias SELECT+START and can make the guest self-exit.
+-         * (via sagemono, PR #42) */
+-        s_host_state[i].analog_lx = pad_xinput_stick_to_u8(gp->sThumbLX, PAD_STICK_DEADZONE);
+-        s_host_state[i].analog_ly = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbLY, PAD_STICK_DEADZONE));
+-        s_host_state[i].analog_rx = pad_xinput_stick_to_u8(gp->sThumbRX, PAD_STICK_DEADZONE);
+-        s_host_state[i].analog_ry = (u8)(256 - pad_xinput_stick_to_u8(gp->sThumbRY, PAD_STICK_DEADZONE));
++        /* Analog sticks. PS3 Y axis is inverted vs XInput (up = 0). Inversion
++         * happens in signed space inside pad_stick_map_2d so 0 stays 128 and
++         * -32768 reaches 255 without unsigned wraparound. */
++        pad_stick_map_2d(gp->sThumbLX, gp->sThumbLY, PAD_STICK_DEADZONE, 1,
++                         &s_host_state[i].analog_lx, &s_host_state[i].analog_ly);
++        pad_stick_map_2d(gp->sThumbRX, gp->sThumbRY, PAD_STICK_DEADZONE, 1,
++                         &s_host_state[i].analog_rx, &s_host_state[i].analog_ry);
+ 
+         /* Triggers */
+         s_host_state[i].trigger_l2 = gp->bLeftTrigger;
+@@ -498,15 +570,6 @@ static void pad_shutdown_backend(void)
+ 
+ #if PAD_BACKEND_SDL2
+ 
+-static u8 pad_sdl_axis_to_u8(int raw)
+-{
+-    /* SDL axis: -32768..32767 -> 0..255 with center at 128 */
+-    int val = ((raw + 32768) * 255) / 65535;
+-    if (val < 0) val = 0;
+-    if (val > 255) val = 255;
+-    return (u8)val;
+-}
+-
+ static u8 pad_sdl_trigger_to_u8(int raw)
+ {
+     /* SDL trigger: 0..32767 -> 0..255 */
+@@ -990,15 +1053,15 @@ static int rig_on(const PadRig* r, PadRigSrc s)
+ }
+ 
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-/* Real G29 -> virtual G27 USB input, not a synthesized DualShock pad.
+- * Only the exact 046d:c24f model confirmed on hardware is activated.
++/* Real G29/G923 -> virtual G27 USB input, not a synthesized DualShock pad.
++ * Activates only Logitech wheels accepted by gt6_g29_is_supported_wheel().
+  * Phase 1 (called under pad_lock): samples SDL joystick state and schedules
+  * attach/poll without touching SDL_Haptic or gt6_usb_sync_ffb_tick. */
+ static int rig_native_sample_locked(PadRig* r, PadNativePollPlan* plan)
+ {
+     if (!gt6_native_g27_enabled() ||
+-        SDL_JoystickGetVendor(r->joy) != 0x046d ||
+-        SDL_JoystickGetProduct(r->joy) != 0xc24f) return 0;
++        !gt6_g29_is_supported_wheel(SDL_JoystickGetVendor(r->joy),
++                                    SDL_JoystickGetProduct(r->joy))) return 0;
+     if (s_native_g29 && s_native_g29 != r->joy) return 1;
+     if (!s_native_g29) {
+         __atomic_store_n(&s_native_g29, r->joy, __ATOMIC_RELEASE);
+@@ -1249,8 +1312,8 @@ static void pad_rig_merge(void)
+         }
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+         if (gt6_native_g27_enabled() &&
+-            SDL_JoystickGetVendor(r->joy) == 0x046d &&
+-            SDL_JoystickGetProduct(r->joy) == 0xc24f)
++            gt6_g29_is_supported_wheel(SDL_JoystickGetVendor(r->joy),
++                                       SDL_JoystickGetProduct(r->joy)))
+             continue;
+ #endif
+         any = 1;
+@@ -1429,12 +1492,12 @@ static void pad_sdl_scan(void)
+     const int n = SDL_NumJoysticks();   /* also refreshes sdl2-compat's index list */
+     for (int idx = 0; idx < n; idx++) {
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-        /* An external SDL controller mapping can classify a G29 as a pad.
+-         * Native USB must claim the exact tested device first, otherwise
+-         * SDL_IsGameController routes it past the wheel detection entirely. */
++        /* An external SDL controller mapping can classify a G29/G923 as a pad.
++         * Native USB must claim supported Logitech wheels first, otherwise
++         * SDL_IsGameController routes them past the wheel detection entirely. */
+         if (gt6_native_g27_enabled() &&
+-            SDL_JoystickGetDeviceVendor(idx) == 0x046d &&
+-            SDL_JoystickGetDeviceProduct(idx) == 0xc24f) {
++            gt6_g29_is_supported_wheel(SDL_JoystickGetDeviceVendor(idx),
++                                       SDL_JoystickGetDeviceProduct(idx))) {
+             pad_rig_consider(idx);
+             continue;
+         }
+@@ -1563,11 +1626,15 @@ static void pad_poll_sdl2(void)
+ 
+         s_host_state[i].buttons = btns;
+ 
+-        /* Analog sticks */
+-        s_host_state[i].analog_lx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX));
+-        s_host_state[i].analog_ly = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY));
+-        s_host_state[i].analog_rx = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX));
+-        s_host_state[i].analog_ry = pad_sdl_axis_to_u8(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY));
++        /* Analog sticks (2D DS3 squircle + center-preserving rounding) */
++        pad_stick_map_2d(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTX),
++                         SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_LEFTY),
++                         0, 0,
++                         &s_host_state[i].analog_lx, &s_host_state[i].analog_ly);
++        pad_stick_map_2d(SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTX),
++                         SDL_GameControllerGetAxis(gc, SDL_CONTROLLER_AXIS_RIGHTY),
++                         0, 0,
++                         &s_host_state[i].analog_rx, &s_host_state[i].analog_ry);
+ 
+         /* Triggers */
+         s_host_state[i].trigger_l2 = pad_sdl_trigger_to_u8(lt);
+@@ -1686,10 +1753,6 @@ static void pad_poll_backend(void)
+     if (s_last_ms && now - s_last_ms < PAD_POLL_INTERVAL_MS) return;
+     if (!pad_lock_try()) return;   /* another thread is polling: its result serves this read */
+     s_last_ms = now;
+-    /* A real pad streams reports at roughly this rate whether or not anything
+-     * changed, and libpad buffers them; a fresh sweep is a fresh report for
+-     * every port. cellPadGetData hands each one out exactly once. */
+-    for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) s_data_fresh[_i] = 1;
+ 
+ #if PAD_BACKEND_XINPUT
+     pad_poll_xinput();
+@@ -1703,6 +1766,9 @@ static void pad_poll_backend(void)
+     pad_rig_merge();   /* wheels: on top of port 0's pad or keyboard */
+ #endif
+     pad_track_assign();
++    /* Publish freshness only after s_host_state has been fully updated so a
++     * concurrent cellPadGetData reader never consumes a stale or torn sweep. */
++    for (int _i = 0; _i < PAD_MAX_HOST_PORTS; _i++) s_data_fresh[_i] = 1;
+     pad_unlock();
+ }
+ 
+@@ -1979,10 +2045,18 @@ skip_inject: ;
+ 
+     /* Determine data length based on port settings */
+     s32 len = CELL_PAD_LEN_CHANGE_DEFAULT;
+-    if (setting & CELL_PAD_SETTING_SENSOR_ON)
++    /* Hardware PS3 wire header word (button[1]): 0x70 | (sdk_len / 2).
++     * Official PS3 SDK lengths are 8 (default -> 0x74), 20 (PRESS_ON -> 0x7A),
++     * and 24 (SENSOR_ON -> 0x7C). GT6's pad parser checks (button[1] & 0xF)*2
++     * strictly against {0x08, 0x14, 0x18} and ignores 0x7E. */
++    u16 wire_hdr = 0x74;
++    if (setting & CELL_PAD_SETTING_SENSOR_ON) {
+         len = CELL_PAD_LEN_CHANGE_SENSOR_ON;
+-    else if (setting & CELL_PAD_SETTING_PRESS_ON)
++        wire_hdr = 0x7C;
++    } else if (setting & CELL_PAD_SETTING_PRESS_ON) {
+         len = CELL_PAD_LEN_CHANGE_PRESS_ON;
++        wire_hdr = 0x7A;
++    }
+ 
+     data->len = len;
+     /* Finalize this call's packet freshness before any injected hold budget
+@@ -1997,11 +2071,9 @@ skip_inject: ;
+         }
+     }
+     /* button[0] is reserved and 0 on hardware; button[1] carries the pad mode
+-     * in its high nibble (0x7) and len/2 in its low one. GH3 drops any packet
+-     * whose button[0] is non-zero -- with len (8) there, every press was
+-     * received and thrown away, and "Press any button" never advanced. */
++     * in its high nibble (0x7) and PS3 SDK word count / 2 in its low nibble. */
+     data->button[0] = 0;
+-    data->button[1] = (u16)(0x70 | ((len / 2) & 0xF));
++    data->button[1] = wire_hdr;
+ 
+     /* Digital buttons. hs->buttons packs both halves into one 16-bit mask
+      * (SELECT=bit0..LEFT=bit7 = DIGITAL1; L2=bit8..SQUARE=bit15 = DIGITAL2).
+diff --git a/libs/input/tests/test_pad_file_reports.c b/libs/input/tests/test_pad_file_reports.c
+index edc7f52..fc755d0 100644
+--- a/libs/input/tests/test_pad_file_reports.c
++++ b/libs/input/tests/test_pad_file_reports.c
+@@ -108,7 +108,7 @@ int main(int argc,char** argv)
+         publish(path,"0x4000 2\n");assert(read_pad(0)==0);drains(100);
+         for(unsigned n=0;n<2;n++){
+             next_report();assert(read_pad(0)==CELL_PAD_LEN_CHANGE_SENSOR_ON);
+-            assert(word(0)==0 && word(1)==0x7E);
++            assert(word(0)==0 && word(1)==0x7C);
+             assert(buttons()==CELL_PAD_CTRL_CROSS);
+             assert(word(CELL_PAD_BTN_OFFSET_PRESS_CROSS)==255);
+             assert(word(CELL_PAD_BTN_OFFSET_SENSOR_X)==512);

@@ -1,0 +1,1734 @@
+diff --git a/libs/filesystem/cellFs.c b/libs/filesystem/cellFs.c
+index af60e74..b64ea46 100644
+--- a/libs/filesystem/cellFs.c
++++ b/libs/filesystem/cellFs.c
+@@ -12,6 +12,7 @@
+ #include <string.h>
+ #include <stdlib.h>
+ #include <sys/stat.h>
++#include <fcntl.h>
+ #include <errno.h>
+ #include "../../runtime/ppu/ppu_memory.h"   /* GUEST_PTR, vm_write*: guest EA -> host */
+ #include "ps3emu/log_first.h"
+@@ -38,14 +39,23 @@
+ #  define HOST_STAT       _stat64
+ #  define HOST_STAT_T     struct __stat64
+ #  define HOST_FSTAT      _fstat64
++#  define HOST_OPEN       _open
++#  define HOST_FDOPEN     _fdopen
++#  define HOST_CLOSE_FD   _close
++#  define HOST_O_BINARY   _O_BINARY
+ #else
+ #  include <unistd.h>
+ #  include <dirent.h>
+ #  include <sys/types.h>
++#  include <pthread.h>
+ #  define HOST_MKDIR(p)   mkdir(p, 0755)
+ #  define HOST_STAT       stat
+ #  define HOST_STAT_T     struct stat
+ #  define HOST_FSTAT      fstat
++#  define HOST_OPEN       open
++#  define HOST_FDOPEN     fdopen
++#  define HOST_CLOSE_FD   close
++#  define HOST_O_BINARY   0
+ #endif
+ 
+ /* ---------------------------------------------------------------------------
+@@ -130,15 +140,17 @@ static int host_path_is_absolute(const char* path)
+ 
+ /* Translate a PS3 path to a host path. Returns 0 on success, -1 on failure.
+  * Also exposed publicly as cellfs_translate_path() for use by other modules. */
+-static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
++static int translate_path_ex(const char* ps3_path, char* host_buf, size_t buf_size, int allow_overlay)
+ {
+     init_default_mappings();
+ 
+     if (!ps3_path || !host_buf || buf_size == 0)
+         return -1;
+ 
+-    { extern int ps3_vfs_usrdir_overlay(const char* guest, char* out, size_t cap);   /* PS3_USRDIR_OVERLAY (sys_fs.c) */
+-      if (ps3_vfs_usrdir_overlay(ps3_path, host_buf, buf_size)) return 0; }
++    if (allow_overlay) {
++        extern int ps3_vfs_usrdir_overlay(const char* guest, char* out, size_t cap);   /* PS3_USRDIR_OVERLAY (sys_fs.c) */
++        if (ps3_vfs_usrdir_overlay(ps3_path, host_buf, buf_size)) return 0;
++    }
+ 
+     /* Find longest matching prefix */
+     int best = -1;
+@@ -217,6 +229,11 @@ static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
+     return 0;
+ }
+ 
++static int translate_path(const char* ps3_path, char* host_buf, size_t buf_size)
++{
++    return translate_path_ex(ps3_path, host_buf, buf_size, 1);
++}
++
+ /* Public wrapper for translate_path, usable by other modules (e.g. codec libs). */
+ /* Pointer parameters that come from the guest are GUEST addresses: the HLE ABI
+  * adapter passes them straight through. Dereferencing one as a host char*
+@@ -338,6 +355,7 @@ typedef struct {
+     char   path[CELL_FS_MAX_FS_PATH_LENGTH];
+     FILE*  host_fp;
+     s32    flags;
++    int    last_dir; /* 0 = fresh/seeked, 1 = read, 2 = write (ISO C O_RDWR switch barrier) */
+ } FsFileSlot;
+ 
+ typedef struct {
+@@ -356,18 +374,75 @@ typedef struct {
+ static FsFileSlot s_files[MAX_OPEN_FILES];
+ static FsDirSlot  s_dirs[MAX_OPEN_DIRS];
+ 
+-static CellFsFd alloc_fd(void)
++/* Lock hierarchy: cellfs_table_lock -> cellfs_fd_lock(fd).
++ * Data operations (Read/Write/Lseek/Fstat/Ftruncate) acquire only the per-fd
++ * lock so concurrent I/O on distinct descriptors never blocks, while Close
++ * takes both in order so host_fp cannot be freed under an active reader/writer. */
++#ifdef _WIN32
++static SRWLOCK s_fs_table_lock = SRWLOCK_INIT;
++static SRWLOCK s_fs_fd_locks[MAX_OPEN_FILES];
++static void cellfs_table_lock(void)    { AcquireSRWLockExclusive(&s_fs_table_lock); }
++static void cellfs_table_unlock(void)  { ReleaseSRWLockExclusive(&s_fs_table_lock); }
++static void cellfs_fd_lock(int fd)     { AcquireSRWLockExclusive(&s_fs_fd_locks[fd]); }
++static void cellfs_fd_unlock(int fd)   { ReleaseSRWLockExclusive(&s_fs_fd_locks[fd]); }
++#else
++static pthread_mutex_t s_fs_table_lock = PTHREAD_MUTEX_INITIALIZER;
++static pthread_mutex_t s_fs_fd_locks[MAX_OPEN_FILES];
++static pthread_once_t  s_fs_fd_locks_once = PTHREAD_ONCE_INIT;
++static void cellfs_init_fd_locks(void)
++{
++    for (int i = 0; i < MAX_OPEN_FILES; i++)
++        pthread_mutex_init(&s_fs_fd_locks[i], NULL);
++}
++static void cellfs_table_lock(void)    { pthread_mutex_lock(&s_fs_table_lock); }
++static void cellfs_table_unlock(void)  { pthread_mutex_unlock(&s_fs_table_lock); }
++static void cellfs_fd_lock(int fd)
++{
++    pthread_once(&s_fs_fd_locks_once, cellfs_init_fd_locks);
++    pthread_mutex_lock(&s_fs_fd_locks[fd]);
++}
++static void cellfs_fd_unlock(int fd)   { pthread_mutex_unlock(&s_fs_fd_locks[fd]); }
++#endif
++
++static void cellfs_prefault(void* buf, size_t len, int write_access)
++{
++    volatile uint8_t* p = (volatile uint8_t*)buf;
++    if (!p || !len) return;
++    if (write_access) {
++        for (size_t o = 0; o < len; o += 0x1000) p[o] = p[o];
++        p[len - 1] = p[len - 1];
++    } else {
++        uint8_t sink = 0;
++        for (size_t o = 0; o < len; o += 0x1000) sink ^= p[o];
++        sink ^= p[len - 1];
++        (void)sink;
++    }
++}
++
++static void cellfs_set_dir(FsFileSlot* slot, int dir)
++{
++    if (!slot || !slot->host_fp) return;
++    if (slot->last_dir && slot->last_dir != dir) {
++#ifdef _MSC_VER
++        _fseeki64(slot->host_fp, 0, SEEK_CUR);
++#else
++        fseeko(slot->host_fp, 0, SEEK_CUR);
++#endif
++    }
++    slot->last_dir = dir;
++}
++
++static CellFsFd alloc_fd_locked(void)
+ {
+     for (int i = 3; i < MAX_OPEN_FILES; i++) {  /* skip 0,1,2 = stdin/out/err */
+         if (!s_files[i].in_use) {
+-            s_files[i].in_use = 1;
+             return i;
+         }
+     }
+     return -1;
+ }
+ 
+-static CellFsDir alloc_dir(void)
++static CellFsDir alloc_dir_locked(void)
+ {
+     for (int i = 0; i < MAX_OPEN_DIRS; i++) {
+         if (!s_dirs[i].in_use) {
+@@ -379,31 +454,6 @@ static CellFsDir alloc_dir(void)
+     return -1;
+ }
+ 
+-/* Build fopen mode string from PS3 flags */
+-static const char* flags_to_mode(s32 flags)
+-{
+-    int access  = flags & CELL_FS_O_ACCMODE;
+-    int create  = flags & CELL_FS_O_CREAT;
+-    int trunc   = flags & CELL_FS_O_TRUNC;
+-    int append  = flags & CELL_FS_O_APPEND;
+-
+-    if (access == CELL_FS_O_RDONLY) {
+-        return "rb";
+-    } else if (access == CELL_FS_O_WRONLY) {
+-        if (append)       return "ab";
+-        if (create && trunc) return "wb";
+-        if (create)       return "wb";
+-        if (trunc)        return "wb";
+-        return "r+b";  /* write-only to existing file */
+-    } else { /* RDWR */
+-        if (append)       return "a+b";
+-        if (create && trunc) return "w+b";
+-        if (create)       return "a+b";  /* create if needed, don't truncate */
+-        if (trunc)        return "w+b";
+-        return "r+b";
+-    }
+-}
+-
+ /* Recursively create directories for a path (like mkdir -p) */
+ static void ensure_parent_dirs(const char* path)
+ {
+@@ -447,12 +497,21 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
+     if (!path || !fd)
+         return CELL_EFAULT;
+ 
++    const char* guest_path = gpath(path);
++    CellFsFd* fd_out = (CellFsFd*)gptr(fd);
++    if (!guest_path || !fd_out)
++        return CELL_EFAULT;
++
++    const int acc = flags & CELL_FS_O_ACCMODE;
++    const int mutating = (acc != CELL_FS_O_RDONLY) ||
++                         (flags & (CELL_FS_O_CREAT | CELL_FS_O_TRUNC | CELL_FS_O_APPEND)) != 0;
++
+     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+-    if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0) {
++    if (translate_path_ex(guest_path, host_path, sizeof(host_path), mutating ? 0 : 1) != 0) {
+         /* gpath(), not the raw parameter: `path` is a GUEST address, and
+          * printing it as a host string faults. The failure path was
+          * crashing the moment any lookup missed. */
+-        printf("[cellFs] Open: no path mapping for '%s'\n", gpath(path));
++        printf("[cellFs] Open: no path mapping for '%s'\n", guest_path);
+         return (s32)CELL_ENOENT;
+     }
+ 
+@@ -461,37 +520,57 @@ s32 cellFsOpen(const char* path, s32 flags, CellFsFd* fd, const void* arg, u64 s
+         ensure_parent_dirs(host_path);
+     }
+ 
+-    const char* mode = flags_to_mode(flags);
+-    FILE* fp = fopen(host_path, mode);
+-
+-    /* If open for read failed and CREAT is set, try creating */
+-    if (!fp && (flags & CELL_FS_O_CREAT)) {
+-        fp = fopen(host_path, "w+b");
++    /* Use POSIX/CRT open() + fdopen() so PS3 open-flag combinations
++     * (O_WRONLY|O_CREAT without O_TRUNC, O_RDWR|O_CREAT without O_APPEND,
++     * O_CREAT|O_EXCL) keep exact POSIX semantics instead of fopen() traps. */
++    int oflags = (acc == CELL_FS_O_RDWR)   ? O_RDWR
++               : (acc == CELL_FS_O_WRONLY) ? O_WRONLY : O_RDONLY;
++    if (flags & CELL_FS_O_CREAT)  oflags |= O_CREAT;
++    if (flags & CELL_FS_O_EXCL)   oflags |= O_EXCL;
++    if (flags & CELL_FS_O_TRUNC)  oflags |= O_TRUNC;
++    if (flags & CELL_FS_O_APPEND) oflags |= O_APPEND;
++
++    int hfd = HOST_OPEN(host_path, oflags | HOST_O_BINARY, 0666);
++    if (hfd < 0) {
++        int err = errno;
++        printf("[cellFs] Open: open('%s', 0x%X) failed: %s\n", host_path, flags, strerror(err));
++        if (err == EEXIST) return (s32)CELL_EEXIST;
++        if (err == ENOENT) return (s32)CELL_ENOENT;
++        if (err == EACCES) return (s32)CELL_EPERM;
++        return (s32)CELL_ENOENT;
+     }
+ 
++    const char* fmode = (acc == CELL_FS_O_RDWR)
++                        ? ((flags & CELL_FS_O_APPEND) ? "ab+" : "rb+")
++                        : (acc == CELL_FS_O_WRONLY)
++                          ? ((flags & CELL_FS_O_APPEND) ? "ab" : "wb")
++                          : "rb";
++    FILE* fp = HOST_FDOPEN(hfd, fmode);
+     if (!fp) {
+-        printf("[cellFs] Open: fopen('%s', '%s') failed: %s\n", host_path, mode, strerror(errno));
+-        if (errno == ENOENT) return (s32)CELL_ENOENT;
+-        if (errno == EACCES) return (s32)CELL_EPERM;
+-        return (s32)CELL_ENOENT;
++        HOST_CLOSE_FD(hfd);
++        return (s32)CELL_EIO;
+     }
+ 
+-    CellFsFd slot = alloc_fd();
++    cellfs_table_lock();
++    CellFsFd slot = alloc_fd_locked();
+     if (slot < 0) {
++        cellfs_table_unlock();
+         fclose(fp);
+         return CELL_FS_ERROR_EMFILE;
+     }
+-
++    cellfs_fd_lock(slot);
+     /* gpath(path), not path: a GUEST address handed to strncpy is read as a
+-     * host string and faults. Note the audit does not catch this shape --
+-     * it looks for *p and p->, not a pointer parameter passed bare
+-      * to a string or memory function. */
+-    strncpy(s_files[slot].path, gpath(path), CELL_FS_MAX_FS_PATH_LENGTH - 1);
++     * host string and faults. */
++    strncpy(s_files[slot].path, guest_path, CELL_FS_MAX_FS_PATH_LENGTH - 1);
+     s_files[slot].path[CELL_FS_MAX_FS_PATH_LENGTH - 1] = '\0';
+-    s_files[slot].flags   = flags;
+-    s_files[slot].host_fp = fp;
+-
+-    *(CellFsFd*)gptr(fd) = (CellFsFd)ps3_bswap32((u32)slot);   /* guest reads the fd big-endian */
++    s_files[slot].flags    = flags;
++    s_files[slot].host_fp  = fp;
++    s_files[slot].last_dir = 0;
++    s_files[slot].in_use   = 1;
++    cellfs_fd_unlock(slot);
++    cellfs_table_unlock();
++
++    *fd_out = (CellFsFd)ps3_bswap32((u32)slot);   /* guest reads the fd big-endian */
+     printf("[cellFs] Open: fd=%d -> '%s'\n", slot, host_path);
+     return CELL_OK;
+ }
+@@ -501,14 +580,26 @@ s32 cellFsClose(CellFsFd fd)
+ {
+     printf("[cellFs] Close(fd=%d)\n", fd);
+ 
+-    if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
++    if (fd < 0 || fd >= MAX_OPEN_FILES)
+         return CELL_FS_ERROR_EBADF;
+ 
+-    if (s_files[fd].host_fp) {
+-        fclose(s_files[fd].host_fp);
+-        s_files[fd].host_fp = NULL;
++    cellfs_table_lock();
++    cellfs_fd_lock(fd);
++    if (!s_files[fd].in_use) {
++        cellfs_fd_unlock(fd);
++        cellfs_table_unlock();
++        return CELL_FS_ERROR_EBADF;
+     }
+-    s_files[fd].in_use = 0;
++
++    FILE* fp = s_files[fd].host_fp;
++    s_files[fd].host_fp  = NULL;
++    s_files[fd].last_dir = 0;
++    s_files[fd].in_use   = 0;
++    cellfs_fd_unlock(fd);
++    cellfs_table_unlock();
++
++    if (fp)
++        fclose(fp);
+ 
+     return CELL_OK;
+ }
+@@ -516,22 +607,30 @@ s32 cellFsClose(CellFsFd fd)
+ /* NID: 0x4D5FF8E2 */
+ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
+ {
+-    if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
++    if (fd < 0 || fd >= MAX_OPEN_FILES)
+         return CELL_FS_ERROR_EBADF;
+ 
+     if (!buf)
+         return CELL_EFAULT;
+ 
+-    u64 bytes_read = 0;
++    void* dst = gptr(buf);
++    if (!dst && nbytes > 0)
++        return CELL_EFAULT;
++
++    cellfs_prefault(dst, (size_t)nbytes, 1);
+ 
++    cellfs_fd_lock(fd);
++    if (!s_files[fd].in_use) {
++        cellfs_fd_unlock(fd);
++        return CELL_FS_ERROR_EBADF;
++    }
++
++    u64 bytes_read = 0;
+     if (s_files[fd].host_fp) {
+-        /* gptr(buf): the DATA buffer is a guest address like every other
+-         * pointer parameter. The nread out-param below was already translated,
+-         * which made this look handled -- but the file contents were being read
+-         * to a raw guest address interpreted as a host one, so nothing the
+-         * title loaded ever landed in guest memory. */
+-        bytes_read = (u64)fread(gptr(buf), 1, (size_t)nbytes, s_files[fd].host_fp);
++        cellfs_set_dir(&s_files[fd], 1);
++        bytes_read = (u64)fread(dst, 1, (size_t)nbytes, s_files[fd].host_fp);
+     }
++    cellfs_fd_unlock(fd);
+ 
+     { static int _n = 0;
+       if (PS3_LOG_FIRST(_n, 32))
+@@ -541,7 +640,7 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
+             /* First bytes as they landed in GUEST memory. Confirms the data
+              * really arrived where the title will parse it, which is not the
+              * same question as whether fread returned the right count. */
+-            const unsigned char* g = (const unsigned char*)gptr(buf);
++            const unsigned char* g = (const unsigned char*)dst;
+             if (g && bytes_read) {
+                 printf("  guest[0..15]:");
+                 for (int k = 0; k < 16 && (u64)k < bytes_read; k++)
+@@ -549,8 +648,10 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
+             }
+             printf("\n"); } }
+ 
+-    if (nread)
+-        *(u64*)gptr(nread) = ps3_bswap64(bytes_read);
++    if (nread) {
++        u64* out = (u64*)gptr(nread);
++        if (out) *out = ps3_bswap64(bytes_read);
++    }
+ 
+     return CELL_OK;
+ }
+@@ -558,21 +659,36 @@ s32 cellFsRead(CellFsFd fd, void* buf, u64 nbytes, u64* nread)
+ /* NID: 0xECDCF2AB */
+ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
+ {
+-    if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
++    if (fd < 0 || fd >= MAX_OPEN_FILES)
+         return CELL_FS_ERROR_EBADF;
+ 
+     if (!buf)
+         return CELL_EFAULT;
+ 
+-    u64 bytes_written = 0;
++    void* src = gptr((void*)buf);
++    if (!src && nbytes > 0)
++        return CELL_EFAULT;
++
++    cellfs_prefault(src, (size_t)nbytes, 0);
+ 
++    cellfs_fd_lock(fd);
++    if (!s_files[fd].in_use) {
++        cellfs_fd_unlock(fd);
++        return CELL_FS_ERROR_EBADF;
++    }
++
++    u64 bytes_written = 0;
+     if (s_files[fd].host_fp) {
+-        bytes_written = (u64)fwrite(gptr((void*)buf), 1, (size_t)nbytes, s_files[fd].host_fp);
++        cellfs_set_dir(&s_files[fd], 2);
++        bytes_written = (u64)fwrite(src, 1, (size_t)nbytes, s_files[fd].host_fp);
+         fflush(s_files[fd].host_fp);
+     }
++    cellfs_fd_unlock(fd);
+ 
+-    if (nwrite)
+-        *(u64*)gptr(nwrite) = ps3_bswap64(bytes_written);
++    if (nwrite) {
++        u64* out = (u64*)gptr(nwrite);
++        if (out) *out = ps3_bswap64(bytes_written);
++    }
+ 
+     return CELL_OK;
+ }
+@@ -580,9 +696,16 @@ s32 cellFsWrite(CellFsFd fd, const void* buf, u64 nbytes, u64* nwrite)
+ /* NID: 0xA397D042 */
+ s32 cellFsLseek(CellFsFd fd, s64 offset, s32 whence, u64* pos)
+ {
+-    if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
++    if (fd < 0 || fd >= MAX_OPEN_FILES)
+         return CELL_FS_ERROR_EBADF;
+ 
++    cellfs_fd_lock(fd);
++    if (!s_files[fd].in_use) {
++        cellfs_fd_unlock(fd);
++        return CELL_FS_ERROR_EBADF;
++    }
++
++    s64 cur = 0;
+     if (s_files[fd].host_fp) {
+         int host_whence = SEEK_SET;
+         if (whence == CELL_FS_SEEK_CUR) host_whence = SEEK_CUR;
+@@ -590,16 +713,18 @@ s32 cellFsLseek(CellFsFd fd, s64 offset, s32 whence, u64* pos)
+ 
+ #ifdef _MSC_VER
+         _fseeki64(s_files[fd].host_fp, offset, host_whence);
+-        s64 cur = _ftelli64(s_files[fd].host_fp);
++        cur = _ftelli64(s_files[fd].host_fp);
+ #else
+         fseeko(s_files[fd].host_fp, (off_t)offset, host_whence);
+-        s64 cur = (s64)ftello(s_files[fd].host_fp);
++        cur = (s64)ftello(s_files[fd].host_fp);
+ #endif
+-        if (pos)
+-            *(u64*)gptr(pos) = ps3_bswap64((u64)cur);
+-    } else {
+-        if (pos)
+-            *(u64*)gptr(pos) = 0;
++        s_files[fd].last_dir = 0;
++    }
++    cellfs_fd_unlock(fd);
++
++    if (pos) {
++        u64* out = (u64*)gptr(pos);
++        if (out) *out = ps3_bswap64((u64)cur);
+     }
+ 
+     return CELL_OK;
+@@ -610,7 +735,7 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
+ {
+     printf("[cellFs] Fstat(fd=%d)\n", fd);
+ 
+-    if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
++    if (fd < 0 || fd >= MAX_OPEN_FILES)
+         return CELL_FS_ERROR_EBADF;
+     if (!sb)
+         return CELL_EFAULT;
+@@ -619,23 +744,27 @@ s32 cellFsFstat(CellFsFd fd, CellFsStat* sb)
+     CellFsStat* sbh = (CellFsStat*)gptr(sb);
+     if (!sbh) return CELL_EFAULT;
+ 
++    cellfs_fd_lock(fd);
++    if (!s_files[fd].in_use) {
++        cellfs_fd_unlock(fd);
++        return CELL_FS_ERROR_EBADF;
++    }
++
+     if (s_files[fd].host_fp) {
++        fflush(s_files[fd].host_fp);
+ #ifdef _WIN32
+         int file_no = _fileno(s_files[fd].host_fp);
+-        HOST_STAT_T hst;
+-        if (HOST_FSTAT(file_no, &hst) == 0) {
+-            fill_cellfs_stat(sbh, &hst);
+-            return CELL_OK;
+-        }
+ #else
+         int file_no = fileno(s_files[fd].host_fp);
++#endif
+         HOST_STAT_T hst;
+         if (HOST_FSTAT(file_no, &hst) == 0) {
++            cellfs_fd_unlock(fd);
+             fill_cellfs_stat(sbh, &hst);
+             return CELL_OK;
+         }
+-#endif
+     }
++    cellfs_fd_unlock(fd);
+ 
+     /* Fallback */
+     memset(sbh, 0, sizeof(CellFsStat));
+@@ -686,23 +815,30 @@ s32 cellFsTruncate(const char* path, u64 size)
+         return CELL_EFAULT;
+ 
+     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+-    if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
++    if (translate_path_ex(gpath(path), host_path, sizeof(host_path), 0) != 0)
+         return (s32)CELL_ENOENT;
+ 
+ #ifdef _WIN32
+-    HANDLE hFile = CreateFileA(host_path, GENERIC_WRITE, 0, NULL,
+-                               OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+-    if (hFile == INVALID_HANDLE_VALUE)
++    HANDLE hFile = CreateFileA(host_path, GENERIC_WRITE,
++                               FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                               NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
++    if (hFile == INVALID_HANDLE_VALUE) {
++        DWORD err = GetLastError();
++        if (err == ERROR_ACCESS_DENIED) return (s32)CELL_EPERM;
+         return (s32)CELL_ENOENT;
++    }
+ 
+     LARGE_INTEGER li;
+     li.QuadPart = (LONGLONG)size;
+-    SetFilePointerEx(hFile, li, NULL, FILE_BEGIN);
+-    SetEndOfFile(hFile);
++    BOOL ok = SetFilePointerEx(hFile, li, NULL, FILE_BEGIN) && SetEndOfFile(hFile);
+     CloseHandle(hFile);
++    if (!ok)
++        return (s32)CELL_EIO;
+ #else
+-    if (truncate(host_path, (off_t)size) != 0)
++    if (truncate(host_path, (off_t)size) != 0) {
++        if (errno == EACCES) return (s32)CELL_EPERM;
+         return (s32)CELL_ENOENT;
++    }
+ #endif
+ 
+     return CELL_OK;
+@@ -713,21 +849,29 @@ s32 cellFsFtruncate(CellFsFd fd, u64 size)
+ {
+     printf("[cellFs] Ftruncate(fd=%d, size=%llu)\n", fd, (unsigned long long)size);
+ 
+-    if (fd < 0 || fd >= MAX_OPEN_FILES || !s_files[fd].in_use)
++    if (fd < 0 || fd >= MAX_OPEN_FILES)
++        return CELL_FS_ERROR_EBADF;
++
++    cellfs_fd_lock(fd);
++    if (!s_files[fd].in_use) {
++        cellfs_fd_unlock(fd);
+         return CELL_FS_ERROR_EBADF;
++    }
+ 
++    int rc = 0;
+     if (s_files[fd].host_fp) {
+         fflush(s_files[fd].host_fp);
+ #ifdef _WIN32
+         int file_no = _fileno(s_files[fd].host_fp);
+-        _chsize_s(file_no, (long long)size);
++        rc = _chsize_s(file_no, (long long)size);
+ #else
+         int file_no = fileno(s_files[fd].host_fp);
+-        ftruncate(file_no, (off_t)size);
++        rc = ftruncate(file_no, (off_t)size);
+ #endif
+     }
++    cellfs_fd_unlock(fd);
+ 
+-    return CELL_OK;
++    return rc == 0 ? CELL_OK : (s32)CELL_EIO;
+ }
+ 
+ /* NID: 0x1A108AB7 */
+@@ -798,13 +942,20 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
+     if (!path || !fd)
+         return CELL_EFAULT;
+ 
++    CellFsDir* fd_out = (CellFsDir*)gptr(fd);
++    if (!fd_out)
++        return CELL_EFAULT;
++
+     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+     if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
+         return (s32)CELL_ENOENT;
+ 
+-    CellFsDir slot = alloc_dir();
+-    if (slot < 0)
++    cellfs_table_lock();
++    CellFsDir slot = alloc_dir_locked();
++    if (slot < 0) {
++        cellfs_table_unlock();
+         return CELL_FS_ERROR_EMFILE;
++    }
+ 
+     strncpy(s_dirs[slot].host_path, host_path, CELL_FS_MAX_FS_PATH_LENGTH - 1);
+     s_dirs[slot].host_path[CELL_FS_MAX_FS_PATH_LENGTH - 1] = '\0';
+@@ -816,6 +967,7 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
+         s_dirs[slot].find_handle = FindFirstFileA(search_path, &s_dirs[slot].find_data);
+         if (s_dirs[slot].find_handle == INVALID_HANDLE_VALUE) {
+             s_dirs[slot].in_use = 0;
++            cellfs_table_unlock();
+             printf("[cellFs] Opendir: FindFirstFile('%s') failed\n", search_path);
+             return (s32)CELL_ENOENT;
+         }
+@@ -826,12 +978,14 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
+     s_dirs[slot].host_dir = opendir(host_path);
+     if (!s_dirs[slot].host_dir) {
+         s_dirs[slot].in_use = 0;
++        cellfs_table_unlock();
+         printf("[cellFs] Opendir: opendir('%s') failed: %s\n", host_path, strerror(errno));
+         return (s32)CELL_ENOENT;
+     }
+ #endif
++    cellfs_table_unlock();
+ 
+-    *(CellFsDir*)gptr(fd) = (CellFsDir)ps3_bswap32((u32)slot);   /* guest reads the dir fd big-endian */
++    *fd_out = (CellFsDir)ps3_bswap32((u32)slot);   /* guest reads the dir fd big-endian */
+     printf("[cellFs] Opendir: dir_fd=%d -> '%s'\n", slot, host_path);
+     return CELL_OK;
+ }
+@@ -839,7 +993,7 @@ s32 cellFsOpendir(const char* path, CellFsDir* fd)
+ /* NID: 0x5C74903D */
+ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
+ {
+-    if (fd < 0 || fd >= MAX_OPEN_DIRS || !s_dirs[fd].in_use)
++    if (fd < 0 || fd >= MAX_OPEN_DIRS)
+         return CELL_FS_ERROR_EBADF;
+ 
+     if (!entry || !nread)
+@@ -847,18 +1001,27 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
+ 
+     /* Guest struct pointer: write the fields through the host alias. */
+     CellFsDirent* ent = (CellFsDirent*)gptr(entry);
+-    if (!ent) return CELL_EFAULT;
++    u64* nread_out = (u64*)gptr(nread);
++    if (!ent || !nread_out) return CELL_EFAULT;
++
++    cellfs_table_lock();
++    if (!s_dirs[fd].in_use) {
++        cellfs_table_unlock();
++        return CELL_FS_ERROR_EBADF;
++    }
+ 
+ #ifdef _WIN32
+     if (s_dirs[fd].done) {
+-        *(u64*)gptr(nread) = 0;
++        cellfs_table_unlock();
++        *nread_out = 0;
+         return CELL_OK;
+     }
+ 
+     if (!s_dirs[fd].first_read) {
+         if (!FindNextFileA(s_dirs[fd].find_handle, &s_dirs[fd].find_data)) {
+             s_dirs[fd].done = 1;
+-            *(u64*)gptr(nread) = 0;
++            cellfs_table_unlock();
++            *nread_out = 0;
+             return CELL_OK;
+         }
+     }
+@@ -871,12 +1034,14 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
+             CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1);
+     ent->d_name[CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1] = '\0';
+     ent->d_namlen = (u8)strlen(ent->d_name);
++    cellfs_table_unlock();
+ 
+-    *(u64*)gptr(nread) = ps3_bswap64(sizeof(CellFsDirent));
++    *nread_out = ps3_bswap64(sizeof(CellFsDirent));
+ #else
+     struct dirent* de = readdir(s_dirs[fd].host_dir);
+     if (!de) {
+-        *(u64*)gptr(nread) = 0;
++        cellfs_table_unlock();
++        *nread_out = 0;
+         return CELL_OK;
+     }
+ 
+@@ -891,8 +1056,9 @@ s32 cellFsReaddir(CellFsDir fd, CellFsDirent* entry, u64* nread)
+     strncpy(ent->d_name, de->d_name, CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1);
+     ent->d_name[CELL_FS_MAX_FS_FILE_NAME_LENGTH - 1] = '\0';
+     ent->d_namlen = (u8)strlen(ent->d_name);
++    cellfs_table_unlock();
+ 
+-    *(u64*)gptr(nread) = ps3_bswap64(sizeof(CellFsDirent));
++    *nread_out = ps3_bswap64(sizeof(CellFsDirent));
+ #endif
+ 
+     return CELL_OK;
+@@ -903,22 +1069,31 @@ s32 cellFsClosedir(CellFsDir fd)
+ {
+     printf("[cellFs] Closedir(fd=%d)\n", fd);
+ 
+-    if (fd < 0 || fd >= MAX_OPEN_DIRS || !s_dirs[fd].in_use)
++    if (fd < 0 || fd >= MAX_OPEN_DIRS)
+         return CELL_FS_ERROR_EBADF;
+ 
+-#ifdef _WIN32
+-    if (s_dirs[fd].find_handle != INVALID_HANDLE_VALUE) {
+-        FindClose(s_dirs[fd].find_handle);
+-        s_dirs[fd].find_handle = INVALID_HANDLE_VALUE;
++    cellfs_table_lock();
++    if (!s_dirs[fd].in_use) {
++        cellfs_table_unlock();
++        return CELL_FS_ERROR_EBADF;
+     }
++
++#ifdef _WIN32
++    HANDLE h = s_dirs[fd].find_handle;
++    s_dirs[fd].find_handle = INVALID_HANDLE_VALUE;
++    s_dirs[fd].in_use = 0;
++    cellfs_table_unlock();
++    if (h != INVALID_HANDLE_VALUE)
++        FindClose(h);
+ #else
+-    if (s_dirs[fd].host_dir) {
+-        closedir(s_dirs[fd].host_dir);
+-        s_dirs[fd].host_dir = NULL;
+-    }
++    DIR* d = s_dirs[fd].host_dir;
++    s_dirs[fd].host_dir = NULL;
++    s_dirs[fd].in_use = 0;
++    cellfs_table_unlock();
++    if (d)
++        closedir(d);
+ #endif
+ 
+-    s_dirs[fd].in_use = 0;
+     return CELL_OK;
+ }
+ 
+@@ -960,9 +1135,9 @@ s32 cellFsRename(const char* from, const char* to)
+     char host_from[CELL_FS_MAX_FS_PATH_LENGTH];
+     char host_to[CELL_FS_MAX_FS_PATH_LENGTH];
+ 
+-    if (translate_path(gpath(from), host_from, sizeof(host_from)) != 0)
++    if (translate_path_ex(gpath(from), host_from, sizeof(host_from), 0) != 0)
+         return (s32)CELL_ENOENT;
+-    if (translate_path(gpath(to), host_to, sizeof(host_to)) != 0)
++    if (translate_path_ex(gpath(to), host_to, sizeof(host_to), 0) != 0)
+         return (s32)CELL_ENOENT;
+ 
+     ensure_parent_dirs(host_to);
+@@ -979,14 +1154,22 @@ s32 cellFsRename(const char* from, const char* to)
+         if (to_guest && (strncmp(to_guest, "/dev_hdd0/", 10) == 0 || strncmp(to_guest, "/dev_hdd1/", 10) == 0) &&
+             !(legacy && *legacy && *legacy != '0')) {
+             const DWORD to_attr = GetFileAttributesA(host_to), from_attr = GetFileAttributesA(host_from);
+-            if (to_attr != INVALID_FILE_ATTRIBUTES && !(to_attr & FILE_ATTRIBUTE_DIRECTORY) &&
+-                from_attr != INVALID_FILE_ATTRIBUTES && !(from_attr & FILE_ATTRIBUTE_DIRECTORY)) {
+-                if (to_attr & FILE_ATTRIBUTE_READONLY) SetFileAttributesA(host_to, to_attr & ~FILE_ATTRIBUTE_READONLY);
+-                if (!MoveFileExA(host_from, host_to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED)) {
+-                    printf("[cellFs] Rename: replacing '%s' failed (error %lu)\n", host_to, (unsigned long)GetLastError());
+-                    return (s32)CELL_ENOENT;
++            if (from_attr != INVALID_FILE_ATTRIBUTES && !(from_attr & FILE_ATTRIBUTE_DIRECTORY) &&
++                (to_attr == INVALID_FILE_ATTRIBUTES || !(to_attr & FILE_ATTRIBUTE_DIRECTORY))) {
++                if (to_attr != INVALID_FILE_ATTRIBUTES && (to_attr & FILE_ATTRIBUTE_READONLY))
++                    SetFileAttributesA(host_to, to_attr & ~FILE_ATTRIBUTE_READONLY);
++                DWORD last_err = 0;
++                for (int attempt = 0; attempt < 5; attempt++) {
++                    if (MoveFileExA(host_from, host_to,
++                                    MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED | MOVEFILE_WRITE_THROUGH))
++                        return CELL_OK;
++                    last_err = GetLastError();
++                    if (last_err != ERROR_SHARING_VIOLATION && last_err != ERROR_ACCESS_DENIED)
++                        break;
++                    Sleep(5);
+                 }
+-                return CELL_OK;
++                printf("[cellFs] Rename: replacing '%s' failed (error %lu)\n", host_to, (unsigned long)last_err);
++                return (s32)CELL_ENOENT;
+             }
+         }
+     }
+@@ -1010,9 +1193,17 @@ s32 cellFsUnlink(const char* path)
+         return CELL_EFAULT;
+ 
+     char host_path[CELL_FS_MAX_FS_PATH_LENGTH];
+-    if (translate_path(gpath(path), host_path, sizeof(host_path)) != 0)
++    if (translate_path_ex(gpath(path), host_path, sizeof(host_path), 0) != 0)
+         return (s32)CELL_ENOENT;
+ 
++#ifdef _WIN32
++    {
++        DWORD attr = GetFileAttributesA(host_path);
++        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY))
++            SetFileAttributesA(host_path, attr & ~FILE_ATTRIBUTE_READONLY);
++    }
++#endif
++
+     if (remove(host_path) != 0) {
+         printf("[cellFs] Unlink: remove('%s') failed: %s\n", host_path, strerror(errno));
+         return (s32)CELL_ENOENT;
+diff --git a/libs/system/cellSaveData.c b/libs/system/cellSaveData.c
+index bac88bc..ba2bddd 100644
+--- a/libs/system/cellSaveData.c
++++ b/libs/system/cellSaveData.c
+@@ -42,11 +42,96 @@
+ #  include <unistd.h>
+ #  include <dirent.h>
+ #  include <sys/types.h>
++#  include <pthread.h>
+ #  define HOST_MKDIR(p) mkdir(p, 0755)
+ #  define HOST_STAT     stat
+ #  define HOST_STAT_T   struct stat
+ #endif
+ 
++/* Serialize top-level save/load flows because they share the single guest
++ * scratch bump allocator (s_scratch_*) and host file state. */
++#ifdef _WIN32
++static SRWLOCK s_savedata_lock = SRWLOCK_INIT;
++static void savedata_op_lock(void)   { AcquireSRWLockExclusive(&s_savedata_lock); }
++static void savedata_op_unlock(void) { ReleaseSRWLockExclusive(&s_savedata_lock); }
++#else
++static pthread_mutex_t s_savedata_lock = PTHREAD_MUTEX_INITIALIZER;
++static void savedata_op_lock(void)   { pthread_mutex_lock(&s_savedata_lock); }
++static void savedata_op_unlock(void) { pthread_mutex_unlock(&s_savedata_lock); }
++#endif
++
++static int savedata_flush_fp(FILE* fp)
++{
++    if (!fp) return -1;
++    if (fflush(fp) != 0) return -1;
++#ifdef _WIN32
++    intptr_t osf = _get_osfhandle(_fileno(fp));
++    if (osf != -1 && !FlushFileBuffers((HANDLE)osf))
++        return -1;
++#else
++    if (fsync(fileno(fp)) != 0 && errno != EINVAL && errno != EROFS)
++        return -1;
++#endif
++    return 0;
++}
++
++/* Write a complete file atomically via a same-directory temp file, OS flush,
++ * and replace-on-rename so a hang, crash, or forced exit never leaves a
++ * truncated or half-written save file on disk. */
++static int savedata_write_atomic(const char* path, const void* data, size_t len)
++{
++    static volatile unsigned s_tmp_seq = 0;
++    unsigned seq = __atomic_add_fetch(&s_tmp_seq, 1u, __ATOMIC_RELAXED);
++    char tmp_path[1088];
++    int tn = snprintf(tmp_path, sizeof(tmp_path), "%s.ps3tmp.%u", path, seq);
++    if (tn < 0 || (size_t)tn >= sizeof(tmp_path))
++        return -1;
++
++    FILE* fp = fopen(tmp_path, "wb");
++    if (!fp)
++        return -1;
++
++    int failed = 0;
++    if (len > 0 && fwrite(data, 1, len, fp) != len)
++        failed = 1;
++    if (!failed && savedata_flush_fp(fp) != 0)
++        failed = 1;
++    if (fclose(fp) != 0)
++        failed = 1;
++
++    if (failed) {
++        remove(tmp_path);
++        return -1;
++    }
++
++#ifdef _WIN32
++    DWORD attr = GetFileAttributesA(path);
++    if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_READONLY))
++        SetFileAttributesA(path, attr & ~FILE_ATTRIBUTE_READONLY);
++    int moved = 0;
++    for (int attempt = 0; attempt < 5; attempt++) {
++        if (MoveFileExA(tmp_path, path, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
++            moved = 1;
++            break;
++        }
++        DWORD err = GetLastError();
++        if (err != ERROR_SHARING_VIOLATION && err != ERROR_ACCESS_DENIED)
++            break;
++        Sleep(5);
++    }
++    if (!moved) {
++        remove(tmp_path);
++        return -1;
++    }
++#else
++    if (rename(tmp_path, path) != 0) {
++        remove(tmp_path);
++        return -1;
++    }
++#endif
++    return 0;
++}
++
+ /* ---------------------------------------------------------------------------
+  * Internal helpers
+  * -----------------------------------------------------------------------*/
+@@ -252,12 +337,19 @@ static s32 marshal_cbresult_read_result(uint32_t addr)
+  * the title's pager knew nothing of: Gran Turismo 6 loads its save into a buffer in such a region, frees it, and
+  * later maps its car database (SPECDB) over the same addresses; the pages never faulted, the database read the save
+  * data left there instead of the file, every query came back empty and the menu script failed at load. */
+-static void savedata_touch(void* buf, size_t len)
++static void savedata_touch(void* buf, size_t len, int write_access)
+ {
+     volatile uint8_t* p = (volatile uint8_t*)buf;
+     if (!p || !len) return;
+-    for (size_t o = 0; o < len; o += 0x1000) p[o] = p[o];
+-    p[len - 1] = p[len - 1];
++    if (write_access) {
++        for (size_t o = 0; o < len; o += 0x1000) p[o] = p[o];
++        p[len - 1] = p[len - 1];
++    } else {
++        uint8_t sink = 0;
++        for (size_t o = 0; o < len; o += 0x1000) sink ^= p[o];
++        sink ^= p[len - 1];
++        (void)sink;
++    }
+ }
+ 
+ /* Preserve callback-updated userdata and read the requested operation back
+@@ -532,7 +624,8 @@ static u32 enumerate_save_dirs(const char* prefix, CellSaveDataDirList* dirList,
+ /* System metadata belongs to the service, not the guest file list. */
+ static int savedata_system_file(const char* name)
+ {
+-    return !strcmp(name, "PARAM.SFO") || !strcmp(name, "PARAM.PFD");
++    return !strcmp(name, "PARAM.SFO") || !strcmp(name, "PARAM.PFD") ||
++           strstr(name, ".ps3tmp") != NULL;
+ }
+ 
+ static u32 savedata_content_type(const char* name)
+@@ -578,8 +671,42 @@ static void pfd_add(const char* save_path, const char* name)
+     if (pfd_has(save_path, name)) return;
+     char path[1024];
+     pfd_path(save_path, path, sizeof(path));
+-    FILE* fp = fopen(path, "ab");
+-    if (fp) { fprintf(fp, "%s\n", name); fclose(fp); }
++
++    size_t old_len = 0;
++    char* existing = NULL;
++    FILE* fp = fopen(path, "rb");
++    if (fp) {
++        if (fseek(fp, 0, SEEK_END) == 0) {
++            long sz = ftell(fp);
++            if (sz > 0 && sz < 65536) {
++                rewind(fp);
++                existing = (char*)malloc((size_t)sz);
++                if (existing) {
++                    old_len = fread(existing, 1, (size_t)sz, fp);
++                }
++            }
++        }
++        fclose(fp);
++    }
++
++    size_t name_len = strlen(name);
++    int need_nl = (old_len > 0 && existing && existing[old_len - 1] != '\n') ? 1 : 0;
++    size_t total = old_len + (size_t)need_nl + name_len + 1;
++    char* buf = (char*)malloc(total);
++    if (buf) {
++        size_t pos = 0;
++        if (existing && old_len > 0) {
++            memcpy(buf, existing, old_len);
++            pos = old_len;
++        }
++        if (need_nl) buf[pos++] = '\n';
++        memcpy(buf + pos, name, name_len);
++        pos += name_len;
++        buf[pos++] = '\n';
++        savedata_write_atomic(path, buf, pos);
++        free(buf);
++    }
++    free(existing);
+ }
+ 
+ static u32 savedata_file_type(const char* save_path, const char* name)
+@@ -588,6 +715,18 @@ static u32 savedata_file_type(const char* save_path, const char* name)
+     return t == CELL_SAVEDATA_FILETYPE_NORMALFILE && pfd_has(save_path, name)
+          ? CELL_SAVEDATA_FILETYPE_SECUREFILE : t;
+ }
++
++#ifdef _WIN32
++static s64 savedata_filetime_to_unix(const FILETIME* ft)
++{
++    ULARGE_INTEGER uli;
++    uli.LowPart  = ft->dwLowDateTime;
++    uli.HighPart = ft->dwHighDateTime;
++    if (uli.QuadPart < 116444736000000000ULL)
++        return 0;
++    return (s64)((uli.QuadPart / 10000000ULL) - 11644473600ULL);
++}
++#endif
+ 
+ /* Enumerate files in a save directory. Returns count, fills fileList up to max. */
+ static u32 enumerate_save_files(const char* save_path,
+@@ -615,7 +754,10 @@ static u32 enumerate_save_files(const char* save_path,
+                 ULARGE_INTEGER sz;
+                 sz.HighPart = fd.nFileSizeHigh;
+                 sz.LowPart  = fd.nFileSizeLow;
+-                fileList[count].st_size = (u64)sz.QuadPart;
++                fileList[count].st_size  = (u64)sz.QuadPart;
++                fileList[count].st_atime = savedata_filetime_to_unix(&fd.ftLastAccessTime);
++                fileList[count].st_mtime = savedata_filetime_to_unix(&fd.ftLastWriteTime);
++                fileList[count].st_ctime = savedata_filetime_to_unix(&fd.ftCreationTime);
+             }
+             count++;
+         } while (FindNextFileA(hFind, &fd));
+@@ -709,14 +851,20 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+         }
+         if (set->fileOffset > 0) {
+ #ifdef _MSC_VER
+-            _fseeki64(fp, (long long)set->fileOffset, SEEK_SET);
++            if (_fseeki64(fp, (long long)set->fileOffset, SEEK_SET) != 0) {
++                fclose(fp);
++                return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
++            }
+ #else
+-            fseeko(fp, (off_t)set->fileOffset, SEEK_SET);
++            if (fseeko(fp, (off_t)set->fileOffset, SEEK_SET) != 0) {
++                fclose(fp);
++                return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
++            }
+ #endif
+         }
+         size_t read_size = (size_t)set->fileSize;
+         if (read_size > set->fileBufSize) read_size = set->fileBufSize;
+-        savedata_touch(set->fileBuf, read_size);
++        savedata_touch(set->fileBuf, read_size, 1);
+         size_t got = fread(set->fileBuf, 1, read_size, fp);
+         int failed = ferror(fp);
+         if (fclose(fp) != 0) failed = 1;
+@@ -726,32 +874,54 @@ static s32 process_file_op(const char* save_path, CellSaveDataFileSet* set)
+     case CELL_SAVEDATA_FILEOP_WRITE:
+     case CELL_SAVEDATA_FILEOP_WRITE_NOTRUNC: {
+         ensure_dirs(save_path);
+-        const char* mode;
++        size_t write_size = (size_t)set->fileSize;
++        if (write_size > set->fileBufSize) write_size = set->fileBufSize;
++        savedata_touch(set->fileBuf, write_size, 0);
++
+         if (set->fileOperation == CELL_SAVEDATA_FILEOP_WRITE && set->fileOffset == 0) {
+-            mode = "wb";
+-        } else {
+-            mode = "r+b";
++            if (savedata_write_atomic(file_path, set->fileBuf, write_size) != 0) {
++                printf("[cellSaveData] file write: atomic write failed for '%s'\n", file_path);
++                return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
++            }
++            if (set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
++                pfd_add(save_path, name);
++            return (s32)write_size;
+         }
+-        FILE* fp = fopen(file_path, mode);
+-        if (!fp) {
++
++        FILE* fp = fopen(file_path, "r+b");
++        if (!fp && errno == ENOENT) {
+             fp = fopen(file_path, "wb");
+         }
+         if (!fp) {
+-            printf("[cellSaveData] file write: cannot open '%s'\n", file_path);
++            printf("[cellSaveData] file write: cannot open '%s' (errno=%d)\n", file_path, errno);
+             return CELL_SAVEDATA_ERROR_ACCESS_ERROR;
+         }
++        int failed = 0;
+         if (set->fileOffset > 0) {
+ #ifdef _MSC_VER
+-            _fseeki64(fp, (long long)set->fileOffset, SEEK_SET);
++            if (_fseeki64(fp, (long long)set->fileOffset, SEEK_SET) != 0) failed = 1;
+ #else
+-            fseeko(fp, (off_t)set->fileOffset, SEEK_SET);
++            if (fseeko(fp, (off_t)set->fileOffset, SEEK_SET) != 0) failed = 1;
+ #endif
+         }
+-        size_t write_size = (size_t)set->fileSize;
+-        if (write_size > set->fileBufSize) write_size = set->fileBufSize;
+-        savedata_touch(set->fileBuf, write_size);
+-        size_t wrote = fwrite(set->fileBuf, 1, write_size, fp);
+-        int failed = wrote != write_size;
++        size_t wrote = 0;
++        if (!failed) {
++            wrote = fwrite(set->fileBuf, 1, write_size, fp);
++            if (wrote != write_size) failed = 1;
++        }
++        if (!failed && set->fileOperation == CELL_SAVEDATA_FILEOP_WRITE) {
++            if (fflush(fp) != 0) {
++                failed = 1;
++            } else {
++                u64 new_end = (u64)set->fileOffset + (u64)wrote;
++#ifdef _WIN32
++                if (_chsize_s(_fileno(fp), (long long)new_end) != 0) failed = 1;
++#else
++                if (ftruncate(fileno(fp), (off_t)new_end) != 0) failed = 1;
++#endif
++            }
++        }
++        if (!failed && savedata_flush_fp(fp) != 0) failed = 1;
+         if (fclose(fp) != 0) failed = 1;
+         if (!failed && set->fileType == CELL_SAVEDATA_FILETYPE_SECUREFILE)
+             pfd_add(save_path, name);
+@@ -798,10 +968,7 @@ static void write_param_sfo(const char* save_path, const CellSaveDataSystemFileP
+     size_t n = ps3_psf_build(buf, sizeof buf, dir, title, sub, detail, param->attribute, lp);
+     if (!n) return;
+ 
+-    FILE* fp = fopen(sfo_path, "wb");
+-    if (!fp) return;
+-    fwrite(buf, 1, n, fp);
+-    fclose(fp);
++    savedata_write_atomic(sfo_path, buf, n);
+ }
+ 
+ /* Read PARAM.SFO: a binary PSF, or the old simplified text file that earlier builds wrote (existing saves keep
+@@ -875,15 +1042,27 @@ static s32 savedata_execute_run(const char* dirName, int is_save,
+                                 CellSaveDataFileCallback funcFile,
+                                 void* userdata);
+ 
++static s32 savedata_execute_locked(const char* dirName, int is_save,
++                                    CellSaveDataSetBuf* setBuf,
++                                    CellSaveDataStatCallback funcStat,
++                                    CellSaveDataFileCallback funcFile,
++                                    void* userdata)
++{
++    __atomic_add_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
++    const s32 r = savedata_execute_run(dirName, is_save, setBuf, funcStat, funcFile, userdata);
++    __atomic_sub_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
++    return r;
++}
++
+ static s32 savedata_execute(const char* dirName, int is_save,
+                              CellSaveDataSetBuf* setBuf,
+                              CellSaveDataStatCallback funcStat,
+                              CellSaveDataFileCallback funcFile,
+                              void* userdata)
+ {
+-    __atomic_add_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
+-    const s32 r = savedata_execute_run(dirName, is_save, setBuf, funcStat, funcFile, userdata);
+-    __atomic_sub_fetch(&s_savedata_busy, 1, __ATOMIC_ACQ_REL);
++    savedata_op_lock();
++    const s32 r = savedata_execute_locked(dirName, is_save, setBuf, funcStat, funcFile, userdata);
++    savedata_op_unlock();
+     return r;
+ }
+ 
+@@ -1074,23 +1253,27 @@ s32 cellSaveDataListSave2(u32 version, CellSaveDataSetList* setList,
+     memset(&listSet, 0, sizeof(listSet));
+ 
+     char selectedDir[64];
++    savedata_op_lock();
+     cbResult.result = dispatch_func_select((uint32_t)(uintptr_t)funcList, dirList,
+                                           listGet.dirListNum, (uint32_t)(uintptr_t)setBuf, 1,
+                                           (uint32_t)(uintptr_t)userdata, "funcList", selectedDir);
+     (void)listSet;
+ 
+     if (cbResult.result < 0) {
++        savedata_op_unlock();
+         free(dirList);
+         return CELL_SAVEDATA_ERROR_CBRESULT;
+     }
+     if (!selectedDir[0] && dirCount > 0)
+         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);
+     if (!selectedDir[0]) {
++        savedata_op_unlock();
+         free(dirList);
+         return CELL_SAVEDATA_ERROR_NODATA;
+     }
+ 
+-    s32 result = savedata_execute(selectedDir, 1, setBuf, funcStat, funcFile, userdata);
++    s32 result = savedata_execute_locked(selectedDir, 1, setBuf, funcStat, funcFile, userdata);
++    savedata_op_unlock();
+     free(dirList);
+     return result;
+ }
+@@ -1134,23 +1317,27 @@ s32 cellSaveDataListLoad2(u32 version, CellSaveDataSetList* setList,
+     memset(&listSet, 0, sizeof(listSet));
+ 
+     char selectedDir[64];
++    savedata_op_lock();
+     cbResult.result = dispatch_func_select((uint32_t)(uintptr_t)funcList, dirList,
+                                           listGet.dirListNum, (uint32_t)(uintptr_t)setBuf, 0,
+                                           (uint32_t)(uintptr_t)userdata, "funcList", selectedDir);
+     (void)listSet;
+ 
+     if (cbResult.result < 0) {
++        savedata_op_unlock();
+         free(dirList);
+         return CELL_SAVEDATA_ERROR_CBRESULT;
+     }
+     if (!selectedDir[0] && dirCount > 0)
+         strncpy(selectedDir, dirList[0].dirName, sizeof selectedDir - 1);
+     if (!selectedDir[0]) {
++        savedata_op_unlock();
+         free(dirList);
+         return CELL_SAVEDATA_ERROR_NODATA;
+     }
+ 
+-    s32 result = savedata_execute(selectedDir, 0, setBuf, funcStat, funcFile, userdata);
++    s32 result = savedata_execute_locked(selectedDir, 0, setBuf, funcStat, funcFile, userdata);
++    savedata_op_unlock();
+     free(dirList);
+     return result;
+ }
+@@ -1171,10 +1358,10 @@ static void savedata_reject_log(const char* fn, const char* why, int rc)
+ #define SAVEDATA_REJECT(rc, why) \
+     do { savedata_reject_log(__func__, (why), (rc)); return (rc); } while (0)
+ 
+-static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
+-                         CellSaveDataSetBuf* setBuf, CellSaveDataFixedCallback funcFixed,
+-                         CellSaveDataStatCallback funcStat, CellSaveDataFileCallback funcFile,
+-                         void* userdata)
++static s32 savedata_fixed_locked(int is_save, CellSaveDataSetList* setList,
++                                 CellSaveDataSetBuf* setBuf, CellSaveDataFixedCallback funcFixed,
++                                 CellSaveDataStatCallback funcStat, CellSaveDataFileCallback funcFile,
++                                 void* userdata)
+ {
+     if (!setList || !setBuf || !funcFixed)
+         SAVEDATA_REJECT(CELL_SAVEDATA_ERROR_PARAM, "setList/setBuf/funcFixed is NULL");
+@@ -1237,8 +1424,19 @@ static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
+     memcpy(directory, name, len + 1);
+     printf("[cellSaveData] %s: proceeding with dir='%s' (%u listed)\n",
+            __func__, directory, listed);
+-    return savedata_execute(directory, is_save, setBuf, funcStat, funcFile,
+-                            (void*)(uintptr_t)vm_read32(cb + 16));
++    return savedata_execute_locked(directory, is_save, setBuf, funcStat, funcFile,
++                                   (void*)(uintptr_t)vm_read32(cb + 16));
++}
++
++static s32 savedata_fixed(int is_save, CellSaveDataSetList* setList,
++                         CellSaveDataSetBuf* setBuf, CellSaveDataFixedCallback funcFixed,
++                         CellSaveDataStatCallback funcStat, CellSaveDataFileCallback funcFile,
++                         void* userdata)
++{
++    savedata_op_lock();
++    const s32 r = savedata_fixed_locked(is_save, setList, setBuf, funcFixed, funcStat, funcFile, userdata);
++    savedata_op_unlock();
++    return r;
+ }
+ 
+ s32 cellSaveDataFixedSave2(u32 version, CellSaveDataSetList* setList,
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index 70c027d..7e7d348 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -60,6 +60,8 @@ extern "C" void ydkj_host_bt(const char* tag);
+ #ifdef _WIN32
+ #  define FS_SEEK64(f, o, w) _fseeki64((f), (int64_t)(o), (w))
+ #  define FS_TELL64(f)       ((int64_t)_ftelli64(f))
++#  define HOST_LOCKFILE(f)   _lock_file(f)
++#  define HOST_UNLOCKFILE(f) _unlock_file(f)
+ typedef struct _stat64 fs_stat64_t;
+ /* _stat64 rejects a trailing slash (MinGW's stat wrapper stripped it). */
+ static int FS_STAT64(const char* p, fs_stat64_t* s)
+@@ -74,6 +76,8 @@ static int FS_STAT64(const char* p, fs_stat64_t* s)
+ #  define FS_SEEK64(f, o, w) fseeko((f), (off_t)(o), (w))
+ #  define FS_TELL64(f)       ((int64_t)ftello(f))
+ #  define FS_STAT64(p, s)    stat((p), (s))
++#  define HOST_LOCKFILE(f)   flockfile(f)
++#  define HOST_UNLOCKFILE(f) funlockfile(f)
+ typedef struct stat fs_stat64_t;
+ #endif
+ 
+@@ -565,11 +569,13 @@ static void cellFsRead(ppu_context* ctx)
+     FILE* f = fd_file(fd);
+     if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+     uint64_t raw_nbytes = ctx->gpr[5];
+-    long fpos_before = ftell(f);
+     if (ppu_vm_size && (uint64_t)buf + nbytes > ppu_vm_size) nbytes = ppu_vm_size - buf;
+     fs_prefault(buf, nbytes);
++    HOST_LOCKFILE(f);
++    long fpos_before = ftell(f);
+     fs_set_dir(fd, f, 1);
+     size_t n = fread(vm_base + buf, 1, (size_t)nbytes, f);   /* raw bytes, no swap */
++    HOST_UNLOCKFILE(f);
+     fs_guest_chain_read(ctx, fd, fpos_before, nbytes, n, buf);
+     /* PS3_FSLOG_EOF=<fd>,<bytes>: report end-of-file past <bytes> on one descriptor.
+      * The intro cinematic is 28 seconds and this port renders it at a few frames
+@@ -638,8 +644,10 @@ static void cellFsWrite(ppu_context* ctx)
+     FILE* f = fd_file(fd);
+     if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+     fs_prefault(buf, nbytes);   /* kernel READS the buffer; same reserved-page trap */
++    HOST_LOCKFILE(f);
+     fs_set_dir(fd, f, 2);
+     size_t n = fwrite(vm_base + buf, 1, (size_t)nbytes, f);
++    HOST_UNLOCKFILE(f);
+     /* DIAGNOSTIC (PS3_FSLOG_BT=1): dump the guest back-chain when the game logs the
+      * render-config failure, to locate setScreenRenderTargetInternal & the config obj. */
+     if (getenv("PS3_FSLOG_BT") && buf && nbytes > 0 && nbytes < 4096 && vm_base) {
+@@ -722,8 +730,10 @@ static void cellFsLseek(ppu_context* ctx)
+     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
+         fprintf(stderr, "[fs] lseek fd=%d off=%lld whence=%u  (by %s)\n", fd, (long long)off, wh, w); }
+     int worigin = (wh == CELL_FS_SEEK_END) ? SEEK_END : (wh == CELL_FS_SEEK_CUR) ? SEEK_CUR : SEEK_SET;
++    HOST_LOCKFILE(f);
+     FS_SEEK64(f, off, worigin);
+     int64_t p = FS_TELL64(f);
++    HOST_UNLOCKFILE(f);
+     if (pos_ptr) vm_write64(pos_ptr, (uint64_t)p);
+     ctx->gpr[3] = CELL_OK;
+ }
+@@ -779,10 +789,12 @@ static void cellFsFstat(ppu_context* ctx)
+     if (!f) { ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return; }
+     if (getenv("FS_CALLER")) { char w[64]="?"; ppu_guest_caller(w,sizeof w);
+         fprintf(stderr, "[fs] fstat fd=%d  (by %s)\n", fd, w); }
++    HOST_LOCKFILE(f);
+     int64_t cur = FS_TELL64(f);
+     FS_SEEK64(f, 0, SEEK_END);
+     int64_t sz = FS_TELL64(f);
+     FS_SEEK64(f, cur, SEEK_SET);
++    HOST_UNLOCKFILE(f);
+     /* FS_FSTAT_CAP=<bytes>: DIAGNOSTIC. Report a smaller size than the file
+      * has. You Don't Know Jack reads a 100 KB archive whole but only probes
+      * (open/fstat/close) its 500 KB and 2.4 MB ones; if that branch is driven
+@@ -1007,13 +1019,9 @@ static void cellFsSdataOpenByFd(ppu_context* ctx)
+ #ifdef _WIN32
+ #  define HOST_FSEEK64(f,off) _fseeki64((f), (__int64)(off), SEEK_SET)
+ #  define HOST_FTELL64(f)     _ftelli64(f)
+-#  define HOST_LOCKFILE(f)    _lock_file(f)
+-#  define HOST_UNLOCKFILE(f)  _unlock_file(f)
+ #else
+ #  define HOST_FSEEK64(f,off) fseeko((f), (off_t)(off), SEEK_SET)
+ #  define HOST_FTELL64(f)     ftello(f)
+-#  define HOST_LOCKFILE(f)    flockfile(f)
+-#  define HOST_UNLOCKFILE(f)  funlockfile(f)
+ #endif
+ 
+ static uint32_t guest_be32(uint32_t a)
+@@ -1097,7 +1105,7 @@ static void fs_rw_with_offset(ppu_context* ctx, int writing)
+         ctx->gpr[3] = (uint64_t)(int64_t)CELL_FS_EIO; return;   /* as cellFsRead answers a bad fd here */
+     }
+     if (ppu_vm_size && (uint64_t)buf + size > ppu_vm_size) size = ppu_vm_size - buf;
+-    if (!writing) fs_prefault(buf, size);
++    fs_prefault(buf, size);
+     size_t n = 0;
+     int at_eof = 0, io_err = 0, seek_ok = 0;
+     HOST_LOCKFILE(f);
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index ec34e3f..3d64f3d 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -978,6 +978,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * the lock; any write the copy misses ends that reservation (see
+          * spu_coh_reserve_fast). Anything else takes the lock as before. */
+         const int llar_fast = spu_coh_reserve_fast(ctx, ea);
++        const uint64_t llar_seq = llar_fast ? spu_lockline_seq() : 0ull;
+         if (!llar_fast) {
+             spu_lockline_lock();
+             /* Tell the PPU store paths this line is live, so a store into it goes
+@@ -1003,23 +1004,35 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * same instant. Copying the snapshot from `ls` restores that property,
+          * and a store that lands after the read now leaves BOTH stale -- which
+          * is what makes the lost-reservation event fire. */
+-        memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */
+-        spu_ls_code_store_check(ctx, (uint32_t)(ls - ctx->ls), MFC_ATOMIC_LINE);
+-        /* Snapshot from `ls`, NOT a second read of `mem`. Hardware GETLLAR is a
+-         * single atomic 128-byte read, so the reserved data and the reservation
+-         * come from the same instant. Reading guest memory twice lets a PPU store
+-         * land between them, leaving the SPU a STALE line and a FRESH snapshot --
+-         * and then both halves of the wait fail: the SPU compares its stale copy,
+-         * sees produced == consumed and sleeps on MFC_LLR_LOST_EVENT, while the
+-         * reservation poll compares memory against a snapshot that already holds
+-         * the new value, finds no difference, and never raises the event. Nobody
+-         * wakes anybody. Snapshotting from `ls` makes a later store leave BOTH
+-         * stale, which is exactly what makes the lost-reservation event fire. */
+-        memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
++        if (!llar_fast || (llar_seq & 1ull) == 0) {
++            memcpy(ls, mem, MFC_ATOMIC_LINE);              /* line -> local store */
++            spu_ls_code_store_check(ctx, (uint32_t)(ls - ctx->ls), MFC_ATOMIC_LINE);
++            memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);   /* snapshot for compare */
++        }
+         /* MFC_RdAtomicStat after a GETLLAR reads 4 (GETLLAR complete), not 0:
+          * Havok's SPU allocator (GH3 collide task, LS 0xA66C) re-issues the
+          * GETLLAR until that bit is set, and spun forever on 0. PUTLLUC is 2. */
+-        if (!llar_fast) { ctx->resv_ea = ea; ctx->resv_valid = 1; }   /* the fast path published it already */
++        if (llar_fast) {
++            /* Ensure no lock-line writer overlapped the unlocked 128-byte copy
++             * above. If a writer was active (seqlock odd/changed) or our
++             * reservation was dropped, redo GETLLAR under the lock-line lock so
++             * LS always sees an atomic 128-byte snapshot. */
++            __atomic_thread_fence(__ATOMIC_ACQUIRE);
++            if ((llar_seq & 1ull) != 0 || spu_lockline_seq() != llar_seq ||
++                !__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE)) {
++                spu_lockline_lock();
++                spu_coh_reserve(ctx, ea);
++                memcpy(ls, mem, MFC_ATOMIC_LINE);
++                spu_ls_code_store_check(ctx, (uint32_t)(ls - ctx->ls), MFC_ATOMIC_LINE);
++                memcpy(ctx->resv_line, ls, MFC_ATOMIC_LINE);
++                __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
++                __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELEASE);
++                spu_lockline_unlock();
++            }
++        } else {
++            __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
++            __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELEASE);
++        }
+         ctx->atomic_stat = 4;
+         ctx->dbg_getllar++;
+         /* A GETLLAR re-issued millions of times on one line is an SPU spin-wait
+@@ -1100,9 +1113,9 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+           if (b && (ea & ~127u) == (b & ~127u)) g_spu_putllc_sync_hit++; }
+         /* [Phase 6D-1] D1: a context with no live reservation can only fail. Skip the global lock-line lock for it;
+          * every statement of the failure path below still runs (resv_valid == 1 with another ea stays under the lock). */
+-        const int d1_nores = !__atomic_load_n(&ctx->resv_valid, __ATOMIC_RELAXED);
++        const int d1_nores = !__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE);
+         if (!d1_nores) spu_lockline_lock();
+-        if (!d1_nores && ctx->resv_valid && ctx->resv_ea == ea &&
++        if (!d1_nores && __atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE) && ctx->resv_ea == ea &&
+             memcmp(mem, ctx->resv_line, MFC_ATOMIC_LINE) == 0) {
+             { extern void spu_lockguard_check(spu_context*, uint32_t, const uint8_t*, uint32_t, const char*);
+               spu_lockguard_check(ctx, ea, ls, MFC_ATOMIC_LINE, "PUTLLC"); }
+@@ -1119,7 +1132,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+              * raise a self-LR: hardware CONSUMES the reservation on a
+              * successful PUTLLC, it does not report it lost. Already under the
+              * lock-line lock, which is what spu_coh_notify_write expects. */
+-            ctx->resv_valid = 0;
++            __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+             { static int s_w = -1;
+               if (s_w < 0) s_w = getenv("SPU_PUTLLC_WHY") ? 1 : 0;
+               if (s_w) { static unsigned long long n;
+@@ -1191,7 +1204,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+                       ctx->atomic_stat ? "FAIL" : "OK",
+                       ctx->gpr[0]._u32[0] & SPU_LS_MASK, ea); }
+         if (ring_rec) ring_rec->verdict = (uint8_t)ctx->atomic_stat;
+-        ctx->resv_valid = 0;                           /* reservation consumed */
++        __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE); /* reservation consumed */
+         spu_coh_live_end(ctx);                         /* [GT6 0166] its live-holder count ends here */
+         if (!d1_nores) spu_lockline_unlock();
+         if (ctx->atomic_stat == 0) {
+@@ -1212,7 +1225,7 @@ static int spu_mfc_atomic(spu_context* ctx, uint32_t cmd)
+          * reservation here would commit a PUTLLC against a snapshot this store
+          * has already overwritten. */
+         spu_coh_notify_write(ea);
+-        ctx->resv_valid = 0; ctx->atomic_stat = 2;   /* PUTLLUC complete */
++        __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE); ctx->atomic_stat = 2; /* PUTLLUC complete */
+         spu_coh_live_end(ctx);                         /* [GT6 0166] its live-holder count ends here */
+         spu_lockline_unlock();
+         spu_taskset_line_committed(ea & ~127u);
+@@ -1408,10 +1421,12 @@ static int yz_ch_block(void)
+  */
+ static void spu_resv_lost_poll(spu_context* ctx)
+ {
+-    if (!(ctx->event_mask & 0x400u) || !ctx->resv_valid) return;
+-    if (!vm_base || ctx->resv_ea == 0) return;
+-    if (memcmp(vm_base + ctx->resv_ea, ctx->resv_line, 128) != 0) {
+-        ctx->resv_valid = 0;
++    if (!(__atomic_load_n(&ctx->event_mask, __ATOMIC_RELAXED) & 0x400u) ||
++        !__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE)) return;
++    const uint32_t resv_ea = __atomic_load_n(&ctx->resv_ea, __ATOMIC_RELAXED);
++    if (!vm_base || resv_ea == 0) return;
++    if (memcmp(vm_base + resv_ea, ctx->resv_line, 128) != 0) {
++        __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+         SPU_EVENT_SET(ctx, 0x400u);
+     }
+ }
+@@ -1420,19 +1435,27 @@ static int spu_ch_ready(spu_context* ctx, uint32_t channel)
+ {
+     if (channel == SPU_RdEventStat) spu_resv_lost_poll(ctx);
+     switch (channel) {
+-    case SPU_RdInMbox:      return ctx->rcv_evt_n != 0 || ctx->ch_in_mbox.count != 0;
+-    case SPU_RdSigNotify1:  return ctx->ch_sig_notify[0].count != 0;
+-    case SPU_RdSigNotify2:  return ctx->ch_sig_notify[1].count != 0;
+-    case SPU_RdEventStat:   return (ctx->event_status & ctx->event_mask) != 0;
++    case SPU_RdInMbox:      return __atomic_load_n(&ctx->rcv_evt_n, __ATOMIC_ACQUIRE) != 0 ||
++                                   __atomic_load_n(&ctx->ch_in_mbox.count, __ATOMIC_ACQUIRE) != 0;
++    case SPU_RdSigNotify1:  return __atomic_load_n(&ctx->ch_sig_notify[0].count, __ATOMIC_ACQUIRE) != 0;
++    case SPU_RdSigNotify2:  return __atomic_load_n(&ctx->ch_sig_notify[1].count, __ATOMIC_ACQUIRE) != 0;
++    case SPU_RdEventStat:   return (__atomic_load_n(&ctx->event_status, __ATOMIC_ACQUIRE) &
++                                    __atomic_load_n(&ctx->event_mask, __ATOMIC_RELAXED)) != 0;
+     default:                return 1;   /* non-blocking channels: always ready */
+     }
+ }
+ 
+ /* Signal the per-SPU wait CV so a blocked spu_rdch re-checks its predicate.
+- * MUST be called by every producer AFTER it makes a read predicate true. */
++ * MUST be called by every producer AFTER it makes a read predicate true.
++ * Acquire/release ch_wait_lock first so a wakeup cannot slip between the
++ * waiter's spu_ch_ready() check and SleepConditionVariableSRW(). Lock order:
++ * spu_lockline_lock (if held) -> ch_wait_lock; spu_ch_wait never acquires
++ * spu_lockline_lock while holding ch_wait_lock. */
+ void spu_ch_wake(spu_context* ctx)
+ {
+     if (!ctx) return;
++    AcquireSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
++    ReleaseSRWLockExclusive((SRWLOCK*)&ctx->ch_wait_lock);
+     WakeAllConditionVariable((CONDITION_VARIABLE*)&ctx->ch_wait_cv);
+ }
+ 
+diff --git a/runtime/spu/spu_coh_bitmap.h b/runtime/spu/spu_coh_bitmap.h
+index 79bffe7..23189c8 100644
+--- a/runtime/spu/spu_coh_bitmap.h
++++ b/runtime/spu/spu_coh_bitmap.h
+@@ -30,15 +30,15 @@ extern "C" {
+ #define SPU_COH_LINE_SHIFT  7   /* 128-byte lines */
+ 
+ /* One bit per line over the 32-bit guest address space; spu_coherency.c
+- * publishes it on the first reservation and only ever sets bits. */
++ * publishes it on the first reservation and updates bits atomically. */
+ SPU_COH_SHARED const unsigned char* g_spu_coh_bits = 0;
+ 
+ static inline int spu_coh_line_reserved(uint32_t addr)
+ {
+-    const unsigned char* bits = g_spu_coh_bits;
++    const unsigned char* bits = __atomic_load_n(&g_spu_coh_bits, __ATOMIC_ACQUIRE);
+     if (!bits) return 0;
+     const uint32_t line = addr >> SPU_COH_LINE_SHIFT;
+-    return (bits[line >> 3] >> (line & 7)) & 1;
++    return (__atomic_load_n(&bits[line >> 3], __ATOMIC_RELAXED) >> (line & 7)) & 1;
+ }
+ 
+ #ifdef __cplusplus
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+index 74af1b1..665abbf 100644
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -33,6 +33,28 @@ extern "C" {
+  * exclusion semantics, now shared. MSVC uses a bounded polite spin loop;
+  * POSIX spins briefly and then parks on a mutex (see below).
+  * ===========================================================================*/
++/* Seqlock counter paired with the lock-line lock: odd while a lock-line
++ * critical section is active, even when idle. Lock-free GETLLAR reads this
++ * before and after its 128-byte memcpy so a concurrent writer's partial copy
++ * can never produce a torn 128-byte line in SPU local store. */
++static uint64_t s_lockline_seq = 0;
++
++uint64_t spu_lockline_seq(void)
++{
++    return __atomic_load_n(&s_lockline_seq, __ATOMIC_ACQUIRE);
++}
++
++static inline void spu_lockline_seq_enter(void)
++{
++    __atomic_store_n(&s_lockline_seq, s_lockline_seq + 1ull, __ATOMIC_RELEASE);
++    __atomic_thread_fence(__ATOMIC_RELEASE);
++}
++
++static inline void spu_lockline_seq_leave(void)
++{
++    __atomic_store_n(&s_lockline_seq, s_lockline_seq + 1ull, __ATOMIC_RELEASE);
++}
++
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+ #include <windows.h>   /* SwitchToThread */
+@@ -62,14 +84,15 @@ void spu_lockline_lock(void)
+             }
+         } while (g_lockline);
+     }
++    spu_lockline_seq_enter();
+ }
+-void spu_lockline_unlock(void) { _InterlockedExchange(&g_lockline, 0); }
++void spu_lockline_unlock(void) { spu_lockline_seq_leave(); _InterlockedExchange(&g_lockline, 0); }
+ #elif defined(_WIN32)
+ /* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
+ #include <stdatomic.h>
+ static atomic_flag g_lockline = ATOMIC_FLAG_INIT;
+-void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } }
+-void spu_lockline_unlock(void) { atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
++void spu_lockline_lock(void)   { while (atomic_flag_test_and_set_explicit(&g_lockline, memory_order_acquire)) { } spu_lockline_seq_enter(); }
++void spu_lockline_unlock(void) { spu_lockline_seq_leave(); atomic_flag_clear_explicit(&g_lockline, memory_order_release); }
+ #else
+ #include <pthread.h>
+ #include <time.h>
+@@ -106,16 +129,17 @@ static inline void spu_lockline_relax(void)
+ }
+ void spu_lockline_lock(void)
+ {
+-    if (!pthread_mutex_trylock(&g_lockline)) return;
++    if (!pthread_mutex_trylock(&g_lockline)) { spu_lockline_seq_enter(); return; }
+     const uint64_t give_up = spu_lockline_now_ns() + 20000u;
+     for (unsigned backoff = 16;; backoff = backoff < 1024u ? backoff * 2u : backoff) {
+         for (unsigned i = 0; i < backoff; ++i) spu_lockline_relax();
+-        if (!pthread_mutex_trylock(&g_lockline)) return;
++        if (!pthread_mutex_trylock(&g_lockline)) { spu_lockline_seq_enter(); return; }
+         if (spu_lockline_now_ns() >= give_up) break;
+     }
+     if (pthread_mutex_lock(&g_lockline)) abort();
++    spu_lockline_seq_enter();
+ }
+-void spu_lockline_unlock(void) { if (pthread_mutex_unlock(&g_lockline)) abort(); }
++void spu_lockline_unlock(void) { spu_lockline_seq_leave(); if (pthread_mutex_unlock(&g_lockline)) abort(); }
+ #endif
+ 
+ /* ===========================================================================
+@@ -247,8 +271,8 @@ void spu_coh_reserve(spu_context* ctx, uint32_t ea)
+      * the bitmap byte. */
+     uint32_t line = ea >> SPU_COH_LINE_SHIFT;
+     const unsigned char bit = (unsigned char)(1u << (line & 7));
+-    if (!(s_coh_bitmap[line >> 3] & bit)) {
+-        s_coh_bitmap[line >> 3] |= bit;
++    if (!(__atomic_load_n(&s_coh_bitmap[line >> 3], __ATOMIC_RELAXED) & bit)) {
++        __atomic_fetch_or(&s_coh_bitmap[line >> 3], bit, __ATOMIC_RELAXED);
+         spu_coh_mark_added(ea & ~127u);
+     }
+     if (!g_spu_coh_bits)
+@@ -429,29 +453,42 @@ __attribute__((weak)) void ppu_resv_break_line(uint32_t ea) { (void)ea; }
+  * ===========================================================================*/
+ static inline void spu_coh_writer_fence(void) { __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+ 
++/* Odd while spu_coh_sweep() is actively unmarking expired lines, even when
++ * quiescent. Prevents spu_coh_sweep() from ever clearing a bitmap bit for a
++ * line that spu_coh_reserve_fast() has reserved or is reserving, closing the
++ * 3-party TOCTOU window where a concurrent PPU store read bitmap == 0 and
++ * bypassed spu_lockline_lock() / spu_coh_notify_write(). */
++static uint64_t s_coh_sweep_seq = 0;
++
+ static inline int spu_coh_holds(const spu_context* c, uint32_t line)
+ {
+-    return __atomic_load_n(&c->resv_valid, __ATOMIC_RELAXED) &&
++    return __atomic_load_n(&c->resv_valid, __ATOMIC_ACQUIRE) &&
+            (__atomic_load_n(&c->resv_ea, __ATOMIC_RELAXED) & ~127u) == line;
+ }
+ 
+ int spu_coh_reserve_fast(spu_context* ctx, uint32_t ea)
+ {
+-    if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED) ||
+-        !spu_coh_is_reserved(ea))
++    if (!ctx || !__atomic_load_n(&ctx->coh_listed, __ATOMIC_RELAXED))
++        return 0;
++    const uint64_t seq = __atomic_load_n(&s_coh_sweep_seq, __ATOMIC_ACQUIRE);
++    if ((seq & 1ull) != 0 || !spu_coh_is_reserved(ea))
+         return 0;
+-    /* Retire any older reservation before retargeting it. The fence is what
+-     * the argument above rests on, and what orders the live count ([GT6 0166],
+-     * raised here, before it) against the caller's copy of the line. */
++    /* Retire any older reservation before retargeting it. When re-reserving
++     * the same line (the SPURS idle-loop hot path), resv_ea is unchanged so
++     * we avoid creating a transient resv_valid == 0 gap visible to the sweeper. */
+     spu_coh_live_begin(ctx, ea);
+-    __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
+-    __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
+-    __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELAXED);
++    if (__atomic_load_n(&ctx->resv_ea, __ATOMIC_RELAXED) != ea) {
++        __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        __atomic_store_n(&ctx->resv_ea, ea, __ATOMIC_RELAXED);
++    }
++    __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELEASE);
+     __atomic_thread_fence(__ATOMIC_SEQ_CST);
+-    /* The mark may have expired between the test above and here (see "Marks that expire" below): then this is
+-     * not a line every writer announces, and the reservation is taken under the lock, which marks it again. */
+-    if (!spu_coh_is_reserved(ea)) {
+-        __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELAXED);
++    /* If a sweep started before our fence (or the mark expired), abort the
++     * lock-free reservation and fall back to spu_lockline_lock() + spu_coh_reserve. */
++    if (__atomic_load_n(&s_coh_sweep_seq, __ATOMIC_ACQUIRE) != seq ||
++        !spu_coh_is_reserved(ea)) {
++        __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE);
+         return 0;
+     }
+     return 1;
+@@ -469,7 +506,7 @@ void spu_coh_notify_write_except(uint32_t ea, const void* self)
+         if (!c || (const void*)c == self) continue;
+         if (spu_coh_holds(c, line)) {
+             SPU_EVENT_SET(c, SPU_EVENT_LR);
+-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);
++            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);
+             g_spu_lr_raise++;
+             spu_ch_wake(c);
+         }
+@@ -532,7 +569,7 @@ void spu_coh_notify_write(uint32_t ea)
+         if (!c) continue;
+         if (spu_coh_holds(c, line)) {
+             SPU_EVENT_SET(c, SPU_EVENT_LR);
+-            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELAXED);   /* reservation lost, PUTLLC must fail */
++            __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);   /* reservation lost, PUTLLC must fail */
+             /* SPU_PUTLLC_WHY=1: name the agent that killed it. A PUTLLC that
+              * always fails for "no reservation" is useless without knowing who
+              * took it away -- a peer SPU, or the PPU committing to the line. */
+@@ -621,7 +658,7 @@ static void spu_coh_sweep(void)
+     for (spu_coh_watch* w = s_coh_watches; w; w = w->next) { if (nh < 96u) held[nh++] = w->line; else too_many = 1; }
+     for (spu_coh_entry* entry = s_coh_ctxs; entry; entry = entry->next) {
+         const spu_context* c = entry->ctx;
+-        if (!c || !__atomic_load_n(&c->resv_valid, __ATOMIC_RELAXED)) continue;
++        if (!c || !__atomic_load_n(&c->resv_valid, __ATOMIC_ACQUIRE)) continue;
+         if (nh < 96u) held[nh++] = __atomic_load_n(&c->resv_ea, __ATOMIC_RELAXED) & ~127u; else too_many = 1;
+     }
+     if (too_many) { spu_lockline_unlock(); return; }
+@@ -631,20 +668,27 @@ static void spu_coh_sweep(void)
+         if (in_use) { s_coh_marks[i].idle = 0; continue; }
+         if (++s_coh_marks[i].idle >= limit && nc < sizeof cand / sizeof cand[0]) cand[nc++] = i;
+     }
+-    for (uint32_t k = 0; k < nc; k++) {
+-        const uint32_t l = s_coh_marks[cand[k]].line >> SPU_COH_LINE_SHIFT;
+-        s_coh_bitmap[l >> 3] &= (unsigned char)~(1u << (l & 7));
+-    }
+-    if (nc) spu_coh_writer_fence();
+-    for (uint32_t k = nc; k-- > 0; ) {                   /* from the back: a removal moves the last entry down */
+-        const uint32_t i = cand[k], line = s_coh_marks[i].line, l = line >> SPU_COH_LINE_SHIFT;
+-        if (spu_coh_line_in_use(line)) {                 /* reserved meanwhile, without the lock: the mark stays */
+-            s_coh_bitmap[l >> 3] |= (unsigned char)(1u << (l & 7));
+-            s_coh_marks[i].idle = 0;
+-            continue;
++    /* Publish an odd sweep epoch + full fence BEFORE clearing any bitmap bit.
++     * Any spu_coh_reserve_fast() that succeeded before our fence has already
++     * made its resv_valid=1 visible to spu_coh_line_in_use(); any later one
++     * observes the odd/changed epoch and aborts to the lock-line lock. Thus no
++     * bitmap bit is EVER transiently cleared while an SPU holds that line. */
++    if (nc > 0) {
++        const uint64_t seq = __atomic_load_n(&s_coh_sweep_seq, __ATOMIC_RELAXED);
++        __atomic_store_n(&s_coh_sweep_seq, seq + 1ull, __ATOMIC_RELEASE);
++        spu_coh_writer_fence();
++        for (uint32_t k = nc; k-- > 0; ) {                   /* from the back: a removal moves the last entry down */
++            const uint32_t i = cand[k], line = s_coh_marks[i].line, l = line >> SPU_COH_LINE_SHIFT;
++            if (spu_coh_line_in_use(line)) {                 /* reserved before the epoch fence: keep marked */
++                s_coh_marks[i].idle = 0;
++                continue;
++            }
++            __atomic_fetch_and(&s_coh_bitmap[l >> 3], (unsigned char)~(1u << (l & 7)), __ATOMIC_RELAXED);
++            s_coh_marks[i] = s_coh_marks[--s_coh_marks_n];
++            g_spu_coh_unmarked++;
+         }
+-        s_coh_marks[i] = s_coh_marks[--s_coh_marks_n];
+-        g_spu_coh_unmarked++;
++        spu_coh_writer_fence();
++        __atomic_store_n(&s_coh_sweep_seq, seq + 2ull, __ATOMIC_RELEASE);
+     }
+     spu_lockline_unlock();
+ }
+diff --git a/runtime/spu/spu_coherency.h b/runtime/spu/spu_coherency.h
+index 40ed06d..8d2e324 100644
+--- a/runtime/spu/spu_coherency.h
++++ b/runtime/spu/spu_coherency.h
+@@ -42,6 +42,9 @@ extern "C" {
+  * reserved. The critical sections are two 128-byte memcpy and a memcmp. */
+ void spu_lockline_lock(void);
+ void spu_lockline_unlock(void);
++/* Even when no lock-line writer holds the lock, odd while held. Used by
++ * lock-free GETLLAR to detect any writer overlapping its 128-byte copy. */
++uint64_t spu_lockline_seq(void);
+ 
+ /* Mark `ea`'s 128-byte line as SPU-reserved and remember `ctx` as a possible
+  * reservation holder. Called from the SPU's GETLLAR with the lock held.

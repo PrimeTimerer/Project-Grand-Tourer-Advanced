@@ -1,0 +1,569 @@
+diff --git a/libs/video/rsx_blit_surface_pick.h b/libs/video/rsx_blit_surface_pick.h
+new file mode 100644
+index 0000000..dcef92d
+--- /dev/null
++++ b/libs/video/rsx_blit_surface_pick.h
+@@ -0,0 +1,45 @@
++#ifndef RSX_BLIT_SURFACE_PICK_H
++#define RSX_BLIT_SURFACE_PICK_H
++
++#include <stdint.h>
++
++/* Deterministic ranking for selecting a live GPU colour surface when multiple
++ * surfaces share or overlap an RSX address (for example, a full-screen display
++ * buffer at 0:0x0 1440x1080 pitch=6144 alongside a colour-masked 1024x1024
++ * shadow dummy at the same 0:0x0 offset). */
++typedef struct {
++    uint32_t offset;      /* guest base offset of surface (closer = larger) */
++    int alive;            /* 1 if not guard_dead (or guard disabled), 0 if dead */
++    int pitch_match;      /* 1 if surface pitch matches request pitch */
++    int has_colour;       /* 1 if surface has real colour writes, 0 if shadow/masked dummy */
++    uint32_t write_gen;   /* most recent write generation (higher = fresher) */
++} rsx_blit_surface_cand;
++
++/* Returns 1 if `cand` is strictly preferred over `best`. */
++static inline int rsx_blit_surface_is_better(rsx_blit_surface_cand cand,
++                                             rsx_blit_surface_cand best)
++{
++    if (cand.offset != best.offset)
++        return cand.offset > best.offset;
++    if (cand.alive != best.alive)
++        return cand.alive > best.alive;
++    if (cand.pitch_match != best.pitch_match)
++        return cand.pitch_match > best.pitch_match;
++    if (cand.has_colour != best.has_colour)
++        return cand.has_colour > best.has_colour;
++    return cand.write_gen > best.write_gen;
++}
++
++/* A 1x1 probe or null texture (2D or 1x1 cubemap, e.g. GT6's 0:0x0 1x1 null
++ * texture) must never permanently guard-kill a multi-pixel render target or
++ * display buffer: refuse that single alias bind while preserving the surface
++ * for later full-screen reads (post-race/menu backdrops). */
++static inline int rsx_surface_guard_allow_kill(uint32_t tex_w, uint32_t tex_h,
++                                               uint32_t surf_gw, uint32_t surf_gh)
++{
++    if (tex_w <= 1u && tex_h <= 1u && (surf_gw > 1u || surf_gh > 1u))
++        return 0;
++    return 1;
++}
++
++#endif /* RSX_BLIT_SURFACE_PICK_H */
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index d45b41a..3bb73ff 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -44,6 +44,7 @@
+ #define FP_SRC_NEGATE       (1u << 17)
+ #define FP_SRC0_ABS         (1u << 29) /* in DWORD1 */
+ #define FP_SRC1_ABS         (1u << 18) /* in DWORD2 */
++#define FP_SRC2_ABS         (1u << 18) /* in DWORD3 */
+ #define FP_BRANCH           (1u << 31) /* DWORD2 bit31: instruction is a branch */
+ 
+ /* ---- Execution-condition / condition-code fields (SRC0 = DWORD1) ---------
+@@ -829,7 +830,7 @@ static int rsx_fp_decompile_internal(
+         Src s0, s1, s2;
+         decode_src(w1, w1 & FP_SRC0_ABS, &s0);
+         decode_src(w2, w2 & FP_SRC1_ABS, &s1);
+-        decode_src(w3, 0,                &s2);
++        decode_src(w3, w3 & FP_SRC2_ABS, &s2);
+ 
+         /* Inline constant: any CONST source pulls the next 16 bytes as a
+          * float4 literal and advances past it. */
+@@ -955,6 +956,8 @@ static int rsx_fp_decompile_internal(
+         case OP_MAX: snprintf(rhs, sizeof(rhs), "max((%s), (%s))", a, b); break;
+         case OP_FRC: snprintf(rhs, sizeof(rhs), "frac(%s)", a); break;
+         case OP_FLR: snprintf(rhs, sizeof(rhs), "floor(%s)", a); break;
++        case OP_DDX: snprintf(rhs, sizeof(rhs), "ddx(%s)", a); break;
++        case OP_DDY: snprintf(rhs, sizeof(rhs), "ddy(%s)", a); break;
+         case OP_RCP: snprintf(rhs, sizeof(rhs), "_rsx_rcp((%s).x)", a); break;
+         /* Pack/unpack (RPCS3 FragmentProgramDecompiler PK/UP cases and the pkg/upg
+          * builtins): the packed word is a scalar that replicates. */
+@@ -993,9 +996,7 @@ static int rsx_fp_decompile_internal(
+          * contamination from the 0/0 branch, matching the oracle's own note
+          * on why it can't use a blend here. */
+         case OP_DIVSQ:
+-            snprintf(rhs, sizeof(rhs),
+-                     "(abs(%s) > 0.0 ? (%s) / sqrt(abs((%s).x)) : (float4)0.0)",
+-                     a, a, b);
++            snprintf(rhs, sizeof(rhs), "_rsx_divsq((%s), (%s).x)", a, b);
+             break;
+         case OP_DP2: snprintf(rhs, sizeof(rhs), "dot((%s).xy, (%s).xy)", a, b); break;
+         case OP_NRM: snprintf(rhs, sizeof(rhs), "_rsx_nrm((%s).xyz)", a); break;
+@@ -1004,7 +1005,7 @@ static int rsx_fp_decompile_internal(
+          * FragmentProgramDecompiler, RSX_FP_OPCODE_LIF). */
+         case OP_LIF:
+             snprintf(rhs, sizeof(rhs),
+-                     "float4(1.0, (%s).y, (%s).y > 0.0 ? exp2((%s).w) : 0.0, 1.0)", a, a, a);
++                     "float4(1.0, (%s).y, (%s).y > 0.0 ? exp2(min((%s).w, 127.0)) : 0.0, 1.0)", a, a, a);
+             break;
+         /* Texture/branch fences: ordering hints with no result -- no-op. */
+         case OP_FENCT: case OP_FENCB: rhs[0] = '\0'; handled = 0; break;
+@@ -1394,6 +1395,8 @@ static int rsx_fp_decompile_internal(
+         out_puts(&p, "float _rsx_rcp(float x) { return 1.0 / _rsx_nz(x); }\n");
+     if (strstr(o.p, "_rsx_div("))
+         out_puts(&p, "float4 _rsx_div(float4 n, float d) { return clamp(n / _rsx_nz(d), -3.4e38, 3.4e38); }\n");
++    if (strstr(o.p, "_rsx_divsq("))
++        out_puts(&p, "float4 _rsx_divsq(float4 n, float d) { return (abs(n) > 0.0) ? clamp(n * rsqrt(max(abs(d), 1e-35)), -3.4e38, 3.4e38) : (float4)0.0; }\n");
+     if (strstr(o.p, "_rsx_pow("))
+         out_puts(&p, "float _rsx_pow(float a, float b) { return (a > 0.0) ? exp2(clamp(b * log2(max(a, 1e-35)), -127.0, 127.0)) : 0.0; }\n");
+     if (strstr(o.p, "_rsx_nrm("))
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 3ed033c..898ded9 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -66,6 +66,17 @@ unsigned long long rsx_live_draw_fence_wait_us(unsigned* w) { if (w) *w = 0; ret
+ void rsx_live_draw_set_present_nowait(int on) { (void)on; }
+ int rsx_live_draw_present_stretch = 0;
+ int rsx_live_draw_present_aspect_milli = 0;
++void rsx_live_draw_set_display_aspect(float aspect)
++{
++    if (aspect < -0.5f) rsx_live_draw_present_aspect_milli = -1;
++    else if (aspect <= 0.0f) rsx_live_draw_present_aspect_milli = 0;
++    else {
++        if (aspect < 0.5f) aspect = 0.5f;
++        if (aspect > 6.0f) aspect = 6.0f;
++        rsx_live_draw_present_aspect_milli = (int)(aspect * 1000.0f + 0.5f);
++    }
++}
++int rsx_live_draw_client_aspect_milli(void) { return 0; }
+ float rsx_live_draw_present_gamma = 1.0f;
+ void rsx_live_draw_upscale(float ux, float uy) { (void)ux; (void)uy; }
+ void rsx_live_draw_upscale_size(u32 w, u32 h) { (void)w; (void)h; }
+@@ -132,6 +143,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include "rsx_fp_compile_init.h"
+ #include "rsx_fp_compile_scalar.h"
+ #include "rsx_present_copy.h"
++#include "rsx_blit_surface_pick.h"
+ #include "rsx_vertex_formats.h"
+ #include "rsx_vertex_pull.h"
+ #include "rsx_fifo_prepare_scan.h"
+@@ -4706,7 +4718,8 @@ static int ld_surface_alias_ok(u32 si, const rsx_dsp_texture* t)
+         s->guard_ok_frame = g_ld_frames + 1u; s->guard_ok_span = span;
+         return 1;
+     }
+-    ld_surface_guard_kill(s, "a texture reads", t->offset, t->offset + span);
++    if (rsx_surface_guard_allow_kill(t->width, t->height, s->gw, s->gh))
++        ld_surface_guard_kill(s, "a texture reads", t->offset, t->offset + span);
+     g_ld_guard_refused++;
+     return 0;
+ }
+@@ -6332,9 +6345,14 @@ static int ld_fragment_surface_find(const rsx_dsp_texture* t, u32 target, u32 tb
+             if (pass == 0 && (sf_i->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u) != tb_want)
+                 continue;
+             if (sf_i->gw == t->width && sf_i->gh == t->height) { sampled = (int)i; break; }   /* [GT6 0102] guest sizes */
+-            if (sampled < 0 || sf_i->last_draw_generation > best_gen) {
++#if !defined(YZ_PERF_CLEAN)
++            const u32 wgen = sf_i->last_write_generation;
++#else
++            const u32 wgen = sf_i->swin_wgen;
++#endif
++            if (sampled < 0 || wgen > best_gen) {
+                 sampled = (int)i;
+-                best_gen = sf_i->last_draw_generation;
++                best_gen = wgen;
+             }
+         }
+         if (pass == 0 && sampled < 0 && g.surfaces[target].location == t->location &&
+@@ -6866,16 +6884,45 @@ static u32 ld_fragment_feedback_bind(u32 target, const rsx_dsp_texture* t)
+ 
+ /* Find the live surface whose guest rows (at `pitch`) contain byte `abs`, with
+  * room for a w x h rect there. Returns the slot and the rect's origin. */
+-static int surface_containing(u32 location, u32 abs, u32 pitch, u32 w, u32 h,
+-                              u32* ox, u32* oy)
++static int surface_containing_ex(u32 location, u32 abs, u32 pitch, u32 w, u32 h,
++                                 u32* ox, u32* oy, int allow_dead)
+ {
++    const int guard_on = ld_surface_guard_on();
++    int best_i = -1;
++    u32 best_ox = 0, best_oy = 0;
++    rsx_blit_surface_cand best_c = { 0u, 0, 0, 0, 0u };
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         const surface_t* s = &g.surfaces[i];
+         if (!s->tex || s->location != location || abs < s->offset) continue;
++        const int alive = !(guard_on && s->guard_dead);
++        if (!allow_dead && !alive) continue;
+         const u32 d = abs - s->offset, y = d / pitch, x = (d % pitch) / 4u;
+-        if (x + w <= s->gw && y + h <= s->gh) { *ox = x; *oy = y; return (int)i; }   /* [GT6 0102] guest pixels */
++        if (x + w > s->gw || y + h > s->gh) continue;          /* [GT6 0102] guest pixels */
++        rsx_blit_surface_cand cand;
++        cand.offset = s->offset;
++        cand.alive = alive;
++        cand.pitch_match = (s->pitch && s->pitch == pitch) ? 1 : 0;
++        cand.has_colour = ld_surface_has_colour(s) ? 1 : 0;
++#if !defined(YZ_PERF_CLEAN)
++        cand.write_gen = s->last_write_generation;
++#else
++        cand.write_gen = s->swin_wgen;
++#endif
++        if (best_i < 0 || rsx_blit_surface_is_better(cand, best_c)) {
++            best_i = (int)i;
++            best_ox = x;
++            best_oy = y;
++            best_c = cand;
++        }
+     }
+-    return -1;
++    if (best_i >= 0) { *ox = best_ox; *oy = best_oy; }
++    return best_i;
++}
++
++static int surface_containing(u32 location, u32 abs, u32 pitch, u32 w, u32 h,
++                              u32* ox, u32* oy)
++{
++    return surface_containing_ex(location, abs, pitch, w, h, ox, oy, 0);
+ }
+ 
+ /* NV3089 scaled-image blit whose SOURCE is a live surface: the pixels exist
+@@ -8578,13 +8625,26 @@ static int ld_resolve_blit_impl(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds,
+      * overlap (a stale surface at 0x0 "contains" 0x12804 too), and taking the
+      * first match copied every 0x10000 tile out of that black surface. */
+     int si = -1; u32 gx = 0, gy = 0;
++    const int guard_on = ld_surface_guard_on();
++    rsx_blit_surface_cand best_c = { 0u, 0, 0, 0, 0u };
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         const surface_t* s = &g.surfaces[i];
+         if (!s->tex || s->location != src_loc || src_abs < s->offset) continue;
++        if (guard_on && s->guard_dead) continue;
+         const u32 d = src_abs - s->offset;
+         if (d / src_pitch >= 2u * s->gh) continue;          /* [GT6 0102] guest rows */
+-        if (si >= 0 && g.surfaces[si].offset > s->offset) continue;
+-        si = (int)i; gx = (d % src_pitch) / 4u; gy = d / src_pitch;
++        rsx_blit_surface_cand cand;
++        cand.offset = s->offset;
++        cand.alive = 1;
++        cand.pitch_match = (s->pitch && s->pitch == src_pitch) ? 1 : 0;
++        cand.has_colour = ld_surface_has_colour(s) ? 1 : 0;
++#if !defined(YZ_PERF_CLEAN)
++        cand.write_gen = s->last_write_generation;
++#else
++        cand.write_gen = s->swin_wgen;
++#endif
++        if (si >= 0 && !rsx_blit_surface_is_better(cand, best_c)) continue;
++        si = (int)i; gx = (d % src_pitch) / 4u; gy = d / src_pitch; best_c = cand;
+     }
+     if (si < 0) return 0;
+     /* Destination: the display buffer this tile writes into -- or, when the
+@@ -8609,8 +8669,8 @@ static int ld_resolve_blit_impl(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds,
+         if (slot == LD_INVALID_SURFACE || (int)slot == si) return 0;
+     } else {
+         u32 ox = 0, oy = 0;
+-        const int di = surface_containing(dst_loc, dst_abs, dst_pitch, out_x + out_w, out_y + out_h,
+-                                          &ox, &oy);
++        const int di = surface_containing_ex(dst_loc, dst_abs, dst_pitch, out_x + out_w, out_y + out_h,
++                                             &ox, &oy, 1);
+         if (di < 0 || di == si) return 0;
+         slot = (u32)di;
+         dx = ox + out_x;
+@@ -8633,9 +8693,12 @@ static int ld_resolve_blit_impl(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds,
+         if (dy + h > dst->gh) h = dst->gh - dy;
+         const float sw = (float)out_w * ((float)ds / 1048576.0f);
+         const float sh = (float)out_h * ((float)dt / 1048576.0f);
+-        return ld_scaled_blit((u32)si, (float)gx * ld_fx(src_s), (float)gy * ld_fy(src_s), sw * ld_fx(src_s),
+-                              sh * ld_fy(src_s), slot, ld_hx(dst, dx), ld_hy(dst, dy),
+-                              ld_hx(dst, dx + w) - ld_hx(dst, dx), ld_hy(dst, dy + h) - ld_hy(dst, dy));
++        if (!ld_scaled_blit((u32)si, (float)gx * ld_fx(src_s), (float)gy * ld_fy(src_s), sw * ld_fx(src_s),
++                            sh * ld_fy(src_s), slot, ld_hx(dst, dx), ld_hy(dst, dy),
++                            ld_hx(dst, dx + w) - ld_hx(dst, dx), ld_hy(dst, dy + h) - ld_hy(dst, dy)))
++            return 0;
++        ld_surface_note_write(slot, LD_SURFACE_WRITE_RESOLVE);
++        return 1;
+     }
+     if (dst->fmt != src_s->fmt) return 0;
+     const u32 k = ds >> 20;                       /* 20.12 fixed -> integer factor */
+@@ -8653,11 +8716,11 @@ static int ld_resolve_blit_impl(u32 src_loc, u32 src_abs, u32 src_pitch, u32 ds,
+                                 (float)(h * k) * ld_fy(src_s), slot, ld_hx(dst, dx), ld_hy(dst, dy),
+                                 ld_hx(dst, dx + w) - ld_hx(dst, dx), ld_hy(dst, dy + h) - ld_hy(dst, dy))) return 0;
+         } else if (!ld_downsample((u32)si, sx, sy, k, slot, dx, dy, w, h)) return 0;
+-        ld_surface_note_write(slot, LD_SURFACE_WRITE_COPY);
++        ld_surface_note_write(slot, LD_SURFACE_WRITE_RESOLVE);
+         return 1;
+     }
+     if (!ld_copy_guest_rect((u32)si, sx, sy, slot, dx, dy, w, h)) return 0;   /* [GT6 0102] host pixels inside */
+-    ld_surface_note_write(slot, LD_SURFACE_WRITE_COPY);
++    ld_surface_note_write(slot, LD_SURFACE_WRITE_RESOLVE);
+     if (s_csv_file && s_csv_gate_open) {
+         fprintf(s_csv_file, "#resolve,%u,%u:0x%X,%u:0x%X,%u,%u,%ux%u\n", g_ld_frames,
+                 src_loc, src_abs, dst_loc, dst_abs, sx, sy, w, h);
+@@ -8706,7 +8769,7 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
+     u32 sx, sy, dx = 0, dy = 0;
+     const int si = surface_containing(src_loc, src_abs, src_pitch, w, h, &sx, &sy);
+     if (si < 0) return -1;            /* source is not a live surface */
+-    int di = surface_containing(dst_loc, dst_abs, dst_pitch, w, h, &dx, &dy);
++    int di = surface_containing_ex(dst_loc, dst_abs, dst_pitch, w, h, &dx, &dy, 1);
+     if (di < 0) {
+         /* [GT6 #54] A blit into a registered display buffer can overshoot its guest width/height
+          * by 1+ pixels (e.g., 1111 + 330 = 1441 into a 1440x1080 display buffer). Do not spawn an
+@@ -8771,7 +8834,7 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
+     if (g.surfaces[di].fmt != g.surfaces[si].fmt) return -5;
+     /* [GT6 0102] in host pixels: a copy at the same scale (exactly the old copy at 1 x 1), drawn between scales */
+     if (!ld_copy_guest_rect((u32)si, sx, sy, (u32)di, dx, dy, w, h)) return -6;
+-    ld_surface_note_write((u32)di, LD_SURFACE_WRITE_COPY);
++    ld_surface_note_write((u32)di, LD_SURFACE_WRITE_BLIT);
+     return 1;
+ }
+ 
+@@ -18733,6 +18796,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+               g.surfaces[target].gw == t.width && g.surfaces[target].gh == t.height &&
+               (g.surfaces[target].fmt == DXGI_FORMAT_R16G16B16A16_FLOAT ? 8u : 4u) == tb_want;
+           sampled = ld_fragment_surface_find(&t, target, tb_want, by_fmt, self_exact);
++          if (sampled >= 0 && ld_null_tex_at_display((u32)sampled, &t)) {      /* [GT6 0192] issue #28/#46: never guard-kill display buffer on 1x1 null tex */
++              slots[u] = SRV_BLACK_OPAQUE; ld_sb_note(target, u, &t, "null-black", sampled, slots[u]); continue;
++          }
+           if (sampled >= 0 && !ld_surface_alias_ok((u32)sampled, &t)) sampled = -1;   /* [GT6 0045] */
+           sb_found = sampled;
+           /* LD_ALIAS_PICK=<hex offset> (diagnostic): which surface a texture at that address reads, a line whenever
+@@ -20179,6 +20245,24 @@ static int ld_client_size(LONG* cw, LONG* ch)
+     *cw = cr.right - cr.left; *ch = cr.bottom - cr.top;
+     return 1;
+ }
++void rsx_live_draw_set_display_aspect(float aspect)
++{
++    if (aspect < -0.5f) {
++        rsx_live_draw_present_aspect_milli = RSX_PRESENT_ASPECT_AUTO;
++    } else if (aspect <= 0.0f) {
++        rsx_live_draw_present_aspect_milli = 0;
++    } else {
++        if (aspect < 0.5f) aspect = 0.5f;
++        if (aspect > 6.0f) aspect = 6.0f;
++        rsx_live_draw_present_aspect_milli = (int)(aspect * 1000.0f + 0.5f);
++    }
++}
++int rsx_live_draw_client_aspect_milli(void)
++{
++    LONG cw = 0, ch = 0;
++    if (!ld_client_size(&cw, &ch) || cw < 16 || ch < 16) return 0;
++    return (int)((double)cw / (double)ch * 1000.0 + 0.5);
++}
+ static void ld_backbuffer_follow(void)
+ {
+     LONG cw = 0, ch = 0;
+@@ -21763,27 +21847,33 @@ void rsx_live_draw_present(u32 buffer_id)
+     const u32 fit_src_w = scanout && scan_w ? scan_w : scanout_copy.width;
+     const u32 fit_src_h = scanout && scan_h ? scan_h : scanout_copy.height;
+     { LONG lcw = 0, lch = 0;
++      static int env_aspect_ready = 0;
++      static int env_aspect_milli = 0;
++      if (!env_aspect_ready) {
++          env_aspect_ready = 1;
++          env_aspect_milli = rsx_present_parse_aspect_milli(getenv("LD_PRESENT_ASPECT"));
++      }
+       if (ld_client_size(&lcw, &lch) && fit_src_w && fit_src_h && g.width && g.height && bb_w && bb_h) {
+           const double cw = (double)lcw, chh = (double)lch;
+-          double pa = (double)g.width / (double)g.height;
+-          if (rsx_live_draw_present_aspect_milli > 0) pa = (double)rsx_live_draw_present_aspect_milli / 1000.0;   /* [GT6 0213] */
+-          const double ca = cw / (chh > 0.0 ? chh : 1.0);
+-          if (cw >= 16.0 && chh >= 16.0 && fabs(ca / pa - 1.0) > 0.005) {
+-              double pw = cw, ph = chh;                       /* the picture in the client area */
+-              if (ca > pa) pw = chh * pa; else ph = cw / pa;
+-              fit_x = (float)((cw - pw) * 0.5 * bb_w / cw);  fit_w = (float)(pw * bb_w / cw);
+-              fit_y = (float)((chh - ph) * 0.5 * bb_h / chh); fit_h = (float)(ph * bb_h / chh);
+-              fitted = 1;
++          const int aspect_milli = rsx_live_draw_present_aspect_milli != 0
++              ? rsx_live_draw_present_aspect_milli : env_aspect_milli;   /* [GT6 0213] / Issue #2 */
++          const rsx_present_fit_plan fit = rsx_present_plan_fit(
++              cw, chh, g.width, g.height, bb_w, bb_h, aspect_milli);
++          fitted = fit.fitted;
++          if (fitted) {
++              fit_x = fit.x; fit_y = fit.y; fit_w = fit.w; fit_h = fit.h;
+           }
+-          static int last_fit = -1; static LONG last_cw, last_ch;
+-          if (fitted != last_fit || (fitted && (last_cw != (LONG)cw || last_ch != (LONG)chh))) {
+-              last_fit = fitted; last_cw = (LONG)cw; last_ch = (LONG)chh;
++          const int pa_milli = (int)(fit.effective_aspect * 1000.0 + 0.5);
++          static int last_fit = -1, last_pa_milli = -1; static LONG last_cw, last_ch;
++          if (fitted != last_fit || pa_milli != last_pa_milli ||
++              (fitted && (last_cw != (LONG)cw || last_ch != (LONG)chh))) {
++              last_fit = fitted; last_pa_milli = pa_milli; last_cw = (LONG)cw; last_ch = (LONG)chh;
+               if (fitted)
+-                  fprintf(stderr, "[present-fit] client area %.0fx%.0f: the picture into back buffer %.1f,%.1f %.1fx%.1f of %ux%u, "
+-                                  "black around it, frame %u\n", cw, chh, fit_x, fit_y, fit_w, fit_h, bb_w, bb_h, g_ld_frames);
++                  fprintf(stderr, "[present-fit] client area %.0fx%.0f (aspect=%.3f): the picture into back buffer %.1f,%.1f %.1fx%.1f of %ux%u, "
++                                  "black around it, frame %u\n", cw, chh, fit.effective_aspect, fit_x, fit_y, fit_w, fit_h, bb_w, bb_h, g_ld_frames);
+               else
+-                  fprintf(stderr, "[present-fit] client area %.0fx%.0f has the picture's shape again, frame %u\n", cw, chh,
+-                          g_ld_frames);
++                  fprintf(stderr, "[present-fit] client area %.0fx%.0f (aspect=%.3f) fills the window without bars, frame %u\n", cw, chh,
++                          fit.effective_aspect, g_ld_frames);
+           }
+       } }
+ 
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+index b0026ea..8146f67 100644
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -132,6 +132,12 @@ void rsx_live_draw_flush(void);
+ /* Present the given display buffer id (called from the flip path). */
+ void rsx_live_draw_present(u32 buffer_id);
+ 
++/* Presented picture aspect ratio override (x1000, e.g. 2333 = 21:9, 3556 = 32:9,
++ * 0 = native buffer aspect, -1 = fill client window edge-to-edge). */
++extern int rsx_live_draw_present_aspect_milli;
++void rsx_live_draw_set_display_aspect(float aspect);
++int  rsx_live_draw_client_aspect_milli(void);
++
+ /* Movie playback: while on, the guest method stream is ignored so a host-decoded
+  * movie can own the window without the guest's draws racing g.list. */
+ void rsx_live_draw_set_movie_mode(int on);
+diff --git a/libs/video/rsx_present_copy.h b/libs/video/rsx_present_copy.h
+index 6f1a127..e84e791 100644
+--- a/libs/video/rsx_present_copy.h
++++ b/libs/video/rsx_present_copy.h
+@@ -1,7 +1,112 @@
+ #ifndef RSX_PRESENT_COPY_H
+ #define RSX_PRESENT_COPY_H
+ 
++#include <math.h>
+ #include <stdint.h>
++#include <stdlib.h>
++
++/* Special value for rsx_live_draw_present_aspect_milli: fill client window
++ * edge-to-edge without letterboxing or pillarboxing. */
++#define RSX_PRESENT_ASPECT_AUTO (-1)
++
++typedef struct {
++    int fitted;              /* 1 = letterbox/pillarbox needed, 0 = fills whole back buffer */
++    float x, y, w, h;        /* viewport rectangle in back-buffer pixels */
++    double effective_aspect; /* effective picture aspect ratio (width / height) */
++} rsx_present_fit_plan;
++
++static inline int rsx_present_ascii_ieq(const char* a, const char* b)
++{
++    while (*a && *b) {
++        char ca = *a++, cb = *b++;
++        if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
++        if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
++        if (ca != cb) return 0;
++    }
++    return *a == '\0' && *b == '\0';
++}
++
++/* Parse LD_PRESENT_ASPECT strings:
++ *   "auto" / "fill" / "monitor" -> RSX_PRESENT_ASPECT_AUTO (-1)
++ *   "0" / "default" / "native"  -> 0 (buffer native aspect)
++ *   "21:9", "32:9", "16:10"     -> W/H * 1000 (rounded)
++ *   "2.389"                     -> float * 1000 (rounded)
++ *   "2333", "2389", "3556"      -> integer milli (clamped to [500, 6000]) */
++static inline int rsx_present_parse_aspect_milli(const char* s)
++{
++    if (!s) return 0;
++    while (*s == ' ' || *s == '\t') s++;
++    if (!*s) return 0;
++    if (rsx_present_ascii_ieq(s, "auto") ||
++        rsx_present_ascii_ieq(s, "fill") ||
++        rsx_present_ascii_ieq(s, "monitor"))
++        return RSX_PRESENT_ASPECT_AUTO;
++    if (rsx_present_ascii_ieq(s, "0") ||
++        rsx_present_ascii_ieq(s, "default") ||
++        rsx_present_ascii_ieq(s, "native") ||
++        rsx_present_ascii_ieq(s, "off"))
++        return 0;
++    char* end = NULL;
++    const double a = strtod(s, &end);
++    if (end == s || a <= 0.0) return 0;
++    double ratio = a;
++    if (*end == ':' || *end == '/') {
++        char* end2 = NULL;
++        const double b = strtod(end + 1, &end2);
++        if (end2 == end + 1 || b <= 0.0) return 0;
++        ratio = a / b;
++    } else if (a >= 500.0 && a <= 6000.0) {
++        return (int)(a + 0.5);
++    }
++    if (ratio < 0.5 || ratio > 6.0) return 0;
++    return (int)(ratio * 1000.0 + 0.5);
++}
++
++/* Compute the presented picture rectangle in back-buffer pixels.
++ * - aspect_milli == 0: preserve native buffer shape gw/gh (16:9 stays 16:9).
++ * - aspect_milli == RSX_PRESENT_ASPECT_AUTO (-1): fill client edge-to-edge.
++ * - aspect_milli == 2333 (21:9 preset): snap to real-world 21:9 panels
++ *   (2560x1080=2.370, 3440x1440=2.389, 3840x1600=2.400, 5120x2160=2.370)
++ *   so ultrawide monitors do not suffer 20-53 px pillarbox bars while 16:9
++ *   and 32:9 monitors still letterbox/pillarbox to 21:9 accurately.
++ * - aspect_milli == 3556 (32:9 preset): snap within [3.50, 3.60] (5120x1440). */
++static inline rsx_present_fit_plan rsx_present_plan_fit(
++    double cw, double ch, uint32_t gw, uint32_t gh,
++    uint32_t bb_w, uint32_t bb_h, int aspect_milli)
++{
++    rsx_present_fit_plan plan;
++    plan.fitted = 0;
++    plan.x = 0.0f;
++    plan.y = 0.0f;
++    plan.w = (float)bb_w;
++    plan.h = (float)bb_h;
++    plan.effective_aspect = (gw && gh) ? ((double)gw / (double)gh) : (16.0 / 9.0);
++    if (cw < 16.0 || ch < 16.0 || !gw || !gh || !bb_w || !bb_h)
++        return plan;
++    const double ca = cw / ch;
++    double pa = (double)gw / (double)gh;
++    if (aspect_milli == RSX_PRESENT_ASPECT_AUTO) {
++        pa = ca;
++    } else if (aspect_milli > 0) {
++        pa = (double)aspect_milli / 1000.0;
++        if (aspect_milli == 2333 && ca >= 2.32 && ca <= 2.42)
++            pa = ca;
++        else if (aspect_milli == 3556 && ca >= 3.50 && ca <= 3.60)
++            pa = ca;
++    }
++    plan.effective_aspect = pa;
++    if (fabs(ca / pa - 1.0) > 0.005) {
++        double pw = cw, ph = ch;
++        if (ca > pa) pw = ch * pa;
++        else         ph = cw / pa;
++        plan.x = (float)((cw - pw) * 0.5 * (double)bb_w / cw);
++        plan.w = (float)(pw * (double)bb_w / cw);
++        plan.y = (float)((ch - ph) * 0.5 * (double)bb_h / ch);
++        plan.h = (float)(ph * (double)bb_h / ch);
++        plan.fitted = 1;
++    }
++    return plan;
++}
+ 
+ /* Scanout dimensions are independent of the RSX render-target allocation.
+  * CopyResource requires identical dimensions; an oversized allocation needs
+@@ -28,6 +133,7 @@ static inline rsx_present_copy_plan rsx_present_plan_copy(
+     return p;
+ }
+ 
++#ifndef RSX_PRESENT_COPY_NO_D3D12
+ /* Caller owns COPY_SOURCE/COPY_DEST barriers and clears any uncovered area. */
+ static inline void rsx_present_record_copy(ID3D12GraphicsCommandList* list,
+     ID3D12Resource* destination, ID3D12Resource* source, rsx_present_copy_plan p)
+@@ -51,4 +157,5 @@ static inline void rsx_present_record_copy(ID3D12GraphicsCommandList* list,
+ #endif
+     }
+ }
++#endif /* RSX_PRESENT_COPY_NO_D3D12 */
+ #endif
+diff --git a/libs/video/rsx_vp_decompiler.c b/libs/video/rsx_vp_decompiler.c
+index 801dff8..7d4996c 100644
+--- a/libs/video/rsx_vp_decompiler.c
++++ b/libs/video/rsx_vp_decompiler.c
+@@ -548,13 +548,13 @@ static int rsx_vp_decompile_impl(
+             char rhs[256];
+             switch (sca_op) {
+             case 0x01: snprintf(rhs,sizeof rhs,"%s",C); break;                /* MOV */
+-            case 0x02: snprintf(rhs,sizeof rhs,"(1.0/(%s).x)",C); break;      /* RCP */
+-            case 0x03: snprintf(rhs,sizeof rhs,"clamp(1.0/(%s).x, 5.42101e-20, 1.884467e19)",C); break; /* RCC */
++            case 0x02: snprintf(rhs,sizeof rhs,"vp_rcp((%s).x)",C); break;    /* RCP */
++            case 0x03: snprintf(rhs,sizeof rhs,"clamp(vp_rcp((%s).x), 5.42101e-20, 1.884467e19)",C); break; /* RCC */
+             case 0x04: snprintf(rhs,sizeof rhs,"rsqrt(max(abs((%s).x), 1e-10))",C); break; /* RSQ */
+-            case 0x05: snprintf(rhs,sizeof rhs,"exp2((%s).x)",C); break;      /* EXP */
++            case 0x05: snprintf(rhs,sizeof rhs,"exp2(min((%s).x, 127.0))",C); break;      /* EXP */
+             case 0x06: snprintf(rhs,sizeof rhs,"log2(max(abs((%s).x), 1e-10))",C); break; /* LOG */
+             case 0x0D: snprintf(rhs,sizeof rhs,"log2(max(abs((%s).x), 1e-10))",C); break; /* LG2 */
+-            case 0x0E: snprintf(rhs,sizeof rhs,"exp2((%s).x)",C); break;      /* EX2 */
++            case 0x0E: snprintf(rhs,sizeof rhs,"exp2(min((%s).x, 127.0))",C); break;      /* EX2 */
+             case 0x0F: snprintf(rhs,sizeof rhs,"sin((%s).x)",C); break;       /* SIN */
+             case 0x10: snprintf(rhs,sizeof rhs,"cos((%s).x)",C); break;       /* COS */
+             case 0x07: /* LIT: (1, max(s.x,0), s.x>0 ? 2^(s.w*log2(max(s.y,eps))) : 0, 1) */
+@@ -651,6 +651,8 @@ static int rsx_vp_decompile_impl(
+         " vp_mul1(a.z, b.z), vp_mul1(a.w, b.w)); }\n"
+         "float vp_dot3(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z; }\n"
+         "float vp_dot4(float4 a, float4 b) { float4 m = vp_mul(a, b); return m.x + m.y + m.z + m.w; }\n");
++    if (strstr(body, "vp_rcp("))
++        emit(&o, "float vp_rcp(float x) { return 1.0 / ((abs(x) >= 1e-35) ? x : (x < 0.0 ? -1e-35 : 1e-35)); }\n");
+ 
+     for (u32 vtu = 0; vtu < 4; vtu++) {
+         if (!((vtex_mask >> vtu) & 1u)) continue;

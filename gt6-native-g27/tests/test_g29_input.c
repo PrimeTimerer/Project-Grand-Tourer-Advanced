@@ -50,6 +50,11 @@ int main(void)
     assert(m.velocity==-1.f);
     gt6_g29_motion_update(&m,32767,500);
     assert(m.velocity==0.f); /* no force spike after stale input */
-    puts("G29 -> virtual G27 input: all tests passed");
+    assert(gt6_g29_is_supported_wheel(GT6_LOGITECH_VID, GT6_G29_PID));
+    assert(gt6_g29_is_supported_wheel(GT6_LOGITECH_VID, GT6_G923_PS_PID));
+    assert(gt6_g29_is_supported_wheel(GT6_LOGITECH_VID, GT6_G923_XBOX_PID));
+    assert(!gt6_g29_is_supported_wheel(GT6_LOGITECH_VID, 0xc260u));
+    assert(!gt6_g29_is_supported_wheel(0x054cu, GT6_G29_PID));
+    puts("G29/G923 -> virtual G27 input: all tests passed");
     return 0;
 }
