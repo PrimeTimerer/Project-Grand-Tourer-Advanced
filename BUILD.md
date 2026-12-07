@@ -79,7 +79,7 @@ optional; without them those jobs run in the SPU interpreter, which is slower:
   --engine-zero-base --entry-hints spu_jobs\entry_hints.json --out spu_jobs --symbol-prefix gt6`. The entry hints come
   from an RPCS3 SPU cache of the game (`tools\spu_cache_hints.py`).
 - `spu_policy\` (the job manager): `python -X utf8 tools\lift_policy_module.py`
-- `spu_audio\` (the audio jobs): `python -X utf8 tools\lift_audio_module.py` (its header says what it reads).
+- `spu_audio\` (the audio jobs): `python -X utf8 tools\lift_audio_module.py` (its header says what it reads). The runtime helpers (`spu_audio\audio_isa.c`, `spu_audio\audio_isa.h`, `spu_audio\audio_pm_kernel.c`) are already included in this repository.
 
 ## 5. Build
 

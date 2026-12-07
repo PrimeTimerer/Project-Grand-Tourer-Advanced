@@ -496,10 +496,17 @@ else()
 endif()
 
 # ---------------------------------------------------------------------------
-# Opt-in native Logitech G29/G27 USB & FFB bridge (MIT, default OFF).
-# Keeps zero build/runtime cost when OFF; requires SDL2 + gt6-native-g27 when ON.
+# Opt-in native Logitech G29/G27/G923 USB & FFB bridge (MIT).
+# Default ON on Windows when SDL2 + gt6-native-g27 are present; stays inert at
+# runtime unless GT6_NATIVE_G27=1 is set (motor OFF unless
+# GT6_NATIVE_G27_TORQUE=EXPERIMENTAL).
 # ---------------------------------------------------------------------------
-option(GT6_NATIVE_G27_COMPLETE_HLE "Integrated GT6 cellUsbd HLE for native Logitech G29/G27 wheel/FFB" OFF)
+set(_GT6_NATIVE_G27_DEFAULT OFF)
+if(WIN32 AND EXISTS "${GT6_SDL2_DIR}/lib/x64/SDL2.lib"
+         AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/gt6-native-g27/integration/gt6_native_runtime.c")
+    set(_GT6_NATIVE_G27_DEFAULT ON)
+endif()
+option(GT6_NATIVE_G27_COMPLETE_HLE "Integrated GT6 cellUsbd HLE for native Logitech G29/G27/G923 wheel/FFB" ${_GT6_NATIVE_G27_DEFAULT})
 if(GT6_NATIVE_G27_COMPLETE_HLE)
     set(GT6_NATIVE_G27_DIR "${CMAKE_CURRENT_SOURCE_DIR}/gt6-native-g27" CACHE PATH
         "Source directory of the opt-in native GT6 G27 USB integration")
@@ -537,10 +544,12 @@ if(GT6_NATIVE_G27_COMPLETE_HLE)
     if(GT6_NATIVE_G27_DIAGNOSTICS)
         target_compile_definitions(ps3recomp_runtime PRIVATE GT6_PERF=1)
     endif()
-    # ppu_hle.cpp is built by GT6Recomp, not ps3recomp_runtime. Scope the
-    # optional NID trace to that one file so generated PPU units do not rebuild.
+    # ppu_hle.cpp and ppu_loader.cpp are built by GT6Recomp, not ps3recomp_runtime.
+    # Scope the native G27 integration define to those two files so generated PPU
+    # translation units do not rebuild.
     set_source_files_properties(
-        "${PS3RECOMP_DIR}/runtime/ppu/ppu_hle.cpp" PROPERTIES
+        "${PS3RECOMP_DIR}/runtime/ppu/ppu_hle.cpp"
+        "${PS3RECOMP_DIR}/runtime/ppu/ppu_loader.cpp" PROPERTIES
         COMPILE_DEFINITIONS GT6_NATIVE_G27_INTEGRATION=1
         INCLUDE_DIRECTORIES "${GT6_NATIVE_G27_DIR}/integration")
     message(STATUS "GT6 native G27:  HLE=ON (runtime opt-in GT6_NATIVE_G27=1; motor OFF by default)")
