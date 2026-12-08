@@ -1,0 +1,102 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index b14e510..a430446 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2287,8 +2287,13 @@ static void gcm_resync_scan_syncs(u32 start_io, u32 end_io, int allow_skip_corru
+             const u32 count = (w >> 18) & 0x7FFu;
+             const u32 method = w & 0x1FFCu;
+             const u32 subch = (w >> 13) & 7u;
++            if ((w & 0x00030003u) == 0u && count == 0u) {
++                /* Valid 0-word RSX NOP header (e.g. 0x00000100 NV4097_NO_OPERATION). */
++                io += 4u;
++                continue;
++            }
+             const int valid_hdr = (w & 0x00030003u) == 0u && count > 0u &&
+-                                  (type == 2u || method + (count - 1u) * 4u <= 0x1FFCu) &&
++                                  (type == 2u || subch != 0u || method + (count - 1u) * 4u <= 0x1FFCu) &&
+                                   count <= (end_io - io - 4u) / 4u;
+             if (!valid_hdr) {
+                 if (allow_skip_corrupt) { io += 4u; continue; }
+@@ -3585,12 +3590,17 @@ static void gcm_rsx_process_fifo_unlocked(void)
+             u32 count  = (w >> 18) & 0x7FFu;
+             u32 method = w & 0x1FFCu;
+             u32 subch  = (w >> 13) & 7u;
+-            if ((w & 0x00030003u) != 0u || count == 0u ||
+-                (type == 0u && method + (count - 1u) * 4u > 0x1FFCu)) {
++            if ((w & 0x00030003u) != 0u ||
++                (count > 0u && type == 0u && subch == 0u && method + (count - 1u) * 4u > 0x1FFCu)) {
+                 gcm_fifo_dump_around(s_fifo_getoff);
+                 gcm_fifo_resync_why("invalid-header", &s_fifo_getoff, put);
+                 break;
+             }
++            if (count == 0u) {
++                /* Valid 0-word RSX NOP header (e.g. GT6's 0x00000100 at frame buffer start). */
++                s_fifo_getoff += 4u;
++                continue;
++            }
+             /* TCONST_FIFO=1: how the title actually streams vertex constants.
+              * NV4097_SET_TRANSFORM_CONSTANT is a 32-register window; if a block
+              * arrives NON-INCREMENTING then every dword carries the same method
+diff --git a/tests/test_gcm_fifo_resync.c b/tests/test_gcm_fifo_resync.c
+index c125609..2bcd540 100644
+--- a/tests/test_gcm_fifo_resync.c
++++ b/tests/test_gcm_fifo_resync.c
+@@ -3,8 +3,10 @@
+  *
+  * Covers:
+  *  1. Corrupt method headers (reserved bits e.g. 0x10150100 with bit 16 set,
+- *     non-zero count == 0, incrementing overflow past 0x1FFC) are rejected
+- *     immediately without spraying RSX state.
++ *     subch 0 incrementing overflow past 0x1FFC) are rejected immediately
++ *     without spraying RSX state, while valid 0-word RSX NOP headers
++ *     (e.g. GT6's 0x00000100 at command buffer start) execute cleanly without
++ *     triggering a resync.
+  *  2. Secondary-buffer unmapped-JUMP (0x3A000100 at 0x01A2B23C) rescues
+  *     trailing NV406E banked (0x530) and unbanked (0xFE0) label releases,
+  *     SET_REFERENCE, and NV4097 (0x1D6C/0x1D74) releases up to RET, does not
+@@ -198,21 +200,41 @@ int main(void)
+         check(vm_read32(GCM_LABEL_GUEST_BASE + 0x30u) == 0x0000BEEFu,
+               "case1: trailing NV406E label release was rescued");
+ 
+-        /* Non-zero count == 0 header (0x00000100) rejected cleanly. */
++        /* Valid 0-word RSX NOP header (GT6 boot command buffer start:
++         * 0x00000100 followed by 0x00041FC0 0x0000FFFF) must execute cleanly
++         * without resyncing and must not break gcm_resync_scan_syncs(). */
+         memset(vm_base + RING_EA, 0, 64);
+         g_seen_n = 0;
+         vm_write32(GCM_LABEL_GUEST_BASE + 0x34u, 0);
+         off = 0;
+-        off = put_w(RING_EA, off, 0x00000100u);                     /* non-zero count == 0 */
++        off = put_w(RING_EA, off, 0x00000100u);                     /* valid 0-word NOP (NV4097_NO_OPERATION) */
++        off = put_m1(RING_EA, off, 0u, 0x1FC0u, 0x0000FFFFu);       /* normal 3D method right after */
+         off = put_m1(RING_EA, off, 0u, 0x0064u, 0x0034u);
+         off = put_m1(RING_EA, off, 0u, 0x006Cu, 0x0000CAFEu);
+         s_fifo_getoff = 0;
+         vm_write32(ctrl + 4, 0);
+         vm_write32(ctrl + 0, off);
+         cellGcm_rsx_process_fifo();
++        check(g_seen_n == 1u && g_seen_m[0] == 0x1FC0u && g_seen_v[0] == 0x0000FFFFu &&
++              s_fifo_getoff == off && vm_read32(GCM_LABEL_GUEST_BASE + 0x34u) == 0x0000CAFEu,
++              "case1b: valid 0-word NOP 0x00000100 steps cleanly without resync and executes following 3D methods");
++
++        /* Valid 0-word NOP 0x00000100 inside a resynced range must not abort rescue. */
++        memset(vm_base + RING_EA, 0, 64);
++        g_seen_n = 0;
++        vm_write32(GCM_LABEL_GUEST_BASE + 0x34u, 0);
++        off = 0;
++        off = put_w(RING_EA, off, 0x10150100u);                     /* trigger resync */
++        off = put_w(RING_EA, off, 0x00000100u);                     /* valid 0-word NOP inside skipped range */
++        off = put_m1(RING_EA, off, 0u, 0x0064u, 0x0034u);
++        off = put_m1(RING_EA, off, 0u, 0x006Cu, 0x0000F00Du);
++        s_fifo_getoff = 0;
++        vm_write32(ctrl + 4, 0);
++        vm_write32(ctrl + 0, off);
++        cellGcm_rsx_process_fifo();
+         check(g_seen_n == 0u && s_fifo_getoff == off &&
+-              vm_read32(GCM_LABEL_GUEST_BASE + 0x34u) == 0x0000CAFEu,
+-              "case1b: non-zero count==0 header rejected and trailing label rescued");
++              vm_read32(GCM_LABEL_GUEST_BASE + 0x34u) == 0x0000F00Du,
++              "case1b2: resync scanner steps over 0x00000100 NOP and rescues trailing label");
+ 
+         /* Incrementing overflow past 0x1FFC (method=0x1FF8, count=4 -> 0x2004). */
+         memset(vm_base + RING_EA, 0, 64);
