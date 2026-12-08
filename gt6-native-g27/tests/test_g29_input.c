@@ -108,13 +108,24 @@ int main(void)
     assert(gt6_is_known_universal_wheel(0x0eb7u, 0x01e9u));
     assert(gt6_is_known_universal_wheel(0x0eb7u, 0x038eu));
     assert(gt6_is_known_universal_wheel(0x0eb7u, 0x0e03u));
-    assert(gt6_is_known_universal_wheel(0x0eb7u, 0x1839u));
-    assert(gt6_is_known_universal_wheel(0x0eb7u, 0x183bu));
-    assert(gt6_is_known_universal_wheel(0x0eb7u, 0x6204u));
-    assert(gt6_is_known_universal_wheel(0x0eb7u, 0x6205u));
-    assert(gt6_is_known_universal_wheel(0x0eb7u, 0x6206u));
+    /* Standalone Fanatec pedals are aux devices, NOT primary wheels! */
+    assert(!gt6_is_known_universal_wheel(0x0eb7u, 0x1839u));
+    assert(!gt6_is_known_universal_wheel(0x0eb7u, 0x183bu));
+    assert(!gt6_is_known_universal_wheel(0x0eb7u, 0x6204u));
+    assert(!gt6_is_known_universal_wheel(0x0eb7u, 0x6205u));
+    assert(!gt6_is_known_universal_wheel(0x0eb7u, 0x6206u));
+    assert(gt6_is_known_aux_device(0x0eb7u, 0x1839u));
+    assert(gt6_is_known_aux_device(0x0eb7u, 0x183bu));
+    assert(gt6_is_known_aux_device(0x0eb7u, 0x6204u));
+    assert(gt6_is_known_aux_device(0x0eb7u, 0x6205u));
+    assert(gt6_is_known_aux_device(0x0eb7u, 0x6206u));
+    assert(!gt6_is_known_aux_device(0x0eb7u, 0x0020u));
     assert(!gt6_is_known_universal_wheel(0x0eb7u, 0x0000u));
     assert(!gt6_is_known_universal_wheel(0x0eb7u, 0x0025u));
+    assert(gt6_is_known_universal_wheel(0x36e6u, 0x400du));
+    assert(!gt6_is_known_universal_wheel(0x36e6u, 0x0000u));
+    assert(gt6_is_known_aux_device(0x4785u, 0x7353u));
+    assert(!gt6_is_known_universal_wheel(0x4785u, 0x7353u));
     assert(gt6_is_known_universal_wheel(0x346eu, 0x0000u));
     assert(gt6_is_known_universal_wheel(0x346eu, 0x0004u));
     assert(gt6_is_known_universal_wheel(0x346eu, 0x0016u));
@@ -188,15 +199,17 @@ int main(void)
 
     gt6_g29_motion_init(&m);
     gt6_g29_motion_update_norm(&m, 0.0f, 10);
-    assert(m.position == 0.0f && m.velocity == 0.0f);
+    assert(m.position == 0.0f && m.velocity == 0.0f && m.vel_smooth == 0.0f);
     gt6_g29_motion_update_norm(&m, 0.5f, 26);
     assert(m.position == 0.5f && m.velocity > 0.49f && m.velocity < 0.51f);
+    assert(m.vel_smooth > 9.9f && m.vel_smooth <= 10.0f); /* raw 31.25 norm/s, EMA 13.89 -> clamped 10.0 */
     gt6_g29_motion_update_norm(&m, -2.0f, 42);
     assert(m.position == -1.0f && m.velocity == -1.0f);
+    assert(m.vel_smooth >= -10.0f && m.vel_smooth <= 10.0f);
     gt6_g29_motion_update_norm(&m, nan_f, 58);
     assert(m.position == 0.0f);
     gt6_g29_motion_update_norm(&m, 1.0f, 500);
-    assert(m.position == 1.0f && m.velocity == 0.0f);
+    assert(m.position == 1.0f && m.velocity == 0.0f && m.vel_smooth == 0.0f);
 
     puts("G29/G923/Universal -> virtual G27 input: all tests passed");
     return 0;

@@ -23,7 +23,8 @@ typedef struct {
 
 typedef struct {
     float position;      /* -1..1; for spring force */
-    float velocity;      /* -1..1; for damping force */
+    float velocity;      /* -1..1; legacy 16ms-normalized wheel motion */
+    float vel_smooth;    /* norm/sec; EMA-filtered (tau=20ms), clamped [-10, 10] */
     uint64_t last_time_ms;
     float last_position;
     uint8_t seen;
@@ -129,12 +130,10 @@ static inline int gt6_is_known_universal_wheel(uint16_t vendor, uint16_t product
         default:
             return 0;
         }
-    case 0x0eb7u: /* Fanatec */
+    case 0x0eb7u: /* Fanatec wheelbases (standalone pedals use gt6_is_known_aux_device) */
         if (product >= 0x0001u && product <= 0x0024u) return 1;
         switch (product) {
         case 0x0197u: case 0x01e9u: case 0x038eu: case 0x0e03u:
-        case 0x1839u: case 0x183bu: case 0x6204u: case 0x6205u:
-        case 0x6206u:
             return 1;
         default:
             return 0;
@@ -160,6 +159,8 @@ static inline int gt6_is_known_universal_wheel(uint16_t vendor, uint16_t product
         default:
             return 0;
         }
+    case 0x36e6u: /* PXN Direct Drive (VD4 and PXN DD wheelbases) */
+        return product == 0x400du;
     case 0x3416u: /* Cammus */
         return product == 0x0301u || product == 0x0302u || product == 0x1018u;
     case 0x16d0u: /* Simucube / OpenFFBoard */
@@ -173,6 +174,29 @@ static inline int gt6_is_known_universal_wheel(uint16_t vendor, uint16_t product
     case 0x2433u: /* Asetek */
         return product == 0xf300u || product == 0xf301u ||
                product == 0xf303u || product == 0xf306u;
+    default:
+        return 0;
+    }
+}
+
+/* Known standalone USB racing auxiliaries (pedals, H-shifters) that merge into
+ * the primary wheelbase (steer = none) and must never hijack FFB ownership. */
+static inline int gt6_is_known_aux_device(uint16_t vendor, uint16_t product)
+{
+    switch (vendor) {
+    case 0x0eb7u: /* Fanatec standalone USB pedals */
+        switch (product) {
+        case 0x1839u: /* ClubSport Pedals V1/V2 */
+        case 0x183bu: /* ClubSport Pedals V3 */
+        case 0x6204u: /* CSL Elite Pedals */
+        case 0x6205u: /* CSL Pedals LC */
+        case 0x6206u: /* CSL Pedals */
+            return 1;
+        default:
+            return 0;
+        }
+    case 0x4785u: /* ODDOR-GEAR USB H-Shifter */
+        return product == 0x7353u;
     default:
         return 0;
     }

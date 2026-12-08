@@ -9,8 +9,17 @@ static void force_zero(Gt6FfbPump *p)
     p->active = 0;
     p->last_level = 0;
     p->last_force = 0.f;
+    p->smoothed_force = 0.f;
     p->has_tick = 0;
     p->last_send_ms = 0;
+}
+
+static int decoder_has_active_effect(const Gt6Ffb *decoder)
+{
+    if (decoder->default_spring_on) return 1;
+    for (unsigned s = 0; s < GT6_FFB_SLOT_COUNT; ++s)
+        if (decoder->slots[s].playing) return 1;
+    return 0;
 }
 
 void gt6_ffb_pump_init(Gt6FfbPump *p, void *context,
@@ -85,8 +94,8 @@ int gt6_ffb_pump_enable(Gt6FfbPump *p, Gt6Ffb *decoder, int enable)
     return GT6_PUMP_IDLE;
 }
 
-int gt6_ffb_pump_tick(Gt6FfbPump *p, Gt6Ffb *decoder,
-                      float position, float velocity, uint64_t now_ms)
+int gt6_ffb_pump_tick_snapshot(Gt6FfbPump *p, const Gt6Ffb *decoder,
+                               float position, float velocity, uint64_t now_ms)
 {
     if (!p || !decoder) return GT6_PUMP_FAULT;
     if (!p->enabled || p->faulted || !decoder->enabled ||
@@ -94,20 +103,40 @@ int gt6_ffb_pump_tick(Gt6FfbPump *p, Gt6Ffb *decoder,
         (decoder->watchdog_ms &&
          now_ms - decoder->last_report_ms > decoder->watchdog_ms) ||
         (!p->native_mode && !(position > -0.85f && position < 0.85f)) ||
-        (p->has_tick && now_ms < p->last_tick_ms)) {
-        force_zero(p);           /* Watchdog is immediate, never smoothed. */
+        (p->has_tick && now_ms < p->last_tick_ms) ||
+        !decoder_has_active_effect(decoder)) {
+        force_zero(p);           /* Watchdog and STOP are immediate, never smoothed. */
         return p->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
     }
     float desired = gt6_ffb_force(decoder, position, velocity, now_ms);
     /* Invalid values must not reach the motor. Full native output is
      * permitted; the legacy diagnostic path retains its separate ceiling. */
     if (!(desired >= -1.f && desired <= 1.f)) desired = 0.f;
+    if (p->extra_damper > 0.f && (velocity == velocity)) {
+        float damp = -(p->extra_damper * 0.50f) * velocity;
+        if (damp > 0.35f) damp = 0.35f;
+        if (damp < -0.35f) damp = -0.35f;
+        desired += damp;
+        if (desired > 1.f) desired = 1.f;
+        if (desired < -1.f) desired = -1.f;
+    }
     if (p->polarity < 0) desired = -desired;
     /* Respect the configured per-backend ceiling, independent of the
      * decoder gain. */
     if (desired > p->max_force) desired = p->max_force;
     if (desired < -p->max_force) desired = -p->max_force;
-    if (desired == 0.f) {
+
+    if (p->smooth_tau_ms > 0.f) {
+        uint64_t dt = p->has_tick ? (now_ms - p->last_tick_ms) : 8u;
+        if (dt > 100u) dt = 100u;
+        if (dt > 0u) {
+            const float alpha = (float)dt / (p->smooth_tau_ms + (float)dt);
+            p->smoothed_force += alpha * (desired - p->smoothed_force);
+        }
+        desired = p->smoothed_force;
+        if (desired > p->max_force) desired = p->max_force;
+        if (desired < -p->max_force) desired = -p->max_force;
+    } else if (desired == 0.f) {
         force_zero(p);
         return p->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
     }
@@ -128,8 +157,16 @@ int gt6_ffb_pump_tick(Gt6FfbPump *p, Gt6Ffb *decoder,
     }
     p->last_tick_ms = now_ms;
     p->has_tick = 1;
-    /* Native indefinite effects do not need periodic reactivation. */
-    if (level == p->last_level && p->active &&
+    /* Native indefinite effects do not need periodic reactivation, and
+     * sub-64-LSB (~0.2%) same-sign jitter does not warrant a DirectInput
+     * round-trip. Arming, zeroing, sign flips, and stops always send. */
+    const int diff = (int)level - (int)p->last_level;
+    const int abs_diff = diff < 0 ? -diff : diff;
+    const int same_sign_deadband =
+        p->last_level != 0 && level != 0 &&
+        ((level > 0) == (p->last_level > 0)) &&
+        abs_diff < 64;
+    if (p->active && (level == p->last_level || same_sign_deadband) &&
         (p->native_mode || now_ms - p->last_send_ms < 40)) return GT6_PUMP_IDLE;
 
     if (p->send(p->context, level, p->hold_ms) != 0) {
@@ -140,8 +177,8 @@ int gt6_ffb_pump_tick(Gt6FfbPump *p, Gt6Ffb *decoder,
         p->active = 0;
         p->last_level = 0;
         p->last_force = 0.f;
+        p->smoothed_force = 0.f;
         p->has_tick = 0;
-        gt6_ffb_enable(decoder, 0);
         return GT6_PUMP_FAULT;
     }
     p->active = 1;
@@ -149,4 +186,14 @@ int gt6_ffb_pump_tick(Gt6FfbPump *p, Gt6Ffb *decoder,
     p->last_force = desired;
     p->last_send_ms = now_ms;
     return GT6_PUMP_SENT;
+}
+
+int gt6_ffb_pump_tick(Gt6FfbPump *p, Gt6Ffb *decoder,
+                      float position, float velocity, uint64_t now_ms)
+{
+    if (!p || !decoder) return GT6_PUMP_FAULT;
+    const int result = gt6_ffb_pump_tick_snapshot(p, decoder, position, velocity, now_ms);
+    if (result == GT6_PUMP_FAULT)
+        gt6_ffb_enable(decoder, 0);
+    return result;
 }

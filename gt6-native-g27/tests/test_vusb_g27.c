@@ -168,23 +168,23 @@ static void control_and_ffb_test(void)
     gt6_ffb_enable(&d.ffb, 1);
     assert(gt6_ffb_force(&d.ffb, 0.f, 0.f, 101) == 0.f); /* requires fresh report */
     assert(gt6_vusb_g27_interrupt_out(&d, GT6_G27_EP_OUT, report, 7, 102) == GT6_USB_OK);
-    assert(gt6_ffb_force(&d.ffb, 0.f, 0.f, 103) < -.19f);
+    assert(gt6_ffb_force(&d.ffb, 0.f, 0.f, 103) > .19f);
     assert(gt6_vusb_g27_interrupt_out(&d, 0x82, report, 7, 104) == GT6_USB_UNSUPPORTED);
     assert(gt6_vusb_g27_interrupt_out(&d, GT6_G27_EP_OUT, report, 3, 104) == GT6_USB_BAD_LENGTH);
 
     /* Larger native HID reports contain one Classic command and padding. */
     const uint8_t padded[16]={0x11,0x08,255,0,0,0,0,0};
     assert(gt6_vusb_g27_interrupt_out(&d,GT6_G27_EP_OUT,padded,16,105)==GT6_USB_OK);
-    assert(gt6_ffb_force(&d.ffb,0,0,105)>0.f);
+    assert(gt6_ffb_force(&d.ffb,0,0,105)<0.f);
     const uint8_t two[16]={0x11,0x08,255,0,0,0,0,0,
                            0x13,0,0,0,0,0,0,0};
     assert(gt6_vusb_g27_interrupt_out(&d,GT6_G27_EP_OUT,two,16,106)==GT6_USB_OK);
-    assert(gt6_ffb_force(&d.ffb,0,0,106)>0.f); /* tail is not a STOP */
+    assert(gt6_ffb_force(&d.ffb,0,0,106)<0.f); /* tail is not a STOP */
     const uint8_t padded_stop[8]={0x13,0,0,0,0,0,0,0};
     assert(gt6_vusb_g27_interrupt_out(&d,GT6_G27_EP_OUT,padded_stop,8,107)==GT6_USB_OK);
     assert(gt6_ffb_force(&d.ffb,0,0,107)==0.f);
     assert(gt6_vusb_g27_interrupt_out(&d,GT6_G27_EP_OUT,report,7,108)==GT6_USB_OK);
-    assert(gt6_ffb_force(&d.ffb,0,0,108)<0.f);
+    assert(gt6_ffb_force(&d.ffb,0,0,108)>0.f);
     assert(gt6_vusb_g27_control(&d,0,9,0,0,NULL,0,&n,109)==GT6_USB_OK);
     assert(d.configuration==0 && gt6_ffb_force(&d.ffb,0,0,109)==0.f);
 

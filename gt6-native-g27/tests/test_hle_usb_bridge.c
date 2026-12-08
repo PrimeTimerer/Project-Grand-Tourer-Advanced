@@ -887,9 +887,9 @@ static void test_native_motor_lifecycle(void)
     assert(gt6_usb_sync_hle_take_done(usb,&done));
     assert(done.result==0 && done.count==16);
     assert(gt6_usb_sync_ffb_tick(usb,&pump,0,0,101)==GT6_PUMP_SENT);
-    assert(motor.sends==1 && motor.level==-9830);
+    assert(motor.sends==1 && motor.level==9830);
     assert(gt6_usb_sync_ffb_tick(usb,&pump,0,0,10000)==GT6_PUMP_IDLE);
-    assert(motor.sends==1 && motor.level==-9830);
+    assert(motor.sends==1 && motor.level==9830);
     vm[BE_BASE+400]=0x13;
     assert(HLE(usb,GT6_HLE_USB_INTERRUPT,pipe,BE_BASE+400,16,0,0,0,0,0)==0);
     assert(gt6_usb_sync_ffb_tick(usb,&pump,0,0,10001)==GT6_PUMP_IDLE);

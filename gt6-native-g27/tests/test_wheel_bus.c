@@ -37,7 +37,7 @@ static void lifecycle(void)
     gt6_ffb_enable(&bus.wheel.ffb, 1);
     const uint8_t constant[] = { 0x11, 0, 0, 0, 0, 0, 0 };
     assert(gt6_wheel_bus_interrupt_out(&bus, output, constant, 7, 110) == GT6_USB_OK);
-    assert(gt6_ffb_force(&bus.wheel.ffb, 0, 0, 111) < -.19f);
+    assert(gt6_ffb_force(&bus.wheel.ffb, 0, 0, 111) > .19f);
     assert(gt6_wheel_bus_interrupt_out(&bus, input, constant, 7, 112) == GT6_USB_UNSUPPORTED);
 
     assert(gt6_wheel_bus_close(&bus, input) == GT6_USB_OK);
@@ -48,13 +48,13 @@ static void lifecycle(void)
     assert(gt6_wheel_bus_interrupt_in(&bus, input, data, sizeof data, &got) == GT6_USB_UNSUPPORTED);
 
     assert(gt6_wheel_bus_close(&bus, control)==GT6_USB_OK);
-    assert(gt6_ffb_force(&bus.wheel.ffb,0,0,113)<-.19f); /* OUT still open */
+    assert(gt6_ffb_force(&bus.wheel.ffb,0,0,113)>.19f); /* OUT still open */
     assert(gt6_wheel_bus_close(&bus, output)==GT6_USB_OK);
     assert(gt6_ffb_force(&bus.wheel.ffb,0,0,113)==0);
     assert(bus.wheel.ffb.enabled && !bus.wheel.ffb.received);
     assert(gt6_wheel_bus_open(&bus, dev.id,0x01,&output)==GT6_USB_OK);
     assert(gt6_wheel_bus_interrupt_out(&bus,output,constant,7,113)==GT6_USB_OK);
-    assert(gt6_ffb_force(&bus.wheel.ffb,0,0,113)<-.19f);
+    assert(gt6_ffb_force(&bus.wheel.ffb,0,0,113)>.19f);
 
     bus.wheel.input.throttle = 255; /* do not resurrect after a hot-unplug */
     gt6_wheel_bus_connect(&bus, 0);

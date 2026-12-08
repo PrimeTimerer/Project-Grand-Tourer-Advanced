@@ -574,13 +574,32 @@ int gt6_usb_sync_ffb_tick(Gt6UsbSync *ctx, Gt6FfbPump *pump,
 {
     if (!ctx || !pump) return GT6_PUMP_FAULT;
     usb_lock_enter(&ctx->mutex);
-    const float scale=pump->native_mode ?
+    const int active = !ctx->shutdown && ctx->usb.bus.connected;
+    const float scale = pump->native_mode ?
         gt6_vusb_g27_range_scale(&ctx->usb.bus.wheel) : 1.f;
-    const int result = (!ctx->shutdown && ctx->usb.bus.connected) ?
-        gt6_ffb_pump_tick(pump, &ctx->usb.bus.wheel.ffb,
-                          position*scale, velocity*scale, now_ms) :
-        gt6_ffb_pump_enable(pump, &ctx->usb.bus.wheel.ffb, 0);
+    Gt6Ffb snap;
+    if (active) {
+        snap = ctx->usb.bus.wheel.ffb;
+    } else {
+        gt6_ffb_enable(&ctx->usb.bus.wheel.ffb, 0);
+    }
     lock_leave(&ctx->mutex);
+
+    if (!active) {
+        gt6_ffb_pump_emergency_stop(pump, NULL);
+        return pump->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
+    }
+
+    /* Call the motor backend outside ctx->mutex so synchronous DirectInput
+     * or HID-PID I/O (2-15 ms) never stalls guest USB transfers or GT6's
+     * main thread waiting on liblgff_sem. */
+    const int result = gt6_ffb_pump_tick_snapshot(
+        pump, &snap, position * scale, velocity * scale, now_ms);
+    if (result == GT6_PUMP_FAULT) {
+        usb_lock_enter(&ctx->mutex);
+        gt6_ffb_enable(&ctx->usb.bus.wheel.ffb, 0);
+        lock_leave(&ctx->mutex);
+    }
     return result;
 }
 

@@ -62,7 +62,7 @@ namespace GT6Launcher
             var app = new Application { ShutdownMode = ShutdownMode.OnExplicitShutdown };
             using (Stream theme = typeof(Program).Assembly.GetManifestResourceStream("Theme.xaml"))
                 app.Resources = (ResourceDictionary)XamlReader.Load(theme);
-            return 0;
+            return Tests.Run();
         }
 
         static int MainBody(string[] args)
@@ -304,6 +304,11 @@ namespace GT6Launcher
             { "Monitor", "" },          // "" = default/auto primary monitor; otherwise DeviceName (GT6_MONITOR)
             { "LowEnd", "0" },          // low-end PC mode: GT6_AA=off + PS3_AUDIO_BUF_MS=80 (only switches that cannot break anything)
             { "Cap30", "0" },           // 30 FPS cap: LD_PRESENT_MAX_FPS=30 (the host's present limit; the game's own clock is unchanged)
+            { "NativeWheel", "0" },     // GT6_NATIVE_WHEEL=1: native USB racing wheel bridge
+            { "WheelTorque", "0" },     // GT6_NATIVE_WHEEL_TORQUE=EXPERIMENTAL: enable FFB motor output (requires NativeWheel)
+            { "WheelGain", "30" },      // GT6_NATIVE_WHEEL_GAIN: FFB strength percentage (10..100, default 30)
+            { "WheelInvert", "0" },     // GT6_NATIVE_WHEEL_INVERT=1: invert FFB direction (0 omits so GT6Wheel.txt ffb_invert still applies)
+            { "WheelDamper", "15" },    // GT6_NATIVE_WHEEL_DAMPER: stability damping percentage (0..100, default 15)
         };
 
         public static string Default(string key)
@@ -343,19 +348,33 @@ namespace GT6Launcher
             string monitor = launcher.Setting("Monitor");
             if (!string.IsNullOrEmpty(monitor))
                 env["GT6_MONITOR"] = monitor;                        // an exe that does not know it ignores it
+            if (launcher.On("NativeWheel"))
+            {
+                env["GT6_NATIVE_WHEEL"] = "1";
+                if (launcher.On("WheelTorque"))
+                    env["GT6_NATIVE_WHEEL_TORQUE"] = "EXPERIMENTAL";
+                string wheelGain = launcher.Setting("WheelGain");
+                if (!string.IsNullOrEmpty(wheelGain))
+                    env["GT6_NATIVE_WHEEL_GAIN"] = wheelGain;
+                string wheelDamper = launcher.Setting("WheelDamper");
+                if (!string.IsNullOrEmpty(wheelDamper))
+                    env["GT6_NATIVE_WHEEL_DAMPER"] = wheelDamper;
+                if (launcher.On("WheelInvert"))
+                    env["GT6_NATIVE_WHEEL_INVERT"] = "1";
+            }
             return env;
         }
     }
 
     // One of the package's two game builds, as its PLAY_*.bat starts it: the exe, the log files and the environment
-    // are read from the bat (set "NAME=value", for %%V in (...) do set "%%V=", the exe line with its redirections).
+    // are read from the bat (set "NAME=value", set NAME=value, for %%V in (...) do set "%%V=", the exe line with its redirections).
     public class GameBuild
     {
         public string Key, Label, BatName, Bat, Exe, SettingsFile, LogOut, LogErr, Problem;
         public readonly Dictionary<string, string> Env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> Unset = new List<string>();
         public readonly List<KeyValuePair<string, string>> Copies = new List<KeyValuePair<string, string>>();   // the bat's log rotation
-        public bool FullHd, Overlay, Aa, FullScreen, RealRes, Monitor;   // what this exe knows (looked for in the exe itself)
+        public bool FullHd, Overlay, Aa, FullScreen, RealRes, Monitor, NativeWheel;   // what this exe knows (looked for in the exe itself)
 
         public bool Available { get { return Problem == null && Exe != null && File.Exists(Exe); } }
         public string ExeName { get { return Exe == null ? "" : Path.GetFileName(Exe); } }
@@ -380,10 +399,13 @@ namespace GT6Launcher
             foreach (string raw in File.ReadAllLines(b.Bat))
             {
                 string line = raw.Trim();
-                Match m = Regex.Match(line, "^set \"([A-Za-z0-9_]+)=(.*)\"$", I);
+                Match m = Regex.Match(line, "^set\\s+(?:\"([A-Za-z0-9_]+)=(.*)\"|([A-Za-z0-9_]+)=(.*))$", I);
                 if (m.Success)
                 {
-                    string name = m.Groups[1].Value, value = m.Groups[2].Value.Replace("%~dp0", dir);
+                    bool quoted = m.Groups[1].Success;
+                    string name = quoted ? m.Groups[1].Value : m.Groups[3].Value;
+                    string rawValue = quoted ? m.Groups[2].Value : m.Groups[4].Value.TrimEnd();
+                    string value = rawValue.Replace("%~dp0", dir);
                     if (value.Contains("%"))
                         continue;   // made of another variable (GT6_EXIT=%ERRORLEVEL%): not a setting of the game
                     if (value.Length == 0)
@@ -436,12 +458,12 @@ namespace GT6Launcher
             try
             {
                 var file = new FileInfo(b.Exe);
-                string stamp = "4:" + file.Length + ":" + file.LastWriteTimeUtc.Ticks;   // (4: the list of names grew; an older record is looked up again)
+                string stamp = "5:" + file.Length + ":" + file.LastWriteTimeUtc.Ticks;   // (5: the list of names grew; an older record is looked up again)
                 string[] known = launcher.Value("Exe", b.ExeName, "").Split('|');
                 if (known.Length != 2 || known[0] != stamp)
                 {
-                    bool[] found = Scan(b.Exe, "MenuFullHd", "PS3_USRDIR_OVERLAY", "GT6_AA", "GT6_FULLSCREEN", "ScreenRealRes", "GT6_MONITOR");
-                    known = new[] { stamp, (found[0] ? "F" : "") + (found[1] ? "O" : "") + (found[2] ? "A" : "") + (found[3] ? "S" : "") + (found[4] ? "R" : "") + (found[5] ? "M" : "") };
+                    bool[] found = Scan(b.Exe, "MenuFullHd", "PS3_USRDIR_OVERLAY", "GT6_AA", "GT6_FULLSCREEN", "ScreenRealRes", "GT6_MONITOR", "GT6_NATIVE_WHEEL");
+                    known = new[] { stamp, (found[0] ? "F" : "") + (found[1] ? "O" : "") + (found[2] ? "A" : "") + (found[3] ? "S" : "") + (found[4] ? "R" : "") + (found[5] ? "M" : "") + (found[6] ? "W" : "") };
                     launcher.Set("Exe", b.ExeName, known[0] + "|" + known[1]);
                 }
                 b.FullHd = known[1].Contains("F");
@@ -450,6 +472,7 @@ namespace GT6Launcher
                 b.FullScreen = known[1].Contains("S");
                 b.RealRes = known[1].Contains("R");   // [GT6 0102] the F2 menu's real resolution ("ScreenRealRes")
                 b.Monitor = known[1].Contains("M");
+                b.NativeWheel = known[1].Contains("W");
             }
             catch (Exception)
             {

@@ -185,15 +185,54 @@ int main(void)
     assert(effect_seen.constant.length == GT6_SDL_NATIVE_DURATION_MS);
     assert(effect_seen.constant.level == -32767 && run_count == runs_before_native + 1);
 
-    /* DIERR_EFFECTPLAYING recovery: Stop -> Update -> Run (native iterations). */
+    /* DIERR_EFFECTPLAYING recovery: Stop -> Update -> Run (native iterations),
+     * latching stop_before_update so subsequent updates skip the wasted failing
+     * live SetParameters call and throttle same-sign updates to >= 16 ms. */
     fail_update_while_running = 1;
+    assert(!b.stop_before_update);
     const int stops_before_recover = stop_count;
     const int runs_before_recover = run_count;
     assert(gt6_sdl_ffb_send(&b, 12000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(b.stop_before_update == 1);
     assert(stop_count == stops_before_recover + 1);
     assert(run_count == runs_before_recover + 1);
     assert(iterations_seen == SDL_HAPTIC_INFINITY);
     assert(effect_seen.constant.level == 12000 && b.running);
+
+    /* Same-sign update within < 16 ms is throttled (zero extra syscalls). */
+    fake_now_ms += 5;
+    const int updates_before_throttle = update_count;
+    const int stops_before_throttle = stop_count;
+    const int runs_before_throttle = run_count;
+    assert(gt6_sdl_ffb_send(&b, 14000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(update_count == updates_before_throttle);
+    assert(stop_count == stops_before_throttle);
+    assert(run_count == runs_before_throttle);
+
+    /* After >= 16 ms: Stop -> Update -> Run directly (ONLY 1 Update, not 2!). */
+    fake_now_ms += 12; /* total +17 ms */
+    assert(gt6_sdl_ffb_send(&b, 14000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(stop_count == stops_before_throttle + 1);
+    assert(update_count == updates_before_throttle + 1);
+    assert(run_count == runs_before_throttle + 1);
+    assert(effect_seen.constant.level == 14000);
+
+    /* Sign-flip update within < 16 ms bypasses throttle immediately! */
+    fake_now_ms += 4;
+    const int stops_before_flip = stop_count;
+    const int updates_before_flip = update_count;
+    assert(gt6_sdl_ffb_send(&b, -12000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(stop_count == stops_before_flip + 1);
+    assert(update_count == updates_before_flip + 1);
+    assert(effect_seen.constant.level == -12000);
+
+    /* Zero / STOP within < 16 ms also bypasses throttle immediately! */
+    fake_now_ms += 2;
+    assert(gt6_sdl_ffb_send(&b, 0, GT6_PUMP_INFINITE_MS) == 0);
+    assert(!b.running);
+    /* Re-arm immediately after STOP (even < 16 ms) with 12000. */
+    assert(gt6_sdl_ffb_send(&b, 12000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(b.running && b.applied_level == 12000);
     fail_update_while_running = 0;
 
     /* Persistent UpdateEffect failure while running -> Destroy + NewEffect + Run. */

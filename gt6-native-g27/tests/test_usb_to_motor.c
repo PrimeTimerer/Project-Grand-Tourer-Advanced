@@ -40,8 +40,8 @@ int main(void)
     const int32_t out=gt6_lv2_usb_open_pipe(&usb,GT6_LV2_USB_HANDLE,
                        GT6_WHEEL_BUS_DEVICE_ID,GT6_G27_EP_OUT);
     assert(out>0);
-    const uint8_t force_left[7]={0x11,0,0,0,0,0,0};
-    memcpy(vm+64,force_left,sizeof force_left);
+    const uint8_t force_right[7]={0x11,0,0,0,0,0,0};
+    memcpy(vm+64,force_right,sizeof force_right);
     /* No motor output occurs merely by receiving guest USB reports. */
     assert(gt6_lv2_usb_transfer_data(&usb,GT6_LV2_USB_HANDLE,
                                      (uint32_t)out,64,7,0,100)>0);
@@ -52,7 +52,7 @@ int main(void)
     assert(gt6_lv2_usb_transfer_data(&usb,GT6_LV2_USB_HANDLE,
                                      (uint32_t)out,64,7,0,110)>0);
     assert(gt6_ffb_pump_tick(&pump,&usb.bus.wheel.ffb,0,0,110)==GT6_PUMP_SENT);
-    assert(motor.sends==1 && motor.last<0);
+    assert(motor.sends==1 && motor.last>0);
     assert(gt6_ffb_pump_tick(&pump,&usb.bus.wheel.ffb,0,0,700)==GT6_PUMP_IDLE);
     assert(motor.last==0 && motor.stops==1);
     assert(gt6_lv2_usb_transfer_data(&usb,GT6_LV2_USB_HANDLE,
@@ -74,10 +74,36 @@ int main(void)
         int status=gt6_ffb_pump_tick(&pump,&usb.bus.wheel.ffb,0,0,t);
         assert(status==GT6_PUMP_SENT || status==GT6_PUMP_IDLE);
     }
-    assert(motor.last<=-16000 && motor.last_duration==250);
+    assert(motor.last>=16000 && motor.last_duration==250);
+    /* Verify 21 0B menu spring (turned right, pos > 0) and 11 08 constant force
+     * L0 = 0xFF (push left) emit the exact same sign through the USB pipeline. */
+    const uint8_t stop_slot0[16]={0x13,0,0,0,0,0,0};
+    memcpy(vm+64,stop_slot0,sizeof stop_slot0);
+    assert(gt6_lv2_usb_transfer_data(&usb,GT6_LV2_USB_HANDLE,(uint32_t)out,64,16,0,850)>0);
+    const uint8_t menu_spring[16]={0x21,0x0B,127,128,0xFF,0x0E,255};
+    memcpy(vm+64,menu_spring,sizeof menu_spring);
+    assert(gt6_lv2_usb_transfer_data(&usb,GT6_LV2_USB_HANDLE,(uint32_t)out,64,16,0,852)>0);
+    for (uint64_t t=852;t<=980;t+=16) {
+        int status=gt6_ffb_pump_tick(&pump,&usb.bus.wheel.ffb,0.5f,0,t);
+        assert(status==GT6_PUMP_SENT || status==GT6_PUMP_IDLE);
+    }
+    const int16_t spring_level=motor.last;
+    assert(spring_level<0);
+    const uint8_t stop_slot1[16]={0x23,0,0,0,0,0,0};
+    memcpy(vm+64,stop_slot1,sizeof stop_slot1);
+    assert(gt6_lv2_usb_transfer_data(&usb,GT6_LV2_USB_HANDLE,(uint32_t)out,64,16,0,990)>0);
+    const uint8_t race_left[16]={0x11,0x08,0xFF,0x80,0,0,0};
+    memcpy(vm+64,race_left,sizeof race_left);
+    assert(gt6_lv2_usb_transfer_data(&usb,GT6_LV2_USB_HANDLE,(uint32_t)out,64,16,0,992)>0);
+    for (uint64_t t=992;t<=1120;t+=16) {
+        int status=gt6_ffb_pump_tick(&pump,&usb.bus.wheel.ffb,0,0,t);
+        assert(status==GT6_PUMP_SENT || status==GT6_PUMP_IDLE);
+    }
+    assert(motor.last<0 && (motor.last<0)==(spring_level<0));
+    const int stops_before_disconnect=motor.stops;
     gt6_lv2_usb_set_connected(&usb,0);
-    assert(gt6_ffb_pump_tick(&pump,&usb.bus.wheel.ffb,0,0,849)==GT6_PUMP_IDLE);
-    assert(motor.last==0 && motor.stops==3);
+    assert(gt6_ffb_pump_tick(&pump,&usb.bus.wheel.ffb,0,0,1121)==GT6_PUMP_IDLE);
+    assert(motor.last==0 && motor.stops==stops_before_disconnect+1);
     gt6_ffb_pump_emergency_stop(&pump,&usb.bus.wheel.ffb);
     assert(!pump.enabled && !usb.bus.wheel.ffb.enabled);
     puts("Guest USB to motor pump: all tests passed (mock motor)");

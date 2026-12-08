@@ -561,6 +561,75 @@ namespace GT6Launcher
                "pl", "Polski", "tr", "Türkçe", "ja", "日本語", "ko", "한국어", "zh-t", "中文 (繁體)", "zh-s", "中文 (简体)",
                "fi", "Suomi", "sv", "Svenska", "da", "Dansk", "no", "Norsk");
 
+            var wheel = new StackPanel();
+            if (build.Available && !build.NativeWheel)
+            {
+                var wheelNote = Ui.Text(L.T("이 빌드에는 네이티브 USB 레이싱 휠 스위치가 없습니다. 최신 빌드에서 적용됩니다."), "Caption");
+                wheelNote.Margin = new Thickness(0, 0, 0, 8);
+                wheel.Children.Add(wheelNote);
+            }
+            bool nativeWheelOn = Launcher.On("NativeWheel");
+            var wheelDetails = new StackPanel { Margin = new Thickness(0, 4, 0, 0), IsEnabled = nativeWheelOn, Opacity = nativeWheelOn ? 1 : 0.5 };
+            wheel.Children.Add(Ui.ToggleRow(
+                L.T("네이티브 USB 레이싱 휠 사용"),
+                L.T("Logitech G29/G923/RS50, Fanatec, PXN, Thrustmaster, Moza 등 USB 휠을 14비트 조향·클러치·H-쉬프터 지원 네이티브 휠로 연결합니다. 게임을 시작할 때 적용됩니다."),
+                nativeWheelOn,
+                delegate(bool on)
+                {
+                    Launcher.SetSetting("NativeWheel", on ? "1" : "0");
+                    wheelDetails.IsEnabled = on;
+                    wheelDetails.Opacity = on ? 1 : 0.5;
+                }));
+            wheelDetails.Children.Add(Toggle("WheelTorque",
+                L.T("포스 피드백 모터 출력 켜기 (실험적)"),
+                L.T("실제 휠 모터에 포스 피드백을 보냅니다. 기본 세기는 30%이며, 다이렉트 드라이브(DD) 휠은 처음 트랙에 들어갈 때 손을 떼고 안전을 확인하세요.")));
+            FrameworkElement wheelGain = Ui.Setting(
+                L.T("포스 피드백 세기"),
+                L.T("휠 모터 출력의 세기입니다. 다이렉트 드라이브(DD) 휠은 30%에서 시작해 단계적으로 올리는 것을 권장합니다."),
+                Ui.Choices(Launcher.Setting("WheelGain"), delegate(string v) { Launcher.SetSetting("WheelGain", v); },
+                    "10", "10%", "20", "20%", "30", L.T("30% (기본)"), "40", "40%", "50", "50%", "60", "60%", "75", "75%", "90", "90%", "100", "100%"));
+            wheelGain.Margin = new Thickness(0, 10, 0, 14);
+            wheelDetails.Children.Add(wheelGain);
+            FrameworkElement wheelDamper = Ui.Setting(
+                L.T("안정화 댐핑"),
+                L.T("직선 주행이나 롤링 스타트에서 휠이 좌우로 떨릴 때 진동을 줄입니다. 기본값은 15%입니다."),
+                Ui.Choices(Launcher.Setting("WheelDamper"), delegate(string v) { Launcher.SetSetting("WheelDamper", v); },
+                    "0", L.T("0% (끄기)"), "15", L.T("15% (기본)"), "30", "30%", "50", "50%", "75", "75%", "100", "100%"));
+            wheelDamper.Margin = new Thickness(0, 0, 0, 14);
+            wheelDetails.Children.Add(wheelDamper);
+            wheelDetails.Children.Add(Toggle("WheelInvert",
+                L.T("포스 피드백 방향 반전"),
+                L.T("휠이 코너에서 반대 방향으로 당겨질 때 켭니다. 꺼 두면 GT6Wheel.txt의 ffb_invert 설정을 따릅니다.")));
+            wheel.Children.Add(wheelDetails);
+
+            string wheelConfig = System.IO.Path.Combine(Launcher.Dir, "GT6Wheel.txt");
+            var wheelConfigNote = Ui.Text(L.T("GT6Wheel.txt는 휠을 연결한 채 게임을 처음 실행할 때 패키지 폴더에 자동으로 만들어집니다."), "Caption");
+            wheelConfigNote.Margin = new Thickness(0, 6, 0, 0);
+            wheelConfigNote.Visibility = File.Exists(wheelConfig) ? Visibility.Collapsed : Visibility.Visible;
+            var openWheelConfig = Ui.Button(L.T("GT6Wheel.txt 열기"), delegate
+            {
+                if (File.Exists(wheelConfig))
+                {
+                    wheelConfigNote.Visibility = Visibility.Collapsed;
+                    try
+                    {
+                        Process.Start("notepad.exe", "\"" + wheelConfig + "\"");
+                    }
+                    catch (Exception error)
+                    {
+                        Window.Error(L.T("GT6Wheel.txt를 열지 못했습니다"), error);
+                    }
+                }
+                else
+                {
+                    wheelConfigNote.Visibility = Visibility.Visible;
+                    Window.Toast(L.T("GT6Wheel.txt가 아직 없습니다. 휠을 연결하고 게임을 한 번 실행하면 자동으로 만들어집니다."));
+                }
+            }, null, "\uE8A5", new Thickness(0, 10, 0, 0));
+            openWheelConfig.HorizontalAlignment = HorizontalAlignment.Left;
+            wheel.Children.Add(openWheelConfig);
+            wheel.Children.Add(wheelConfigNote);
+
             return Ui.Page(L.T("설정"), L.T("런처의 설정은 launcher.ini에, 게임 안 메뉴의 설정은 메뉴의 설정 파일에 그대로 남습니다."),
                 Ui.Card("언어 · Language",
                     Ui.Setting("언어 · Language", L.T("런처와 게임 안 메뉴(F2)의 언어입니다. 자동은 Windows의 표시 언어를 따릅니다."), language),
@@ -571,6 +640,7 @@ namespace GT6Launcher
                 Ui.Card(L.T("소리와 입력"),
                     Toggle("Mute", L.T("소리 끄기"), L.T("게임의 소리를 내지 않습니다.")),
                     Toggle("Keyboard", L.T("키보드를 패드로 쓰기"), L.T("끄면 키보드가 게임 패드 노릇을 하지 않습니다 (패드나 핸들만 쓸 때)."))),
+                Ui.Card(L.T("레이싱 휠 (포스 피드백)"), wheel),
                 Ui.Card(L.T("세이브 백업"),
                     Toggle("AutoBackup", L.T("시작 전 자동 백업"), L.T("게임을 시작할 때마다 세이브 전체를 zip 하나로 save_backups 폴더에 남깁니다.")),
                     Ui.Setting(L.T("자동 백업 보관 개수"), L.T("넘치면 가장 오래된 자동 백업부터 지웁니다. 직접 만든 백업은 지우지 않습니다."),

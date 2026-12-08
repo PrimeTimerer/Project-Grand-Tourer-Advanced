@@ -214,28 +214,56 @@ int gt6_sdl_ffb_send(void *context, int16_t level, uint32_t duration_ms)
     int needs_run = !b->running ||
                     (duration_ms != infinite_ms &&
                      (uint32_t)(time - b->effect_started_ms) >= duration_ms * 3u / 4u);
+    const int sign_flip = b->running &&
+                          ((b->applied_level > 0 && level < 0) ||
+                           (b->applied_level < 0 && level > 0));
+    /* When a driver requires Stop -> Update -> Run (latched after its first
+     * DIERR_EFFECTPLAYING), throttle non-zero same-sign updates to >= 16 ms
+     * (60 Hz) while allowing STOP, zeroing, arming, and sign flips immediately. */
+    if (b->stop_before_update && b->running && needs_update && !sign_flip &&
+        !needs_run && (uint32_t)(time - (uint32_t)b->last_update_ms) < 16u) {
+        return 0;
+    }
     SDL_HapticEffect effect;
     if (needs_update)
         sdl_ffb_fill_effect(b, &effect, level, duration_ms);
 
     GT6_PERF_BEGIN(motor_begin);
     int failed = 0;
-    if (needs_update && SDL_HapticUpdateEffect(b->haptic, b->effect_id, &effect) < 0) {
-        if (b->running) {
-            /* DirectInput drivers may return DIERR_EFFECTPLAYING on live
-             * SetParameters. Recover via Stop -> Update -> Run, or one
-             * Destroy -> NewEffect -> Run recreate before faulting. */
+    if (needs_update) {
+        const int was_running = b->running;
+        if (was_running && b->stop_before_update) {
+            /* Skip the wasted failing live SetParameters syscall once this
+             * driver has already rejected updates while playing. */
             (void)SDL_HapticStopEffect(b->haptic, b->effect_id);
             b->running = 0;
             needs_run = 1;
-            if (SDL_HapticUpdateEffect(b->haptic, b->effect_id, &effect) < 0) {
-                SDL_HapticDestroyEffect(b->haptic, b->effect_id);
-                b->effect_id = SDL_HapticNewEffect(b->haptic, &effect);
-                if (b->effect_id < 0)
-                    failed = 1;
+        }
+        if (SDL_HapticUpdateEffect(b->haptic, b->effect_id, &effect) < 0) {
+            if (was_running) {
+                if (b->running) {
+                    /* DirectInput drivers may return DIERR_EFFECTPLAYING on
+                     * live SetParameters. Latch stop_before_update and recover
+                     * via Stop -> Update -> Run (or one Destroy -> NewEffect). */
+                    b->stop_before_update = 1;
+                    (void)SDL_HapticStopEffect(b->haptic, b->effect_id);
+                    b->running = 0;
+                    needs_run = 1;
+                    if (SDL_HapticUpdateEffect(b->haptic, b->effect_id, &effect) < 0) {
+                        SDL_HapticDestroyEffect(b->haptic, b->effect_id);
+                        b->effect_id = SDL_HapticNewEffect(b->haptic, &effect);
+                        if (b->effect_id < 0)
+                            failed = 1;
+                    }
+                } else {
+                    SDL_HapticDestroyEffect(b->haptic, b->effect_id);
+                    b->effect_id = SDL_HapticNewEffect(b->haptic, &effect);
+                    if (b->effect_id < 0)
+                        failed = 1;
+                }
+            } else {
+                failed = 1;
             }
-        } else {
-            failed = 1;
         }
     }
     if (!failed && needs_run) {
@@ -253,6 +281,7 @@ int gt6_sdl_ffb_send(void *context, int16_t level, uint32_t duration_ms)
         }
         return -1;
     }
+    if (needs_update) b->last_update_ms = (uint64_t)time;
     if (needs_run) b->effect_started_ms = time;
     b->applied_level = level;
     b->applied_duration_ms = duration_ms;

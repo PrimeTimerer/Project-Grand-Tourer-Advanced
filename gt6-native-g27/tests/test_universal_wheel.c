@@ -5,6 +5,7 @@
  */
 #include "../g29_input.h"
 #include "../vusb_g27.h"
+#include "../ffb_pump.h"
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -110,8 +111,9 @@ static void test_universal_wheels_and_excluded_gamepads(void)
         { 0x346eu, 0x0005u }, /* Moza R5 */
         { 0x0483u, 0x0522u }, /* Simagic Alpha */
         { 0x3670u, 0x0500u }, /* Simagic Alpha (new VID) */
-        { 0x11ffu, 0x0511u }, /* PXN VD4 */
+        { 0x11ffu, 0x0511u }, /* PXN legacy */
         { 0x11ffu, 0x3245u }, /* PXN V10 */
+        { 0x36e6u, 0x400du }, /* PXN VD4 Direct Drive */
         { 0x3416u, 0x0301u }, /* Cammus C5 */
         { 0x16d0u, 0x0d5au }, /* Simucube */
         { 0x2433u, 0xf300u }, /* Asetek */
@@ -146,6 +148,29 @@ static void test_universal_wheels_and_excluded_gamepads(void)
     CHECK(gt6_is_known_universal_wheel(0x044fu, 0xffffu) == 0);
     CHECK(gt6_is_known_universal_wheel(0x0483u, 0x1234u) == 0);
     CHECK(gt6_is_known_universal_wheel(0x11ffu, 0xffffu) == 0);
+    CHECK(gt6_is_known_universal_wheel(0x36e6u, 0xffffu) == 0);
+
+    /* Standalone Fanatec pedals and ODDOR-GEAR Shifter must be classified as
+     * aux devices ONLY, never as primary universal wheels (Issue #58 & #32). */
+    static const VidPid aux_devices[] = {
+        { 0x0eb7u, 0x1839u }, /* Fanatec CSP V1/V2 */
+        { 0x0eb7u, 0x183bu }, /* Fanatec CSP V3 */
+        { 0x0eb7u, 0x6204u }, /* Fanatec CSL Elite Pedals */
+        { 0x0eb7u, 0x6205u }, /* Fanatec CSL Pedals LC */
+        { 0x0eb7u, 0x6206u }, /* Fanatec CSL Pedals */
+        { 0x4785u, 0x7353u }, /* ODDOR-GEAR USB H-Shifter */
+    };
+    for (size_t i = 0; i < sizeof(aux_devices) / sizeof(aux_devices[0]); ++i) {
+        CHECK(gt6_is_known_aux_device(aux_devices[i].vid, aux_devices[i].pid) == 1);
+        CHECK(gt6_is_known_universal_wheel(aux_devices[i].vid, aux_devices[i].pid) == 0);
+        CHECK(gt6_g29_is_supported_wheel(aux_devices[i].vid, aux_devices[i].pid) == 0);
+        CHECK(gt6_is_excluded_gamepad(aux_devices[i].vid, aux_devices[i].pid) == 0);
+    }
+    /* Wheelbases and gamepads must never match gt6_is_known_aux_device. */
+    CHECK(gt6_is_known_aux_device(0x0eb7u, 0x0020u) == 0);
+    CHECK(gt6_is_known_aux_device(0x36e6u, 0x400du) == 0);
+    CHECK(gt6_is_known_aux_device(0x046du, 0xc272u) == 0);
+    CHECK(gt6_is_known_aux_device(0x054cu, 0x0ce6u) == 0);
 }
 
 static void test_generic_wheel_to_g27(void)
@@ -332,7 +357,40 @@ static void test_motion_update_norm(void)
     CHECK(isfinite(m.velocity) && m.velocity >= -1.0f && m.velocity <= 1.0f);
     gt6_g29_motion_update_norm(&m, nanf(""), 100056u);
     CHECK(isfinite(m.position) && m.position == 0.0f);
-    CHECK(isfinite(m.velocity));
+    CHECK(isfinite(m.velocity) && isfinite(m.vel_smooth));
+
+    /* Verify vel_smooth EMA (tau = 20 ms, norm/sec, clamped [-10, +10])
+     * updates via BOTH gt6_g29_motion_update_norm and gt6_g29_motion_update. */
+    gt6_g29_motion_init(&m);
+    gt6_g29_motion_update_norm(&m, 0.0f, 1000u);
+    CHECK(m.vel_smooth == 0.0f);
+    /* Move +0.02 in 20 ms -> raw 1.0 norm/s; alpha = 20/(20+20) = 0.5 -> vel_smooth = 0.5 */
+    gt6_g29_motion_update_norm(&m, 0.02f, 1020u);
+    CHECK(fabsf(m.vel_smooth - 0.5f) < 1e-4f);
+    /* Continue at +1.0 norm/s for 20 ms -> 0.5 + 0.5*(1.0 - 0.5) = 0.75 */
+    gt6_g29_motion_update_norm(&m, 0.04f, 1040u);
+    CHECK(fabsf(m.vel_smooth - 0.75f) < 1e-4f);
+    /* Stale gap (> 100 ms) resets vel_smooth cleanly to 0. */
+    gt6_g29_motion_update_norm(&m, 0.50f, 1200u);
+    CHECK(m.vel_smooth == 0.0f);
+    /* Raw int16_t path gt6_g29_motion_update also updates vel_smooth. */
+    gt6_g29_motion_init(&m);
+    gt6_g29_motion_update(&m, 0, 2000u);
+    gt6_g29_motion_update(&m, 3277, 2020u); /* ~+0.1 in 20 ms -> raw ~5.0 -> EMA ~2.5 */
+    CHECK(m.vel_smooth > 2.4f && m.vel_smooth < 2.6f);
+    /* Clamping into [-10.0, +10.0]. */
+    gt6_g29_motion_update(&m, 32767, 2021u);
+    CHECK(m.vel_smooth <= 10.0f && m.vel_smooth > 9.9f);
+    gt6_g29_motion_update(&m, -32768, 2022u);
+    CHECK(m.vel_smooth >= -10.0f && m.vel_smooth < -9.9f);
+
+    /* DirectInput polarity resolution: default -1 and NO double-negation. */
+    CHECK(gt6_ffb_resolve_di_polarity(NULL, 0) == -1);
+    CHECK(gt6_ffb_resolve_di_polarity(NULL, 1) == 1);
+    CHECK(gt6_ffb_resolve_di_polarity("1", 0) == 1);
+    CHECK(gt6_ffb_resolve_di_polarity("1", 1) == 1);
+    CHECK(gt6_ffb_resolve_di_polarity("0", 1) == -1);
+    CHECK(gt6_ffb_resolve_di_polarity("0", 0) == -1);
 }
 
 static void test_end_to_end_hid_in_report(void)

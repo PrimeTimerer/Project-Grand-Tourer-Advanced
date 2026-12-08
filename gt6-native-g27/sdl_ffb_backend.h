@@ -27,6 +27,8 @@ typedef struct {
     int16_t applied_level;
     uint32_t applied_duration_ms;
     uint32_t effect_started_ms;
+    int stop_before_update;
+    uint64_t last_update_ms;
 } Gt6SdlFfbBackend;
 
 /* Caller owns SDL subsystem initialization and the joystick lifetime.

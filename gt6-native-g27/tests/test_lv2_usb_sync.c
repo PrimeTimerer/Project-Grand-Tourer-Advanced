@@ -1,8 +1,50 @@
 /* SPDX-License-Identifier: MIT */
 #include "../lv2_usb_sync.h"
 #include <assert.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+typedef HANDLE TestThread;
+typedef void *(*TestThreadFn)(void *);
+typedef struct { TestThreadFn fn; void *arg; } WinThreadThunk;
+static DWORD WINAPI win_thread_entry(LPVOID raw)
+{
+    WinThreadThunk *t = (WinThreadThunk *)raw;
+    (void)t->fn(t->arg);
+    HeapFree(GetProcessHeap(), 0, t);
+    return 0;
+}
+static int test_thread_create(TestThread *th, TestThreadFn fn, void *arg)
+{
+    WinThreadThunk *t = (WinThreadThunk *)HeapAlloc(GetProcessHeap(), 0, sizeof *t);
+    if (!t) return -1;
+    t->fn = fn; t->arg = arg;
+    *th = CreateThread(NULL, 0, win_thread_entry, t, 0, NULL);
+    if (!*th) { HeapFree(GetProcessHeap(), 0, t); return -1; }
+    return 0;
+}
+static int test_thread_join(TestThread th)
+{
+    const DWORD rc = WaitForSingleObject(th, INFINITE);
+    CloseHandle(th);
+    return rc == WAIT_OBJECT_0 ? 0 : -1;
+}
+static void test_yield(void) { SwitchToThread(); }
+#else
 #include <pthread.h>
 #include <sched.h>
+typedef pthread_t TestThread;
+typedef void *(*TestThreadFn)(void *);
+static int test_thread_create(TestThread *th, TestThreadFn fn, void *arg)
+{
+    return pthread_create(th, NULL, fn, arg);
+}
+static int test_thread_join(TestThread th)
+{
+    return pthread_join(th, NULL);
+}
+static void test_yield(void) { sched_yield(); }
+#endif
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,12 +54,37 @@
 #define DEV GT6_WHEEL_BUS_DEVICE_ID
 static uint8_t vm[1024];
 
-typedef struct { int sent, stopped; int16_t last; } Motor;
+typedef struct {
+    int sent, stopped;
+    int16_t last;
+    Gt6UsbSync *probe_sync;
+    int peer_completed;
+} Motor;
+
+static void *peer_usb_touch(void *arg)
+{
+    Gt6UsbSync *s = (Gt6UsbSync *)arg;
+    Gt6G27Input in = {0};
+    in.hat = 8;
+    in.steering = 8192;
+    gt6_usb_sync_set_input(s, &in);
+    (void)gt6_usb_sync_last_ffb_report_ms(s);
+    return NULL;
+}
+
 static int motor_send(void *ctx, int16_t level, uint32_t ms)
 {
     Motor *m=(Motor*)ctx;
     assert(ms==GT6_PUMP_HOLD_MS && level>=-6553 && level<=6553);
     ++m->sent; m->last=level;
+    if (m->probe_sync) {
+        /* Prove ctx->mutex is NOT held during motor_send: a peer thread
+         * acquiring ctx->mutex must complete BEFORE motor_send returns. */
+        TestThread peer;
+        assert(test_thread_create(&peer, peer_usb_touch, m->probe_sync) == 0);
+        assert(test_thread_join(peer) == 0);
+        m->peer_completed = 1;
+    }
     return 0;
 }
 static void motor_stop(void *ctx)
@@ -60,7 +127,7 @@ static void wait_started(Waiter *w)
 {
     for (unsigned tries=0;tries<1000000;tries++) {
         if (atomic_load_explicit(&w->started,memory_order_acquire)) return;
-        sched_yield();
+        test_yield();
     }
     assert(!"waiter thread did not start");
 }
@@ -97,6 +164,7 @@ int main(void)
     assert(r.handled && r.value>0);
     const uint32_t outpipe=(uint32_t)r.value;
     Motor motor={0}; Gt6FfbPump pump;
+    motor.probe_sync = s;
     gt6_ffb_pump_init(&pump,&motor,motor_send,motor_stop);
     assert(gt6_usb_sync_ffb_enable(s,&pump,1)==GT6_PUMP_IDLE);
     assert(gt6_usb_sync_ffb_tick(s,&pump,0,0,106)==GT6_PUMP_IDLE);
@@ -109,7 +177,7 @@ int main(void)
     assert(r.handled && r.value>0);
     assert(gt6_usb_sync_last_ffb_report_ms(s)==110);
     assert(gt6_usb_sync_ffb_tick(s,&pump,0,0,111)==GT6_PUMP_SENT);
-    assert(motor.sent==1 && motor.last<0);
+    assert(motor.sent==1 && motor.last>0 && motor.peer_completed==1);
     assert(gt6_usb_sync_ffb_tick(s,&pump,.90f,0,112)==GT6_PUMP_IDLE);
     assert(motor.stopped==1 && motor.last==0);
     assert(gt6_usb_sync_ffb_enable(s,&pump,0)==GT6_PUMP_IDLE);
@@ -119,24 +187,24 @@ int main(void)
     assert(r.handled && r.value==0);
 
     Waiter first={ .sync=s };
-    pthread_t th;
-    assert(pthread_create(&th,NULL,waiter,&first)==0);
+    TestThread th;
+    assert(test_thread_create(&th,waiter,&first)==0);
     wait_started(&first);
     assert(!atomic_load_explicit(&first.finished,memory_order_acquire));
     gt6_usb_sync_set_connected(s,0);
     assert(gt6_usb_sync_last_ffb_report_ms(s)==0);
-    assert(pthread_join(th,NULL)==0);
+    assert(test_thread_join(th)==0);
     assert(first.result.handled && !first.result.must_wait && first.result.value==0);
     assert(u64be(40)==GT6_LV2_USB_DETACH && u64be(48)==DEV);
 
     /* A blocked #540 guest waiter must be woken during shutdown, not hang
      * or return a fake successful no-event response. */
     Waiter last={ .sync=s };
-    assert(pthread_create(&th,NULL,waiter,&last)==0);
+    assert(test_thread_create(&th,waiter,&last)==0);
     wait_started(&last);
     assert(!atomic_load_explicit(&last.finished,memory_order_acquire));
     gt6_usb_sync_shutdown(s);
-    assert(pthread_join(th,NULL)==0);
+    assert(test_thread_join(th)==0);
     assert(last.result.handled && !last.result.must_wait &&
            last.result.value==GT6_LV2_INVALID);
     r=call(s,530,20,0,0,0,0);

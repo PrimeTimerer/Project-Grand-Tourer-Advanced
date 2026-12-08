@@ -74,20 +74,28 @@ static int env_either_equals(const char *primary, const char *alias,
     return env_equals(primary, value) || env_equals(alias, value);
 }
 
+static int native_env_percent(const char *primary, const char *alias,
+                              int default_pct)
+{
+    const char *raw = env_either(primary, alias);
+    if (!raw || !*raw) return default_pct;
+    char *end = NULL;
+    const long percent = strtol(raw, &end, 10);
+    if (end == raw || *end || percent < 0 || percent > 100) {
+        fprintf(stderr, "[gt6-native-usb] invalid %s/%s; using %d%%\n",
+                primary, alias, default_pct);
+        return default_pct;
+    }
+    return (int)percent;
+}
+
 /* The motor stays OFF unless GT6_NATIVE_G27_TORQUE=EXPERIMENTAL (or
  * GT6_NATIVE_WHEEL_TORQUE=EXPERIMENTAL). This is a configurable gain,
  * not a hard clamp on native game physics. */
 static float native_motor_gain(void)
 {
-    const char *raw = env_either("GT6_NATIVE_G27_GAIN", "GT6_NATIVE_WHEEL_GAIN");
-    if (!raw || !*raw) return .30f; /* preserve the tested v0.7.8 gain */
-    char *end = NULL;
-    const long percent = strtol(raw, &end, 10);
-    if (end == raw || *end || percent < 0 || percent > 100) {
-        fprintf(stderr, "[gt6-native-usb] invalid GT6_NATIVE_G27_GAIN/GT6_NATIVE_WHEEL_GAIN; using 30%%\n");
-        return .30f;
-    }
-    return (float)percent / 100.f;
+    return (float)native_env_percent("GT6_NATIVE_G27_GAIN",
+                                     "GT6_NATIVE_WHEEL_GAIN", 30) / 100.f;
 }
 
 int gt6_native_g27_enabled(void)
@@ -103,6 +111,27 @@ int gt6_native_g27_torque_requested(void)
                              "GT6_NATIVE_WHEEL_TORQUE", "EXPERIMENTAL");
 }
 
+#ifdef _WIN32
+typedef struct {
+    uintptr_t base;
+    uintptr_t end;
+    int writable;
+} GuestPageCacheEntry;
+
+/* 4-entry 4 KB committed-page cache; guest_access() runs under s_usb->mutex,
+ * while invalidations from detach/shutdown bump the atomic generation. */
+static GuestPageCacheEntry s_guest_page_cache[4];
+static unsigned s_guest_page_next;
+static uint8_t *s_guest_page_vm_base;
+static unsigned s_guest_page_seen_gen;
+static atomic_uint s_guest_page_gen;
+
+static void guest_page_cache_invalidate(void)
+{
+    atomic_fetch_add_explicit(&s_guest_page_gen, 1u, memory_order_release);
+}
+#endif
+
 /* The runtime reserves a broad guest virtual space; checking only its size
  * does NOT establish that each page is committed and accessible. */
 static int guest_access(uint32_t ea, size_t count, int for_write)
@@ -111,10 +140,29 @@ static int guest_access(uint32_t ea, size_t count, int for_write)
     if (!vm_base || ea < 0x10000u || (uint64_t)ea + count > UINT32_MAX ||
         (ppu_vm_size && (uint64_t)ea + count > ppu_vm_size)) return 0;
 #ifdef _WIN32
+    const unsigned cur_gen =
+        atomic_load_explicit(&s_guest_page_gen, memory_order_acquire);
+    if (s_guest_page_vm_base != vm_base || s_guest_page_seen_gen != cur_gen) {
+        memset(s_guest_page_cache, 0, sizeof s_guest_page_cache);
+        s_guest_page_next = 0;
+        s_guest_page_vm_base = vm_base;
+        s_guest_page_seen_gen = cur_gen;
+    }
     const uintptr_t end = (uintptr_t)(vm_base + ea) + count;
     uintptr_t cursor = (uintptr_t)(vm_base + ea);
     if (end <= cursor) return 0;
     while (cursor < end) {
+        int hit = 0;
+        for (unsigned i = 0; i < 4u; ++i) {
+            const GuestPageCacheEntry *e = &s_guest_page_cache[i];
+            if (cursor >= e->base && cursor < e->end &&
+                (!for_write || e->writable)) {
+                cursor = e->end;
+                hit = 1;
+                break;
+            }
+        }
+        if (hit) continue;
         MEMORY_BASIC_INFORMATION mem;
         if (!VirtualQuery((const void*)cursor, &mem, sizeof mem) ||
             mem.State != MEM_COMMIT || (mem.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
@@ -123,8 +171,29 @@ static int guest_access(uint32_t ea, size_t count, int for_write)
                              access == PAGE_EXECUTE_READWRITE || access == PAGE_EXECUTE_WRITECOPY;
         const int readable = writable || access == PAGE_READONLY || access == PAGE_EXECUTE_READ;
         if ((for_write && !writable) || (!for_write && !readable)) return 0;
-        const uintptr_t next = (uintptr_t)mem.BaseAddress + mem.RegionSize;
+        const uintptr_t region_base = (uintptr_t)mem.BaseAddress;
+        const uintptr_t next = region_base + mem.RegionSize;
         if (next <= cursor) return 0;
+        const uintptr_t page_base = cursor & ~(uintptr_t)0xFFFu;
+        const uintptr_t page_end = page_base + (uintptr_t)0x1000u;
+        const uintptr_t cache_base = region_base > page_base ? region_base : page_base;
+        const uintptr_t cache_end = next < page_end ? next : page_end;
+        if (cache_end > cache_base) {
+            unsigned slot = s_guest_page_next & 3u;
+            int found = 0;
+            for (unsigned i = 0; i < 4u; ++i) {
+                if (s_guest_page_cache[i].base == cache_base &&
+                    s_guest_page_cache[i].end == cache_end) {
+                    slot = i;
+                    found = 1;
+                    break;
+                }
+            }
+            if (!found) s_guest_page_next = (s_guest_page_next + 1u) & 3u;
+            s_guest_page_cache[slot].base = cache_base;
+            s_guest_page_cache[slot].end = cache_end;
+            s_guest_page_cache[slot].writable = writable;
+        }
         cursor = next;
     }
     return 1;
@@ -467,6 +536,7 @@ static void native_usb_worker_shutdown(void)
 #endif
     if (s_usb) gt6_usb_sync_shutdown(s_usb);
 #ifdef _WIN32
+    guest_page_cache_invalidate();
     if (GetCurrentThreadId() != s_usb_worker_id)
         (void)WaitForSingleObject(s_usb_worker_handle, 2000);
     CloseHandle(s_usb_worker_handle);
@@ -571,20 +641,30 @@ void gt6_native_g27_attach_ex(void *motor_ctx, Gt6FfbPumpSend send,
     gt6_g29_motion_init(&s_motion);
     gt6_ffb_pump_init(&s_pump, motor_ctx, send, stop);
     const float gain = native_motor_gain();
+    const int damper_pct = native_env_percent("GT6_NATIVE_WHEEL_DAMPER",
+                                              "GT6_NATIVE_G27_DAMPER", 15);
+    const int smooth_pct = native_env_percent("GT6_NATIVE_WHEEL_SMOOTH",
+                                              "GT6_NATIVE_G27_SMOOTH", 15);
     gt6_usb_sync_ffb_set_gain(s_usb, gain);
     gt6_usb_sync_ffb_set_watchdog(s_usb, 0);
     (void)gt6_ffb_pump_configure_native(&s_pump, gain);
-    if (env_either_equals("GT6_NATIVE_G27_INVERT", "GT6_NATIVE_WHEEL_INVERT", "1"))
-        s_pump.polarity = -s_pump.polarity;
-    if (force_invert)
-        s_pump.polarity = -s_pump.polarity;
+    s_pump.extra_damper = (float)damper_pct / 100.f;
+    s_pump.smooth_tau_ms = (float)smooth_pct * 0.25f;
+    s_pump.polarity = gt6_ffb_resolve_di_polarity(
+        env_either("GT6_NATIVE_WHEEL_INVERT", "GT6_NATIVE_G27_INVERT"),
+        force_invert);
     (void)gt6_usb_sync_connect_motor(s_usb, &s_pump,
                                      gt6_native_g27_torque_requested() && send && stop);
     s_attached = 1;
-    fprintf(stderr, "[gt6-native-usb] physical wheel (%s) attached; pad mapping bypassed; FFB %s; gain=%d%%; invert=%d\n",
+    fprintf(stderr,
+            "[gt6-native-usb] physical wheel (%s) attached; pad mapping bypassed; "
+            "FFB %s; gain=%d%%; invert=%d; damper=%d%%; smooth=%d%%\n",
             name,
             s_pump.enabled ? "ARMED (guest reports only)" : "MUTED",
-            (int)(gain * 100.f + .5f), s_pump.polarity < 0);
+            (int)(gain * 100.f + .5f),
+            s_pump.polarity > 0 ? 1 : 0,
+            damper_pct,
+            smooth_pct);
 }
 
 void gt6_native_g27_attach(void *motor_ctx, Gt6FfbPumpSend send,
@@ -609,7 +689,7 @@ static void native_poll_finish(const Gt6G27Input *g27, uint64_t now_ms)
     if (s_pump.enabled) {
         GT6_PERF_BEGIN(ffb_begin);
         const int status = gt6_usb_sync_ffb_tick(s_usb, &s_pump,
-                          s_motion.position, s_motion.velocity, now_ms);
+                          s_motion.position, s_motion.vel_smooth, now_ms);
         GT6_PERF_END(GT6_PERF_FFB_TICK,ffb_begin);
         if (status == GT6_PUMP_FAULT) {
             fprintf(stderr, "[gt6-native-usb] motor output FAULT: latched OFF\n");
@@ -649,6 +729,9 @@ void gt6_native_g27_detach(void)
     if (!s_attached || !s_usb) return;
     (void)gt6_usb_sync_ffb_enable(s_usb, &s_pump, 0);
     gt6_usb_sync_set_connected(s_usb, 0);
+#ifdef _WIN32
+    guest_page_cache_invalidate();
+#endif
     s_attached = 0;
     s_last_guest_ffb_ms = 0;
     gt6_g29_motion_init(&s_motion);

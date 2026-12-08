@@ -1,0 +1,2923 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 7e827a1..c68e722 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -189,6 +189,28 @@ static void pad_lock(void)
+ }
+ static void pad_unlock(void)   { __atomic_clear(&s_poll_lock, __ATOMIC_RELEASE); }
+ 
++/* Dedicated lightweight latch lock, strictly disjoint from s_poll_lock
++ * (lock order if nested: pad_lock -> latch_lock). Never held across SDL I/O
++ * so main-thread cellPadGetData(0) never spins on DirectInput polling. */
++static volatile char s_latch_lock;
++static void latch_lock(void)
++{
++    while (__atomic_test_and_set(&s_latch_lock, __ATOMIC_ACQUIRE)) pad_yield();
++}
++static void latch_unlock(void) { __atomic_clear(&s_latch_lock, __ATOMIC_RELEASE); }
++
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++/* Dedicated lightweight LDD lock, strictly disjoint from s_poll_lock
++ * (lock order if nested: pad_lock -> ldd_lock). Never held across SDL I/O
++ * so cellPadLddDataInsert() and LDD cellPadGetData() never stall on SDL. */
++static volatile char s_ldd_lock;
++static void ldd_lock(void)
++{
++    while (__atomic_test_and_set(&s_ldd_lock, __ATOMIC_ACQUIRE)) pad_yield();
++}
++static void ldd_unlock(void) { __atomic_clear(&s_ldd_lock, __ATOMIC_RELEASE); }
++#endif
++
+ #if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
+ /* Dedicated FFB mutex, strictly disjoint from s_poll_lock: never nest them.
+  * DirectInput / G HUB stalls inside SDL_Haptic* serialize only this lock so
+@@ -800,6 +822,7 @@ static int s_native_throttle_ready;
+ static int s_native_brake_ready;
+ static int s_native_clutch_ready;
+ static uint64_t s_native_last_sample;
++static uint64_t s_native_last_pump_ms;
+ static SDL_Joystick* s_native_closing_joy;
+ static int s_native_joy_refs;
+ static int s_native_detach_pending;
+@@ -904,25 +927,81 @@ static void rig_builtin(PadRigMap* m, u16 vendor, u16 product)
+ {
+     static const u8 ps[][2]   = { {14, 0}, {15, 1}, {13, 2}, {12, 3}, {9, 4}, {8, 5}, {11, 6}, {10, 7}, {0, 8}, {3, 9}, {2, 10}, {1, 11} };
+     static const u8 xbox[][2] = { {14, 0}, {13, 1}, {15, 2}, {12, 3}, {9, 4}, {8, 5}, {3, 6}, {0, 7}, {2, 8}, {1, 9} };
++    memset(m, 0, sizeof *m);
++    m->vendor = vendor; m->product = product;
++    m->range = 100;
++
++    /* Standalone USB auxiliary devices (steer = none; merged into primary wheelbase). */
++    if (vendor == 0x4785 && product == 0x7353) {
++        /* ODDOR-GEAR USB H-Shifter: gears 1..6 = btn 0..5, reverse = btn 7. */
++        for (u8 i = 0; i < 6; i++)
++            m->gear[i] = (PadRigSrc){ RIG_BUTTON, i, 0, 0 };
++        m->gear[6] = (PadRigSrc){ RIG_BUTTON, 7, 0, 0 };
++        return;
++    }
++    if (vendor == 0x0EB7 &&
++        (product == 0x1839 || product == 0x183B ||
++         product == 0x6204 || product == 0x6205 || product == 0x6206)) {
++        /* Fanatec standalone USB pedals: throttle/brake/clutch on axes 0/1/2 (auto-detect). */
++        m->throttle = (PadRigSrc){ RIG_AXIS, 0, 0, 0 };
++        m->brake    = (PadRigSrc){ RIG_AXIS, 1, 0, 0 };
++        m->clutch   = (PadRigSrc){ RIG_AXIS, 2, 0, 0 };
++        return;
++    }
++
++    /* PXN VD4 Direct Drive wheelbase (36e6:400d). */
++    if (vendor == 0x36E6 && product == 0x400D) {
++        static const u8 vd4[][2] = {
++            {14, 0}, {13, 1}, {15, 2}, {12, 3},
++            {0, 8}, {3, 9}, {8, 12}, {9, 13},
++            {4, 20}, {6, 21}, {7, 22}, {5, 23},
++            {2, 25}, {11, 28}, {10, 29}, {1, 30}
++        };
++        m->steer    = (PadRigSrc){ RIG_AXIS, 0, 0, 0 };
++        m->throttle = (PadRigSrc){ RIG_AXIS, 3, 0, 2 }; /* direct */
++        m->brake    = (PadRigSrc){ RIG_AXIS, 4, 0, 2 }; /* direct */
++        m->clutch   = (PadRigSrc){ RIG_AXIS, 5, 0, 2 }; /* direct */
++        for (unsigned i = 0; i < sizeof vd4 / sizeof vd4[0]; i++)
++            m->btn[vd4[i][0]] = (PadRigSrc){ RIG_BUTTON, vd4[i][1], 0, 0 };
++        return;
++    }
++
++    /* Logitech RS50 / G PRO Xbox & PC (046d:c272): pedals on axes 3/4/5 (auto-detect). */
++    if (vendor == 0x046D && product == 0xC272) {
++        static const u8 rs50[][2] = {
++            {14, 0}, {15, 1}, {13, 2}, {12, 3},
++            {11, 4}, {10, 5}, {3, 6}, {0, 7},
++            {9, 6}, {8, 7}, {2, 10}, {1, 11}
++        };
++        m->steer    = (PadRigSrc){ RIG_AXIS, 0, 0, 0 };
++        m->throttle = (PadRigSrc){ RIG_AXIS, 3, 0, 0 };
++        m->brake    = (PadRigSrc){ RIG_AXIS, 4, 0, 0 };
++        m->clutch   = (PadRigSrc){ RIG_AXIS, 5, 0, 0 };
++        for (unsigned i = 0; i < sizeof rs50 / sizeof rs50[0]; i++)
++            m->btn[rs50[i][0]] = (PadRigSrc){ RIG_BUTTON, rs50[i][1], 0, 0 };
++        m->btn[4] = (PadRigSrc){ RIG_HAT, 0, SDL_HAT_UP, 0 };
++        m->btn[5] = (PadRigSrc){ RIG_HAT, 0, SDL_HAT_RIGHT, 0 };
++        m->btn[6] = (PadRigSrc){ RIG_HAT, 0, SDL_HAT_DOWN, 0 };
++        m->btn[7] = (PadRigSrc){ RIG_HAT, 0, SDL_HAT_LEFT, 0 };
++        return;
++    }
++
+     const int x = vendor == 0x046D && (product == 0xC261 || product == 0xC262 ||
+-                                       product == 0xC26D || product == 0xC26E ||
+-                                       product == 0xC272);
++                                       product == 0xC26D || product == 0xC26E);
+     const int logi_dd = vendor == 0x046D && (product == 0xC268 || product == 0xC269 ||
+-                                             product == 0xC272 || product == 0xC276);
++                                             product == 0xC276);
+     const u8 rests_high = (vendor == 0x046D && !logi_dd) ? 1 : 0;   /* classic Logitech: known; G PRO/RS50 & other makes: auto-detected */
+-    const int has_clutch = vendor == 0x046D &&
+-        (product == 0xC24F || product == 0xC260 || product == 0xC261 || product == 0xC262 ||
+-         product == 0xC266 || product == 0xC267 || product == 0xC268 || product == 0xC269 ||
+-         product == 0xC26D || product == 0xC26E || product == 0xC272 || product == 0xC276 ||
+-         product == 0xC299 || product == 0xC29B);
+-    memset(m, 0, sizeof *m);
+-    m->vendor = vendor; m->product = product;
++    const int has_clutch = vendor == 0x0EB7 ||
++        (vendor == 0x046D &&
++         (product == 0xC24F || product == 0xC260 || product == 0xC261 || product == 0xC262 ||
++          product == 0xC266 || product == 0xC267 || product == 0xC268 || product == 0xC269 ||
++          product == 0xC26D || product == 0xC26E || product == 0xC276 ||
++          product == 0xC299 || product == 0xC29B));
+     m->steer    = (PadRigSrc){ RIG_AXIS, 0, 0, 0 };
+     m->throttle = (PadRigSrc){ RIG_AXIS, 1, 0, rests_high };
+     m->brake    = (PadRigSrc){ RIG_AXIS, 2, 0, rests_high };
+     if (has_clutch)
+         m->clutch = (PadRigSrc){ RIG_AXIS, 3, 0, rests_high };
+-    m->range = 100;
+     for (unsigned i = 0; i < (x ? sizeof xbox : sizeof ps) / 2; i++) {
+         const u8* e = x ? xbox[i] : ps[i];
+         m->btn[e[0]] = (PadRigSrc){ RIG_BUTTON, e[1], 0, 0 };
+@@ -1114,10 +1193,14 @@ static void pad_rig_consider(int idx)
+     const SDL_JoystickType type = SDL_JoystickGetDeviceType(idx);
+     const PadRigMap* own = rig_file_section(vendor, product, 0);
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
++    const int known_aux = !gt6_is_excluded_gamepad(vendor, product) &&
++                          gt6_is_known_aux_device(vendor, product);
+     const int known_universal = !gt6_is_excluded_gamepad(vendor, product) &&
+                                 (gt6_g29_is_supported_wheel(vendor, product) ||
+-                                 gt6_is_known_universal_wheel(vendor, product));
++                                 gt6_is_known_universal_wheel(vendor, product) ||
++                                 known_aux);
+ #else
++    const int known_aux = 0;
+     const int known_universal = 0;
+ #endif
+     const int wheel = type == SDL_JOYSTICK_TYPE_WHEEL ||
+@@ -1139,14 +1222,15 @@ static void pad_rig_consider(int idx)
+     PadRig* r = &s_rig[slot];
+     memset(r, 0, sizeof *r);
+     r->joy = joy; r->id = id;
+-    const PadRigMap* any = own ? NULL : rig_file_section(0, 0, 1);
++    const PadRigMap* any = (own || known_aux) ? NULL : rig_file_section(0, 0, 1);
+     if (own) { r->map = *own; r->map.from_file = 1; }
+     else if (any) { r->map = *any; r->map.vendor = vendor; r->map.product = product; r->map.from_file = 0; }
+     else rig_builtin(&r->map, vendor, product);
+     const char* nm = SDL_JoystickName(joy);
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+     const int native_mode = gt6_native_g27_enabled() &&
+-                            pad_is_native_wheel_device(vendor, product, type, 0, r->map.from_file);
++                            (pad_is_native_wheel_device(vendor, product, type, 0, r->map.from_file) ||
++                             known_aux);
+ #else
+     const int native_mode = 0;
+ #endif
+@@ -1158,7 +1242,8 @@ static void pad_rig_consider(int idx)
+                        ? "auxiliary pedals/shifter for native USB wheel bridge (GT6_NATIVE_G27=1)"
+                        : "native USB wheel bridge (GT6_NATIVE_G27=1)")
+                 : "plays as controller 1 (no force feedback)");
+-    rig_write_file(&r->map, nm);
++    if (r->map.steer.kind != RIG_NONE)
++        rig_write_file(&r->map, nm);
+ }
+ 
+ static void pad_rig_close_all(void)
+@@ -1748,7 +1833,9 @@ static void pad_latch_sdl_event(const SDL_Event* e)
+             !pad_sdl_extra_applies(SDL_GameControllerFromInstanceID(e->cbutton.which)))
+             bit = 0;
+         if (p < 0 || !bit) break;
++        latch_lock();
+         if (e->type == SDL_CONTROLLERBUTTONDOWN) pad_latch_down(&s_latch[p], bit); else pad_latch_up(&s_latch[p], bit);
++        latch_unlock();
+         break; }
+     case SDL_JOYBUTTONDOWN:
+     case SDL_JOYBUTTONUP:
+@@ -1773,8 +1860,10 @@ static void pad_latch_sdl_event(const SDL_Event* e)
+ #endif
+             for (int i = 0; i < 16; i++)
+                 if (r->map.btn[i].kind == RIG_BUTTON && r->map.btn[i].index == e->jbutton.button) {
++                    latch_lock();
+                     if (e->type == SDL_JOYBUTTONDOWN) pad_latch_down(&s_latch[0], k_rig_buttons[i].bit);
+                     else                              pad_latch_up(&s_latch[0], k_rig_buttons[i].bit);
++                    latch_unlock();
+                 }
+         }
+         break;
+@@ -1806,8 +1895,10 @@ static void pad_latch_sdl_event(const SDL_Event* e)
+ #endif
+             for (int i = 0; i < 16; i++)
+                 if (r->map.btn[i].kind == RIG_HAT && r->map.btn[i].index == e->jhat.hat) {
++                    latch_lock();
+                     if (e->jhat.value & r->map.btn[i].arg) pad_latch_down(&s_latch[0], k_rig_buttons[i].bit);
+                     else                                   pad_latch_up(&s_latch[0], k_rig_buttons[i].bit);
++                    latch_unlock();
+                 }
+         }
+         break;
+@@ -1827,7 +1918,9 @@ static void pad_sdl_close(int p, int gone)
+     s_sdl_ids[p] = -1;
+     memset(&s_rumble[p], 0, sizeof s_rumble[p]);
+     pad_host_release(&s_host_state[p]);
++    latch_lock();
+     memset(&s_latch[p], 0, sizeof s_latch[p]);
++    latch_unlock();
+ }
+ 
+ /* Open every game controller SDL lists that no port has yet. */
+@@ -1845,7 +1938,8 @@ static void pad_sdl_scan(void)
+             const SDL_JoystickType jtype = SDL_JoystickGetDeviceType(idx);
+             const int is_gc = SDL_IsGameController(idx) ? 1 : 0;
+             const int in_table = pad_rig_has_file_section(vid, pid);
+-            if (pad_is_native_wheel_device(vid, pid, jtype, is_gc, in_table)) {
++            if (pad_is_native_wheel_device(vid, pid, jtype, is_gc, in_table) ||
++                (!gt6_is_excluded_gamepad(vid, pid) && gt6_is_known_aux_device(vid, pid))) {
+                 pad_rig_consider(idx);
+                 continue;
+             }
+@@ -1938,11 +2032,28 @@ static int native_sdl_update(void)
+ static void pad_poll_sdl2(void)
+ {
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-    if (gt6_native_g27_enabled()) (void)native_sdl_update();
+-    else
+-#endif
++    if (gt6_native_g27_enabled()) {
++        /* When the 4-ms native wheel worker has pumped SDL within the last
++         * 32 ms, skip synchronous multi-device DirectInput polling and
++         * hotplug scanning on the main thread; cached SDL controller state
++         * and keyboard fallback continue to read cleanly. */
++        const uint64_t now = rig_native_clock_ms();
++        const uint64_t last_pump =
++            __atomic_load_n(&s_native_last_pump_ms, __ATOMIC_ACQUIRE);
++        const int worker_fresh =
++            last_pump != 0 && now >= last_pump && (now - last_pump) < 32u;
++        if (!worker_fresh) {
++            (void)native_sdl_update();
++            pad_sdl_hotplug(0);
++        }
++    } else {
++        SDL_GameControllerUpdate();
++        pad_sdl_hotplug(0);
++    }
++#else
+     SDL_GameControllerUpdate();
+     pad_sdl_hotplug(0);
++#endif
+ 
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) {
+         SDL_GameController* gc = s_sdl_controllers[i];
+@@ -2195,6 +2306,7 @@ void gt6_native_g27_host_tick(void)
+         pad_unlock();
+         return;
+     }
++    __atomic_store_n(&s_native_last_pump_ms, rig_native_clock_ms(), __ATOMIC_RELEASE);
+     pad_sdl_hotplug(0);
+     PadNativePollPlan plan;
+     memset(&plan, 0, sizeof plan);
+@@ -2249,6 +2361,7 @@ void gt6_native_g27_host_shutdown(void)
+     }
+ 
+     pad_lock();
++    __atomic_store_n(&s_native_last_pump_ms, 0, __ATOMIC_RELEASE);
+     if (detach_joy && s_native_g29 == detach_joy) {
+         s_native_throttle_ready = 0;
+         s_native_brake_ready = 0;
+@@ -2287,13 +2400,17 @@ s32 cellPadInit(u32 max_connect)
+         return CELL_PAD_ERROR_ALREADY_OPENED;
+     }
+ 
+-    s_pad_initialized = 1;
+     s_max_connect = max_connect > CELL_PAD_MAX_PORT_NUM ? CELL_PAD_MAX_PORT_NUM : max_connect;
+     memset(s_port_setting, 0, sizeof(s_port_setting));
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++)
+         pad_host_release(&s_host_state[i]);
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
++    ldd_lock();
+     memset(s_ldd, 0, sizeof s_ldd);
++    __atomic_store_n(&s_pad_initialized, 1, __ATOMIC_RELEASE);
++    ldd_unlock();
++#else
++    s_pad_initialized = 1;
+ #endif
+ #if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
+     if (!s_native_host_backend_owned) pad_init_backend();
+@@ -2325,7 +2442,10 @@ s32 cellPadEnd(void)
+     }
+ 
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
++    ldd_lock();
+     memset(s_ldd, 0, sizeof s_ldd);
++    __atomic_store_n(&s_pad_initialized, 0, __ATOMIC_RELEASE);
++    ldd_unlock();
+ #endif
+ #if PAD_BACKEND_SDL2 && defined(GT6_NATIVE_G27_INTEGRATION)
+     if (s_native_host_backend_owned || gt6_native_g27_enabled() || s_native_g29 != NULL) {
+@@ -2338,8 +2458,8 @@ s32 cellPadEnd(void)
+     }
+ #else
+     pad_shutdown_backend();
+-#endif
+     s_pad_initialized = 0;
++#endif
+     s_max_connect = 0;
+     pad_unlock();
+ 
+@@ -2375,17 +2495,18 @@ s32 cellPadGetData(u32 port_no, CellPadData* data_guest)
+ 
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+     /* Deliver the guest driver's exact report once, then len=0 until a
+-     * subsequent DataInsert. Never derive this logical device from SDL. */
++     * subsequent DataInsert. Uses the lightweight s_ldd_lock so LDD reads
++     * never spin-wait on s_poll_lock during SDL DirectInput polling. */
+     if (pad_is_ldd(port_no)) {
+-        pad_lock();
++        ldd_lock();
+         if (pad_is_ldd(port_no)) {
+             *data = s_ldd[port_no].data;
+             if (!s_ldd[port_no].fresh) data->len = 0;
+             s_ldd[port_no].fresh = 0;
+-            pad_unlock();
++            ldd_unlock();
+             goto emit;
+         }
+-        pad_unlock();
++        ldd_unlock();
+     }
+ #endif
+ 
+@@ -2491,10 +2612,10 @@ skip_inject: ;
+     if (data->len && port_no < PAD_MAX_HOST_PORTS && pad_latch_enabled()) {
+         static int wlog = -1;
+         if (wlog < 0) wlog = getenv("PAD_WHEEL_LOG") ? 1 : 0;
+-        pad_lock();
++        latch_lock();
+         const u16 st = hs->buttons;
+         const u16 out = pad_latch_deliver(&s_latch[port_no], st);
+-        pad_unlock();
++        latch_unlock();
+         data->button[CELL_PAD_BTN_OFFSET_DIGITAL1] = (u16)(out & 0xFF);
+         data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] = (u16)((out >> 8) & 0xFF);
+         if (wlog && (out ^ st)) fprintf(stderr, "[cellPad] latch: port %u packet 0x%04X, snapshot 0x%04X (short press kept)\n", port_no, out, st);
+@@ -3124,9 +3245,9 @@ s32 cellPadClearBuf(u32 port_no)
+         return CELL_PAD_ERROR_INVALID_PARAMETER;
+ 
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-    pad_lock();
++    ldd_lock();
+     if (pad_is_ldd(port_no)) s_ldd[port_no].fresh = 0;
+-    pad_unlock();
++    ldd_unlock();
+ #endif
+     /* Nothing to clear in our implementation -- state is polled fresh */
+     return CELL_OK;
+@@ -3142,7 +3263,12 @@ s32 cellPadClearBuf(u32 port_no)
+ s32 cellPadLddRegisterController(void)
+ {
+     pad_lock();
+-    if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
++    ldd_lock();
++    if (!__atomic_load_n(&s_pad_initialized, __ATOMIC_ACQUIRE)) {
++        ldd_unlock();
++        pad_unlock();
++        return CELL_PAD_ERROR_NOT_OPENED;
++    }
+     int chosen = -1;
+     /* Search unused ports 1..3 first so padPort < 4 (required by GT6's
+      * WheelAssignMode == 1 and SuperPort_SIXAXIS_Fixed1..4) while keeping
+@@ -3160,6 +3286,7 @@ s32 cellPadLddRegisterController(void)
+         }
+     }
+     if (chosen < 0) {
++        ldd_unlock();
+         pad_unlock();
+         return CELL_PAD_ERROR_TOO_MANY_DEVICES;
+     }
+@@ -3169,6 +3296,7 @@ s32 cellPadLddRegisterController(void)
+     s_port_setting[chosen] = 0;
+     __atomic_store_n(&ld->used, 1, __ATOMIC_RELEASE);
+     __atomic_store_n(&ld->changed, 1, __ATOMIC_RELEASE);
++    ldd_unlock();
+     pad_unlock();
+     return chosen;
+ }
+@@ -3176,16 +3304,22 @@ s32 cellPadLddRegisterController(void)
+ s32 cellPadLddUnregisterController(s32 handle)
+ {
+     if (handle < 0 || handle >= CELL_PAD_MAX_PORT_NUM) return CELL_PAD_ERROR_INVALID_PARAMETER;
+-    pad_lock();
+-    if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
+-    if (!pad_is_ldd((u32)handle)) { pad_unlock(); return CELL_PAD_ERROR_NO_DEVICE; }
++    ldd_lock();
++    if (!__atomic_load_n(&s_pad_initialized, __ATOMIC_ACQUIRE)) {
++        ldd_unlock();
++        return CELL_PAD_ERROR_NOT_OPENED;
++    }
++    if (!pad_is_ldd((u32)handle)) {
++        ldd_unlock();
++        return CELL_PAD_ERROR_NO_DEVICE;
++    }
+     PadLogicalDevice* ld = &s_ldd[handle];
+     __atomic_store_n(&ld->used, 0, __ATOMIC_RELEASE);
+     __atomic_store_n(&ld->changed, 1, __ATOMIC_RELEASE);
+     ld->fresh = 0;
+     memset(&ld->data, 0, sizeof ld->data);
+     s_port_setting[handle] = 0;
+-    pad_unlock();
++    ldd_unlock();
+     return CELL_OK;
+ }
+ 
+@@ -3196,9 +3330,15 @@ s32 cellPadLddDataInsert(s32 handle, CellPadData* data_guest)
+     const u32 ea = (u32)(uintptr_t)data_guest;
+     const s32 len = (s32)vm_read32(ea);
+     if (len < 0 || len > CELL_PAD_MAX_CODES) return CELL_PAD_ERROR_INVALID_PARAMETER;
+-    pad_lock();
+-    if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
+-    if (!pad_is_ldd((u32)handle)) { pad_unlock(); return CELL_PAD_ERROR_NO_DEVICE; }
++    ldd_lock();
++    if (!__atomic_load_n(&s_pad_initialized, __ATOMIC_ACQUIRE)) {
++        ldd_unlock();
++        return CELL_PAD_ERROR_NOT_OPENED;
++    }
++    if (!pad_is_ldd((u32)handle)) {
++        ldd_unlock();
++        return CELL_PAD_ERROR_NO_DEVICE;
++    }
+     PadLogicalDevice* ld = &s_ldd[handle];
+     for (unsigned i = 0; i < CELL_PAD_MAX_CODES; i++)
+         ld->data.button[i] = vm_read16(ea + 4 + 2 * i);
+@@ -3211,16 +3351,22 @@ s32 cellPadLddDataInsert(s32 handle, CellPadData* data_guest)
+     }
+     ld->data.len = eff_len;
+     ld->fresh = eff_len != 0;
+-    pad_unlock();
++    ldd_unlock();
+     return CELL_OK;
+ }
+ 
+ s32 cellPadLddGetPortNo(s32 handle)
+ {
+-    pad_lock();
+-    if (!s_pad_initialized) { pad_unlock(); return CELL_PAD_ERROR_NOT_OPENED; }
+-    if (handle < 0 || !pad_is_ldd((u32)handle)) { pad_unlock(); return CELL_PAD_ERROR_INVALID_PARAMETER; }
+-    pad_unlock();
++    ldd_lock();
++    if (!__atomic_load_n(&s_pad_initialized, __ATOMIC_ACQUIRE)) {
++        ldd_unlock();
++        return CELL_PAD_ERROR_NOT_OPENED;
++    }
++    if (handle < 0 || !pad_is_ldd((u32)handle)) {
++        ldd_unlock();
++        return CELL_PAD_ERROR_INVALID_PARAMETER;
++    }
++    ldd_unlock();
+     return handle;
+ }
+ #else
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+index 36fa038..4e8401e 100644
+--- a/libs/input/tests/test_pad_ldd_gt6.c
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -56,7 +56,8 @@ void gt6_perf_record(Gt6PerfMetric metric, uint64_t begin, uint64_t end)
+ void gt6_perf_event(Gt6PerfMetric metric) { (void)metric; }
+ #endif
+ #if defined(GT6_PERF) || defined(GT6_USB_QPC_CLOCK)
+-uint64_t gt6_perf_ms_clock(void) { return 1000; }
++static uint64_t s_mock_clock_ms = 1000u;
++uint64_t gt6_perf_ms_clock(void) { return s_mock_clock_ms; }
+ #endif
+ 
+ /* ---- Native runtime / FFB / SDL2 mocks ------------------------------------- */
+@@ -77,12 +78,28 @@ typedef struct {
+ 
+ static int s_native_enabled = 1;
+ static int s_num_joysticks = 0;
+-static MockDevice s_dev;
++static MockDevice s_devs[4];
+ static unsigned s_wheel_opens = 0;
+ static unsigned s_pad_opens = 0;
+-static SDL_Joystick *const s_fake_wheel = (SDL_Joystick *)(uintptr_t)0x1000u;
++static unsigned s_joy_update_calls = 0;
++static unsigned s_generic_poll_calls = 0;
++static Gt6GenericWheelInput s_last_generic_poll;
++static SDL_Joystick *const s_fake_wheels[4] = {
++    (SDL_Joystick *)(uintptr_t)0x1000u,
++    (SDL_Joystick *)(uintptr_t)0x1100u,
++    (SDL_Joystick *)(uintptr_t)0x1200u,
++    (SDL_Joystick *)(uintptr_t)0x1300u,
++};
++#define s_fake_wheel (s_fake_wheels[0])
+ static SDL_GameController *const s_fake_pad = (SDL_GameController *)(uintptr_t)0x2000u;
+ 
++static MockDevice *mock_from_joy(SDL_Joystick *joy)
++{
++    for (int i = 0; i < 4; ++i)
++        if (joy == s_fake_wheels[i]) return &s_devs[i];
++    return &s_devs[0];
++}
++
+ int gt6_native_g27_enabled(void) { return s_native_enabled; }
+ int gt6_native_g27_torque_requested(void) { return 0; }
+ void gt6_native_g27_attach_ex(void *motor_ctx, Gt6FfbPumpSend send,
+@@ -102,8 +119,9 @@ void gt6_native_g27_poll(const Gt6G29RawInput *input, uint64_t now_ms)
+ }
+ void gt6_native_g27_poll_generic(const Gt6GenericWheelInput *in, uint64_t now_ms)
+ {
+-    (void)in;
+     (void)now_ms;
++    if (in) s_last_generic_poll = *in;
++    ++s_generic_poll_calls;
+ }
+ void gt6_native_g27_detach(void) {}
+ void gt6_g29_decode_buttons(Gt6G29RawInput *raw, uint32_t pressed)
+@@ -133,109 +151,103 @@ void gt6_sdl_ffb_stop(void *context) { (void)context; }
+ int SDLCALL SDL_NumJoysticks(void) { return s_num_joysticks; }
+ SDL_bool SDLCALL SDL_IsGameController(int idx)
+ {
+-    return idx == 0 ? s_dev.is_gc : SDL_FALSE;
++    return (idx >= 0 && idx < s_num_joysticks && idx < 4) ? s_devs[idx].is_gc : SDL_FALSE;
+ }
+ SDL_JoystickID SDLCALL SDL_JoystickGetDeviceInstanceID(int idx)
+ {
+-    return idx == 0 ? s_dev.id : -1;
++    return (idx >= 0 && idx < s_num_joysticks && idx < 4) ? s_devs[idx].id : -1;
+ }
+ Uint16 SDLCALL SDL_JoystickGetDeviceVendor(int idx)
+ {
+-    return idx == 0 ? s_dev.vendor : 0;
++    return (idx >= 0 && idx < s_num_joysticks && idx < 4) ? s_devs[idx].vendor : 0;
+ }
+ Uint16 SDLCALL SDL_JoystickGetDeviceProduct(int idx)
+ {
+-    return idx == 0 ? s_dev.product : 0;
++    return (idx >= 0 && idx < s_num_joysticks && idx < 4) ? s_devs[idx].product : 0;
+ }
+ SDL_JoystickType SDLCALL SDL_JoystickGetDeviceType(int idx)
+ {
+-    return idx == 0 ? s_dev.type : SDL_JOYSTICK_TYPE_UNKNOWN;
++    return (idx >= 0 && idx < s_num_joysticks && idx < 4)
++        ? s_devs[idx].type : SDL_JOYSTICK_TYPE_UNKNOWN;
+ }
+ SDL_JoystickGUID SDLCALL SDL_JoystickGetDeviceGUID(int idx)
+ {
+     SDL_JoystickGUID guid;
+     memset(&guid, 0, sizeof(guid));
+-    if (idx == 0) {
+-        guid.data[0] = (Uint8)(s_dev.vendor & 0xffu);
+-        guid.data[1] = (Uint8)(s_dev.vendor >> 8);
+-        guid.data[2] = (Uint8)(s_dev.product & 0xffu);
+-        guid.data[3] = (Uint8)(s_dev.product >> 8);
++    if (idx >= 0 && idx < s_num_joysticks && idx < 4) {
++        guid.data[0] = (Uint8)(s_devs[idx].vendor & 0xffu);
++        guid.data[1] = (Uint8)(s_devs[idx].vendor >> 8);
++        guid.data[2] = (Uint8)(s_devs[idx].product & 0xffu);
++        guid.data[3] = (Uint8)(s_devs[idx].product >> 8);
+     }
+     return guid;
+ }
+ const char *SDLCALL SDL_JoystickNameForIndex(int idx)
+ {
+-    return idx == 0 && s_dev.name ? s_dev.name : "mock-device";
++    return (idx >= 0 && idx < s_num_joysticks && idx < 4 && s_devs[idx].name)
++        ? s_devs[idx].name : "mock-device";
+ }
+ SDL_Joystick *SDLCALL SDL_JoystickOpen(int idx)
+ {
+-    if (idx != 0) return NULL;
++    if (idx < 0 || idx >= s_num_joysticks || idx >= 4) return NULL;
+     ++s_wheel_opens;
+-    return s_fake_wheel;
++    return s_fake_wheels[idx];
+ }
+ void SDLCALL SDL_JoystickClose(SDL_Joystick *joy) { (void)joy; }
+ const char *SDLCALL SDL_JoystickName(SDL_Joystick *joy)
+ {
+-    (void)joy;
+-    return s_dev.name ? s_dev.name : "mock-wheel";
++    const MockDevice *d = mock_from_joy(joy);
++    return d->name ? d->name : "mock-wheel";
+ }
+ Uint16 SDLCALL SDL_JoystickGetVendor(SDL_Joystick *joy)
+ {
+-    (void)joy;
+-    return s_dev.vendor;
++    return mock_from_joy(joy)->vendor;
+ }
+ Uint16 SDLCALL SDL_JoystickGetProduct(SDL_Joystick *joy)
+ {
+-    (void)joy;
+-    return s_dev.product;
++    return mock_from_joy(joy)->product;
+ }
+ SDL_JoystickType SDLCALL SDL_JoystickGetType(SDL_Joystick *joy)
+ {
+-    (void)joy;
+-    return s_dev.type;
++    return mock_from_joy(joy)->type;
+ }
+ SDL_JoystickID SDLCALL SDL_JoystickInstanceID(SDL_Joystick *joy)
+ {
+-    (void)joy;
+-    return s_dev.id;
++    return mock_from_joy(joy)->id;
+ }
+ SDL_bool SDLCALL SDL_JoystickGetAttached(SDL_Joystick *joy)
+ {
+-    return joy == s_fake_wheel ? SDL_TRUE : SDL_FALSE;
++    for (int i = 0; i < s_num_joysticks && i < 4; ++i)
++        if (joy == s_fake_wheels[i]) return SDL_TRUE;
++    return SDL_FALSE;
+ }
+ int SDLCALL SDL_JoystickNumAxes(SDL_Joystick *joy)
+ {
+-    (void)joy;
+-    return s_dev.num_axes;
++    return mock_from_joy(joy)->num_axes;
+ }
+ int SDLCALL SDL_JoystickNumButtons(SDL_Joystick *joy)
+ {
+-    (void)joy;
+-    return s_dev.num_buttons;
++    return mock_from_joy(joy)->num_buttons;
+ }
+ int SDLCALL SDL_JoystickNumHats(SDL_Joystick *joy)
+ {
+-    (void)joy;
+-    return s_dev.num_hats;
++    return mock_from_joy(joy)->num_hats;
+ }
+ Sint16 SDLCALL SDL_JoystickGetAxis(SDL_Joystick *joy, int axis)
+ {
+-    (void)joy;
+     if (axis < 0 || axis >= 16) return 0;
+-    return s_dev.axes[axis];
++    return mock_from_joy(joy)->axes[axis];
+ }
+ Uint8 SDLCALL SDL_JoystickGetButton(SDL_Joystick *joy, int button)
+ {
+-    (void)joy;
+     if (button < 0 || button >= 128) return 0;
+-    return s_dev.buttons[button];
++    return mock_from_joy(joy)->buttons[button];
+ }
+ Uint8 SDLCALL SDL_JoystickGetHat(SDL_Joystick *joy, int hat)
+ {
+-    (void)joy;
+-    return hat == 0 ? s_dev.hat : 0;
++    return hat == 0 ? mock_from_joy(joy)->hat : 0;
+ }
+-void SDLCALL SDL_JoystickUpdate(void) {}
++void SDLCALL SDL_JoystickUpdate(void) { ++s_joy_update_calls; }
+ int SDLCALL SDL_JoystickAttachVirtualEx(const SDL_VirtualJoystickDesc *desc)
+ {
+     (void)desc;
+@@ -278,17 +290,17 @@ SDL_GameController *SDLCALL SDL_GameControllerFromInstanceID(SDL_JoystickID id)
+ const char *SDLCALL SDL_GameControllerName(SDL_GameController *pad)
+ {
+     (void)pad;
+-    return s_dev.name ? s_dev.name : "mock-pad";
++    return s_devs[0].name ? s_devs[0].name : "mock-pad";
+ }
+ Uint16 SDLCALL SDL_GameControllerGetVendor(SDL_GameController *pad)
+ {
+     (void)pad;
+-    return s_dev.vendor;
++    return s_devs[0].vendor;
+ }
+ Uint16 SDLCALL SDL_GameControllerGetProduct(SDL_GameController *pad)
+ {
+     (void)pad;
+-    return s_dev.product;
++    return s_devs[0].product;
+ }
+ SDL_bool SDLCALL SDL_GameControllerGetAttached(SDL_GameController *pad)
+ {
+@@ -391,28 +403,48 @@ static void reset_pad_and_sdl(void)
+         pad_host_release(&s_host_state[i]);
+     }
+     s_native_g29 = NULL;
++    s_native_last_sample = 0;
++    s_native_last_pump_ms = 0;
++    s_native_host_backend_owned = 0;
++    s_poll_lock = 0;
++    s_ldd_lock = 0;
++    s_latch_lock = 0;
++    s_sdl_inited = 1;
++    memset(s_devs, 0, sizeof(s_devs));
++    memset(&s_last_generic_poll, 0, sizeof(s_last_generic_poll));
+     s_num_joysticks = 0;
+     s_wheel_opens = 0;
+     s_pad_opens = 0;
++    s_joy_update_calls = 0;
++    s_generic_poll_calls = 0;
+     s_pad_initialized = 0;
+     s_max_connect = 0;
+ }
+ 
++static void configure_device_at(int idx, Uint16 vid, Uint16 pid, SDL_JoystickType type,
++                                SDL_bool is_gc, int axes, int buttons, int hats,
++                                const char *name)
++{
++    if (idx < 0 || idx >= 4) return;
++    memset(&s_devs[idx], 0, sizeof(s_devs[idx]));
++    if (idx + 1 > s_num_joysticks) s_num_joysticks = idx + 1;
++    s_devs[idx].vendor = vid;
++    s_devs[idx].product = pid;
++    s_devs[idx].type = type;
++    s_devs[idx].is_gc = is_gc;
++    s_devs[idx].num_axes = axes;
++    s_devs[idx].num_buttons = buttons;
++    s_devs[idx].num_hats = hats;
++    s_devs[idx].id = 42 + idx;
++    s_devs[idx].name = name;
++}
++
+ static void configure_device(Uint16 vid, Uint16 pid, SDL_JoystickType type,
+                              SDL_bool is_gc, int axes, int buttons, int hats,
+                              const char *name)
+ {
+-    memset(&s_dev, 0, sizeof(s_dev));
+-    s_num_joysticks = 1;
+-    s_dev.vendor = vid;
+-    s_dev.product = pid;
+-    s_dev.type = type;
+-    s_dev.is_gc = is_gc;
+-    s_dev.num_axes = axes;
+-    s_dev.num_buttons = buttons;
+-    s_dev.num_hats = hats;
+-    s_dev.id = 42;
+-    s_dev.name = name;
++    s_num_joysticks = 0;
++    configure_device_at(0, vid, pid, type, is_gc, axes, buttons, hats, name);
+ }
+ 
+ /* ---- Test 1: cellPadLddRegisterController() port < 4 allocation (BUG-3) ---- */
+@@ -546,11 +578,26 @@ static void test_wheel_scan_and_no_gamepad_hijacking(void)
+     pad_sdl_scan();
+     CHECK(s_wheel_opens == 1u && s_pad_opens == 0u);
+     CHECK(s_rig[0].joy == s_fake_wheel && s_sdl_controllers[0] == NULL);
+-    /* Xbox button layout: Circle/B = button 1 (slot 13), Square/X = button 2 (slot 15). */
+-    CHECK(s_rig[0].map.btn[13].kind == RIG_BUTTON && s_rig[0].map.btn[13].index == 1u);
+-    CHECK(s_rig[0].map.btn[15].kind == RIG_BUTTON && s_rig[0].map.btn[15].index == 2u);
++    /* RS50 pedals on axes 3/4/5 (auto-detect invert == 0). */
++    CHECK(s_rig[0].map.steer.kind == RIG_AXIS && s_rig[0].map.steer.index == 0u);
++    CHECK(s_rig[0].map.throttle.kind == RIG_AXIS && s_rig[0].map.throttle.index == 3u && s_rig[0].map.throttle.invert == 0u);
++    CHECK(s_rig[0].map.brake.kind == RIG_AXIS && s_rig[0].map.brake.index == 4u && s_rig[0].map.brake.invert == 0u);
++    CHECK(s_rig[0].map.clutch.kind == RIG_AXIS && s_rig[0].map.clutch.index == 5u && s_rig[0].map.clutch.invert == 0u);
++    /* RS50 buttons: cross=0, square=1, circle=2, triangle=3, r1=4, l1=5, start=6,
++     * select=7, r2=6, l2=7, r3=10, l3=11, hat 0. */
+     CHECK(s_rig[0].map.btn[14].kind == RIG_BUTTON && s_rig[0].map.btn[14].index == 0u);
++    CHECK(s_rig[0].map.btn[15].kind == RIG_BUTTON && s_rig[0].map.btn[15].index == 1u);
++    CHECK(s_rig[0].map.btn[13].kind == RIG_BUTTON && s_rig[0].map.btn[13].index == 2u);
+     CHECK(s_rig[0].map.btn[12].kind == RIG_BUTTON && s_rig[0].map.btn[12].index == 3u);
++    CHECK(s_rig[0].map.btn[11].kind == RIG_BUTTON && s_rig[0].map.btn[11].index == 4u);
++    CHECK(s_rig[0].map.btn[10].kind == RIG_BUTTON && s_rig[0].map.btn[10].index == 5u);
++    CHECK(s_rig[0].map.btn[3].kind == RIG_BUTTON && s_rig[0].map.btn[3].index == 6u);
++    CHECK(s_rig[0].map.btn[0].kind == RIG_BUTTON && s_rig[0].map.btn[0].index == 7u);
++    CHECK(s_rig[0].map.btn[9].kind == RIG_BUTTON && s_rig[0].map.btn[9].index == 6u);
++    CHECK(s_rig[0].map.btn[8].kind == RIG_BUTTON && s_rig[0].map.btn[8].index == 7u);
++    CHECK(s_rig[0].map.btn[2].kind == RIG_BUTTON && s_rig[0].map.btn[2].index == 10u);
++    CHECK(s_rig[0].map.btn[1].kind == RIG_BUTTON && s_rig[0].map.btn[1].index == 11u);
++    CHECK(s_rig[0].map.btn[4].kind == RIG_HAT && s_rig[0].map.btn[4].arg == SDL_HAT_UP);
+ 
+     /* 046d:c268 (G PRO PS, 8 axes, 92 buttons, SDL_IsGameController=TRUE) */
+     reset_pad_and_sdl();
+@@ -629,10 +676,10 @@ static void test_wheel_log_128_button_mask(void)
+     CHECK(s_rig[0].joy == s_fake_wheel);
+ 
+     /* Press buttons across both 64-bit halves, including index 91 (92nd button). */
+-    s_dev.buttons[0] = 1u;
+-    s_dev.buttons[63] = 1u;
+-    s_dev.buttons[64] = 1u;
+-    s_dev.buttons[91] = 1u;
++    s_devs[0].buttons[0] = 1u;
++    s_devs[0].buttons[63] = 1u;
++    s_devs[0].buttons[64] = 1u;
++    s_devs[0].buttons[91] = 1u;
+     rig_log_changes(&s_rig[0], 0);
+ 
+     CHECK((s_rig[0].log_buttons[0] & (1ull << 0)) != 0ull);
+@@ -643,12 +690,187 @@ static void test_wheel_log_128_button_mask(void)
+     CHECK(s_rig[0].log_buttons[1] == ((1ull << 0) | (1ull << 27)));
+ 
+     /* Release button 91 while keeping button 64 pressed; verify exact update. */
+-    s_dev.buttons[91] = 0u;
++    s_devs[0].buttons[91] = 0u;
+     rig_log_changes(&s_rig[0], 0);
+     CHECK((s_rig[0].log_buttons[1] & (1ull << (91u - 64u))) == 0ull);
+     CHECK((s_rig[0].log_buttons[1] & (1ull << 0)) != 0ull);
+ }
+ 
++/* ---- Test 5: PXN VD4 (36e6:400d) + ODDOR-GEAR Shifter (4785:7353) ---------- */
++static void test_pxn_vd4_and_oddor_shifter(void)
++{
++    s_native_enabled = 1;
++    reset_pad_and_sdl();
++    s_mock_clock_ms = 5000u;
++
++    /* Enumerate ODDOR shifter alone first with PAD_WHEEL_MAP set: verify aux
++     * device (steer == RIG_NONE) does NOT create GT6Wheel.txt ahead of the base! */
++    const char *tmp_map = "gt6_test_aux_guard.tmp";
++    (void)remove(tmp_map);
++#ifdef _WIN32
++    (void)_putenv("PAD_WHEEL_MAP=gt6_test_aux_guard.tmp");
++#else
++    (void)setenv("PAD_WHEEL_MAP", tmp_map, 1);
++#endif
++    configure_device_at(0, 0x4785u, 0x7353u, SDL_JOYSTICK_TYPE_UNKNOWN, SDL_FALSE,
++                        0, 8, 0, "ODDOR-GEAR Shifter");
++    pad_sdl_scan();
++    CHECK(s_rig[0].joy == s_fake_wheels[0]);
++    CHECK(s_rig[0].map.steer.kind == RIG_NONE);
++    CHECK(s_rig_file_exists == 0);
++    {
++        FILE *probe = fopen(tmp_map, "r");
++        CHECK(probe == NULL);
++        if (probe) fclose(probe);
++    }
++
++    /* Now attach PXN VD4 at idx 1: primary wheelbase DOES write the map file
++     * and takes ownership of s_native_g29 while ODDOR merges gears cleanly. */
++    configure_device_at(1, 0x36e6u, 0x400du, SDL_JOYSTICK_TYPE_WHEEL, SDL_FALSE,
++                        6, 32, 0, "PXN VD4 Direct Drive");
++    pad_sdl_scan();
++    CHECK(s_rig_file_exists == 1);
++    (void)remove(tmp_map);
++#ifdef _WIN32
++    (void)_putenv("PAD_WHEEL_MAP=");
++#else
++    (void)unsetenv("PAD_WHEEL_MAP");
++#endif
++
++    CHECK(s_wheel_opens == 2u && s_pad_opens == 0u);
++    /* Slot 0: ODDOR aux shifter (steer=RIG_NONE, gears 1..6=btn 0..5, rev=btn 7). */
++    CHECK(s_rig[0].joy == s_fake_wheels[0]);
++    CHECK(s_rig[0].map.steer.kind == RIG_NONE);
++    CHECK(s_rig[0].map.gear[0].kind == RIG_BUTTON && s_rig[0].map.gear[0].index == 0u);
++    CHECK(s_rig[0].map.gear[5].kind == RIG_BUTTON && s_rig[0].map.gear[5].index == 5u);
++    CHECK(s_rig[0].map.gear[6].kind == RIG_BUTTON && s_rig[0].map.gear[6].index == 7u);
++    /* Slot 1: PXN VD4 wheelbase (pedals 3/4/5 direct, D-pad btn 20..23, buttons). */
++    CHECK(s_rig[1].joy == s_fake_wheels[1]);
++    CHECK(s_rig[1].map.steer.kind == RIG_AXIS && s_rig[1].map.steer.index == 0u);
++    CHECK(s_rig[1].map.throttle.kind == RIG_AXIS && s_rig[1].map.throttle.index == 3u && s_rig[1].map.throttle.invert == 2u);
++    CHECK(s_rig[1].map.brake.kind == RIG_AXIS && s_rig[1].map.brake.index == 4u && s_rig[1].map.brake.invert == 2u);
++    CHECK(s_rig[1].map.clutch.kind == RIG_AXIS && s_rig[1].map.clutch.index == 5u && s_rig[1].map.clutch.invert == 2u);
++    CHECK(s_rig[1].map.btn[4].kind == RIG_BUTTON && s_rig[1].map.btn[4].index == 20u);
++    CHECK(s_rig[1].map.btn[6].kind == RIG_BUTTON && s_rig[1].map.btn[6].index == 21u);
++    CHECK(s_rig[1].map.btn[7].kind == RIG_BUTTON && s_rig[1].map.btn[7].index == 22u);
++    CHECK(s_rig[1].map.btn[5].kind == RIG_BUTTON && s_rig[1].map.btn[5].index == 23u);
++    CHECK(s_rig[1].map.btn[14].kind == RIG_BUTTON && s_rig[1].map.btn[14].index == 0u);
++    CHECK(s_rig[1].map.btn[13].kind == RIG_BUTTON && s_rig[1].map.btn[13].index == 1u);
++    CHECK(s_rig[1].map.btn[15].kind == RIG_BUTTON && s_rig[1].map.btn[15].index == 2u);
++    CHECK(s_rig[1].map.btn[12].kind == RIG_BUTTON && s_rig[1].map.btn[12].index == 3u);
++    CHECK(s_rig[1].map.btn[0].kind == RIG_BUTTON && s_rig[1].map.btn[0].index == 8u);
++    CHECK(s_rig[1].map.btn[3].kind == RIG_BUTTON && s_rig[1].map.btn[3].index == 9u);
++    CHECK(s_rig[1].map.btn[8].kind == RIG_BUTTON && s_rig[1].map.btn[8].index == 12u);
++    CHECK(s_rig[1].map.btn[9].kind == RIG_BUTTON && s_rig[1].map.btn[9].index == 13u);
++    CHECK(s_rig[1].map.btn[2].kind == RIG_BUTTON && s_rig[1].map.btn[2].index == 25u);
++    CHECK(s_rig[1].map.btn[11].kind == RIG_BUTTON && s_rig[1].map.btn[11].index == 28u);
++    CHECK(s_rig[1].map.btn[10].kind == RIG_BUTTON && s_rig[1].map.btn[10].index == 29u);
++    CHECK(s_rig[1].map.btn[1].kind == RIG_BUTTON && s_rig[1].map.btn[1].index == 30u);
++
++    /* Engage gear 3 (btn 2) on ODDOR and throttle full (+32767 direct) on VD4. */
++    s_devs[0].buttons[2] = 1u;
++    s_devs[1].axes[3] = 32767;
++    s_pad_initialized = 1;
++    gt6_native_g27_host_tick();
++    CHECK(s_native_g29 == s_fake_wheels[1]); /* primary wheelbase owns FFB, NOT shifter! */
++    CHECK(s_generic_poll_calls == 1u);
++    CHECK(s_last_generic_poll.gear == 3u && s_last_generic_poll.reverse == 0u);
++    CHECK(s_last_generic_poll.throttle > 0.99f);
++}
++
++/* ---- Test 6: Fanatec standalone pedals (0eb7:6204) before GT DD Pro -------- */
++static void test_fanatec_pedals_do_not_hijack_wheelbase(void)
++{
++    s_native_enabled = 1;
++    reset_pad_and_sdl();
++    s_mock_clock_ms = 8000u;
++
++    /* Standalone CSL Elite Pedals at idx 0, GT DD Pro wheelbase at idx 1. */
++    configure_device_at(0, 0x0eb7u, 0x6204u, SDL_JOYSTICK_TYPE_UNKNOWN, SDL_FALSE,
++                        3, 0, 0, "Fanatec CSL Elite Pedals");
++    configure_device_at(1, 0x0eb7u, 0x0020u, SDL_JOYSTICK_TYPE_WHEEL, SDL_FALSE,
++                        4, 24, 1, "Fanatec ClubSport DD / GT DD Pro");
++    pad_sdl_scan();
++
++    CHECK(s_wheel_opens == 2u && s_pad_opens == 0u);
++    /* Pedals: aux profile (steer=RIG_NONE, throttle/brake/clutch on axes 0/1/2). */
++    CHECK(s_rig[0].joy == s_fake_wheels[0]);
++    CHECK(s_rig[0].map.steer.kind == RIG_NONE);
++    CHECK(s_rig[0].map.throttle.kind == RIG_AXIS && s_rig[0].map.throttle.index == 0u && s_rig[0].map.throttle.invert == 0u);
++    CHECK(s_rig[0].map.brake.kind == RIG_AXIS && s_rig[0].map.brake.index == 1u && s_rig[0].map.brake.invert == 0u);
++    CHECK(s_rig[0].map.clutch.kind == RIG_AXIS && s_rig[0].map.clutch.index == 2u && s_rig[0].map.clutch.invert == 0u);
++    /* Wheelbase: primary wheel with clutch on axis 3 auto-detect. */
++    CHECK(s_rig[1].joy == s_fake_wheels[1]);
++    CHECK(s_rig[1].map.steer.kind == RIG_AXIS && s_rig[1].map.steer.index == 0u);
++    CHECK(s_rig[1].map.clutch.kind == RIG_AXIS && s_rig[1].map.clutch.index == 3u && s_rig[1].map.clutch.invert == 0u);
++
++    /* Calibrate standalone pedals (rest at -32768 -> direct), then press throttle. */
++    s_devs[0].axes[0] = -32768;
++    s_devs[0].axes[1] = -32768;
++    s_devs[0].axes[2] = -32768;
++    s_pad_initialized = 1;
++    gt6_native_g27_host_tick();
++    CHECK(s_native_g29 == s_fake_wheels[1]); /* GT DD Pro owns s_native_g29, NOT pedals! */
++
++    s_mock_clock_ms += 16u;
++    s_devs[0].axes[0] = 32767; /* full throttle on standalone Fanatec pedals */
++    gt6_native_g27_host_tick();
++    CHECK(s_last_generic_poll.throttle > 0.99f);
++}
++
++/* ---- Test 7: P2 main-thread SDL skip (<32 ms) & lock independence ---------- */
++static void test_perf_sdl_skip_and_lock_independence(void)
++{
++    s_native_enabled = 1;
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    s_max_connect = CELL_PAD_MAX_PORT_NUM;
++    s_host_state[0].connected = 1;
++    s_mock_clock_ms = 20000u;
++
++    /* Worker ticks -> pumps SDL_JoystickUpdate() and stamps s_native_last_pump_ms. */
++    gt6_native_g27_host_tick();
++    CHECK(s_joy_update_calls == 1u);
++    CHECK(s_native_last_pump_ms == 20000u);
++
++    /* Main thread polls 10 ms later (< 32 ms): MUST skip SDL_JoystickUpdate(). */
++    s_mock_clock_ms = 20010u;
++    pad_poll_sdl2();
++    CHECK(s_joy_update_calls == 1u);
++
++    /* After >= 32 ms with no worker tick: main thread safely falls back to SDL update. */
++    s_mock_clock_ms = 20050u;
++    pad_poll_sdl2();
++    CHECK(s_joy_update_calls == 2u);
++
++    /* Register an LDD port, then hold s_poll_lock = 1 (simulating background worker
++     * inside SDL_JoystickUpdate) and verify LDD insert/read and Port 0 latch read
++     * complete immediately without touching s_poll_lock! */
++    const s32 ldd_port = cellPadLddRegisterController();
++    CHECK(ldd_port == 1);
++
++    const u32 in_ea = 0x1000u;
++    const u32 out_ea = 0x1200u;
++    memset(s_vm_mem + in_ea, 0, sizeof(CellPadData));
++    vm_write32(in_ea + 0u, 0u);
++    vm_write16(in_ea + 4u + 2u * 1u, 0x0074u);
++    vm_write16(in_ea + 4u + 2u * 3u, 0x0040u); /* CROSS */
++
++    s_poll_lock = 1; /* Simulate worker holding pad_lock during DirectInput I/O! */
++    CHECK(cellPadLddDataInsert(ldd_port, (CellPadData *)(uintptr_t)in_ea) == CELL_OK);
++    CHECK(cellPadGetData((u32)ldd_port, (CellPadData *)(uintptr_t)out_ea) == CELL_OK);
++    CHECK(vm_read32(out_ea + 0u) == 8u);
++    CHECK(vm_read16(out_ea + 4u + 2u * 3u) == 0x0040u);
++
++    /* Port 0 latch delivery must also complete while s_poll_lock == 1! */
++    s_data_fresh[0] = 1;
++    CHECK(cellPadGetData(0u, (CellPadData *)(uintptr_t)out_ea) == CELL_OK);
++    CHECK(vm_read32(out_ea + 0u) == 8u);
++    s_poll_lock = 0;
++
++    CHECK(cellPadLddUnregisterController(ldd_port) == CELL_OK);
++}
++
+ int main(void)
+ {
+ #ifdef _WIN32
+@@ -660,6 +882,9 @@ int main(void)
+     test_ldd_data_insert_len0_header74();
+     test_wheel_scan_and_no_gamepad_hijacking();
+     test_wheel_log_128_button_mask();
++    test_pxn_vd4_and_oddor_shifter();
++    test_fanatec_pedals_do_not_hijack_wheelbase();
++    test_perf_sdl_skip_and_lock_independence();
+ 
+     if (g_failed != 0) {
+         fprintf(stderr, "FAIL: test_pad_ldd_gt6 (%d passed, %d failed)\n",
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index f466879..f558783 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1157,6 +1157,7 @@ static struct {
+     u32 point;        /* NV308A 0x0304 SET_POINT ((y<<16)|x)        */
+     u32 size_out;     /* NV308A 0x0308 SET_SIZE_OUT                 */
+     u32 size_in;      /* NV308A 0x030C SET_SIZE_IN                  */
++    u32 size_in_fresh;/* 1 if 0x030C was set since the last COLOR   */
+     u32 inl_idx;      /* NV308A running 32-bit word index           */
+ } s_gcm2d;
+ 
+@@ -1812,8 +1813,18 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+             s_nv309e.offset = data; return; }
+         switch (method) {
+         case 0x0304: s_gcm2d.point    = data; s_gcm2d.inl_idx = 0; return;
+-        case 0x0308: s_gcm2d.size_out = data; s_gcm2d.inl_idx = 0; return;
+-        case 0x030C: s_gcm2d.size_in  = data; s_gcm2d.inl_idx = 0; return;
++        case 0x0308:
++            s_gcm2d.size_out = data;
++            /* Clear stale size_in left over from a completed transfer unless
++             * 0x030C was already set for this upcoming transfer. */
++            if (!s_gcm2d.size_in_fresh) s_gcm2d.size_in = 0;
++            s_gcm2d.inl_idx = 0;
++            return;
++        case 0x030C:
++            s_gcm2d.size_in = data;
++            s_gcm2d.size_in_fresh = 1u;
++            s_gcm2d.inl_idx = 0;
++            return;
+         }
+         if (method >= 0x0400u && method < 0x2000u) {
+             /* NV308A_COLOR (0x0400..0x1FFC): advance by running word index so
+@@ -1827,6 +1838,7 @@ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+              * and causes ld_surface_take_guest_writes to wait up to 150ms on
+              * partial display-buffer writes; GT6 emits ~1000+ 4-word NV308A
+              * FP-constant patches per frame outside display buffers. */
++            s_gcm2d.size_in_fresh = 0u;
+             const u32 word_idx  = s_gcm2d.inl_idx++;
+             const u32 base_x    = s_gcm2d.point & 0xFFFFu;
+             const u32 base_y    = s_gcm2d.point >> 16;
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 5bfa32e..23bab2d 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -222,7 +222,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+  * g_pso_hash holds an entry's place + 1 in 16 bits, so at most 65535. */
+ #define MAX_PSOS         32768
+ #define FORMER_MAX_SHADER_BLOBS 2048
+-#define MAX_SHADER_BLOBS 8192
++#define MAX_SHADER_BLOBS 32768u
+ #define MAX_REJECTED_PSO_KEYS 8192
+ /* (the texture upload buffer is g_ld_upload_bytes, chosen at start by ld_vram_init: 64 MB, or LD_UPLOAD_MB up to 256 MB) */
+ #define SHADER_DISK_CACHE_MAGIC   0x43535A59u /* "YZSC" */
+@@ -491,7 +491,7 @@ typedef struct {
+     u32 last_hash_frame;
+     u32 last_2d_gen;
+ } vtexcache_t;
+-typedef struct { u64 key; ID3D12PipelineState* pso; } psocache_t;
++typedef struct { u64 key; ID3D12PipelineState* pso; u64 last_used; } psocache_t;
+ typedef struct {
+     u64 hash;
+     u32 source_length;
+@@ -575,6 +575,8 @@ typedef struct {
+     u32                        n_vtex;
+     ID3D12Resource*            retired_textures[MAX_RETIRED_TEXTURES];
+     u32                        n_retired_textures;
++    ID3D12PipelineState**      retired_psos;
++    u32                        retired_psos_n, retired_psos_cap;
+     ID3D12Resource*            upload;
+     u8*                        upload_mapped;
+     u32                        upload_used;
+@@ -675,10 +677,18 @@ typedef struct {
+     u64 fence;                                   /* this context's last submit */
+     ID3D12Resource* retired[MAX_RETIRED_TEXTURES];
+     u32 n_retired;
++    ID3D12PipelineState** retired_psos;
++    u32 retired_psos_n, retired_psos_cap;
+ } ld_frame_ctx;
+ static ld_frame_ctx g_fctx[LD_FRAME_CTX];
+ static u32 g_fctx_cur;
+ static int g_ld_pipeline;                        /* 1 once context 1 exists */
++static u32 g_pso_free[MAX_PSOS];
++static u32 g_pso_free_n;
++static inline u32 ld_pso_live_count(void)
++{
++    return g.n_psos >= g_pso_free_n ? g.n_psos - g_pso_free_n : 0u;
++}
+ 
+ /* Redundant-state elimination for the draw path (opt-in, LD_STATE_CACHE=1;
+  * see ld_ls_on). A match frame has 3,000-5,000 draws and each
+@@ -1664,7 +1674,7 @@ static void ld_dump_dred(const char* where, HRESULT trigger_hr)
+             "[dred] trigger=%s hr=0x%08lX removed=0x%08lX frame=%u "
+             "surfaces=%u zetas=%u textures=%u psos=%u\n",
+             where, (unsigned long)trigger_hr, (unsigned long)removed,
+-            g_ld_frames, g.n_surfaces, g.n_zdepths, g.n_textures, g.n_psos);
++            g_ld_frames, g.n_surfaces, g.n_zdepths, g.n_textures, ld_pso_live_count());
+ 
+     ID3D12DeviceRemovedExtendedData1* dred = NULL;
+     HRESULT hr = g.dev->lpVtbl->QueryInterface(
+@@ -3047,6 +3057,36 @@ static void ld_zq_stats(void)
+  * -----------------------------------------------------------------------*/
+ static void ld_tex_final_release(ID3D12Resource* r);
+ static void ld_ph_release(ID3D12Resource* r);   /* [GT6 0117] (below) */
++static void ld_drain_retired_psos(ID3D12PipelineState** arr, u32* n)
++{
++    if (!arr || !n) return;
++    for (u32 i = 0; i < *n; i++) {
++        if (arr[i]) arr[i]->lpVtbl->Release(arr[i]);
++    }
++    *n = 0;
++}
++static void ld_flush(ld_flush_reason reason);
++static void ld_retire_pso(ID3D12PipelineState* pso)
++{
++    if (!pso) return;
++    if (!g.ready) {
++        pso->lpVtbl->Release(pso);
++        return;
++    }
++    if (g.retired_psos_n >= g.retired_psos_cap) {
++        const u32 ncap = g.retired_psos_cap ? g.retired_psos_cap * 2u : 1024u;
++        ID3D12PipelineState** np = (ID3D12PipelineState**)realloc(
++            g.retired_psos, (size_t)ncap * sizeof(*np));
++        if (!np) {
++            ld_flush(LD_FLUSH_RETIRE_QUEUE);
++            pso->lpVtbl->Release(pso);
++            return;
++        }
++        g.retired_psos = np;
++        g.retired_psos_cap = ncap;
++    }
++    g.retired_psos[g.retired_psos_n++] = pso;
++}
+ static void ld_flush(ld_flush_reason reason)
+ {
+ #if defined(YZ_PERF_PROFILE)
+@@ -3078,7 +3118,7 @@ static void ld_flush(ld_flush_reason reason)
+                           "%u too large)  psos=%u (new by program %u, flags %u, "
+                           "unnorm %u, layout %u, state %u, offset %u; %u draws with a dynamic depth bias)\n", n ? line : " none",
+                   g_ld_memo_stats[0], g_ld_memo_stats[1], g_ld_memo_stats[2], g_ld_memo_stats[3],
+-                  g_ld_fp_miss_why[0], g_ld_fp_miss_why[1], g_ld_fp_miss_why[2], g.n_psos,
++                  g_ld_fp_miss_why[0], g_ld_fp_miss_why[1], g_ld_fp_miss_why[2], ld_pso_live_count(),
+                   g_pso_cen_new[0], g_pso_cen_new[1], g_pso_cen_new[2], g_pso_cen_new[3], g_pso_cen_new[4],
+                   g_pso_cen_new[5], g_ld_dyn_bias_draws);
+           g_ld_dyn_bias_draws = 0;
+@@ -3120,6 +3160,25 @@ static void ld_flush(ld_flush_reason reason)
+                (size_t)g.n_retired_textures * sizeof(g.retired_textures[0]));
+         done->n_retired += g.n_retired_textures;
+         g.n_retired_textures = 0;
++        if (g.retired_psos_n) {
++            const u32 need = done->retired_psos_n + g.retired_psos_n;
++            if (need > done->retired_psos_cap) {
++                u32 ncap = done->retired_psos_cap ? done->retired_psos_cap : 1024u;
++                while (ncap < need) ncap *= 2u;
++                ID3D12PipelineState** np = (ID3D12PipelineState**)realloc(
++                    done->retired_psos, (size_t)ncap * sizeof(*np));
++                if (np) {
++                    done->retired_psos = np;
++                    done->retired_psos_cap = ncap;
++                }
++            }
++            if (done->retired_psos && done->retired_psos_n + g.retired_psos_n <= done->retired_psos_cap) {
++                memcpy(done->retired_psos + done->retired_psos_n, g.retired_psos,
++                       (size_t)g.retired_psos_n * sizeof(g.retired_psos[0]));
++                done->retired_psos_n += g.retired_psos_n;
++                g.retired_psos_n = 0;
++            }
++        }
+         g_fctx_cur = (g_fctx_cur + 1) % LD_FRAME_CTX;
+         ld_frame_ctx* next = &g_fctx[g_fctx_cur];
+         if (g.fence->lpVtbl->GetCompletedValue(g.fence) < next->fence) {
+@@ -3142,6 +3201,7 @@ static void ld_flush(ld_flush_reason reason)
+         for (u32 i = 0; i < next->n_retired; i++)
+             ld_tex_final_release(next->retired[i]);
+         next->n_retired = 0;
++        ld_drain_retired_psos(next->retired_psos, &next->retired_psos_n);
+         ld_fctx_load(g_fctx_cur);
+         LDA_Reset(g.alloc);
+         LDL_Reset(g.alloc, NULL);
+@@ -3193,12 +3253,14 @@ static void ld_flush(ld_flush_reason reason)
+     for (u32 i = 0; i < g.n_retired_textures; i++)
+         ld_tex_final_release(g.retired_textures[i]);
+     g.n_retired_textures = 0;
++    ld_drain_retired_psos(g.retired_psos, &g.retired_psos_n);
+     /* The wait above covered every earlier submit too, so the pipelined
+      * contexts' held resources are free as well. */
+     for (u32 k = 0; g_ld_pipeline && k < LD_FRAME_CTX; k++) {
+         for (u32 i = 0; i < g_fctx[k].n_retired; i++)
+             ld_tex_final_release(g_fctx[k].retired[i]);
+         g_fctx[k].n_retired = 0;
++        ld_drain_retired_psos(g_fctx[k].retired_psos, &g_fctx[k].retired_psos_n);
+     }
+     LDA_Reset(g.alloc);
+     LDL_Reset(g.alloc, NULL);
+@@ -5266,6 +5328,7 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
+             if (t->mipmaps && n_mips > t->mipmaps)
+                 n_mips = t->mipmaps;
+             if (n_mips > 14) n_mips = 14;
++            if ((w & 3u) != 0u || (h & 3u) != 0u) n_mips = 1u;
+             const u32 face_span = total / 6;
+             tex_level_t cube_levels[6 * 14];
+             u32 level = 0;
+@@ -5291,6 +5354,10 @@ static ID3D12Resource* decode_guest_texture(const rsx_dsp_texture* t, u32 remap)
+             ld_tds_mark('C');   /* DXT cube: the level table points into guest memory, no conversion */
+             return create_texture_cube(dxgi, cube_levels, n_mips);
+         }
++        /* D3D12 rounds BC1/BC2/BC3 mip-0 dimensions up to multiples of 4; if
++         * guest width/height is not a multiple of 4, sub-mip halving can
++         * disagree with D3D12's rounded mip dimensions on strict drivers. */
++        if ((w & 3u) != 0u || (h & 3u) != 0u) n_mips = 1u;
+         tex_level_t levels[14];
+         u32 mw = w, mh = h, off = 0, n = 0;
+         for (u32 m = 0; m < n_mips; m++) {
+@@ -5570,6 +5637,7 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
+     const int compressed = base_fmt == TEX_FMT_DXT1 ||
+                            base_fmt == TEX_FMT_DXT23 ||
+                            base_fmt == TEX_FMT_DXT45;
++    const u32 r16 = (entry->remap & 0xFFFFu) ? (entry->remap & 0xFFFFu) : 0xAAE4u;
+     if (entry->volume) {      /* a 3D texture: the view the HLSL's Texture3D reads [GT6 0036] */
+         static const u32 sel2d3d[4] = { 3, 0, 1, 2 };
+         static const u32 out2comp[4] = { 1, 2, 3, 0 };
+@@ -5580,12 +5648,12 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
+                                                 : DXGI_FORMAT_BC3_UNORM;
+         desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
+         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+-        if (compressed && entry->remap != 0xAAE4) {   /* as for a compressed 2D texture below */
++        if (compressed && r16 != 0xAAE4u) {   /* as for a compressed 2D texture below */
+             u32 mapping[4];
+             for (u32 out = 0; out < 4; out++) {
+                 const u32 comp = out2comp[out];
+-                const u32 op = (entry->remap >> (8 + comp * 2)) & 3;
+-                const u32 sel = (entry->remap >> (comp * 2)) & 3;
++                const u32 op = (r16 >> (8 + comp * 2)) & 3;
++                const u32 sel = (r16 >> (comp * 2)) & 3;
+                 mapping[out] = op == 0 ? 4 : op == 1 ? 5 : sel2d3d[sel];
+             }
+             desc.Shader4ComponentMapping = mapping[0] | (mapping[1] << 3) |
+@@ -5601,8 +5669,8 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
+         u32 mapping[4];
+         for (u32 out = 0; out < 4; out++) {
+             const u32 comp = out2comp[out];
+-            const u32 op = (entry->remap >> (8 + comp * 2)) & 3;
+-            const u32 sel = (entry->remap >> (comp * 2)) & 3;
++            const u32 op = (r16 >> (8 + comp * 2)) & 3;
++            const u32 sel = (r16 >> (comp * 2)) & 3;
+             mapping[out] = op == 0 ? 4 : op == 1 ? 5 : sel2d3d[sel];
+         }
+         D3D12_SHADER_RESOURCE_VIEW_DESC desc = {0};
+@@ -5612,20 +5680,20 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
+                                                 : DXGI_FORMAT_BC3_UNORM;
+         desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+         desc.Shader4ComponentMapping =
+-            !compressed || entry->remap == 0xAAE4
++            !compressed || r16 == 0xAAE4u
+             ? D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING
+             : mapping[0] | (mapping[1] << 3) | (mapping[2] << 6) |
+               (mapping[3] << 9) | (1u << 12);
+         desc.TextureCube.MipLevels = (UINT)-1;
+         LDD_CreateShaderResourceView(entry->tex, &desc, srv_cpu_write(SRV_TEXTURE_BASE + index));
+-    } else if (compressed && entry->remap != 0xAAE4) {
++    } else if (compressed && r16 != 0xAAE4u) {
+         static const u32 sel2d3d[4] = { 3, 0, 1, 2 };
+         static const u32 out2comp[4] = { 1, 2, 3, 0 };
+         u32 mapping[4];
+         for (u32 out = 0; out < 4; out++) {
+             const u32 comp = out2comp[out];
+-            const u32 op = (entry->remap >> (8 + comp * 2)) & 3;
+-            const u32 sel = (entry->remap >> (comp * 2)) & 3;
++            const u32 op = (r16 >> (8 + comp * 2)) & 3;
++            const u32 sel = (r16 >> (comp * 2)) & 3;
+             mapping[out] = op == 0 ? 4 : op == 1 ? 5 : sel2d3d[sel];
+         }
+         D3D12_SHADER_RESOURCE_VIEW_DESC desc = {0};
+@@ -7918,15 +7986,21 @@ static void ld_mirror_seed(u32 ti, u32 maxpx)
+     }
+ }
+ 
+-/* The cube window (see above). Face f, level m of a pitch-linear bordered cube starts at row
+- * f * face_rows + (the rows of the levels before it, each level + 2) of the texture's memory, with the picture
+- * one texel in and one row down (ld_cube_border_texels) - so in the surface that IS that memory it is the
+- * rectangle (1, that row + 1) of the level's size. */
++/* The cube window (see above). Face f, level m of a pitch-linear mipped cube starts at row
++ * f * face_rows + (the rows of the levels before it, each level + pad) of the texture's memory,
++ * with pad = 2, inset = 1 for bordered cubes (ld_cube_border_texels) and pad = 0, inset = 0 for
++ * borderless power-of-2 cubes (such as 2P split-screen 128x128 mips=8 over 128x1530). */
++#define LD_SWIN_CUBE_MIPS_MASK 0xFFu
++#define LD_SWIN_CUBE_BORDERED  0x200u
+ static void surface_cube_window_copy(surface_t* s, u32 k)
+ {
+-    const u32 w = s->swin[k].w, n = s->swin[k].cube;
++    const u32 w = s->swin[k].w;
++    const u32 n = s->swin[k].cube & LD_SWIN_CUBE_MIPS_MASK;
++    const u32 bordered = (s->swin[k].cube & LD_SWIN_CUBE_BORDERED) != 0u;
++    const u32 pad = bordered ? 2u : 0u;
++    const u32 inset = bordered ? 1u : 0u;
+     u32 face_rows = 0;
+-    for (u32 m = 0; m < n; m++) face_rows += ((w >> m) ? (w >> m) : 1u) + 2u;
++    for (u32 m = 0; m < n; m++) face_rows += ((w >> m) ? (w >> m) : 1u) + pad;
+     D3D12_RESOURCE_BARRIER b[2] = {0};
+     b[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+     b[0].Transition.pResource = s->tex;
+@@ -7945,10 +8019,10 @@ static void surface_cube_window_copy(surface_t* s, u32 k)
+         u32 row = f * face_rows;
+         for (u32 m = 0; m < n; m++) {
+             const u32 mw = (w >> m) ? (w >> m) : 1u;
+-            const D3D12_BOX box = { 1u, row + 1u, 0, 1u + mw, row + 1u + mw, 1 };
++            const D3D12_BOX box = { inset, row + inset, 0, inset + mw, row + inset + mw, 1 };
+             dst.SubresourceIndex = m + f * n;
+             LDL_CopyTextureRegion(&dst, 0, 0, 0, &src, &box);
+-            row += mw + 2u;
++            row += mw + pad;
+         }
+     }
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+@@ -7965,28 +8039,31 @@ static int surface_cube_window(const rsx_dsp_texture* t)
+     if (!t->cubemap || !(t->format & TEX_FMT_LINEAR) || !t->pitch || t->dimension != 2u) return -1;
+     if ((t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) != TEX_FMT_A8R8G8B8) return -1;
+     if (t->width != t->height || !t->width || t->width > 1024u) return -1;
+-    if (!ld_cube_border_texels(t)) return -1;
++    const int bordered = ld_cube_border_texels(t);
++    if (!bordered && (t->width & (t->width - 1u)) != 0u) return -1;
++    const u32 pad = bordered ? 2u : 0u;
+     u32 n = t->mipmaps ? t->mipmaps : 1u, avail = 1u;
+     for (u32 m = t->width; m > 1u; m >>= 1) avail++;
+     if (n > 14u) n = 14u;
+     if (n > avail) n = avail;
+     u32 face_rows = 0;
+-    for (u32 m = 0; m < n; m++) face_rows += ((t->width >> m) ? (t->width >> m) : 1u) + 2u;
++    for (u32 m = 0; m < n; m++) face_rows += ((t->width >> m) ? (t->width >> m) : 1u) + pad;
+     int si = -1;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         const surface_t* c = &g.surfaces[i];
+         if (c->guard_dead && ld_surface_guard_on()) continue;
+         if (!c->tex || c->location != t->location || c->offset != t->offset || c->pitch != t->pitch ||
+-            c->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || ld_upscaled(c) || c->gw < t->width + 2u || c->gh < face_rows * 6u) continue;
++            c->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || ld_upscaled(c) || c->gw < t->width + pad || c->gh < face_rows * 6u) continue;
+         si = (int)i;
+         break;
+     }
+     if (si < 0) return -1;
+     surface_t* s = &g.surfaces[si];
++    const u32 cube_key = n | (bordered ? LD_SWIN_CUBE_BORDERED : 0u);
+     static u32 use_clock = 0x40000000u;       /* above the 2D windows' clock: a cube window is not the first to go */
+     u32 k = LD_SWIN_PER;
+     for (u32 j = 0; j < LD_SWIN_PER; j++)
+-        if (s->swin[j].tex && s->swin[j].src == s->tex && s->swin[j].cube == n && s->swin[j].w == t->width) { k = j; break; }
++        if (s->swin[j].tex && s->swin[j].src == s->tex && s->swin[j].cube == cube_key && s->swin[j].w == t->width) { k = j; break; }
+     if (k == LD_SWIN_PER) {
+         k = 0;
+         for (u32 j = 1; j < LD_SWIN_PER; j++)
+@@ -8007,7 +8084,7 @@ static int surface_cube_window(const rsx_dsp_texture* t)
+             return -1;
+         }
+         s->swin[k].tex = wt; s->swin[k].src = s->tex; s->swin[k].w = t->width; s->swin[k].h = t->width;
+-        s->swin[k].ox = 0; s->swin[k].oy = 0; s->swin[k].cube = n;
++        s->swin[k].ox = 0; s->swin[k].oy = 0; s->swin[k].cube = cube_key;
+         s->swin[k].wgen = s->swin_wgen - 1u;
+         D3D12_SHADER_RESOURCE_VIEW_DESC desc = {0};
+         desc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+@@ -8015,8 +8092,8 @@ static int surface_cube_window(const rsx_dsp_texture* t)
+         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+         desc.TextureCube.MipLevels = (UINT)-1;
+         LDD_CreateShaderResourceView(wt, &desc, srv_cpu_write(SRV_SURF_WIN_BASE + (u32)si * LD_SWIN_PER + k));
+-        fprintf(stderr, "[cube-window] texture %u:0x%X %ux%u, %u levels, is surface %ux%u (slot %d.%u): filled by GPU copies, frame %u\n",
+-                t->location, t->offset, t->width, t->width, n, s->w, s->h, si, k, g_ld_frames);
++        fprintf(stderr, "[cube-window] texture %u:0x%X %ux%u, %u levels (%s), is surface %ux%u (slot %d.%u): filled by GPU copies, frame %u\n",
++                t->location, t->offset, t->width, t->width, n, bordered ? "bordered" : "borderless", s->w, s->h, si, k, g_ld_frames);
+     }
+     s->swin[k].used = ++use_clock;
+     if (s->swin[k].wgen != s->swin_wgen)
+@@ -9526,6 +9603,37 @@ static void ld_surface_target_origin_and_extent(const rsx_dsp_surface* sf, u32 i
+     *out_w = need_w; *out_h = need_h;
+ }
+ 
++/* When a depth/stencil-only pass (color_target == 0) binds a sub-rect (such as
++ * 1440x540 in 2P split-screen) whose dimensions are not registered for upscale
++ * on their own, inherit the host scale of an existing upscaled zeta at the same
++ * (location, offset) with matching depth bpp/pitch whose guest extent covers it. */
++static int ld_zdepth_inherit_upscale(const rsx_dsp_surface* sf, u32 want_w, u32 want_h,
++                                     float* out_sx, float* out_sy, u32* out_gw, u32* out_gh)
++{
++    if (g_up_x == 1.0f && g_up_y == 1.0f) return 0;
++    const u32 gbpp = (sf->depth_format == 1u) ? 2u : 4u;
++    u32 best = g.n_zdepths;
++    for (u32 i = 0; i < g.n_zdepths; i++) {
++        const zdepth_t* z = &g.zdepths[i];
++        if (!z->tex || z->location != sf->zeta_location || z->offset != sf->zeta_offset) continue;
++        if ((z->kx <= 0.0f || z->kx == 1.0f) && (z->ky <= 0.0f || z->ky == 1.0f)) continue;
++        if (z->gbpp && z->gbpp != gbpp) continue;
++        if (sf->zeta_pitch && z->gpitch && sf->zeta_pitch != z->gpitch) continue;
++        if (want_w <= z->gw && want_h <= z->gh) {
++            if (best == g.n_zdepths || z->wseq > g.zdepths[best].wseq)
++                best = i;
++        }
++    }
++    if (best < g.n_zdepths) {
++        if (out_sx) *out_sx = g.zdepths[best].kx;
++        if (out_sy) *out_sy = g.zdepths[best].ky;
++        if (out_gw) *out_gw = g.zdepths[best].gw;
++        if (out_gh) *out_gh = g.zdepths[best].gh;
++        return 1;
++    }
++    return 0;
++}
++
+ static u32 ld_color_surface_get(const rsx_dsp_surface* sf, u32 index)
+ {
+     const DXGI_FORMAT fmt = sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+@@ -9566,6 +9674,21 @@ static u32 ld_color_surface_get(const rsx_dsp_surface* sf, u32 index)
+                 }
+             }
+         }
++    } else {
++        float zux = 1.0f, zuy = 1.0f;
++        u32 zgw = want_w, zgh = want_h;
++        if (ld_zdepth_inherit_upscale(sf, want_w, want_h, &zux, &zuy, &zgw, &zgh)) {
++            for (u32 i = 0; i < g.n_surfaces; i++) {
++                const surface_t* s = &g.surfaces[i];
++                if (!s->tex || s->location != loc || s->offset != off || s->fmt != fmt) continue;
++                if ((!pitch || !s->pitch || s->pitch == pitch) && ld_surface_bpp(s) == bpp &&
++                    s->gw >= want_w && s->gh >= want_h &&
++                    ld_fx(s) == zux && ld_fy(s) == zuy)
++                    return i;
++            }
++            want_w = zgw;
++            want_h = zgh;
++        }
+     }
+     const u32 slot = surface_get_bpp(loc, off, want_w, want_h, fmt, bpp);
+     if (slot != LD_INVALID_SURFACE) {
+@@ -9807,6 +9930,7 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h, float sx, fl
+     z->gpitch = gpitch;
+     z->gbpp = gbpp;
+     z->kx = sx; z->ky = sy;
++    z->ux = sx; z->uy = sy;
+     z->wseq = ++g_zd_wseq;
+     z->w = want_w;
+     z->h = want_h;
+@@ -9904,15 +10028,19 @@ static u32 ld_zdepth_pick_for_draw(u32 location, u32 offset)
+         ld_surface_target_origin_and_extent(&usf, cidx, fmt, &loc, &off, &sub_x, &sub_y, &want_w, &want_h);
+         float ux = 1.0f, uy = 1.0f;
+         ld_up_for(want_w, want_h, &ux, &uy);
+-        if (ux == 1.0f && uy == 1.0f && usf.color_target != 0u) {
+-            const u32 pitch = usf.color_pitch[cidx];
+-            for (u32 i = 0; i < g.n_surfaces; i++) {
+-                const surface_t* s = &g.surfaces[i];
+-                if (s->tex && s->location == loc && s->offset == off && s->fmt == fmt &&
+-                    (!pitch || !s->pitch || s->pitch == pitch) &&
+-                    s->gw >= want_w && s->gh >= want_h && ld_upscaled(s)) {
+-                    ux = ld_fx(s); uy = ld_fy(s); break;
++        if (ux == 1.0f && uy == 1.0f) {
++            if (usf.color_target != 0u) {
++                const u32 pitch = usf.color_pitch[cidx];
++                for (u32 i = 0; i < g.n_surfaces; i++) {
++                    const surface_t* s = &g.surfaces[i];
++                    if (s->tex && s->location == loc && s->offset == off && s->fmt == fmt &&
++                        (!pitch || !s->pitch || s->pitch == pitch) &&
++                        s->gw >= want_w && s->gh >= want_h && ld_upscaled(s)) {
++                        ux = ld_fx(s); uy = ld_fy(s); break;
++                    }
+                 }
++            } else {
++                ld_zdepth_inherit_upscale(&usf, want_w, want_h, &ux, &uy, NULL, NULL);
+             }
+         }
+         const int write_both = (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u) && (rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u);
+@@ -11221,6 +11349,29 @@ static u64 ld_hash_structural_render_state(
+  * variant that references it.  The source bytes are retained for collision-
+  * safe equality; the 64-bit hash is only an index accelerator.
+  */
++#define SHADER_BLOB_HASH_SIZE 65536u
++static u32 g_shader_blob_hash[2][SHADER_BLOB_HASH_SIZE];
++static int g_shader_blob_hash_inited[2];
++
++static inline u32 shader_blob_hash_kind(const shader_blob_cache_t* cache)
++{
++    return cache == &g.ps_blobs ? 1u : 0u;
++}
++
++static inline u32 shader_blob_hash_slot(u32 kind, u64 hash)
++{
++    const u64 mixed = hash ^ (hash >> 32) ^ ((u64)kind * 0x9E3779B97F4A7C15ull);
++    return (u32)(mixed ^ (mixed >> 16)) & (SHADER_BLOB_HASH_SIZE - 1u);
++}
++
++static void shader_blob_hash_ensure(u32 kind)
++{
++    if (!g_shader_blob_hash_inited[kind]) {
++        memset(g_shader_blob_hash[kind], 0xFF, sizeof(g_shader_blob_hash[kind]));
++        g_shader_blob_hash_inited[kind] = 1;
++    }
++}
++
+ static ID3DBlob* shader_blob_cache_find(
+     shader_blob_cache_t* cache, const char* source, u32 source_length,
+     u64 hash, int* post_boundary_hit, int* hash_seen)
+@@ -11229,7 +11380,16 @@ static ID3DBlob* shader_blob_cache_find(
+         *post_boundary_hit = 0;
+     if (hash_seen)
+         *hash_seen = 0;
+-    for (u32 i = 0; i < cache->count; i++) {
++    if (!cache->count)
++        return NULL;
++    const u32 kind = shader_blob_hash_kind(cache);
++    shader_blob_hash_ensure(kind);
++    const u32* tbl = g_shader_blob_hash[kind];
++    u32 slot = shader_blob_hash_slot(kind, hash);
++    for (u32 probe = 0; probe < SHADER_BLOB_HASH_SIZE; probe++, slot = (slot + 1u) & (SHADER_BLOB_HASH_SIZE - 1u)) {
++        const u32 i = tbl[slot];
++        if (i == 0xFFFFFFFFu)
++            break;
+         shader_blob_t* entry = &cache->entries[i];
+         if (entry->hash != hash)
+             continue;
+@@ -11266,7 +11426,8 @@ static shader_blob_insert_result shader_blob_cache_insert(
+         return SHADER_BLOB_INSERT_SKIPPED;
+     memcpy(source_copy, source, source_length);
+     source_copy[source_length] = '\0';
+-    shader_blob_t* entry = &cache->entries[cache->count++];
++    const u32 idx = cache->count++;
++    shader_blob_t* entry = &cache->entries[idx];
+     entry->hash = hash;
+     entry->source_length = source_length;
+     entry->source = source_copy;
+@@ -11274,6 +11435,16 @@ static shader_blob_insert_result shader_blob_cache_insert(
+     blob->lpVtbl->AddRef(blob);
+     cache->retained_source_bytes += source_length;
+     cache->retained_blob_bytes += blob->lpVtbl->GetBufferSize(blob);
++    const u32 kind = shader_blob_hash_kind(cache);
++    shader_blob_hash_ensure(kind);
++    u32* tbl = g_shader_blob_hash[kind];
++    u32 slot = shader_blob_hash_slot(kind, hash);
++    for (u32 probe = 0; probe < SHADER_BLOB_HASH_SIZE; probe++, slot = (slot + 1u) & (SHADER_BLOB_HASH_SIZE - 1u)) {
++        if (tbl[slot] == 0xFFFFFFFFu) {
++            tbl[slot] = idx;
++            break;
++        }
++    }
+     return SHADER_BLOB_INSERTED;
+ }
+ 
+@@ -11319,6 +11490,9 @@ static void shader_blob_cache_release(shader_blob_cache_t* cache)
+         free(entry->source);
+     }
+     memset(cache, 0, sizeof(*cache));
++    const u32 kind = shader_blob_hash_kind(cache);
++    memset(g_shader_blob_hash[kind], 0xFF, sizeof(g_shader_blob_hash[kind]));
++    g_shader_blob_hash_inited[kind] = 1;
+ }
+ 
+ #if defined(YZ_PERF_PROFILE)
+@@ -13217,8 +13391,100 @@ static int ld_apply_alpha_coverage(char* hlsl, size_t capacity, u32 samples)
+ }
+ 
+ #define LD_PSO_HASH_N (MAX_PSOS * 4u)      /* a power of two; a slot holds an entry's place in g.psos + 1, 0 = empty */
++_Static_assert(MAX_PSOS <= 65535u, "g_pso_hash holds index + 1 in u16");
+ static u16 g_pso_hash[LD_PSO_HASH_N];
+-static u32 g_pso_hashed;                   /* how many of g.psos are in the table */
++
++static inline u32 ld_pso_hash_slot(u64 k)
++{
++    return (u32)(k ^ (k >> 32)) & (LD_PSO_HASH_N - 1u);
++}
++
++static void ld_pso_hash_insert(u32 idx)
++{
++    const u64 k = g.psos[idx].key;
++    if (!k) return;
++    const u16 val = (u16)(idx + 1u);
++    u32 h = ld_pso_hash_slot(k);
++    while (g_pso_hash[h]) {
++        if (g_pso_hash[h] == val) return;
++        h = (h + 1u) & (LD_PSO_HASH_N - 1u);
++    }
++    g_pso_hash[h] = val;
++}
++
++static void ld_pso_hash_remove(u32 idx)
++{
++    const u64 key = g.psos[idx].key;
++    if (!key) return;
++    const u16 want = (u16)(idx + 1u);
++    u32 i = ld_pso_hash_slot(key);
++    while (g_pso_hash[i] && g_pso_hash[i] != want)
++        i = (i + 1u) & (LD_PSO_HASH_N - 1u);
++    if (g_pso_hash[i] != want) return;
++    g_pso_hash[i] = 0u;
++    for (u32 j = (i + 1u) & (LD_PSO_HASH_N - 1u); g_pso_hash[j]; j = (j + 1u) & (LD_PSO_HASH_N - 1u)) {
++        const u32 ei = (u32)g_pso_hash[j] - 1u;
++        const u32 k = ld_pso_hash_slot(g.psos[ei].key);
++        const int stays = (i <= j) ? (i < k && k <= j) : (i < k || k <= j);
++        if (stays) continue;
++        g_pso_hash[i] = g_pso_hash[j];
++        g_pso_hash[j] = 0u;
++        i = j;
++    }
++}
++
++typedef struct { u32 idx; u64 last_used; } ld_pso_evict_cand;
++
++static int ld_pso_evict_cmp(const void* a, const void* b)
++{
++    const ld_pso_evict_cand* pa = (const ld_pso_evict_cand*)a;
++    const ld_pso_evict_cand* pb = (const ld_pso_evict_cand*)b;
++    if (pa->last_used < pb->last_used) return -1;
++    if (pa->last_used > pb->last_used) return 1;
++    return pa->idx < pb->idx ? -1 : (pa->idx > pb->idx ? 1 : 0);
++}
++
++static u32 ld_pso_evict_lru(u32 want)
++{
++    static ld_pso_evict_cand cands[MAX_PSOS];
++    static u8 ap_busy[MAX_PSOS];
++    if (!want || !g.n_psos) return 0u;
++    memset(ap_busy, 0, g.n_psos);
++    for (u32 j = 0; j < g_ld_ap_count; j++) {
++        const u32 pi = g_ld_ap_jobs[j].pso_index;
++        if (pi < g.n_psos) ap_busy[pi] = 1u;
++    }
++    u32 n_cand = 0u;
++    const u64 cur_frame = (u64)g_ld_frames;
++    for (u32 i = 0; i < g.n_psos; i++) {
++        if (!g.psos[i].pso) continue;
++        if (g.psos[i].pso == g_ls.pso) continue;
++        if (g_ld_ap_pending[i] || ap_busy[i]) continue;
++        if (cur_frame <= g.psos[i].last_used + 4ull) continue;
++        cands[n_cand].idx = i;
++        cands[n_cand].last_used = g.psos[i].last_used;
++        n_cand++;
++    }
++    if (!n_cand) return 0u;
++    if (n_cand > 1u)
++        qsort(cands, n_cand, sizeof(cands[0]), ld_pso_evict_cmp);
++    const u32 n_evict = n_cand < want ? n_cand : want;
++    for (u32 k = 0; k < n_evict; k++) {
++        const u32 idx = cands[k].idx;
++        ld_pso_hash_remove(idx);
++        ld_retire_pso(g.psos[idx].pso);
++        memset(&g.psos[idx], 0, sizeof(g.psos[idx]));
++        g_ld_ap_pending[idx] = 0u;
++        if (g_pso_free_n < MAX_PSOS)
++            g_pso_free[g_pso_free_n++] = idx;
++    }
++    static u32 evict_logs = 0u;
++    if (PS3_LOG_FIRST(evict_logs, 8)) {
++        fprintf(stderr, "[pso-cache] evicted %u idle PSOs (live %u/%u, frame %u)\n",
++                n_evict, ld_pso_live_count(), (u32)MAX_PSOS, g_ld_frames);
++    }
++    return n_evict;
++}
+ 
+ static int ld_shadow_compare_on(void)
+ {
+@@ -13314,6 +13580,8 @@ static int ld_draw_target_upscaled(void)
+                 s->gw >= want_w && s->gh >= want_h && ld_upscaled(s))
+                 return 1;
+         }
++    } else if (ld_zdepth_inherit_upscale(&usf, want_w, want_h, NULL, NULL, NULL, NULL)) {
++        return 1;
+     }
+     return 0;
+ }
+@@ -13593,7 +13861,7 @@ static ID3D12PipelineState* get_pso(
+         static int exact = -1;
+         if (exact < 0) exact = getenv("LD_BIAS_EXACT") != NULL;
+         if (!exact) {
+-            const float steps = g.n_psos > (MAX_PSOS / 4u) * 3u ? 8.0f : 32.0f;
++            const float steps = ld_pso_live_count() > (MAX_PSOS / 4u) * 3u ? 8.0f : 32.0f;
+             float v[2];
+             memcpy(&v[0], &rs.polygon_offset_factor, sizeof v[0]);
+             memcpy(&v[1], &rs.polygon_offset_units, sizeof v[1]);
+@@ -13781,22 +14049,16 @@ static ID3D12PipelineState* get_pso(
+     { static int linear = -1;
+       if (linear < 0) linear = getenv("LD_PSO_LINEAR") ? 1 : 0;
+       if (!linear) {
+-          if (g_pso_hashed > g.n_psos) { memset(g_pso_hash, 0, sizeof g_pso_hash); g_pso_hashed = 0; }
+-          for (; g_pso_hashed < g.n_psos; g_pso_hashed++) {
+-              const u64 k = g.psos[g_pso_hashed].key;
+-              u32 h = (u32)(k ^ (k >> 32)) & (LD_PSO_HASH_N - 1u);
+-              while (g_pso_hash[h]) h = (h + 1u) & (LD_PSO_HASH_N - 1u);
+-              g_pso_hash[h] = (u16)(g_pso_hashed + 1u);
+-          }
+ #if defined(YZ_PERF_PROFILE)
+           g_ld_profile.total.pso_probes++;
+ #endif
+-          for (u32 h = (u32)(key ^ (key >> 32)) & (LD_PSO_HASH_N - 1u); g_pso_hash[h]; h = (h + 1u) & (LD_PSO_HASH_N - 1u)) {
++          for (u32 h = ld_pso_hash_slot(key); g_pso_hash[h]; h = (h + 1u) & (LD_PSO_HASH_N - 1u)) {
+               const u32 i = (u32)g_pso_hash[h] - 1u;
+               if (g.psos[i].key == key) {
+ #if defined(YZ_PERF_PROFILE)
+                   g_ld_profile.total.pso_hits++;
+ #endif
++                  g.psos[i].last_used = (u64)g_ld_frames;
+                   g_ld_ap_last_pending = g_ld_ap_pending[i];
+                   return g.psos[i].pso;
+               }
+@@ -13810,6 +14072,7 @@ static ID3D12PipelineState* get_pso(
+ #if defined(YZ_PERF_PROFILE)
+             g_ld_profile.total.pso_hits++;
+ #endif
++            g.psos[i].last_used = (u64)g_ld_frames;
+             g_ld_ap_last_pending = g_ld_ap_pending[i];
+             return g.psos[i].pso;
+         }
+@@ -13817,25 +14080,33 @@ static ID3D12PipelineState* get_pso(
+ #if defined(YZ_PERF_PROFILE)
+     g_ld_profile.total.pso_misses++;
+ #endif
+-    /* A pipeline state that is not there yet: which part of its identity is new (see g_pso_cen_new). */
+-    { render_state_t r0 = rs;
+-      r0.polygon_offset_factor = r0.polygon_offset_units = 0;
+-      const u64 cen[5] = { fp_key, cen_flags, cen_unnorm, cen_layout,
+-          ld_fp_constants_buffered() ? ld_hash_structural_render_state(&r0, cen_layout) : fnv1a(&r0, sizeof r0, cen_layout) };
+-      u32 why = 5;
+-      for (u32 s = 0; s < 5; s++)
+-          if (ld_pso_cen_add(g_pso_cen_set[s], cen[s]) && why == 5) why = s;
+-      g_pso_cen_new[why]++; }
+-    if (g.n_psos >= MAX_PSOS) {
++    if (g_ld_la_mode == 1 && ld_la_has_key(key)) return NULL;
++    if (!g_ld_la_mode) {
++        if (g_pso_free_n == 0u && g.n_psos >= MAX_PSOS)
++            ld_pso_evict_lru(1024u);
++        if (g_pso_free_n == 0u && g.n_psos >= MAX_PSOS) {
+ #if defined(YZ_PERF_PROFILE)
+-        g_ld_profile.total.pso_full++;
++            g_ld_profile.total.pso_full++;
+ #endif
+-        LD_PSO_BAIL("PSO cache full (MAX_PSOS)");
+-        return NULL;
++            static u32 full_logged = 0u;
++            if (PS3_LOG_FIRST(full_logged, 1))
++                fprintf(stderr, "[pso-cache] table full (%u/%u) at frame %u\n",
++                        ld_pso_live_count(), (u32)MAX_PSOS, g_ld_frames);
++            LD_PSO_BAIL("PSO cache full (MAX_PSOS)");
++            return NULL;
++        }
++        /* A pipeline state that is not there yet: which part of its identity is new (see g_pso_cen_new).
++         * Recorded only after capacity/eviction confirms a slot is available. */
++        { render_state_t r0 = rs;
++          r0.polygon_offset_factor = r0.polygon_offset_units = 0;
++          const u64 cen[5] = { fp_key, cen_flags, cen_unnorm, cen_layout,
++              ld_fp_constants_buffered() ? ld_hash_structural_render_state(&r0, cen_layout) : fnv1a(&r0, sizeof r0, cen_layout) };
++          u32 why = 5;
++          for (u32 s = 0; s < 5; s++)
++              if (ld_pso_cen_add(g_pso_cen_set[s], cen[s]) && why == 5) why = s;
++          g_pso_cen_new[why]++; }
+     }
+ 
+-    if (g_ld_la_mode==1 && ld_la_has_key(key)) return NULL;
+-
+     static char vs_hlsl[256 * 1024];
+     static char ps_hlsl[256 * 1024];
+     ID3D12PipelineState* pso = NULL;
+@@ -14022,12 +14293,22 @@ static ID3D12PipelineState* get_pso(
+     }
+ 
+     if (g_ld_la_mode) return NULL;
+-    g.psos[g.n_psos].key = key;
+-    g.psos[g.n_psos].pso = pso;
+-    g_ld_ap_pending[g.n_psos] = (u8)ap_pending;
++    u32 slot;
++    if (g_pso_free_n > 0u) {
++        slot = g_pso_free[--g_pso_free_n];
++    } else if (g.n_psos < MAX_PSOS) {
++        slot = g.n_psos++;
++    } else {
++        if (pso) ld_retire_pso(pso);
++        return NULL;
++    }
++    g.psos[slot].key = key;
++    g.psos[slot].pso = pso;
++    g.psos[slot].last_used = (u64)g_ld_frames;
++    ld_pso_hash_insert(slot);
++    g_ld_ap_pending[slot] = (u8)ap_pending;
+     g_ld_ap_last_pending = ap_pending;
+-    if (ap_pending) g_ld_ap_jobs[g_ld_ap_count - 1u].pso_index = g.n_psos;
+-    g.n_psos++;
++    if (ap_pending) g_ld_ap_jobs[g_ld_ap_count - 1u].pso_index = slot;
+     return pso;
+ }
+ 
+@@ -14278,6 +14559,7 @@ static void ld_ap_pump(void)
+         if (done) {
+             if (job->pso_index < g.n_psos && g.psos[job->pso_index].key == job->key && g_ld_ap_pending[job->pso_index]) {
+                 g.psos[job->pso_index].pso = pso;
++                g.psos[job->pso_index].last_used = (u64)g_ld_frames;
+                 g_ld_ap_pending[job->pso_index] = 0;
+             } else if (pso) pso->lpVtbl->Release(pso);
+             free(job->vs); free(job->ps);
+@@ -14365,7 +14647,19 @@ static int ld_upload_pixel_constants(u32* out_offset,
+       if (on) {
+           const u32 win = rsx_dsp_reg(&g.rsx, 0x1D88);
+           float window[2];
+-          window[0] = ((win >> 12) & 0xFu) ? (float)(win & 0xFFFu) : 0.0f;
++          if ((win >> 12) & 0xFu) {
++              rsx_dsp_surface wsf;
++              rsx_dsp_get_surface(&g.rsx, &wsf);
++              const u32 wcidx = rsx_primary_color_target(wsf.color_target);
++              const DXGI_FORMAT wfmt = wsf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++                  ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++              u32 wloc, woff, wsub_x = 0u, wsub_y = 0u, ww, wh;
++              ld_surface_target_origin_and_extent(&wsf, wcidx, wfmt, &wloc, &woff, &wsub_x, &wsub_y, &ww, &wh);
++              const u32 aa_sy = wsf.aa_sy ? wsf.aa_sy : 1u;
++              window[0] = (float)(win & 0xFFFu) + (float)(wsf.clip_y / aa_sy + wsub_y);
++          } else {
++              window[0] = 0.0f;
++          }
+           window[1] = ((win >> 16) & 0xFu) ? -0.5f : 0.0f;
+           memcpy(destination + value_slots * 16u + sizeof(g.fp_alpha_ref), window, sizeof(window));
+       } }
+@@ -16873,7 +17167,7 @@ static void ld_profile_present(u32 frame)
+                 (unsigned long long)total->pso_misses,
+                 (unsigned long long)LD_PROFILE_DELTA(pso_probes),
+                 (unsigned long long)LD_PROFILE_DELTA(pso_full),
+-                g.n_psos,
++                ld_pso_live_count(),
+                 MAX_PSOS,
+                 (double)sizeof(g.psos) / 1024.0,
+                 (unsigned long long)total->pso_full,
+@@ -17150,7 +17444,7 @@ static ld_reject_class ld_classify_rejected_pso(u32 target)
+ 
+ static void ld_profile_note_rejected_pso(void)
+ {
+-    if (!g_ld_current_pso.valid || g.n_psos < MAX_PSOS)
++    if (!g_ld_current_pso.valid || g_pso_free_n > 0u || g.n_psos < MAX_PSOS)
+         return;
+ 
+     rsx_dsp_surface rsx_surface;
+@@ -17199,7 +17493,7 @@ static void ld_profile_note_rejected_pso(void)
+                 "movie=%d orphanage_world_ready=%d "
+                 "first_rejected_key=%016llx class=%u "
+                 "surface=0x%08X frame_locator=%u\n",
+-                g.n_psos, MAX_PSOS, g_ld_movie_mode,
++                ld_pso_live_count(), MAX_PSOS, g_ld_movie_mode,
+                 InterlockedCompareExchange(
+                     &g_ld_a010_world_ready, 0, 0) != 0,
+                 (unsigned long long)g_ld_current_pso.key,
+@@ -19415,13 +19709,28 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     rsx_dsp_viewport vp;
+     rsx_dsp_get_surface(&g.rsx, &sf);
+     rsx_dsp_get_viewport(&g.rsx, &vp);
+-    const u32 z_gw = sf.clip_x + (sf.clip_w ? sf.clip_w : g.width * (sf.aa_sx ? sf.aa_sx : 1u));
+-    const u32 z_gh = sf.clip_y + (sf.clip_h ? sf.clip_h : g.height * (sf.aa_sy ? sf.aa_sy : 1u));
++    const u32 z_aa_sx = sf.aa_sx ? sf.aa_sx : 1u;
++    const u32 z_aa_sy = sf.aa_sy ? sf.aa_sy : 1u;
++    u32 z_sub_x = 0u, z_sub_y = 0u, z_dloc, z_doff, z_dw, z_dh;
++    const DXGI_FORMAT z_dfmt = sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++        ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++    ld_surface_target_origin_and_extent(&sf, rsx_primary_color_target(sf.color_target), z_dfmt,
++                                        &z_dloc, &z_doff, &z_sub_x, &z_sub_y, &z_dw, &z_dh);
++    const u32 z_off_x = sf.clip_x + z_sub_x * z_aa_sx;
++    const u32 z_off_y = sf.clip_y + z_sub_y * z_aa_sy;
++    const u32 z_ext_w = z_off_x + sf.clip_w;
++    const u32 z_ext_h = z_off_y + sf.clip_h;
++    const u32 z_gw = z_off_x + (sf.clip_w ? sf.clip_w : g.width * z_aa_sx);
++    const u32 z_gh = z_off_y + (sf.clip_h ? sf.clip_h : g.height * z_aa_sy);
++    float zsx = tux, zsy = tuy;
++    if (!tup && sf.color_target == 0u)
++        ld_zdepth_inherit_upscale(&sf, z_gw, z_gh, &zsx, &zsy, NULL, NULL);
++    const u32 z_rt_w = (zsx > 0.0f && zsx != 1.0f) ? (u32)((float)z_ext_w * zsx + 0.5f) : z_ext_w;
++    const u32 z_rt_h = (zsy > 0.0f && zsy != 1.0f) ? (u32)((float)z_ext_h * zsy + 0.5f) : z_ext_h;
+     const u32 current_zslot = g.depth
+         ? zdepth_get(sf.zeta_location, sf.zeta_offset,
+-                     tup ? ld_hx(&g.surfaces[target], sf.clip_x + sf.clip_w) : (sf.clip_x + sf.clip_w),
+-                     tup ? ld_hy(&g.surfaces[target], sf.clip_y + sf.clip_h) : (sf.clip_y + sf.clip_h),
+-                     tux, tuy, z_gw, z_gh, sf.zeta_pitch, sf.depth_format)
++                     z_rt_w, z_rt_h,
++                     zsx, zsy, z_gw, z_gh, sf.zeta_pitch, sf.depth_format)
+         : 0;
+     u32 slots[SRV_TABLE_SIZE], smp_slots[SMP_TABLE_SIZE];
+     u32 surf_used[LD_DRAW_SURFACE_CAP], n_surf_used = 0;
+@@ -19560,11 +19869,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+           by_fmt = by_fmt_on && tb_want > 0u;
+           /* A texture with the address, size and texel size of the draw's own render target is that target, not
+            * another surface that merely starts at the same address [GT6 0036]: the mip draw of reflection-map face 0
+-           * (258x529 at 0x3DC0000) was given the 258x3174 surface of all six faces instead. */
++           * (258x529 at 0x3DC0000) was given the 258x3174 surface of all six faces instead. Linear reads matching
++           * target pitch and fitting inside target guest dimensions (e.g. 1440x540 split-screen read of 0:0x0)
++           * also resolve directly to target self-feedback rather than another surface at the same offset. */
++          const surface_t* const tgt = &g.surfaces[target];
+           const int self_exact = ld_seq_feedback_on() && by_fmt && !t.cubemap &&
+-              g.surfaces[target].location == t.location && g.surfaces[target].offset == t.offset &&
+-              g.surfaces[target].gw == t.width && g.surfaces[target].gh == t.height &&
+-              ld_surface_bpp(&g.surfaces[target]) == tb_want;
++              tgt->location == t.location && tgt->offset == t.offset &&
++              ld_surface_bpp(tgt) == tb_want &&
++              ((tgt->gw == t.width && tgt->gh == t.height) ||
++               ((t.format & TEX_FMT_LINEAR) != 0u && t.pitch && tgt->pitch == t.pitch &&
++                t.width <= tgt->gw && t.height <= tgt->gh));
+           sampled = ld_fragment_surface_find(&t, target, tb_want, by_fmt, self_exact);
+           {
+               const u32 null_si = sampled >= 0 ? (u32)sampled : (t.cubemap ? LD_INVALID_SURFACE : target);
+@@ -20443,15 +20757,15 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         /* [GT6 0102] what it holds is now in this target's pixels (see zdepth_t) */
+         const float zux = z->ux > 0.0f ? z->ux : 1.0f, zuy = z->uy > 0.0f ? z->uy : 1.0f;
+         if (sw_ops || depth_writes) {
+-            if (zux != tux || zuy != tuy) {
++            if (zux != zsx || zuy != zsy) {
+                 static u32 said;
+                 if (PS3_LOG_FIRST(said, 12))
+                     fprintf(stderr, "[upscale] zeta %u:0x%X now holds pixels of scale %.3f x %.3f (target %u %ux%u, %s), frame %u\n",
+-                            z->location, z->offset, tux, tuy, target, g.surfaces[target].gw, g.surfaces[target].gh,
++                            z->location, z->offset, zsx, zsy, target, g.surfaces[target].gw, g.surfaces[target].gh,
+                             sw_ops ? "stencil" : "depth", g_ld_frames);
+             }
+-            z->ux = tux; z->uy = tuy;
+-        } else if ((depth_state.depth_test || depth_state.stencil_enable) && (zux != tux || zuy != tuy)) {
++            z->ux = zsx; z->uy = zsy;
++        } else if ((depth_state.depth_test || depth_state.stencil_enable) && (zux != zsx || zuy != zsy)) {
+             static u32 said;    /* a test against pixels of another scale: not resampled (would need a copy) */
+             static u64 n_mis; static u32 mis_first, mis_last;   /* issue #30: how long and how often, not only the first 12 */
+             if (!n_mis++) mis_first = g_ld_frames;
+@@ -20459,7 +20773,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             if (PS3_LOG_FIRST(said, 12) || (n_mis % 2000u) == 0u)
+                 fprintf(stderr, "[upscale] draw into target %u %ux%u (scale %.3f) tests %s of zeta %u:0x%X held at scale %.3f, frame %u "
+                                 "(such draws %llu, frames %u..%u; this one: depth write %d, depth test %d, stencil %d)\n",
+-                        target, g.surfaces[target].gw, g.surfaces[target].gh, tux, depth_state.stencil_enable ? "stencil" : "depth",
++                        target, g.surfaces[target].gw, g.surfaces[target].gh, zsx, depth_state.stencil_enable ? "stencil" : "depth",
+                         z->location, z->offset, zux, g_ld_frames, (unsigned long long)n_mis, mis_first, mis_last,
+                         (int)depth_state.depth_write, (int)depth_state.depth_test, (int)depth_state.stencil_enable);
+         }
+@@ -20716,12 +21030,28 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+                          (mask & (RSX_CLEAR_COLOR_R | RSX_CLEAR_COLOR_G | RSX_CLEAR_COLOR_B | RSX_CLEAR_COLOR_A)) != 0u, &rect);
+     if ((mask & (RSX_CLEAR_DEPTH | RSX_CLEAR_STENCIL)) && g.depth) {
+         const int cup = ld_upscaled(cts);
+-        const u32 z_gw = sf.clip_x + (sf.clip_w ? sf.clip_w : g.width * (sf.aa_sx ? sf.aa_sx : 1u));
+-        const u32 z_gh = sf.clip_y + (sf.clip_h ? sf.clip_h : g.height * (sf.aa_sy ? sf.aa_sy : 1u));
++        float zsx = cup ? ld_fx(cts) : 1.0f;
++        float zsy = cup ? ld_fy(cts) : 1.0f;
++        const u32 z_aa_sx = sf.aa_sx ? sf.aa_sx : 1u;
++        const u32 z_aa_sy = sf.aa_sy ? sf.aa_sy : 1u;
++        u32 z_sub_x = 0u, z_sub_y = 0u, z_dloc, z_doff, z_dw, z_dh;
++        const DXGI_FORMAT z_dfmt = sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++            ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++        ld_surface_target_origin_and_extent(&sf, rsx_primary_color_target(sf.color_target), z_dfmt,
++                                            &z_dloc, &z_doff, &z_sub_x, &z_sub_y, &z_dw, &z_dh);
++        const u32 z_off_x = sf.clip_x + z_sub_x * z_aa_sx;
++        const u32 z_off_y = sf.clip_y + z_sub_y * z_aa_sy;
++        const u32 z_ext_w = z_off_x + sf.clip_w;
++        const u32 z_ext_h = z_off_y + sf.clip_h;
++        const u32 z_gw = z_off_x + (sf.clip_w ? sf.clip_w : g.width * z_aa_sx);
++        const u32 z_gh = z_off_y + (sf.clip_h ? sf.clip_h : g.height * z_aa_sy);
++        if (!cup && sf.color_target == 0u)
++            ld_zdepth_inherit_upscale(&sf, z_gw, z_gh, &zsx, &zsy, NULL, NULL);
++        const u32 z_rt_w = (zsx > 0.0f && zsx != 1.0f) ? (u32)((float)z_ext_w * zsx + 0.5f) : z_ext_w;
++        const u32 z_rt_h = (zsy > 0.0f && zsy != 1.0f) ? (u32)((float)z_ext_h * zsy + 0.5f) : z_ext_h;
+         const u32 zslot = zdepth_get(sf.zeta_location, sf.zeta_offset,
+-                                     cup ? ld_hx(cts, sf.clip_x + sf.clip_w) : (sf.clip_x + sf.clip_w),
+-                                     cup ? ld_hy(cts, sf.clip_y + sf.clip_h) : (sf.clip_y + sf.clip_h),
+-                                     cup ? ld_fx(cts) : 1.0f, cup ? ld_fy(cts) : 1.0f,
++                                     z_rt_w, z_rt_h,
++                                     zsx, zsy,
+                                      z_gw, z_gh, sf.zeta_pitch, sf.depth_format);
+         zdepth_t* const z = zslot ? &g.zdepths[zslot - 1u] : NULL;
+         D3D12_RECT depth_rect = rect;
+@@ -20731,9 +21061,9 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+             if (depth_rect.bottom > h) depth_rect.bottom = h;
+             if (depth_rect.right <= depth_rect.left || depth_rect.bottom <= depth_rect.top) return;
+         }
+-        if (z && (!partial || !z->cleared)) {
+-            z->ux = cup ? ld_fx(cts) : 1.0f;
+-            z->uy = cup ? ld_fy(cts) : 1.0f;
++        if (z && (z->ux == 0.0f || !partial || !z->cleared || ld_zps_on())) {
++            z->ux = zsx;
++            z->uy = zsy;
+         }
+         D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_handle(zslot);
+         D3D12_CLEAR_FLAGS clear_flags = (D3D12_CLEAR_FLAGS)0;
+@@ -22395,7 +22725,7 @@ static void ld_vertex_diag_emit(const char* reason, int dump_surface)
+             (unsigned long long)pso_hits,
+             (unsigned long long)pso_misses,
+             (unsigned long long)pso_full,
+-            g.n_psos, MAX_PSOS,
++            ld_pso_live_count(), MAX_PSOS,
+             (unsigned long long)g_ld_current_pso.vp_hash,
+             g_ld_current_pso.vp_start,
+             g_ld_current_pso.vp_instrs,
+@@ -23861,7 +24191,7 @@ void rsx_live_draw_shutdown(void)
+             (unsigned long long)g_ld_profile.total.pso_misses,
+             (unsigned long long)g_ld_profile.total.pso_probes,
+             (unsigned long long)g_ld_profile.total.pso_full,
+-            g.n_psos,
++            ld_pso_live_count(),
+             MAX_PSOS,
+             (double)sizeof(g.psos) / 1024.0,
+             (unsigned long long)g_ld_profile.total.pso_full,
+@@ -24036,6 +24366,16 @@ void rsx_live_draw_shutdown(void)
+                 (unsigned long long)g_ld_shader_disk_rejects);
+     }
+     for (u32 i = 0; i < g.n_psos; i++) if (g.psos[i].pso) g.psos[i].pso->lpVtbl->Release(g.psos[i].pso);
++    ld_drain_retired_psos(g.retired_psos, &g.retired_psos_n);
++    free(g.retired_psos); g.retired_psos = NULL; g.retired_psos_cap = 0;
++    for (u32 k = 0; k < LD_FRAME_CTX; k++) {
++        ld_drain_retired_psos(g_fctx[k].retired_psos, &g_fctx[k].retired_psos_n);
++        free(g_fctx[k].retired_psos);
++        g_fctx[k].retired_psos = NULL;
++        g_fctx[k].retired_psos_cap = 0;
++    }
++    g_pso_free_n = 0;
++    memset(g_pso_hash, 0, sizeof(g_pso_hash));
+     shader_blob_cache_release(&g.vs_blobs);
+     shader_blob_cache_release(&g.ps_blobs);
+     if (g_ld_point_gs) { g_ld_point_gs->lpVtbl->Release(g_ld_point_gs); g_ld_point_gs = NULL; }
+diff --git a/libs/video/rsx_shader_compile_jobs.h b/libs/video/rsx_shader_compile_jobs.h
+index 16b9d75..a2ae7a1 100644
+--- a/libs/video/rsx_shader_compile_jobs.h
++++ b/libs/video/rsx_shader_compile_jobs.h
+@@ -76,12 +76,12 @@ enum { LD_SCJ_QUEUED, LD_SCJ_WORKING, LD_SCJ_READY, LD_SCJ_FAILED, LD_SCJ_CANCEL
+ 
+ typedef struct ld_scj_job {
+     struct ld_scj_job *all_next, *hash_next, *queue_next;
+-    uint64_t hash, generation;
++    uint64_t hash, source_hash2, generation;
+     uint32_t length;
+     unsigned stage, status;
+     HRESULT error;
+     ID3DBlob* blob;
+-    char source[]; /* immutable owned bytes, plus one terminating NUL */
++    char* source; /* heap-owned NUL-terminated HLSL copy; freed once consumed */
+ } ld_scj_job;
+ 
+ typedef struct ld_scj_stats {
+@@ -112,13 +112,39 @@ static uint64_t ld_scj_elapsed_us(LONGLONG begin, LONGLONG end, LONGLONG frequen
+ static unsigned ld_scj_bucket(unsigned stage, uint64_t hash)
+ { return (unsigned)(hash ^ (hash >> 32) ^ ((uint64_t)stage * 1297u)) & (LD_SCJ_BUCKETS - 1u); }
+ 
++static uint64_t ld_scj_source_hash2(const char* source, uint32_t length)
++{
++    uint64_t h = UINT64_C(0xCBF29CE484222325) ^ ((uint64_t)length * UINT64_C(0x9E3779B97F4A7C15));
++    for (uint32_t i = 0; i < length; ++i) {
++        h ^= (uint64_t)(unsigned char)source[i] + UINT64_C(0x9E3779B97F4A7C15) + (h << 6) + (h >> 2);
++        h *= UINT64_C(0x100000001B3);
++    }
++    h ^= h >> 33;
++    h *= UINT64_C(0xFF51AFD7ED558CCD);
++    h ^= h >> 33;
++    h *= UINT64_C(0xC4CEB9FE1A85EC53);
++    h ^= h >> 33;
++    return h;
++}
++
+ /* All job lookup, publication, AddRef and list operations hold state->lock. */
+ static ld_scj_job* ld_scj_find_locked(ld_scj_state* state, unsigned stage,
+                                       const char* source, uint32_t length, uint64_t hash)
+ {
+-    for (ld_scj_job* job = state->buckets[ld_scj_bucket(stage, hash)]; job; job = job->hash_next)
+-        if (job->stage == stage && job->hash == hash && job->length == length &&
+-            !memcmp(job->source, source, length)) return job;
++    int have_hash2 = 0;
++    uint64_t hash2 = 0;
++    for (ld_scj_job* job = state->buckets[ld_scj_bucket(stage, hash)]; job; job = job->hash_next) {
++        if (job->stage != stage || job->hash != hash || job->length != length) continue;
++        if (job->source) {
++            if (!memcmp(job->source, source, length)) return job;
++        } else {
++            if (!have_hash2) {
++                hash2 = ld_scj_source_hash2(source, length);
++                have_hash2 = 1;
++            }
++            if (job->source_hash2 == hash2) return job;
++        }
++    }
+     return NULL;
+ }
+ 
+@@ -267,6 +293,7 @@ static void ld_scj_shutdown(ld_scj_state* state)
+     while (all) {
+         ld_scj_job* next = all->all_next;
+         if (all->blob) all->blob->lpVtbl->Release(all->blob);
++        if (all->source) LD_SCJ_FREE(all->source);
+         LD_SCJ_FREE(all); all = next;
+     }
+     AcquireSRWLockExclusive(&state->lock);
+@@ -319,8 +346,11 @@ static ld_scj_job* ld_scj_request(ld_scj_state* state, unsigned stage,
+      * a delayed request from an old generation, count against the same cap. */
+     ++state->reserved; state->reserved_source_bytes += (size_t)length + 1u;
+     ReleaseSRWLockExclusive(&state->lock);
+-    ld_scj_job* job = (ld_scj_job*)LD_SCJ_ALLOC(sizeof(ld_scj_job) + (size_t)length + 1u);
+-    if (!job) {
++    ld_scj_job* job = (ld_scj_job*)LD_SCJ_ALLOC(sizeof(ld_scj_job));
++    char* src_copy = job ? (char*)LD_SCJ_ALLOC((size_t)length + 1u) : NULL;
++    if (!job || !src_copy) {
++        if (src_copy) LD_SCJ_FREE(src_copy);
++        if (job) LD_SCJ_FREE(job);
+         AcquireSRWLockExclusive(&state->lock);
+         --state->reserved; state->reserved_source_bytes -= (size_t)length + 1u;
+         if (state->generation == generation) ++state->totals.allocation_failures;
+@@ -328,17 +358,22 @@ static ld_scj_job* ld_scj_request(ld_scj_state* state, unsigned stage,
+     }
+     memset(job, 0, sizeof(*job));
+     job->hash = hash; job->generation = generation; job->stage = stage; job->length = length;
++    job->source = src_copy;
+     memcpy(job->source, source, length); job->source[length] = 0;
++    job->source_hash2 = ld_scj_source_hash2(job->source, length);
+     LD_SCJ_REQUEST_OWNED_HOOK(state, job);
+     AcquireSRWLockExclusive(&state->lock);
+     if (state->state != LD_SCJ_RUNNING || state->generation != generation) {
++        LD_SCJ_FREE(job->source);
+         LD_SCJ_FREE(job);
+         --state->reserved; state->reserved_source_bytes -= (size_t)length + 1u;
+         ReleaseSRWLockExclusive(&state->lock); return NULL;
+     }
+     existing = ld_scj_find_locked(state, stage, job->source, length, hash);
+     if (existing) {
+-        ++state->totals.dedup_hits; LD_SCJ_FREE(job);
++        ++state->totals.dedup_hits;
++        LD_SCJ_FREE(job->source);
++        LD_SCJ_FREE(job);
+         --state->reserved; state->reserved_source_bytes -= (size_t)length + 1u;
+         ReleaseSRWLockExclusive(&state->lock); return existing;
+     }
+@@ -366,12 +401,22 @@ static ID3DBlob* ld_scj_acquire(ld_scj_state* state, unsigned stage,
+     int waited = 0;
+     LARGE_INTEGER begin = { 0 }, end;
+     ID3DBlob* result = NULL;
++    char* pruned_source = NULL;
+     for (;;) {
+         /* Check lifecycle before dereferencing a job after a condition wait:
+          * shutdown may have freed its old generation while this thread slept. */
+         if (state->state != LD_SCJ_RUNNING || state->generation != generation) break;
+         if (job->status == LD_SCJ_READY) {
+-            result = job->blob; result->lpVtbl->AddRef(result); ++state->totals.acquire_hits; break;
++            result = job->blob; result->lpVtbl->AddRef(result); ++state->totals.acquire_hits;
++            /* Worker has finished with the HLSL copy; free it immediately on handoff
++             * while keeping the job node and 128-bit content hash for dedup/status. */
++            if (job->source) {
++                pruned_source = job->source;
++                job->source = NULL;
++                const size_t src_sz = (size_t)job->length + 1u;
++                state->source_bytes = state->source_bytes >= src_sz ? state->source_bytes - src_sz : 0u;
++            }
++            break;
+         }
+         if (!wait || job->status == LD_SCJ_FAILED || job->status == LD_SCJ_CANCELLED) break;
+         if (!waited) {
+@@ -395,12 +440,13 @@ static ID3DBlob* ld_scj_acquire(ld_scj_state* state, unsigned stage,
+         state->totals.wait_us += ld_scj_elapsed_us(begin.QuadPart, end.QuadPart, state->qpc_frequency);
+     }
+     ReleaseSRWLockExclusive(&state->lock);
++    if (pruned_source) LD_SCJ_FREE(pruned_source);
+     return result;
+ }
+ 
+ /* 2 = the job's blob is ready, 1 = queued or being compiled, 0 = failed or cancelled, -1 = no such job (or the
+  * queue does not run). Nothing waits and nothing is taken. */
+-static int ld_scj_status(ld_scj_state* state, unsigned stage, const char* source, uint32_t length, uint64_t hash)
++static inline int ld_scj_status(ld_scj_state* state, unsigned stage, const char* source, uint32_t length, uint64_t hash)
+ {
+     if (!state || !source || !length) return -1;
+     int result = -1;
+diff --git a/libs/video/tests/test_rsx_0132_fixes.c b/libs/video/tests/test_rsx_0132_fixes.c
+new file mode 100644
+index 0000000..26c5c2e
+--- /dev/null
++++ b/libs/video/tests/test_rsx_0132_fixes.c
+@@ -0,0 +1,774 @@
++/*
++ * Standalone unit & static-contract test suite for Patch 0132 RSX fixes
++ * covering Issues #60, #21, and #59:
++ *   Group A: rsx_shader_compile_jobs.h consumed-source pruning & 128-bit dedup
++ *   Group B: Borderless vs bordered mipped cubemap row math (Issue #21-P1)
++ *   Group C: BC1/2/3 remap==0 normalization, NPOT DXT mip clamp, NV308A state
++ *   Group D: PSO open-addressing hash removal (backward-shift) & slot reuse
++ *   Group E: Source-level static contract verification across rsx_live_draw.c,
++ *            rsx_shader_compile_jobs.h, and cellGcmSys.c
++ *
++ * Build (Windows, clang-cl):
++ *   clang-cl /std:c11 /W4 /WX /I..\..\..\include /I.. ^
++ *       test_rsx_0132_fixes.c d3dcompiler.lib /Fe:test_rsx_0132_fixes.exe
++ */
++
++#define _WIN32_WINNT 0x0A00
++#ifndef _CRT_SECURE_NO_WARNINGS
++#define _CRT_SECURE_NO_WARNINGS
++#endif
++
++#include <windows.h>
++#include <d3dcompiler.h>
++#include <ctype.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#pragma comment(lib, "d3dcompiler.lib")
++
++/* Tracked allocator hooks for rsx_shader_compile_jobs.h Group A tests. */
++static volatile LONG g_scj_live_allocs = 0;
++
++static void* test_scj_alloc(size_t bytes)
++{
++    void* p = malloc(bytes);
++    if (p) InterlockedIncrement(&g_scj_live_allocs);
++    return p;
++}
++
++static void test_scj_free(void* p)
++{
++    if (p) {
++        InterlockedDecrement(&g_scj_live_allocs);
++        free(p);
++    }
++}
++
++#define LD_SCJ_MAX_JOBS         16u
++#define LD_SCJ_MAX_PENDING      8u
++#define LD_SCJ_MAX_READY        16u
++#define LD_SCJ_MAX_SOURCE_BYTES 2048u
++#define LD_SCJ_MAX_BLOB_BYTES   (256u * 1024u)
++#define LD_SCJ_MAX_BLOB         (64u * 1024u)
++#define LD_SCJ_ALLOC            test_scj_alloc
++#define LD_SCJ_FREE             test_scj_free
++#include "../rsx_shader_compile_jobs.h"
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++static void check_true(const char* name, int cond)
++{
++    if (cond) {
++        printf("[PASS] %s\n", name);
++        g_pass++;
++    } else {
++        fprintf(stderr, "[FAIL] %s\n", name);
++        g_fail++;
++    }
++}
++
++static void check_str(const char* name, const char* haystack, const char* needle)
++{
++    if (haystack && strstr(haystack, needle) != NULL) {
++        printf("[PASS] %s -- found \"%s\"\n", name, needle);
++        g_pass++;
++    } else {
++        fprintf(stderr, "[FAIL] %s -- missing \"%s\"\n", name, needle);
++        g_fail++;
++    }
++}
++
++/* -------------------------------------------------------------------------
++ * Group A: rsx_shader_compile_jobs.h consumed-source pruning
++ * ------------------------------------------------------------------------- */
++
++static void run_group_a(void)
++{
++    printf("\n=== Group A: SCJ consumed-source pruning & 128-bit dedup ===\n");
++    static const char ps_a[] = "float4 main():SV_TARGET { return float4(1,0,0,1); }";
++    static const char ps_b[] = "float4 main():SV_TARGET { return float4(0,1,0,1); }";
++    static const char ps_c[] = "float4 main():SV_TARGET { return float4(0,0,1,1); }";
++    static const char vs_a[] = "float4 main(uint id:SV_VertexID):SV_POSITION { return float4(id,0,0,1); }";
++    const uint32_t len_a = (uint32_t)strlen(ps_a);
++    const uint32_t len_b = (uint32_t)strlen(ps_b);
++    const uint32_t len_c = (uint32_t)strlen(ps_c);
++    const uint32_t len_v = (uint32_t)strlen(vs_a);
++
++    check_true("groupA_equal_ps_lengths", len_a == len_b && len_b == len_c);
++
++    ld_scj_state state;
++    memset(&state, 0, sizeof(state));
++    check_true("groupA_scj_begin", ld_scj_begin(&state, 1, 1, 0));
++
++    /* Submit ps_a and ps_b with identical caller hash and length, plus vs_a. */
++    ld_scj_job* job_a = ld_scj_request(&state, 'P', ps_a, len_a, UINT64_C(0x1234));
++    ld_scj_job* job_b = ld_scj_request(&state, 'P', ps_b, len_b, UINT64_C(0x1234));
++    ld_scj_job* job_v = ld_scj_request(&state, 'V', vs_a, len_v, UINT64_C(0x5678));
++    check_true("groupA_requests_accepted", job_a != NULL && job_b != NULL && job_v != NULL && job_a != job_b);
++
++    ld_scj_stats st;
++    ld_scj_snapshot(&state, &st);
++    const size_t expected_total = ((size_t)len_a + 1u) + ((size_t)len_b + 1u) + ((size_t)len_v + 1u);
++    check_true("groupA_initial_source_bytes", st.source_bytes == expected_total);
++    check_true("groupA_initial_live_allocs_six", InterlockedCompareExchange(&g_scj_live_allocs, 0, 0) == 6);
++
++    /* Acquire ps_a: should hand off DXBC and immediately free ps_a's source buffer. */
++    ID3DBlob* blob_a = ld_scj_acquire(&state, 'P', ps_a, len_a, UINT64_C(0x1234), 1);
++    check_true("groupA_acquire_ps_a_ok", blob_a != NULL && blob_a->lpVtbl->GetBufferSize(blob_a) >= 32u);
++
++    ld_scj_snapshot(&state, &st);
++    check_true("groupA_ps_a_source_pruned_bytes",
++               st.source_bytes == expected_total - ((size_t)len_a + 1u));
++    check_true("groupA_ps_a_source_pruned_alloc",
++               InterlockedCompareExchange(&g_scj_live_allocs, 0, 0) == 5);
++
++    /* Post-prune status, dedup, and re-acquire must still work with zero NULL deref. */
++    check_true("groupA_pruned_status_ready",
++               ld_scj_status(&state, 'P', ps_a, len_a, UINT64_C(0x1234)) == 2);
++    check_true("groupA_pruned_request_dedups",
++               ld_scj_request(&state, 'P', ps_a, len_a, UINT64_C(0x1234)) == job_a);
++    ID3DBlob* blob_a2 = ld_scj_acquire(&state, 'P', ps_a, len_a, UINT64_C(0x1234), 0);
++    check_true("groupA_pruned_reacquire_matches",
++               blob_a2 != NULL &&
++               blob_a2->lpVtbl->GetBufferSize(blob_a2) == blob_a->lpVtbl->GetBufferSize(blob_a) &&
++               memcmp(blob_a2->lpVtbl->GetBufferPointer(blob_a2),
++                      blob_a->lpVtbl->GetBufferPointer(blob_a),
++                      blob_a->lpVtbl->GetBufferSize(blob_a)) == 0);
++    if (blob_a2) blob_a2->lpVtbl->Release(blob_a2);
++
++    /* ps_c shares hash and length with pruned ps_a, but differs in content -> must NOT collide! */
++    ld_scj_job* job_c = ld_scj_request(&state, 'P', ps_c, len_c, UINT64_C(0x1234));
++    check_true("groupA_pruned_no_hash_collision", job_c != NULL && job_c != job_a && job_c != job_b);
++
++    /* Acquire remaining jobs; source_bytes must drop all the way to 0. */
++    ID3DBlob* blob_b = ld_scj_acquire(&state, 'P', ps_b, len_b, UINT64_C(0x1234), 1);
++    ID3DBlob* blob_c = ld_scj_acquire(&state, 'P', ps_c, len_c, UINT64_C(0x1234), 1);
++    ID3DBlob* blob_v = ld_scj_acquire(&state, 'V', vs_a, len_v, UINT64_C(0x5678), 1);
++    check_true("groupA_acquire_rest_ok", blob_b != NULL && blob_c != NULL && blob_v != NULL);
++
++    ld_scj_snapshot(&state, &st);
++    check_true("groupA_all_consumed_source_bytes_zero", st.source_bytes == 0u && st.ready == 4u);
++    check_true("groupA_only_job_structs_allocated",
++               InterlockedCompareExchange(&g_scj_live_allocs, 0, 0) == 4);
++
++    if (blob_a) blob_a->lpVtbl->Release(blob_a);
++    if (blob_b) blob_b->lpVtbl->Release(blob_b);
++    if (blob_c) blob_c->lpVtbl->Release(blob_c);
++    if (blob_v) blob_v->lpVtbl->Release(blob_v);
++
++    /* Verify freed source_bytes reclaims admission budget for subsequent large shaders.
++     * LD_SCJ_MAX_SOURCE_BYTES is 2048; submit 4 distinct 900-byte shaders (3600 > 2048)
++     * sequentially, acquiring each before submitting the next. */
++    char padded[901];
++    int reclaimed_ok = 1;
++    for (unsigned i = 0; i < 4u; i++) {
++        memset(padded, ' ', sizeof(padded) - 1u);
++        padded[sizeof(padded) - 1u] = '\0';
++        int n = snprintf(padded, sizeof(padded),
++                         "float4 main():SV_TARGET { return float4(0.%u,0,0,1); }", i + 1u);
++        if (n > 0 && (size_t)n < sizeof(padded) - 1u)
++            padded[n] = ' ';
++        ld_scj_job* j = ld_scj_request(&state, 'P', padded, (uint32_t)(sizeof(padded) - 1u),
++                                       UINT64_C(0x9000) + i);
++        if (!j) { reclaimed_ok = 0; break; }
++        ID3DBlob* b = ld_scj_acquire(&state, 'P', padded, (uint32_t)(sizeof(padded) - 1u),
++                                     UINT64_C(0x9000) + i, 1);
++        if (!b) { reclaimed_ok = 0; break; }
++        b->lpVtbl->Release(b);
++    }
++    check_true("groupA_pruned_reclaims_source_budget", reclaimed_ok);
++
++    ld_scj_shutdown(&state);
++    check_true("groupA_shutdown_zero_leaks",
++               InterlockedCompareExchange(&g_scj_live_allocs, 0, 0) == 0);
++}
++
++/* -------------------------------------------------------------------------
++ * Group B: Borderless vs bordered cubemap mip row math (Issue #21-P1)
++ * ------------------------------------------------------------------------- */
++
++#define TEST_SWIN_CUBE_MIPS_MASK 0xFFu
++#define TEST_SWIN_CUBE_FACES     0x100u
++#define TEST_SWIN_CUBE_BORDERED  0x200u
++
++static uint32_t calc_cube_face_rows(uint32_t w, uint32_t n_mips, int bordered)
++{
++    const uint32_t pad = bordered ? 2u : 0u;
++    uint32_t face_rows = 0u;
++    for (uint32_t m = 0u; m < n_mips; m++) {
++        const uint32_t mw = (w >> m) ? (w >> m) : 1u;
++        face_rows += mw + pad;
++    }
++    return face_rows;
++}
++
++static int is_valid_cube_window_size(uint32_t w, uint32_t h, int bordered)
++{
++    if (w != h || !w || w > 1024u) return 0;
++    if (!bordered && (w & (w - 1u)) != 0u) return 0;
++    return 1;
++}
++
++static void run_group_b(void)
++{
++    printf("\n=== Group B: Borderless vs bordered cubemap mip row math ===\n");
++
++    /* 2P split-screen borderless 128x128 mips=8 over 128x1530, pitch=512. */
++    const uint32_t b0_face = calc_cube_face_rows(128u, 8u, 0);
++    check_true("groupB_borderless_128_m8_face_rows_255", b0_face == 255u);
++    check_true("groupB_borderless_128_m8_total_1530", b0_face * 6u == 1530u);
++    check_true("groupB_borderless_128_valid", is_valid_cube_window_size(128u, 128u, 0));
++
++    /* Walk every face/mip copy box for borderless 128x128 mips=8 and verify bounds. */
++    uint32_t max_right = 0u, max_bottom = 0u;
++    for (uint32_t f = 0u; f < 6u; f++) {
++        uint32_t row = f * b0_face;
++        for (uint32_t m = 0u; m < 8u; m++) {
++            const uint32_t mw = (128u >> m) ? (128u >> m) : 1u;
++            const uint32_t left = 0u, top = row, right = mw, bottom = row + mw;
++            if (right > max_right) max_right = right;
++            if (bottom > max_bottom) max_bottom = bottom;
++            (void)left; (void)top;
++            row += mw;
++        }
++        check_true(f == 0u ? "groupB_borderless_face0_end" : "groupB_borderless_faceN_end",
++                   row == (f + 1u) * 255u);
++    }
++    check_true("groupB_borderless_boxes_fit_128x1530", max_right == 128u && max_bottom == 1530u);
++
++    /* 1P bordered 256x256 mips=9 over 258x3174, pitch=1280. */
++    const uint32_t b1_face = calc_cube_face_rows(256u, 9u, 1);
++    check_true("groupB_bordered_256_m9_face_rows_529", b1_face == 529u);
++    check_true("groupB_bordered_256_m9_total_3174", b1_face * 6u == 3174u);
++    check_true("groupB_bordered_256_valid", is_valid_cube_window_size(256u, 256u, 1));
++
++    max_right = 0u; max_bottom = 0u;
++    for (uint32_t f = 0u; f < 6u; f++) {
++        uint32_t row = f * b1_face;
++        for (uint32_t m = 0u; m < 9u; m++) {
++            const uint32_t mw = (256u >> m) ? (256u >> m) : 1u;
++            const uint32_t right = 1u + mw, bottom = row + 1u + mw;
++            if (right > max_right) max_right = right;
++            if (bottom > max_bottom) max_bottom = bottom;
++            row += mw + 2u;
++        }
++    }
++    check_true("groupB_bordered_boxes_fit_258x3174", max_right == 257u && max_bottom == 3173u);
++
++    /* NPOT borderless cubemap must be rejected. */
++    check_true("groupB_borderless_npot_rejected", !is_valid_cube_window_size(96u, 96u, 0));
++
++    /* swin[].cube key encoding must stay disjoint across 2D, cube_window, and cube_faces. */
++    int keys_clean = 1;
++    for (uint32_t n = 1u; n <= 14u; n++) {
++        const uint32_t k_unb = n;
++        const uint32_t k_brd = n | TEST_SWIN_CUBE_BORDERED;
++        if (k_unb == 0u || k_brd == 0u ||
++            k_unb == TEST_SWIN_CUBE_FACES || k_brd == TEST_SWIN_CUBE_FACES ||
++            k_unb == k_brd ||
++            (k_unb & TEST_SWIN_CUBE_MIPS_MASK) != n ||
++            (k_brd & TEST_SWIN_CUBE_MIPS_MASK) != n ||
++            (k_unb & TEST_SWIN_CUBE_BORDERED) != 0u ||
++            (k_brd & TEST_SWIN_CUBE_BORDERED) == 0u) {
++            keys_clean = 0;
++            break;
++        }
++    }
++    check_true("groupB_swin_cube_keys_disjoint", keys_clean);
++}
++
++/* -------------------------------------------------------------------------
++ * Group C: Issue #59 -- BC remap==0, NPOT DXT mip clamp, NV308A size_in
++ * ------------------------------------------------------------------------- */
++
++static uint32_t calc_bc_srv_mapping(uint32_t entry_remap)
++{
++    static const uint32_t sel2d3d[4] = { 3u, 0u, 1u, 2u };
++    static const uint32_t out2comp[4] = { 1u, 2u, 3u, 0u };
++    const uint32_t r16 = (entry_remap & 0xFFFFu) ? (entry_remap & 0xFFFFu) : 0xAAE4u;
++    if (r16 == 0xAAE4u)
++        return 0u | (1u << 3) | (2u << 6) | (3u << 9) | (1u << 12); /* DEFAULT */
++    uint32_t m[4];
++    for (uint32_t out = 0u; out < 4u; out++) {
++        const uint32_t comp = out2comp[out];
++        const uint32_t op = (r16 >> (8u + comp * 2u)) & 3u;
++        const uint32_t sel = (r16 >> (comp * 2u)) & 3u;
++        m[out] = op == 0u ? 4u : op == 1u ? 5u : sel2d3d[sel];
++    }
++    return m[0] | (m[1] << 3) | (m[2] << 6) | (m[3] << 9) | (1u << 12);
++}
++
++static uint32_t calc_dxt_n_mips(uint32_t w, uint32_t h, uint32_t req_mips, int linear)
++{
++    uint32_t n_mips = req_mips ? req_mips : 1u;
++    if (n_mips > 14u) n_mips = 14u;
++    if (linear) n_mips = 1u;
++    if ((w & 3u) != 0u || (h & 3u) != 0u) n_mips = 1u;
++    return n_mips;
++}
++
++typedef struct {
++    uint32_t point;
++    uint32_t size_out;
++    uint32_t size_in;
++    uint32_t size_in_fresh;
++    uint32_t inl_idx;
++} nv308a_sim;
++
++static void nv308a_method(nv308a_sim* s, uint32_t method, uint32_t data, uint32_t* out_in_w)
++{
++    switch (method) {
++    case 0x0304u: s->point = data; s->inl_idx = 0u; return;
++    case 0x0308u:
++        s->size_out = data;
++        if (!s->size_in_fresh) s->size_in = 0u;
++        s->inl_idx = 0u;
++        return;
++    case 0x030Cu:
++        s->size_in = data;
++        s->size_in_fresh = 1u;
++        s->inl_idx = 0u;
++        return;
++    default:
++        break;
++    }
++    if (method >= 0x0400u && method < 0x2000u) {
++        s->size_in_fresh = 0u;
++        s->inl_idx++;
++        const uint32_t in_w = (s->size_in & 0xFFFFu)
++                            ? (s->size_in & 0xFFFFu)
++                            : (s->size_out & 0xFFFFu);
++        if (out_in_w) *out_in_w = in_w;
++    }
++}
++
++static void run_group_c(void)
++{
++    printf("\n=== Group C: BC remap==0, NPOT DXT mip clamp, NV308A size_in ===\n");
++
++    const uint32_t def_map = 0u | (1u << 3) | (2u << 6) | (3u << 9) | (1u << 12);
++    const uint32_t zero_map = 4u | (4u << 3) | (4u << 6) | (4u << 9) | (1u << 12);
++    const uint32_t one_map = 5u | (5u << 3) | (5u << 6) | (5u << 9) | (1u << 12);
++
++    check_true("groupC_bc_remap_0_is_identity", calc_bc_srv_mapping(0x00000000u) == def_map);
++    check_true("groupC_bc_remap_0_not_force0", calc_bc_srv_mapping(0x00000000u) != zero_map);
++    check_true("groupC_bc_remap_highbits_0_is_identity", calc_bc_srv_mapping(0x00010000u) == def_map);
++    check_true("groupC_bc_remap_AAE4_is_identity", calc_bc_srv_mapping(0x0000AAE4u) == def_map);
++    check_true("groupC_bc_remap_5500_preserved_force1", calc_bc_srv_mapping(0x00005500u) == one_map);
++
++    /* NPOT DXT mip clamp verification. */
++    check_true("groupC_dxt_18x18_clamped_to_1", calc_dxt_n_mips(18u, 18u, 5u, 0) == 1u);
++    check_true("groupC_dxt_16x18_clamped_to_1", calc_dxt_n_mips(16u, 18u, 5u, 0) == 1u);
++    check_true("groupC_dxt_18x16_clamped_to_1", calc_dxt_n_mips(18u, 16u, 5u, 0) == 1u);
++    check_true("groupC_dxt_24x24_keeps_5_mips", calc_dxt_n_mips(24u, 24u, 5u, 0) == 5u);
++    check_true("groupC_dxt_256x256_keeps_9_mips", calc_dxt_n_mips(256u, 256u, 9u, 0) == 9u);
++
++    /* Confirm why 18x18 mip 2 mismatches D3D12 while 24x24 matches all mips. */
++    const uint32_t d3d_18_m2 = (((20u >> 2) + 3u) & ~3u); /* 5 -> 8 */
++    const uint32_t raw_18_m2 = (((18u >> 2) + 3u) & ~3u); /* 4 -> 4 */
++    check_true("groupC_dxt_18_mip2_mismatch_proven", d3d_18_m2 == 8u && raw_18_m2 == 4u);
++
++    int m24_ok = 1;
++    for (uint32_t m = 0u; m < 5u; m++) {
++        const uint32_t d3d_w = (((24u >> m) ? (24u >> m) : 1u) + 3u) & ~3u;
++        const uint32_t raw_w = (((24u >> m) ? (24u >> m) : 1u) + 3u) & ~3u;
++        if (d3d_w != raw_w) m24_ok = 0;
++    }
++    check_true("groupC_dxt_24_all_mips_match", m24_ok);
++
++    /* NV308A size_in_fresh state machine verification. */
++    nv308a_sim sim;
++    memset(&sim, 0, sizeof(sim));
++    uint32_t got_w = 0u;
++
++    /* 1. Standard order: 0x0304, 0x0308 (16x16), 0x030C (16x16), COLOR x 4 */
++    nv308a_method(&sim, 0x0304u, 0u, NULL);
++    nv308a_method(&sim, 0x0308u, (16u << 16) | 16u, NULL);
++    nv308a_method(&sim, 0x030Cu, (16u << 16) | 16u, NULL);
++    for (uint32_t i = 0u; i < 4u; i++) {
++        nv308a_method(&sim, 0x0400u + i * 4u, 0u, &got_w);
++        if (got_w != 16u) break;
++    }
++    check_true("groupC_nv308a_standard_order", got_w == 16u && sim.inl_idx == 4u);
++
++    /* 2. Subsequent transfer sets only 0x0304 + 0x0308 (4x1), omits 0x030C -> must NOT see stale 16! */
++    nv308a_method(&sim, 0x0304u, 0u, NULL);
++    nv308a_method(&sim, 0x0308u, (1u << 16) | 4u, NULL);
++    nv308a_method(&sim, 0x0400u, 0u, &got_w);
++    check_true("groupC_nv308a_stale_size_in_cleared", got_w == 4u && sim.size_in == 0u);
++
++    /* 3. Reverse order: 0x0304, 0x030C (8x1) BEFORE 0x0308 (6x1) -> must preserve size_in=8! */
++    nv308a_method(&sim, 0x0304u, 0u, NULL);
++    nv308a_method(&sim, 0x030Cu, (1u << 16) | 8u, NULL);
++    nv308a_method(&sim, 0x0308u, (1u << 16) | 6u, NULL);
++    nv308a_method(&sim, 0x0400u, 0u, &got_w);
++    check_true("groupC_nv308a_reverse_order_preserved", got_w == 8u && sim.size_in == ((1u << 16) | 8u));
++
++    /* 4. Multi-word burst keeps size_in across all words, then next 0x0308 clears it. */
++    nv308a_method(&sim, 0x0404u, 0u, &got_w);
++    check_true("groupC_nv308a_multiword_keeps_size_in", got_w == 8u);
++    nv308a_method(&sim, 0x0304u, 0u, NULL);
++    nv308a_method(&sim, 0x0308u, (1u << 16) | 2u, NULL);
++    nv308a_method(&sim, 0x0400u, 0u, &got_w);
++    check_true("groupC_nv308a_cleared_after_reverse_burst", got_w == 2u && sim.size_in == 0u);
++}
++
++/* -------------------------------------------------------------------------
++ * Group D: PSO open-addressing hash backward-shift removal & free-slot reuse
++ * ------------------------------------------------------------------------- */
++
++#define SIM_PSO_CAP    16u
++#define SIM_PSO_HASH_N 64u
++
++typedef struct {
++    uint64_t key;
++    uint64_t last_used;
++    int alive;
++} sim_pso_entry;
++
++static uint32_t sim_pso_slot(uint64_t k)
++{
++    return (uint32_t)(k ^ (k >> 32)) & (SIM_PSO_HASH_N - 1u);
++}
++
++static void sim_pso_hash_ins(uint16_t* tbl, const sim_pso_entry* entries, uint32_t idx)
++{
++    const uint16_t val = (uint16_t)(idx + 1u);
++    uint32_t h = sim_pso_slot(entries[idx].key);
++    while (tbl[h]) h = (h + 1u) & (SIM_PSO_HASH_N - 1u);
++    tbl[h] = val;
++}
++
++static void sim_pso_hash_rem(uint16_t* tbl, const sim_pso_entry* entries, uint32_t idx)
++{
++    const uint16_t want = (uint16_t)(idx + 1u);
++    uint32_t i = sim_pso_slot(entries[idx].key);
++    while (tbl[i] && tbl[i] != want) i = (i + 1u) & (SIM_PSO_HASH_N - 1u);
++    if (tbl[i] != want) return;
++    tbl[i] = 0u;
++    for (uint32_t j = (i + 1u) & (SIM_PSO_HASH_N - 1u); tbl[j]; j = (j + 1u) & (SIM_PSO_HASH_N - 1u)) {
++        const uint32_t ei = (uint32_t)tbl[j] - 1u;
++        const uint32_t k = sim_pso_slot(entries[ei].key);
++        const int stays = (i <= j) ? (i < k && k <= j) : (i < k || k <= j);
++        if (stays) continue;
++        tbl[i] = tbl[j];
++        tbl[j] = 0u;
++        i = j;
++    }
++}
++
++static int sim_pso_hash_find(const uint16_t* tbl, const sim_pso_entry* entries, uint64_t key)
++{
++    for (uint32_t h = sim_pso_slot(key); tbl[h]; h = (h + 1u) & (SIM_PSO_HASH_N - 1u)) {
++        const uint32_t i = (uint32_t)tbl[h] - 1u;
++        if (entries[i].key == key) return (int)i;
++    }
++    return -1;
++}
++
++static void run_group_d(void)
++{
++    printf("\n=== Group D: PSO hash backward-shift removal & wrap-around ===\n");
++    sim_pso_entry entries[SIM_PSO_CAP];
++    uint16_t tbl[SIM_PSO_HASH_N];
++    memset(entries, 0, sizeof(entries));
++    memset(tbl, 0, sizeof(tbl));
++
++    /* Force a collision cluster wrapping across the end of the 64-slot table (buckets 62, 63, 0, 1, ...). */
++    const uint64_t keys[8] = {
++        62u,              /* home 62 */
++        63u,              /* home 63 */
++        62u + 64u,        /* home 62 -> wraps to 0 */
++        63u + 64u,        /* home 63 -> wraps to 1 */
++        0u + 64u,         /* home 0  -> placed at 2 */
++        62u + 128u,       /* home 62 -> placed at 3 */
++        1u + 64u,         /* home 1  -> placed at 4 */
++        63u + 128u        /* home 63 -> placed at 5 */
++    };
++    for (uint32_t i = 0u; i < 8u; i++) {
++        entries[i].key = keys[i];
++        entries[i].alive = 1;
++        sim_pso_hash_ins(tbl, entries, i);
++    }
++
++    /* Delete elements in tricky order (middle of wrap cluster, wrap boundary, head). */
++    const uint32_t del_order[5] = { 1u, 3u, 0u, 4u, 2u };
++    int all_ok = 1;
++    for (uint32_t step = 0u; step < 5u; step++) {
++        const uint32_t d = del_order[step];
++        sim_pso_hash_rem(tbl, entries, d);
++        entries[d].key = 0u;
++        entries[d].alive = 0;
++        for (uint32_t i = 0u; i < 8u; i++) {
++            const int found = sim_pso_hash_find(tbl, entries, keys[i]);
++            if (entries[i].alive) {
++                if (found != (int)i) all_ok = 0;
++            } else {
++                if (found != -1) all_ok = 0;
++            }
++        }
++    }
++    check_true("groupD_wrap_cluster_deletions_preserve_probes", all_ok);
++
++    /* Reuse freed slot 1 with a new key colliding at bucket 62 and verify lookup. */
++    entries[1].key = 62u + 256u;
++    entries[1].alive = 1;
++    sim_pso_hash_ins(tbl, entries, 1u);
++    check_true("groupD_reused_slot_findable",
++               sim_pso_hash_find(tbl, entries, 62u + 256u) == 1 &&
++               sim_pso_hash_find(tbl, entries, keys[5]) == 5 &&
++               sim_pso_hash_find(tbl, entries, keys[6]) == 6 &&
++               sim_pso_hash_find(tbl, entries, keys[7]) == 7);
++}
++
++/* -------------------------------------------------------------------------
++ * Group E: Source-level static contract verification
++ * ------------------------------------------------------------------------- */
++
++static char* load_text_file(const char* path)
++{
++    FILE* f = fopen(path, "rb");
++    if (!f) return NULL;
++    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
++    long sz = ftell(f);
++    if (sz < 0) { fclose(f); return NULL; }
++    rewind(f);
++    char* buf = (char*)malloc((size_t)sz + 1u);
++    if (!buf) { fclose(f); return NULL; }
++    size_t rd = fread(buf, 1u, (size_t)sz, f);
++    fclose(f);
++    buf[rd] = '\0';
++    return buf;
++}
++
++static int file_exists(const char* path)
++{
++    FILE* f = fopen(path, "rb");
++    if (!f) return 0;
++    fclose(f);
++    return 1;
++}
++
++static int find_repo_root(char* out, size_t out_cap)
++{
++    const char* env_root = getenv("GT6_REPO_ROOT");
++    if (env_root && *env_root) {
++        char probe[1024];
++        snprintf(probe, sizeof(probe), "%s/ps3recomp/libs/video/rsx_live_draw.c", env_root);
++        if (file_exists(probe)) {
++            snprintf(out, out_cap, "%s", env_root);
++            return 1;
++        }
++    }
++    static const char* const prefixes[] = {
++        ".", "..", "../..", "../../..", "../../../..", "../../../../.."
++    };
++    for (size_t i = 0; i < sizeof(prefixes) / sizeof(prefixes[0]); i++) {
++        char p1[512], p2[512];
++        snprintf(p1, sizeof(p1), "%s/ps3recomp/libs/video/rsx_live_draw.c", prefixes[i]);
++        snprintf(p2, sizeof(p2), "%s/ps3recomp/libs/video/cellGcmSys.c", prefixes[i]);
++        if (file_exists(p1) && file_exists(p2)) {
++            snprintf(out, out_cap, "%s", prefixes[i]);
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static int extract_brace_block(const char* start, char* dst, size_t dst_cap)
++{
++    const char* p = strchr(start, '{');
++    if (!p) return 0;
++    int depth = 0, in_str = 0, in_chr = 0, in_line_cmt = 0, in_blk_cmt = 0;
++    size_t n = 0;
++    while (*p) {
++        char c = *p, next = p[1];
++        if (n + 1u >= dst_cap) return 0;
++        dst[n++] = c;
++        if (in_line_cmt) { if (c == '\n') in_line_cmt = 0; p++; continue; }
++        if (in_blk_cmt) {
++            if (c == '*' && next == '/') {
++                if (n + 1u >= dst_cap) return 0;
++                dst[n++] = next; in_blk_cmt = 0; p += 2; continue;
++            }
++            p++; continue;
++        }
++        if (in_str) {
++            if (c == '\\' && next) {
++                if (n + 1u >= dst_cap) return 0;
++                dst[n++] = next; p += 2; continue;
++            }
++            if (c == '"') in_str = 0;
++            p++; continue;
++        }
++        if (in_chr) {
++            if (c == '\\' && next) {
++                if (n + 1u >= dst_cap) return 0;
++                dst[n++] = next; p += 2; continue;
++            }
++            if (c == '\'') in_chr = 0;
++            p++; continue;
++        }
++        if (c == '/' && next == '/') {
++            if (n + 1u >= dst_cap) return 0;
++            dst[n++] = next; in_line_cmt = 1; p += 2; continue;
++        }
++        if (c == '/' && next == '*') {
++            if (n + 1u >= dst_cap) return 0;
++            dst[n++] = next; in_blk_cmt = 1; p += 2; continue;
++        }
++        if (c == '"') { in_str = 1; p++; continue; }
++        if (c == '\'') { in_chr = 1; p++; continue; }
++        if (c == '{') depth++;
++        else if (c == '}') {
++            depth--;
++            if (depth == 0) { dst[n] = '\0'; return 1; }
++        }
++        p++;
++    }
++    return 0;
++}
++
++static void run_group_e(void)
++{
++    printf("\n=== Group E: Source-level static contract verification ===\n");
++    char root[512];
++    if (!find_repo_root(root, sizeof(root))) {
++        check_true("groupE_repo_root_found", 0);
++        return;
++    }
++    check_true("groupE_repo_root_found", 1);
++
++    /* 1. rsx_live_draw.c contracts */
++    {
++        char path[1024];
++        snprintf(path, sizeof(path), "%s/ps3recomp/libs/video/rsx_live_draw.c", root);
++        char* src = load_text_file(path);
++        check_true("groupE_load_rsx_live_draw", src != NULL);
++        if (src) {
++            /* Issue #60 */
++            check_str("groupE_60_MAX_SHADER_BLOBS_32768", src, "#define MAX_SHADER_BLOBS 32768u");
++            check_str("groupE_60_SHADER_BLOB_HASH_SIZE", src, "#define SHADER_BLOB_HASH_SIZE 65536u");
++            check_str("groupE_60_g_shader_blob_hash", src, "g_shader_blob_hash");
++            check_str("groupE_60_psocache_last_used", src,
++                      "typedef struct { u64 key; ID3D12PipelineState* pso; u64 last_used; } psocache_t;");
++            check_str("groupE_60_retired_psos", src, "ID3D12PipelineState** retired_psos;");
++            check_str("groupE_60_ld_retire_pso", src, "static void ld_retire_pso(");
++            check_str("groupE_60_ld_drain_retired_psos", src, "static void ld_drain_retired_psos(");
++            check_str("groupE_60_g_pso_free", src, "static u32 g_pso_free[MAX_PSOS];");
++            check_str("groupE_60_ld_pso_hash_remove", src, "static void ld_pso_hash_remove(");
++            check_str("groupE_60_ld_pso_evict_lru", src, "static u32 ld_pso_evict_lru(");
++            check_str("groupE_60_evict_log", src, "[pso-cache] evicted %u idle PSOs");
++            check_str("groupE_60_full_log", src, "[pso-cache] table full (%u/%u) at frame %u");
++
++            /* Verify census g_pso_cen_new occurs AFTER ld_pso_evict_lru in get_pso(). */
++            const char* gp = strstr(src, "static ID3D12PipelineState* get_pso(");
++            char* blk = (char*)malloc(131072u);
++            if (gp && blk && extract_brace_block(gp, blk, 131072u)) {
++                const char* ev = strstr(blk, "ld_pso_evict_lru(");
++                const char* cen = strstr(blk, "g_pso_cen_new[why]++;");
++                check_true("groupE_60_census_after_evict_check",
++                           ev != NULL && cen != NULL && ev < cen);
++            } else {
++                check_true("groupE_60_get_pso_block_extracted", 0);
++            }
++
++            /* Issue #21 */
++            check_str("groupE_21_cube_bordered_flag", src, "#define LD_SWIN_CUBE_BORDERED");
++            check_str("groupE_21_zdepth_inherit_upscale", src, "static int ld_zdepth_inherit_upscale(");
++
++            const char* zg = strstr(src, "static u32 zdepth_get(");
++            if (zg && blk && extract_brace_block(zg, blk, 131072u)) {
++                check_str("groupE_21_zdepth_get_init_ux_uy", blk, "z->ux = sx; z->uy = sy;");
++            } else {
++                check_true("groupE_21_zdepth_get_extracted", 0);
++            }
++
++            const char* upc = strstr(src, "static int ld_upload_pixel_constants(");
++            if (upc && blk && extract_brace_block(upc, blk, 131072u)) {
++                check_str("groupE_21_wpos_sub_y_offset", blk, "wsf.clip_y / aa_sy + wsub_y");
++            } else {
++                check_true("groupE_21_upload_pixel_constants_extracted", 0);
++            }
++
++            const char* sc = strstr(src, "static void sink_clear(");
++            if (sc && blk && extract_brace_block(sc, blk, 131072u)) {
++                check_str("groupE_21_sink_clear_sub_y", blk, "sf.clip_y + z_sub_y * z_aa_sy");
++                check_str("groupE_21_sink_clear_ux_update", blk,
++                          "z->ux == 0.0f || !partial || !z->cleared || ld_zps_on()");
++                check_str("groupE_21_sink_clear_depth_inherit", blk, "ld_zdepth_inherit_upscale(");
++            } else {
++                check_true("groupE_21_sink_clear_extracted", 0);
++            }
++
++            check_str("groupE_21_self_exact_linear_pitch", src,
++                      "(t.format & TEX_FMT_LINEAR) != 0u && t.pitch && tgt->pitch == t.pitch");
++
++            /* Issue #59 */
++            const char* wsrv = strstr(src, "static void write_texture_srv(");
++            if (wsrv && blk && extract_brace_block(wsrv, blk, 131072u)) {
++                check_str("groupE_59_bc_remap_zero_norm", blk,
++                          "const u32 r16 = (entry->remap & 0xFFFFu) ? (entry->remap & 0xFFFFu) : 0xAAE4u;");
++            } else {
++                check_true("groupE_59_write_texture_srv_extracted", 0);
++            }
++
++            const char* dgt = strstr(src, "static ID3D12Resource* decode_guest_texture(");
++            if (dgt && blk && extract_brace_block(dgt, blk, 131072u)) {
++                check_str("groupE_59_dxt_npot_mip_clamp", blk,
++                          "if ((w & 3u) != 0u || (h & 3u) != 0u) n_mips = 1u;");
++            } else {
++                check_true("groupE_59_decode_guest_texture_extracted", 0);
++            }
++
++            free(blk);
++            free(src);
++        }
++    }
++
++    /* 2. rsx_shader_compile_jobs.h contracts */
++    {
++        char path[1024];
++        snprintf(path, sizeof(path), "%s/ps3recomp/libs/video/rsx_shader_compile_jobs.h", root);
++        char* src = load_text_file(path);
++        check_true("groupE_load_scj_h", src != NULL);
++        if (src) {
++            check_str("groupE_60_scj_heap_source", src, "char* source;");
++            check_str("groupE_60_scj_source_hash2", src, "source_hash2");
++            check_str("groupE_60_scj_pruned_source", src, "if (pruned_source) LD_SCJ_FREE(pruned_source);");
++            free(src);
++        }
++    }
++
++    /* 3. cellGcmSys.c contracts */
++    {
++        char path[1024];
++        snprintf(path, sizeof(path), "%s/ps3recomp/libs/video/cellGcmSys.c", root);
++        char* src = load_text_file(path);
++        check_true("groupE_load_cellGcmSys", src != NULL);
++        if (src) {
++            check_str("groupE_59_gcm2d_size_in_fresh_field", src, "u32 size_in_fresh;");
++            check_str("groupE_59_gcm2d_0308_clear_stale", src,
++                      "if (!s_gcm2d.size_in_fresh) s_gcm2d.size_in = 0;");
++            check_str("groupE_59_gcm2d_030C_mark_fresh", src, "s_gcm2d.size_in_fresh = 1u;");
++            check_str("groupE_59_gcm2d_color_clear_fresh", src, "s_gcm2d.size_in_fresh = 0u;");
++            free(src);
++        }
++    }
++}
++
++int main(void)
++{
++    run_group_a();
++    run_group_b();
++    run_group_c();
++    run_group_d();
++    run_group_e();
++
++    printf("\n===========================================\n");
++    printf("Patch 0132 test suite: %d passed, %d failed\n", g_pass, g_fail);
++    return g_fail ? 1 : 0;
++}

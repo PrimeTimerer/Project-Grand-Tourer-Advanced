@@ -28,9 +28,30 @@ typedef struct {
     uint8_t has_tick;
     float last_force;
     float max_force, slew_per_16ms;
+    float extra_damper;          /* [0..1] host viscous damping strength (default 0) */
+    float smooth_tau_ms;         /* EMA time constant in ms (0 = disabled) */
+    float smoothed_force;        /* EMA filter state; reset immediately on stop */
     uint32_t hold_ms;
-    int polarity;                /* +1 or -1; sign unverified until G29 test */
+    int polarity;                /* +1 or -1; DirectInput default is -1 */
 } Gt6FfbPump;
+
+/* Resolve DirectInput motor polarity from optional env override ("0"/"1")
+ * and per-wheel config force_invert (0/1). DirectInput SDL_HAPTIC_CONSTANT
+ * pushes LEFT for +level (S_DI = -1), so default uninverted polarity is -1
+ * and inverted polarity is +1. Explicit env ("0" or "1") takes precedence
+ * over force_invert, preventing double-negation when both are set to 1. */
+static inline int gt6_ffb_resolve_di_polarity(const char *env_invert,
+                                              int force_invert)
+{
+    int invert = force_invert ? 1 : 0;
+    if (env_invert && *env_invert) {
+        if (env_invert[0] == '1' && env_invert[1] == '\0')
+            invert = 1;
+        else if (env_invert[0] == '0' && env_invert[1] == '\0')
+            invert = 0;
+    }
+    return invert ? 1 : -1;
+}
 
 enum {
     GT6_PUMP_IDLE = 0,
@@ -58,6 +79,11 @@ int gt6_ffb_pump_enable(Gt6FfbPump *pump, Gt6Ffb *decoder, int enable);
  * converts ONLY decoder output (received GT6 USB reports) into motor levels. */
 int gt6_ffb_pump_tick(Gt6FfbPump *pump, Gt6Ffb *decoder,
                       float position, float velocity, uint64_t now_ms);
+/* Read-only snapshot variant for callers that release the USB bus mutex
+ * before invoking synchronous DirectInput/HID motor callbacks. On GT6_PUMP_FAULT
+ * the caller must re-acquire its lock and disable the live decoder. */
+int gt6_ffb_pump_tick_snapshot(Gt6FfbPump *pump, const Gt6Ffb *decoder_snap,
+                               float position, float velocity, uint64_t now_ms);
 
 /* Immediately sends zero force and disables the decoder. Fault state is
  * sticky; reset only after diagnosing the hardware/backend failure. */

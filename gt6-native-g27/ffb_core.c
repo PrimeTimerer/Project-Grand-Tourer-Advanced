@@ -158,9 +158,12 @@ Gt6FfbResult gt6_ffb_report(Gt6Ffb *ffb, const uint8_t *report,
 
 static float level_to_force(uint8_t level)
 {
-    /* 127 and 128 are both neutral, per the Logitech specification. */
-    return level <= 127 ? ((float)level - 127.f) / 127.f
-                        : ((float)level - 128.f) / 127.f;
+    /* Logitech Classic Protocol v1.6: 127 and 128 are both neutral;
+     * 0x00 pushes RIGHT (+1.0f) and 0xFF pushes LEFT (-1.0f), unifying
+     * constant/variable/ramp polarity with spring_condition(),
+     * auto_center_force(), and damper_force() (+ = increasing wheel angle). */
+    return level <= 127 ? (127.f - (float)level) / 127.f
+                        : (128.f - (float)level) / 127.f;
 }
 
 static float coefficient(unsigned value, unsigned mask, int inverted)

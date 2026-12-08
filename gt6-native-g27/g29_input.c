@@ -118,6 +118,7 @@ void gt6_g29_motion_update_norm(Gt6G29Motion *m, float steer_norm, uint64_t now_
     if (!m) return;
     const float pos = clamp_unit(steer_norm);
     float velocity = 0.f;
+    float vel_smooth = m->vel_smooth;
     if (m->seen && now_ms > m->last_time_ms) {
         const uint64_t dt = now_ms - m->last_time_ms;
         /* Stale host input is not a real instantaneous wheel velocity. */
@@ -126,9 +127,25 @@ void gt6_g29_motion_update_norm(Gt6G29Motion *m, float steer_norm, uint64_t now_
             if (velocity > 1.f) velocity = 1.f;
             if (velocity < -1.f) velocity = -1.f;
         }
+        /* EMA-filtered physical angular speed (norm/sec, tau = 20 ms) for host
+         * viscous damping; reset on stale gaps (> 100 ms). */
+        if (dt <= 100) {
+            const float raw_vel_per_sec =
+                (pos - m->last_position) * (1000.f / (float)dt);
+            const float alpha = (float)dt / ((float)dt + 20.f);
+            vel_smooth += alpha * (raw_vel_per_sec - vel_smooth);
+            if (!(vel_smooth == vel_smooth)) vel_smooth = 0.f;
+            if (vel_smooth > 10.f) vel_smooth = 10.f;
+            if (vel_smooth < -10.f) vel_smooth = -10.f;
+        } else {
+            vel_smooth = 0.f;
+        }
+    } else if (!m->seen || now_ms < m->last_time_ms) {
+        vel_smooth = 0.f;
     }
     m->position = pos;
     m->velocity = velocity;
+    m->vel_smooth = vel_smooth;
     m->last_position = pos;
     m->last_time_ms = now_ms;
     m->seen = 1;
