@@ -1243,7 +1243,19 @@ int main(int argc, char** argv)
      * with this it is about ten seconds at 25 and no stop (b10_on1), the scene filling in during the first of them.
      * LD_ASYNC_PSO=0 = the synchronous path. Six pipeline workers (and six compile workers) at lower priority. */
     if (!getenv("LD_ASYNC_PSO")) _putenv_s("LD_ASYNC_PSO", "1");
-    if (!getenv("LD_PSO_PREWARM_THREADS")) _putenv_s("LD_PSO_PREWARM_THREADS", "6");
+    if (!getenv("LD_PSO_PREWARM_THREADS")) {
+        /* Scale background compile workers to half the logical processors,
+         * clamped to [2, 6], so 4-8 thread laptops do not saturate all cores
+         * while 12+ thread desktops stay at 6 workers. */
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        DWORD workers = si.dwNumberOfProcessors / 2u;
+        if (workers < 2u) workers = 2u;
+        if (workers > 6u) workers = 6u;
+        char wbuf[16];
+        snprintf(wbuf, sizeof(wbuf), "%lu", (unsigned long)workers);
+        _putenv_s("LD_PSO_PREWARM_THREADS", wbuf);
+    }
     /* PC default: edge-directed AA on the completed
      * GPU display image. The old SPU path remains GT6_AA=spu. A legacy
      * GT6_NO_MLAA override keeps its old meaning unless GT6_AA is explicit. */
