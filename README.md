@@ -101,6 +101,7 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 - **[ps3recomp](https://github.com/sp00nznet/ps3recomp)** by sp00nznet: the static recompiler and runtime the port is built on.
 - **[MABEC](https://github.com/Mabec-games/Gran-Turismo-6-PC)** (Gran Turismo 6 PC, a GT6 build for RPCS3): its LAN play without PSN - the hidden "lanmode" boot argument with the "LAN Room Sync Without PSN" patch by abowen and RPCS3's "Develop Settings" - is the base of the port's LAN mode; its notes also pointed to the "Looser Chase Camera" patch by Edo (the port's looser chase camera) and to the game's own way of setting credits. No code of it is used; the facts are, with thanks.
 - **[Dear ImGui](https://github.com/ocornut/imgui)**: the in-game menu.
+- **[Google Gemini](https://deepmind.google/technologies/gemini/) (Antigravity)**: reverse-engineering analysis, RSX/D3D12/SPU/FFB debugging, and patch engineering.
 
 ## License
 
@@ -186,6 +187,7 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 - **[ps3recomp](https://github.com/sp00nznet/ps3recomp)**(sp00nznet): 이 포트의 바탕인 정적 리컴파일러와 런타임입니다.
 - **[MABEC](https://github.com/Mabec-games/Gran-Turismo-6-PC)**(Gran Turismo 6 PC, RPCS3용 GT6 빌드): PSN 없는 LAN 플레이 - 숨은 부팅 인자 "lanmode"와 abowen의 "LAN Room Sync Without PSN" 패치, RPCS3의 "Develop Settings" - 가 포트 LAN 모드의 바탕이고, Edo의 "Looser Chase Camera" 패치(포트의 느슨한 추적 카메라)와 게임 자체의 크레딧 설정 방법도 그 기록에서 알았습니다. 그 코드는 쓰지 않았고 사실만 썼습니다. 감사합니다.
 - **[Dear ImGui](https://github.com/ocornut/imgui)**: 게임 안 메뉴입니다.
+- **[Google Gemini](https://deepmind.google/technologies/gemini/) (Antigravity)**: 리버스 엔지니어링 분석, RSX/D3D12/SPU/FFB 디버깅 및 패치 엔지니어링에 기여했습니다.
 
 ### 저사양 PC
 
