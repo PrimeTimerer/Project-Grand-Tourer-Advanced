@@ -29,6 +29,10 @@ typedef struct {
     uint32_t effect_started_ms;
     int stop_before_update;
     uint64_t last_update_ms;
+    uint32_t last_status_ms;
+    uint8_t status_supported;
+    uint8_t run_after_update;
+    uint8_t checked_live_update;
 } Gt6SdlFfbBackend;
 
 /* Caller owns SDL subsystem initialization and the joystick lifetime.

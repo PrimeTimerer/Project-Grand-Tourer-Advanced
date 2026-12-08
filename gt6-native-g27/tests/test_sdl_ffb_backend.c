@@ -24,7 +24,7 @@ static SDL_HapticEffect effect_seen;
 static SDL_HapticEffect create_seen;
 static Uint32 iterations_seen;
 static int open_count, close_count, create_count, update_count, run_count;
-static int stop_count, destroy_count, autocenter_count, gain_count;
+static int stop_count, destroy_count, autocenter_count, gain_count, status_query_count;
 static int last_autocenter = -1, last_gain = -1;
 static unsigned int query_caps = SDL_HAPTIC_CONSTANT;
 static unsigned int reject_dir_mask;
@@ -33,6 +33,8 @@ static int next_effect_id = 7;
 static int effect_playing;
 static int expect_zero_create = 1;
 static int fail_update, fail_update_while_running, fail_run, fail_stop, fail_recreate;
+static int stop_on_live_update, stop_on_sign_flip, fail_status_query;
+static int16_t last_updated_level;
 static int fake_num_haptics;
 static const char *fake_haptic_names[3];
 static unsigned int fake_haptic_caps[3];
@@ -84,10 +86,19 @@ int SDL_HapticNewEffect(SDL_Haptic *h, SDL_HapticEffect *e)
 int SDL_HapticUpdateEffect(SDL_Haptic *h, int id, SDL_HapticEffect *e)
 {
     assert(h && id == active_effect_id && e);
+    const int16_t prev_level = last_updated_level;
     effect_seen = *e;
+    last_updated_level = e->constant.level;
     ++update_count;
     if (fail_update) return -1;
     if (fail_update_while_running && effect_playing) return -1;
+    if (effect_playing && stop_on_live_update) {
+        effect_playing = 0;
+    } else if (effect_playing && stop_on_sign_flip &&
+               ((prev_level > 0 && e->constant.level < 0) ||
+                (prev_level < 0 && e->constant.level > 0))) {
+        effect_playing = 0;
+    }
     return 0;
 }
 int SDL_HapticRunEffect(SDL_Haptic *h, int id, Uint32 iterations)
@@ -106,6 +117,13 @@ int SDL_HapticStopEffect(SDL_Haptic *h, int id)
     ++stop_count;
     effect_playing = 0;
     return fail_stop ? -1 : 0;
+}
+int SDL_HapticGetEffectStatus(SDL_Haptic *h, int id)
+{
+    assert(h && id == active_effect_id);
+    ++status_query_count;
+    if (fail_status_query) return -1;
+    return effect_playing ? 1 : 0;
 }
 void SDL_HapticDestroyEffect(SDL_Haptic *h, int id)
 {
@@ -172,18 +190,33 @@ int main(void)
     assert(close_count == 2 && destroy_count == 1 && b.haptic == NULL && !b.ready);
     assert(gt6_sdl_ffb_send(&b, 1000, 100) < 0);
 
-    /* Native mode: finite 30s constant duration + SDL_HAPTIC_INFINITY iterations. */
+    /* Native mode: finite 30s constant duration + SDL_HAPTIC_INFINITY iterations.
+     * Live updates within < 22.5s do not restart playback; at >= 22.5s (3/4 of
+     * GT6_SDL_NATIVE_DURATION_MS) playback renews before DirectInput 30s expiry. */
     assert(gt6_sdl_ffb_open(&b, &joystick) == 0);
+    assert(!b.status_supported);
     const int runs_before_native = run_count;
     fake_now_ms = 1000;
     assert(gt6_sdl_ffb_send(&b, 32767, GT6_PUMP_INFINITE_MS) == 0);
     assert(effect_seen.constant.length == GT6_SDL_NATIVE_DURATION_MS);
     assert(iterations_seen == SDL_HAPTIC_INFINITY);
     assert(effect_seen.constant.level == 32767 && run_count == runs_before_native + 1);
-    fake_now_ms = 2000000;
+    assert(b.effect_started_ms == 1000u && b.last_status_ms == 1000u);
+    fake_now_ms = 20000; /* 19.0 s < 22.5 s -> live update only, no RunEffect */
+    assert(gt6_sdl_ffb_send(&b, -16000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(effect_seen.constant.length == GT6_SDL_NATIVE_DURATION_MS);
+    assert(effect_seen.constant.level == -16000 && run_count == runs_before_native + 1);
+    fake_now_ms = 1000u + (GT6_SDL_NATIVE_DURATION_MS * 3u / 4u); /* 23500 ms -> renew! */
     assert(gt6_sdl_ffb_send(&b, -32767, GT6_PUMP_INFINITE_MS) == 0);
     assert(effect_seen.constant.length == GT6_SDL_NATIVE_DURATION_MS);
-    assert(effect_seen.constant.level == -32767 && run_count == runs_before_native + 1);
+    assert(iterations_seen == SDL_HAPTIC_INFINITY);
+    assert(effect_seen.constant.level == -32767 && run_count == runs_before_native + 2);
+    assert(b.effect_started_ms == fake_now_ms && b.last_status_ms == fake_now_ms);
+    assert(status_query_count == 0); /* never queried when status_supported == 0 */
+    fake_now_ms = 2000000;
+    assert(gt6_sdl_ffb_send(&b, -30000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(run_count == runs_before_native + 3);
+    assert(b.effect_started_ms == 2000000u && b.last_status_ms == 2000000u);
 
     /* DIERR_EFFECTPLAYING recovery: Stop -> Update -> Run (native iterations),
      * latching stop_before_update so subsequent updates skip the wasted failing
@@ -217,13 +250,22 @@ int main(void)
     assert(run_count == runs_before_throttle + 1);
     assert(effect_seen.constant.level == 14000);
 
-    /* Sign-flip update within < 16 ms bypasses throttle immediately! */
+    /* Sign-flip update under stop_before_update enforces >= 8 ms floor
+     * (prevents 4 ms ABS/brake Stop->Update->Run storms) while still firing
+     * faster than the 16 ms same-sign floor. */
     fake_now_ms += 4;
     const int stops_before_flip = stop_count;
     const int updates_before_flip = update_count;
+    const int runs_before_flip = run_count;
+    assert(gt6_sdl_ffb_send(&b, -12000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(stop_count == stops_before_flip);
+    assert(update_count == updates_before_flip);
+    assert(run_count == runs_before_flip);
+    fake_now_ms += 4; /* total +8 ms (< 16 ms same-sign floor) -> allowed! */
     assert(gt6_sdl_ffb_send(&b, -12000, GT6_PUMP_INFINITE_MS) == 0);
     assert(stop_count == stops_before_flip + 1);
     assert(update_count == updates_before_flip + 1);
+    assert(run_count == runs_before_flip + 1);
     assert(effect_seen.constant.level == -12000);
 
     /* Zero / STOP within < 16 ms also bypasses throttle immediately! */
@@ -236,6 +278,7 @@ int main(void)
     fail_update_while_running = 0;
 
     /* Persistent UpdateEffect failure while running -> Destroy + NewEffect + Run. */
+    fake_now_ms += 8; /* past 8 ms sign-flip floor under stop_before_update */
     fail_update = 1;
     expect_zero_create = 0;
     const int prev_id = b.effect_id;
@@ -249,6 +292,7 @@ int main(void)
     assert(run_count == runs_before_recreate + 1 && iterations_seen == SDL_HAPTIC_INFINITY);
 
     /* Recreate also fails -> returns -1 and marks backend unready. */
+    fake_now_ms += 8;
     fail_recreate = 1;
     assert(gt6_sdl_ffb_send(&b, 4000, GT6_PUMP_INFINITE_MS) < 0);
     assert(!b.running && !b.ready && b.effect_id == -1);
@@ -316,6 +360,109 @@ int main(void)
     fake_haptic_caps[0] = SDL_HAPTIC_CONSTANT;
     assert(gt6_sdl_ffb_open_name_fallback(&b, &wgi_joy, "Unrelated Name") < 0);
     assert(!b.ready && !b.haptic);
+
+    /* Live playback status watchdog (SDL_HAPTIC_STATUS): catches silently
+     * stopped effects every >= 200 ms, even when level/duration is unchanged,
+     * and ignores transient -1 status query errors. */
+    query_caps = SDL_HAPTIC_CONSTANT | SDL_HAPTIC_AUTOCENTER |
+                 SDL_HAPTIC_GAIN | SDL_HAPTIC_STATUS;
+    status_query_count = 0;
+    stop_on_live_update = 0;
+    stop_on_sign_flip = 0;
+    fail_status_query = 0;
+    assert(gt6_sdl_ffb_open(&b, &joystick) == 0);
+    assert(b.status_supported == 1 && !b.run_after_update && !b.checked_live_update);
+    fake_now_ms = 1000;
+    const int runs_wd0 = run_count;
+    assert(gt6_sdl_ffb_send(&b, 10000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(run_count == runs_wd0 + 1 && effect_playing == 1);
+    assert(b.effect_started_ms == 1000u && b.last_status_ms == 1000u);
+    /* First live update checks status once (playing == 1 -> no restart). */
+    fake_now_ms = 1008;
+    assert(gt6_sdl_ffb_send(&b, 11000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(status_query_count == 1 && b.checked_live_update == 1);
+    assert(!b.run_after_update && run_count == runs_wd0 + 1);
+    /* Subsequent same-sign live update within < 200 ms makes zero status queries. */
+    fake_now_ms = 1100;
+    assert(gt6_sdl_ffb_send(&b, 12000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(status_query_count == 1 && run_count == runs_wd0 + 1);
+    /* Driver silently stops playback; watchdog detects at >= 200 ms and restarts. */
+    effect_playing = 0;
+    fake_now_ms = 1208;
+    assert(gt6_sdl_ffb_send(&b, 13000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(status_query_count == 2);
+    assert(run_count == runs_wd0 + 2 && effect_playing == 1 && b.running);
+    assert(b.effect_started_ms == 1208u && b.last_status_ms == 1208u);
+    /* Watchdog also recovers when level & duration are unchanged (needs_update == 0). */
+    effect_playing = 0;
+    fake_now_ms = 1408;
+    assert(gt6_sdl_ffb_send(&b, 13000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(status_query_count == 3);
+    assert(run_count == runs_wd0 + 3 && effect_playing == 1);
+    /* Status query error (-1) must NOT trigger a spurious restart. */
+    fail_status_query = 1;
+    fake_now_ms = 1608;
+    assert(gt6_sdl_ffb_send(&b, 13500, GT6_PUMP_INFINITE_MS) == 0);
+    assert(status_query_count == 4 && run_count == runs_wd0 + 3);
+    fail_status_query = 0;
+    gt6_sdl_ffb_close(&b);
+
+    /* Post-live-update detection & run_after_update latch: driver returns DI_OK
+     * from SetParameters(0x3D9) without DIEP_START, silently stopping the effect. */
+    stop_on_live_update = 1;
+    status_query_count = 0;
+    assert(gt6_sdl_ffb_open(&b, &joystick) == 0);
+    assert(b.status_supported == 1 && !b.run_after_update);
+    fake_now_ms = 2000;
+    const int runs_rau0 = run_count;
+    assert(gt6_sdl_ffb_send(&b, 8000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(run_count == runs_rau0 + 1 && effect_playing == 1);
+    /* First live update stops effect -> immediately detected, latched, restarted. */
+    fake_now_ms = 2008;
+    assert(gt6_sdl_ffb_send(&b, 9000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(status_query_count == 1);
+    assert(b.run_after_update == 1 && b.checked_live_update == 1);
+    assert(run_count == runs_rau0 + 2 && effect_playing == 1 && b.running);
+    assert(b.effect_started_ms == 2008u && b.last_status_ms == 2008u);
+    /* Subsequent live update uses latched run_after_update with zero status query. */
+    fake_now_ms = 2016;
+    assert(gt6_sdl_ffb_send(&b, 10000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(status_query_count == 1);
+    assert(run_count == runs_rau0 + 3 && effect_playing == 1);
+    /* gt6_sdl_ffb_stop() zeroes last_status_ms & checked_live_update while
+     * keeping status_supported and latched run_after_update across restarts. */
+    gt6_sdl_ffb_stop(&b);
+    assert(b.last_status_ms == 0u && b.checked_live_update == 0u);
+    assert(b.status_supported == 1u && b.run_after_update == 1u);
+    /* gt6_sdl_ffb_close() clears all state. */
+    gt6_sdl_ffb_close(&b);
+    assert(!b.status_supported && !b.run_after_update && !b.checked_live_update &&
+           !b.last_status_ms && !b.stop_before_update);
+    stop_on_live_update = 0;
+
+    /* Sign-flip silent stop detection (corner-braking force reversal): same-sign
+     * live updates stay playing, only a sign flip stops the effect -> detected
+     * immediately on sign flip (>= 50 ms) and latched into run_after_update. */
+    stop_on_sign_flip = 1;
+    status_query_count = 0;
+    assert(gt6_sdl_ffb_open(&b, &joystick) == 0);
+    fake_now_ms = 3000;
+    const int runs_sf0 = run_count;
+    assert(gt6_sdl_ffb_send(&b, 10000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(run_count == runs_sf0 + 1 && effect_playing == 1);
+    /* Same-sign live update: checked once, stays playing, run_after_update stays 0. */
+    fake_now_ms = 3008;
+    assert(gt6_sdl_ffb_send(&b, 12000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(status_query_count == 1 && !b.run_after_update && effect_playing == 1);
+    /* Corner-braking sign flip at >= 50 ms: silently stops effect -> caught & latched! */
+    fake_now_ms = 3060;
+    assert(gt6_sdl_ffb_send(&b, -12000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(status_query_count == 2);
+    assert(b.run_after_update == 1 && effect_playing == 1 && b.running);
+    assert(run_count == runs_sf0 + 2);
+    assert(b.effect_started_ms == 3060u && b.last_status_ms == 3060u);
+    gt6_sdl_ffb_close(&b);
+    stop_on_sign_flip = 0;
 
     puts("SDL FFB backend: all tests passed (mock SDL2)");
     return 0;

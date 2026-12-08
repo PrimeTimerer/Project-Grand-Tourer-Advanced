@@ -49,6 +49,9 @@ unsigned long long ps3_qpc_us(void);
 void     rsx_d3d12_set_present_nowait(int on);
 unsigned rsx_d3d12_last_frame_draws(void);
 void     ppu_report_guest_lrs(void);          /* every guest thread's lr/r3/sp */
+void     ps3_fiber_contexts_report(void);     /* cellFiber.c: active fiber stacks */
+extern void (*g_ppu_fs_open_hook)(const char* guest_path);
+void     cellfs_check_baked_pdipfs_mod(const char* guest_path);
 extern "C++" void ps3_sampler_start(void);    /* PS3_SAMPLE profiler; C++ linkage in ppu_loader.cpp */
 int      ppu_run(uint32_t entry_opd, uint32_t stack_top);
 
@@ -464,6 +467,7 @@ static DWORD WINAPI freeze_watchdog(LPVOID)
                     (now - since) / 1000.0, ps3_qpc_us() / 1e6, last_draws(),
                     now - beat_t > 1000 ? "STUCK (GPU wait / Present?)" : "running");
             ppu_report_guest_lrs();
+            ps3_fiber_contexts_report();
             fflush(stderr);
             next = now + 3000; reports++;
         }
@@ -1444,6 +1448,7 @@ int main(int argc, char** argv)
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
     ppu_sysprx_register();   /* boot-critical CRT */
     ppu_fs_register();       /* cellFs over the game directory */
+    if (!g_ppu_fs_open_hook) g_ppu_fs_open_hook = cellfs_check_baked_pdipfs_mod;
     lv2_init_syscalls();     /* the lv2 syscall table */
     gt6_install();           /* GT6: syscalls and hooks on top of the tables above */
     gt6_trainer_init();      /* Optional trainer bridge; incompatible images fail closed. */

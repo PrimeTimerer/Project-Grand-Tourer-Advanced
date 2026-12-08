@@ -590,6 +590,13 @@ int gt6_usb_sync_ffb_tick(Gt6UsbSync *ctx, Gt6FfbPump *pump,
         return pump->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
     }
 
+    /* Phase 1 wheel sampling captures now_ms before releasing pad_lock; the
+     * 125 Hz guest liblgff thread can stamp a newer last_report_ms before
+     * Phase 2 snapshots FFB state. Clamp forward so a fresh burst never
+     * triggers a spurious force_zero() / SDL_HapticStopEffect(). */
+    if (snap.received && now_ms < snap.last_report_ms)
+        now_ms = snap.last_report_ms;
+
     /* Call the motor backend outside ctx->mutex so synchronous DirectInput
      * or HID-PID I/O (2-15 ms) never stalls guest USB transfers or GT6's
      * main thread waiting on liblgff_sem. */

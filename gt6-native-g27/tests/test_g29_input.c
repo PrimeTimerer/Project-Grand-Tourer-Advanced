@@ -126,6 +126,11 @@ int main(void)
     assert(!gt6_is_known_universal_wheel(0x36e6u, 0x0000u));
     assert(gt6_is_known_aux_device(0x4785u, 0x7353u));
     assert(!gt6_is_known_universal_wheel(0x4785u, 0x7353u));
+    assert(gt6_is_known_aux_device(0x1a86u, 0xb2e5u));
+    assert(!gt6_is_known_aux_device(0x1a86u, 0x0000u));
+    assert(!gt6_is_known_universal_wheel(0x1a86u, 0xb2e5u));
+    assert(!gt6_g29_is_supported_wheel(0x1a86u, 0xb2e5u));
+    assert(!gt6_is_excluded_gamepad(0x1a86u, 0xb2e5u));
     assert(gt6_is_known_universal_wheel(0x346eu, 0x0000u));
     assert(gt6_is_known_universal_wheel(0x346eu, 0x0004u));
     assert(gt6_is_known_universal_wheel(0x346eu, 0x0016u));

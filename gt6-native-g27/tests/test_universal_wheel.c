@@ -159,6 +159,7 @@ static void test_universal_wheels_and_excluded_gamepads(void)
         { 0x0eb7u, 0x6205u }, /* Fanatec CSL Pedals LC */
         { 0x0eb7u, 0x6206u }, /* Fanatec CSL Pedals */
         { 0x4785u, 0x7353u }, /* ODDOR-GEAR USB H-Shifter */
+        { 0x1a86u, 0xb2e5u }, /* Velbootix standalone USB handbrake */
     };
     for (size_t i = 0; i < sizeof(aux_devices) / sizeof(aux_devices[0]); ++i) {
         CHECK(gt6_is_known_aux_device(aux_devices[i].vid, aux_devices[i].pid) == 1);

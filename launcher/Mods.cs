@@ -513,24 +513,108 @@ namespace GT6Launcher
             File.WriteAllText(path, text.ToString(), new UTF8Encoding(false));
         }
 
+        public const long VanillaTocSize = 573876L;   // BCES01893 v1.22 PDIPFS\9\H4\MS (0x8C1B4)
+        const string BakedModBannerKo = "\uAC8C\uC784 \uB370\uC774\uD130\uC5D0 \uB4E4\uC5B4 \uC788\uB294 \uBAA8\uB4DC \u2014 \uD56D\uC0C1 \uC801\uC6A9\uB429\uB2C8\uB2E4 (\uB7F0\uCC98\uAC00 \uB044\uAC70\uB098 \uC9C0\uC6B0\uC9C0 \uC54A\uC2B5\uB2C8\uB2E4)";
+
+        // Fast signature scan of USRDIR\PDIPFS for mods baked directly into base game data.
+        // Never throws; returns relative paths under USRDIR (empty for pure vanilla or missing dirs).
+        public static List<string> DetectBakedPdipfsSignatures(string usrdir)
+        {
+            var hits = new List<string>();
+            if (string.IsNullOrEmpty(usrdir))
+                return hits;
+            try
+            {
+                string pdipfs = Path.Combine(usrdir, "PDIPFS");
+                if (!Directory.Exists(pdipfs))
+                    return hits;
+                string[] known = new[]
+                {
+                    Path.Combine("9", Path.Combine("9J", "S9")),   // non-vanilla Volume TOC (Spec II / Career)
+                    Path.Combine("9", Path.Combine("TZ", "UQ")),   // Spec II Beta 7
+                    Path.Combine("9", Path.Combine("V7", "4W")),   // GT6 Career Mod database/gt6
+                };
+                foreach (string rel in known)
+                    if (File.Exists(Path.Combine(pdipfs, rel)))
+                        hits.Add(Path.Combine("PDIPFS", rel));
+                string index = Path.Combine(pdipfs, Path.Combine("K", "4D"));
+                if (File.Exists(index))
+                {
+                    var vanillaToc = new FileInfo(Path.Combine(pdipfs, Path.Combine("9", Path.Combine("H4", "MS"))));
+                    if (!vanillaToc.Exists || vanillaToc.Length != VanillaTocSize)
+                        hits.Add(Path.Combine("PDIPFS", Path.Combine("K", "4D")));
+                }
+            }
+            catch (Exception)
+            {
+                // Unreadable folder: report no signatures rather than failing UI or launch.
+            }
+            return hits;
+        }
+
+        // Bilingual warning text when baked PDIPFS mods exist in USRDIR without overlay mods enabled.
+        public static string BakedPdipfsWarning(string usrdir)
+        {
+            List<string> hits = DetectBakedPdipfsSignatures(usrdir);
+            if (hits.Count == 0)
+                return null;
+            return L.T(BakedModBannerKo) + " [" + string.Join(", ", hits) + "]";
+        }
+
+        static GameMod AutoDetectedBakedMod(string usrdir)
+        {
+            List<string> hits = DetectBakedPdipfsSignatures(usrdir);
+            if (hits.Count == 0)
+                return null;
+            bool hasSpec2 = hits.Any(h => h.EndsWith("TZ\\UQ", StringComparison.OrdinalIgnoreCase));
+            bool hasCareer = hits.Any(h => h.EndsWith("V7\\4W", StringComparison.OrdinalIgnoreCase));
+            bool hasModToc = hits.Any(h => h.EndsWith("9J\\S9", StringComparison.OrdinalIgnoreCase));
+            string name = hasCareer && (hasSpec2 || hasModToc) ? "Spec II / GT6 Career Mod (USRDIR\\PDIPFS)"
+                        : hasSpec2 ? "Spec II Mod (USRDIR\\PDIPFS)"
+                        : hasCareer ? "GT6 Career Mod (USRDIR\\PDIPFS)"
+                        : "Baked PDIPFS Mod (USRDIR\\PDIPFS)";
+            long totalBytes = 0;
+            foreach (string rel in hits)
+            {
+                try
+                {
+                    var info = new FileInfo(Path.Combine(usrdir, rel));
+                    if (info.Exists)
+                        totalBytes += info.Length;
+                }
+                catch (Exception)
+                {
+                }
+            }
+            return new GameMod
+            {
+                Id = "baked_pdipfs",
+                Name = name,
+                Source = string.Join(", ", hits),
+                From = L.T(BakedModBannerKo),
+                Order = 0,
+                Files = hits.Count,
+                Present = hits.Count,
+                Size = totalBytes,
+            };
+        }
+
         // The mods the records name, in the order they were put into the game data. verify: every recorded file is also
         // looked up in the game data (some thousand lookups; the answer is kept for a few seconds).
         public static List<GameMod> List(Launcher launcher, bool verify)
         {
             var mods = new List<GameMod>();
             string dir = Dir(launcher);
-            if (!Directory.Exists(dir))
-                return mods;
-            string[] records = Directory.GetFiles(dir, "*.txt");
+            string usrdir = UsrDir(launcher);
+            string[] records = Directory.Exists(dir) ? Directory.GetFiles(dir, "*.txt") : new string[0];
             string key = null;
-            if (verify)
+            if (verify && records.Length > 0)
             {
                 key = dir + "|" + string.Join("|", records.Select(r => r + ":" + File.GetLastWriteTimeUtc(r).Ticks));
                 lock (gate)
                     if (cache != null && cacheKey == key && (DateTime.UtcNow - cacheAt).TotalSeconds < 20)
                         return cache;
             }
-            string usrdir = UsrDir(launcher);
             foreach (string record in records)
             {
                 try
@@ -554,8 +638,15 @@ namespace GT6Launcher
                     // a record that cannot be read is not shown
                 }
             }
+            if (mods.Count == 0)
+            {
+                GameMod baked = AutoDetectedBakedMod(usrdir);
+                if (baked != null)
+                    mods.Add(baked);
+                return mods;
+            }
             mods = mods.OrderBy(m => m.Order).ThenBy(m => m.Name, StringComparer.OrdinalIgnoreCase).ToList();
-            if (verify)
+            if (verify && records.Length > 0)
                 lock (gate)
                 {
                     cache = mods;
@@ -568,6 +659,8 @@ namespace GT6Launcher
         // Removes a record (the game data is not touched).
         public static void Forget(Launcher launcher, GameMod mod)
         {
+            if (mod == null || string.IsNullOrEmpty(mod.RecordPath))
+                return;
             string dir = Path.GetFullPath(Dir(launcher)).TrimEnd('\\') + "\\", path = Path.GetFullPath(mod.RecordPath);
             if (!path.StartsWith(dir, StringComparison.OrdinalIgnoreCase) || !path.EndsWith(".txt", StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException(L.T("모드 기록 파일이 아닙니다: ") + path);

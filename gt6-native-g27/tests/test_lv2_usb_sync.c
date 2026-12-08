@@ -178,8 +178,24 @@ int main(void)
     assert(gt6_usb_sync_last_ffb_report_ms(s)==110);
     assert(gt6_usb_sync_ffb_tick(s,&pump,0,0,111)==GT6_PUMP_SENT);
     assert(motor.sent==1 && motor.last>0 && motor.peer_completed==1);
-    assert(gt6_usb_sync_ffb_tick(s,&pump,.90f,0,112)==GT6_PUMP_IDLE);
-    assert(motor.stopped==1 && motor.last==0);
+
+    /* Phase 1 -> Phase 2 clock-skew regression: a fresh guest OUT burst stamped
+     * at t=200 while Phase 1 captured now_ms=198 must clamp forward to 200 and
+     * continue producing force without a spurious force_zero() / motor_stop(). */
+    r=gt6_usb_sync_call(s,543,out_regs,200,0);
+    assert(r.handled && r.value>0);
+    assert(gt6_usb_sync_last_ffb_report_ms(s)==200);
+    const int stops_before_skew=motor.stopped;
+    const int sends_before_skew=motor.sent;
+    assert(gt6_usb_sync_ffb_tick(s,&pump,0,0,198)==GT6_PUMP_SENT);
+    assert(motor.stopped==stops_before_skew && motor.sent==sends_before_skew+1 && motor.last>0);
+    assert(gt6_usb_sync_ffb_tick(s,&pump,0,0,208)==GT6_PUMP_SENT);
+    assert(motor.stopped==stops_before_skew && motor.last>0);
+    r=call(s,540,HANDLE,40,48,56,0); /* drain transfer-complete event for t=200 OUT */
+    assert(r.handled && r.value==0 && u64be(40)==GT6_LV2_USB_TRANSFER_COMPLETE);
+
+    assert(gt6_usb_sync_ffb_tick(s,&pump,.90f,0,212)==GT6_PUMP_IDLE);
+    assert(motor.stopped==stops_before_skew+1 && motor.last==0);
     assert(gt6_usb_sync_ffb_enable(s,&pump,0)==GT6_PUMP_IDLE);
     r=call(s,540,HANDLE,40,48,56,0); /* drain transfer-complete event */
     assert(r.handled && r.value==0 && u64be(40)==GT6_LV2_USB_TRANSFER_COMPLETE);

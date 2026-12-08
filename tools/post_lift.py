@@ -352,6 +352,67 @@ def apply_spurs_spus(text):
     return text, n
 
 
+# Issue #17: canonicalize GT6 sound stream lwmutex acquisition order to B (stream+8) -> A (0x01713300).
+# Seven stream methods acquire B -> A; only func_0090B288 (also duplicated in overlapping func_0090B278)
+# and func_0090ACAC acquired A -> B with zero intervening memory accesses, causing an AB-BA deadlock under
+# concurrent host PPU thread scheduling (e.g. pause audio fade vs sound worker).
+SND_LOCK_B288_OLD = (
+    '        ctx->lr = 0x0090B2F8; func_00B03998(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+    '        ctx->gpr[3] = ctx->gpr[22] | ctx->gpr[22];\n'
+    '        ctx->gpr[20] = ctx->gpr[24] | ctx->gpr[24];\n'
+    '        ctx->lr = 0x0090B304; func_00B03998(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+)
+SND_LOCK_B288_NEW = (
+    '        ctx->gpr[3] = ctx->gpr[22] | ctx->gpr[22]; /*GT6_SND_LOCK_ORDER*/\n'
+    '        ctx->lr = 0x0090B304; func_00B03998(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+    '        ctx->gpr[3] = ctx->gpr[26] | ctx->gpr[26];\n'
+    '        ctx->gpr[20] = ctx->gpr[24] | ctx->gpr[24];\n'
+    '        ctx->lr = 0x0090B2F8; func_00B03998(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+)
+SND_LOCK_ACAC_OLD = (
+    '        ctx->gpr[9] = (int64_t)(int32_t)((uint32_t)0x171 << 16);\n'
+    '        ctx->gpr[28] = ctx->gpr[9] + (int64_t)(0x3300);\n'
+    '        ctx->gpr[3] = ctx->gpr[28] | ctx->gpr[28];\n'
+    '        ctx->lr = 0x0090AF68; func_00B03998(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+    '        ctx->gpr[0] = ctx->gpr[24] + (int64_t)(8);\n'
+    '        ctx->gpr[27] = ppc_rldicl(ctx->gpr[0], 0, 32);\n'
+    '        ctx->gpr[3] = ctx->gpr[27] | ctx->gpr[27];\n'
+    '        ctx->lr = 0x0090AF78; func_00B03998(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+)
+SND_LOCK_ACAC_NEW = (
+    '        ctx->gpr[9] = (int64_t)(int32_t)((uint32_t)0x171 << 16); /*GT6_SND_LOCK_ORDER*/\n'
+    '        ctx->gpr[28] = ctx->gpr[9] + (int64_t)(0x3300);\n'
+    '        ctx->gpr[0] = ctx->gpr[24] + (int64_t)(8);\n'
+    '        ctx->gpr[27] = ppc_rldicl(ctx->gpr[0], 0, 32);\n'
+    '        ctx->gpr[3] = ctx->gpr[27] | ctx->gpr[27];\n'
+    '        ctx->lr = 0x0090AF78; func_00B03998(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+    '        ctx->gpr[3] = ctx->gpr[28] | ctx->gpr[28];\n'
+    '        ctx->lr = 0x0090AF68; func_00B03998(ctx); DRAIN_TRAMPOLINE(ctx);\n'
+)
+SND_LOCK_RULES = (
+    (SND_LOCK_B288_OLD, SND_LOCK_B288_NEW),
+    (SND_LOCK_ACAC_OLD, SND_LOCK_ACAC_NEW),
+)
+snd_lock_order_done = 0
+
+
+def apply_sound_stream_lock_order(text):
+    matched = 0
+    for old, new in SND_LOCK_RULES:
+        already = text.count(new)
+        pending = text.count(old)
+        if already and pending:
+            raise ValueError('partially patched /*GT6_SND_LOCK_ORDER*/')
+        if pending:
+            text = text.replace(old, new)
+            matched += pending
+        else:
+            matched += already
+    if text.count('/*GT6_SND_LOCK_ORDER*/') != matched:
+        raise ValueError('moved or partial /*GT6_SND_LOCK_ORDER*/')
+    return text, matched
+
+
 args = sys.argv[1:]
 trace = set()
 if '--trace' in args:
@@ -417,6 +478,8 @@ for p in sorted(glob.glob(os.path.join(d, 'ppu_recomp_*.cpp'))):
     crs_reloc_done += crs_reloc_count
     t, scene_interval_count = apply_scene_interval(t)
     scene_interval_done += scene_interval_count
+    t, snd_lock_count = apply_sound_stream_lock_order(t)
+    snd_lock_order_done += snd_lock_count
     for m in list(TRACE_BLOCK.finditer(t)):
         f = m.group(1)
         if f not in trace:
@@ -473,6 +536,8 @@ if crs_reloc_done != 1:
     raise SystemExit(f'GT6_CRS_RELOC: expected the one comparison of func_00C8CD90, found {crs_reloc_done}')
 if scene_interval_done != 3:
     raise SystemExit(f'GT6_SCENE_INTERVAL: expected the three interval sites (func_001F90FC x2 + func_005F0DB0), found {scene_interval_done}')
+if snd_lock_order_done != 3:
+    raise SystemExit(f'GT6_SND_LOCK_ORDER: expected three lock-order sites (func_0090B288 x2 + func_0090ACAC), found {snd_lock_order_done}')
 if trace - traced:
     raise SystemExit('not lifted function entries: ' + ', '.join(sorted(trace - traced)))
 if tail_calls:

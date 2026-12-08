@@ -179,8 +179,9 @@ static inline int gt6_is_known_universal_wheel(uint16_t vendor, uint16_t product
     }
 }
 
-/* Known standalone USB racing auxiliaries (pedals, H-shifters) that merge into
- * the primary wheelbase (steer = none) and must never hijack FFB ownership. */
+/* Known standalone USB racing auxiliaries (pedals, H-shifters, handbrakes)
+ * that merge into the primary wheelbase (steer = none) and must never hijack
+ * FFB ownership. */
 static inline int gt6_is_known_aux_device(uint16_t vendor, uint16_t product)
 {
     switch (vendor) {
@@ -197,6 +198,8 @@ static inline int gt6_is_known_aux_device(uint16_t vendor, uint16_t product)
         }
     case 0x4785u: /* ODDOR-GEAR USB H-Shifter */
         return product == 0x7353u;
+    case 0x1a86u: /* Velbootix standalone USB handbrake */
+        return product == 0xb2e5u;
     default:
         return 0;
     }

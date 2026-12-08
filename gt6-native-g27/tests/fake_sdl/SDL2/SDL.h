@@ -15,6 +15,7 @@ typedef struct _SDL_Haptic { int alive; } SDL_Haptic;
 #define SDL_HAPTIC_CONSTANT (1u << 0)
 #define SDL_HAPTIC_GAIN (1u << 12)
 #define SDL_HAPTIC_AUTOCENTER (1u << 13)
+#define SDL_HAPTIC_STATUS (1u << 14)
 #define SDL_HAPTIC_POLAR 0
 #define SDL_HAPTIC_CARTESIAN 1
 #define SDL_HAPTIC_STEERING_AXIS 3
@@ -42,6 +43,7 @@ int SDL_HapticNewEffect(SDL_Haptic *haptic, SDL_HapticEffect *effect);
 int SDL_HapticUpdateEffect(SDL_Haptic *haptic, int id, SDL_HapticEffect *effect);
 int SDL_HapticRunEffect(SDL_Haptic *haptic, int id, Uint32 iterations);
 int SDL_HapticStopEffect(SDL_Haptic *haptic, int id);
+int SDL_HapticGetEffectStatus(SDL_Haptic *haptic, int id);
 void SDL_HapticDestroyEffect(SDL_Haptic *haptic, int id);
 void SDL_HapticClose(SDL_Haptic *haptic);
 Uint32 SDL_GetTicks(void);

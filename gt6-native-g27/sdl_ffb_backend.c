@@ -3,6 +3,7 @@
 #include "ffb_pump.h"
 #include "perf_metrics.h"
 #include <SDL2/SDL.h>
+#include <stdio.h>
 #include <string.h>
 
 static unsigned char ascii_lower(unsigned char c)
@@ -50,6 +51,10 @@ static int sdl_ffb_setup_haptic(Gt6SdlFfbBackend *b, SDL_Haptic *h)
         gt6_sdl_ffb_close(b);
         return -1;
     }
+    b->status_supported = (supported & SDL_HAPTIC_STATUS) != 0u ? 1u : 0u;
+    b->last_status_ms = 0u;
+    b->run_after_update = 0u;
+    b->checked_live_update = 0u;
     if (supported & SDL_HAPTIC_AUTOCENTER)
         (void)SDL_HapticSetAutocenter(b->haptic, 0);
     if (supported & SDL_HAPTIC_GAIN)
@@ -162,6 +167,8 @@ void gt6_sdl_ffb_stop(void *context)
     b->applied_level = 0;
     b->applied_duration_ms = 0;
     b->effect_started_ms = 0;
+    b->last_status_ms = 0;
+    b->checked_live_update = 0;
 }
 
 void gt6_sdl_ffb_close(Gt6SdlFfbBackend *b)
@@ -209,20 +216,41 @@ int gt6_sdl_ffb_send(void *context, int16_t level, uint32_t duration_ms)
     const Uint32 iterations = (duration_ms == infinite_ms)
                                   ? SDL_HAPTIC_INFINITY
                                   : 1u;
+    const uint32_t renew_ms = (duration_ms == infinite_ms)
+                                  ? (uint32_t)GT6_SDL_NATIVE_DURATION_MS
+                                  : duration_ms;
     const int needs_update = !b->running || b->applied_level != level ||
                              b->applied_duration_ms != duration_ms;
     int needs_run = !b->running ||
-                    (duration_ms != infinite_ms &&
-                     (uint32_t)(time - b->effect_started_ms) >= duration_ms * 3u / 4u);
+                    ((uint32_t)(time - b->effect_started_ms) >= renew_ms * 3u / 4u);
     const int sign_flip = b->running &&
                           ((b->applied_level > 0 && level < 0) ||
                            (b->applied_level < 0 && level > 0));
+    /* Poll playback liveness at <= 5 Hz when supported so effects silently
+     * stopped by DirectInput/HID-PID drivers recover automatically. */
+    if (b->running && b->status_supported && !needs_run &&
+        (uint32_t)(time - b->last_status_ms) >= 200u) {
+        const int st = SDL_HapticGetEffectStatus(b->haptic, b->effect_id);
+        b->last_status_ms = time;
+        if (st == 0) {
+            static unsigned s_status_restart_logs = 0;
+            if (s_status_restart_logs < 8u) {
+                ++s_status_restart_logs;
+                fprintf(stderr,
+                        "[gt6-native-usb] FFB effect stopped by driver; restarting playback\n");
+            }
+            b->running = 0;
+            needs_run = 1;
+        }
+    }
     /* When a driver requires Stop -> Update -> Run (latched after its first
-     * DIERR_EFFECTPLAYING), throttle non-zero same-sign updates to >= 16 ms
-     * (60 Hz) while allowing STOP, zeroing, arming, and sign flips immediately. */
-    if (b->stop_before_update && b->running && needs_update && !sign_flip &&
-        !needs_run && (uint32_t)(time - (uint32_t)b->last_update_ms) < 16u) {
-        return 0;
+     * DIERR_EFFECTPLAYING), enforce >= 16 ms on same-sign updates and >= 8 ms
+     * even on sign flips to avoid rapid Stop -> Update -> Run storms during
+     * ABS/brake oscillations, while STOP, zeroing, and re-arm run immediately. */
+    if (b->stop_before_update && b->running && needs_update && !needs_run) {
+        const uint32_t min_ms = sign_flip ? 8u : 16u;
+        if ((uint32_t)(time - (uint32_t)b->last_update_ms) < min_ms)
+            return 0;
     }
     SDL_HapticEffect effect;
     if (needs_update)
@@ -264,6 +292,23 @@ int gt6_sdl_ffb_send(void *context, int16_t level, uint32_t duration_ms)
             } else {
                 failed = 1;
             }
+        } else if (was_running && !b->stop_before_update && !needs_run) {
+            if (b->run_after_update) {
+                needs_run = 1;
+            } else if (b->status_supported &&
+                       (!b->checked_live_update ||
+                        (sign_flip && (uint32_t)(time - b->last_status_ms) >= 50u))) {
+                const int st = SDL_HapticGetEffectStatus(b->haptic, b->effect_id);
+                b->last_status_ms = time;
+                b->checked_live_update = 1;
+                if (st == 0) {
+                    fprintf(stderr,
+                            "[gt6-native-usb] driver stopped effect on live update; latching restart-after-update\n");
+                    b->run_after_update = 1;
+                    b->running = 0;
+                    needs_run = 1;
+                }
+            }
         }
     }
     if (!failed && needs_run) {
@@ -278,11 +323,16 @@ int gt6_sdl_ffb_send(void *context, int16_t level, uint32_t duration_ms)
             b->applied_level = 0;
             b->applied_duration_ms = 0;
             b->effect_started_ms = 0;
+            b->last_status_ms = 0;
+            b->checked_live_update = 0;
         }
         return -1;
     }
     if (needs_update) b->last_update_ms = (uint64_t)time;
-    if (needs_run) b->effect_started_ms = time;
+    if (needs_run) {
+        b->effect_started_ms = time;
+        b->last_status_ms = time;
+    }
     b->applied_level = level;
     b->applied_duration_ms = duration_ms;
     b->running = 1;

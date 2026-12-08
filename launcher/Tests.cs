@@ -24,6 +24,7 @@ namespace GT6Launcher
                 TestBatSetParsing(root);
                 TestWheelOverrides(root);
                 TestWheelL10n();
+                TestBakedPdipfsDetection(root);
                 return 0;
             }
             finally
@@ -157,6 +158,76 @@ namespace GT6Launcher
             {
                 L.English = saved;
             }
+        }
+
+        static void WriteSizedFile(string path, long size)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(path));
+            using (var fs = new FileStream(path, FileMode.Create, FileAccess.Write, FileShare.None))
+                fs.SetLength(size);
+        }
+
+        static void TestBakedPdipfsDetection(string root)
+        {
+            // 1. Missing USRDIR must return empty without throwing.
+            string missing = Path.Combine(root, "pdipfs_missing");
+            Check(GameMods.DetectBakedPdipfsSignatures(missing).Count == 0, "missing USRDIR must report no baked signatures");
+            Check(GameMods.BakedPdipfsWarning(missing) == null, "missing USRDIR must produce no warning");
+
+            // 2. Pure vanilla BCES01893 v1.22 (K\4D + 9\H4\MS 573,876 B) must report clean.
+            string vanillaRoot = Path.Combine(root, "pdipfs_vanilla");
+            var lVanilla = new Launcher(vanillaRoot);
+            string vanillaUsr = Path.Combine(lVanilla.TitleDir, "USRDIR");
+            WriteSizedFile(Path.Combine(vanillaUsr, "PDIPFS\\K\\4D"), 160);
+            WriteSizedFile(Path.Combine(vanillaUsr, "PDIPFS\\9\\H4\\MS"), GameMods.VanillaTocSize);
+            Check(GameMods.DetectBakedPdipfsSignatures(vanillaUsr).Count == 0, "pure vanilla PDIPFS must report zero baked signatures");
+            Check(GameMods.BakedPdipfsWarning(vanillaUsr) == null, "pure vanilla PDIPFS must return null warning");
+            Check(GameMods.List(lVanilla, false).Count == 0, "pure vanilla launcher must list zero game mods");
+
+            // 3. Baked Spec II + Career Mod inside USRDIR\PDIPFS with no mods\.game\ records.
+            string bakedRoot = Path.Combine(root, "pdipfs_baked");
+            var lBaked = new Launcher(bakedRoot);
+            string bakedUsr = Path.Combine(lBaked.TitleDir, "USRDIR");
+            WriteSizedFile(Path.Combine(bakedUsr, "PDIPFS\\K\\4D"), 160);
+            WriteSizedFile(Path.Combine(bakedUsr, "PDIPFS\\9\\H4\\MS"), GameMods.VanillaTocSize);
+            WriteSizedFile(Path.Combine(bakedUsr, "PDIPFS\\9\\9J\\S9"), 679510);
+            WriteSizedFile(Path.Combine(bakedUsr, "PDIPFS\\9\\TZ\\UQ"), 315391);
+            WriteSizedFile(Path.Combine(bakedUsr, "PDIPFS\\9\\V7\\4W"), 283648);
+            List<string> hits = GameMods.DetectBakedPdipfsSignatures(bakedUsr);
+            Check(hits.Count == 3, "baked Spec II + Career must report 3 signatures, got " + hits.Count);
+            Check(hits.Contains("PDIPFS\\9\\9J\\S9") && hits.Contains("PDIPFS\\9\\TZ\\UQ") && hits.Contains("PDIPFS\\9\\V7\\4W"),
+                  "baked signature list must include 9J\\S9, TZ\\UQ and V7\\4W");
+            List<GameMod> listed = GameMods.List(lBaked, true);
+            Check(listed.Count == 1 && listed[0].Complete && listed[0].Files == 3, "GameMods.List must auto-surface baked PDIPFS mod");
+            Check(listed[0].Name.IndexOf("Spec II", StringComparison.OrdinalIgnoreCase) >= 0 &&
+                  listed[0].Name.IndexOf("Career", StringComparison.OrdinalIgnoreCase) >= 0,
+                  "auto-detected baked mod name should identify Spec II and Career");
+            bool savedLang = L.English;
+            try
+            {
+                L.English = true;
+                string enWarn = GameMods.BakedPdipfsWarning(bakedUsr);
+                Check(enWarn != null && enWarn.IndexOf("Mods contained in the game data", StringComparison.Ordinal) >= 0 &&
+                      enWarn.IndexOf("PDIPFS\\9\\9J\\S9", StringComparison.Ordinal) >= 0,
+                      "English baked warning must translate via L.T and include signature");
+                L.English = false;
+                string koWarn = GameMods.BakedPdipfsWarning(bakedUsr);
+                Check(koWarn != null && koWarn.IndexOf("\uAC8C\uC784 \uB370\uC774\uD130", StringComparison.Ordinal) >= 0 &&
+                      koWarn.IndexOf("PDIPFS\\9\\9J\\S9", StringComparison.Ordinal) >= 0,
+                      "Korean baked warning must stay Korean and include signature");
+            }
+            finally
+            {
+                L.English = savedLang;
+            }
+
+            // 4. Non-vanilla K\4D when vanilla 9\H4\MS is missing or altered.
+            string altTocRoot = Path.Combine(root, "pdipfs_alttoc");
+            string altUsr = Path.Combine(altTocRoot, "USRDIR");
+            WriteSizedFile(Path.Combine(altUsr, "PDIPFS\\K\\4D"), 160);
+            WriteSizedFile(Path.Combine(altUsr, "PDIPFS\\9\\H4\\MS"), 123456);
+            List<string> altHits = GameMods.DetectBakedPdipfsSignatures(altUsr);
+            Check(altHits.Count == 1 && altHits[0] == "PDIPFS\\K\\4D", "non-vanilla K\\4D vs altered 9\\H4\\MS must flag PDIPFS\\K\\4D");
         }
     }
 }

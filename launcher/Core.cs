@@ -782,6 +782,12 @@ namespace GT6Launcher
             };
             var record = new StringBuilder();
             record.AppendLine(DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss") + " start " + build.Key + " " + build.ExeName + " (" + build.BatName + ": " + build.Env.Count + " set, " + build.Unset.Count + " removed)");
+            if (overlay == null)
+            {
+                List<string> baked = GameMods.DetectBakedPdipfsSignatures(Path.Combine(launcher.TitleDir, "USRDIR"));
+                if (baked.Count > 0)
+                    record.AppendLine("    WARNING: baked PDIPFS mod detected in USRDIR\\PDIPFS (" + string.Join(", ", baked) + "); PS3_USRDIR_OVERLAY is off, so disabling launcher mods does not revert mods installed directly into USRDIR\\PDIPFS");
+            }
             info.EnvironmentVariables["GT6_CPU_CHECK_QUIET"] = "1";   // ([GT6 0232]) the exe's own CPU check only reports (exit code + a line); Diagnosis explains it
             foreach (string name in build.Unset)
                 info.EnvironmentVariables.Remove(name);
