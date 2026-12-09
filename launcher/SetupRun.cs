@@ -2108,7 +2108,7 @@ namespace GT6Launcher
             {
                 string[] raw = errTail.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
                 var picked = new List<string>();
-                for (int i = raw.Length - 1; i >= 0 && picked.Count < 3; i--)
+                for (int i = raw.Length - 1; i >= 0 && picked.Count < 10; i--)
                 {
                     string line = raw[i].Trim();
                     if (line.Length == 0)
@@ -2121,7 +2121,7 @@ namespace GT6Launcher
                 }
                 if (picked.Count == 0)
                 {
-                    for (int i = Math.Max(0, raw.Length - 3); i < raw.Length; i++)
+                    for (int i = Math.Max(0, raw.Length - 10); i < raw.Length; i++)
                     {
                         string line = raw[i].Trim();
                         if (line.Length > 0)
@@ -2152,8 +2152,24 @@ namespace GT6Launcher
             {
                 sb.Append("\n").Append(diag.Advice);
             }
+            if (status == 0xC0000409u)
+                sb.Append("\nA Windows fail-fast exit can leave no line in the game's own log. Please attach logs\\launcher\\setup_game_err.txt and setup_game_err.prev.txt to your GitHub issue together with the \"Application Error\" entry for GT6Recomp.exe from the Windows Event Viewer (Windows Logs > Application).");
             sb.Append("\nLogs: logs\\launcher\\setup_game_err.txt (previous run saved to setup_game_err.prev.txt).");
             return sb.ToString();
+        }
+
+        // The environment additions of the headless first-start merge run (testable without a process).
+        internal static void ApplyMergeRunEnvironment(Dictionary<string, string> environment)
+        {
+            environment.Remove("PS3_USRDIR_OVERLAY");   // no mod may stand in while the game merges its own files
+            environment.Remove("PS3_FSLOG");            // set at all (the bat's "0" too) = a line for every file operation
+            environment.Remove("PS3_VERBOSE");
+            environment["GT6_DATA_INSTALL"] = "1";      // signal headless first-start data merge mode
+            environment["GT6_CPU_CHECK_QUIET"] = "1";   // ([GT6 0232]) the exe's own CPU check reports by its exit code, no message box here
+            environment["PS3_STDIO_UNBUFFERED"] = "1"; // every game line at once: a Windows fail-fast exit (0xC0000409) loses the buffered tail (public issue #66)
+            environment["PS3_MUTE"] = "1";
+            environment["PAD_NO_KEYBOARD"] = "1";        // what the user types meanwhile goes elsewhere
+            environment["PS3_OSK_TEXT"] = "Player";      // and no text box can open
         }
 
         // 8. The game's own installation: on a first start it merges the update packages' patch folders into its data
@@ -2188,14 +2204,7 @@ namespace GT6Launcher
                 environment.Remove(name);
             foreach (KeyValuePair<string, string> pair in build.Env)
                 environment[pair.Key] = pair.Value;
-            environment.Remove("PS3_USRDIR_OVERLAY");   // no mod may stand in while the game merges its own files
-            environment.Remove("PS3_FSLOG");            // set at all (the bat's "0" too) = a line for every file operation
-            environment.Remove("PS3_VERBOSE");
-            environment["GT6_DATA_INSTALL"] = "1";      // signal headless first-start data merge mode
-            environment["GT6_CPU_CHECK_QUIET"] = "1";   // ([GT6 0232]) the exe's own CPU check reports by its exit code, no message box here
-            environment["PS3_MUTE"] = "1";
-            environment["PAD_NO_KEYBOARD"] = "1";        // what the user types meanwhile goes elsewhere
-            environment["PS3_OSK_TEXT"] = "Player";      // and no text box can open
+            ApplyMergeRunEnvironment(environment);
             Note("game installation: " + start + " patch files, " + build.ExeName);
             using (Child game = Child.Start(build.Exe, "", launcher.Dir, null, true, environment, outPath, errPath))
             {

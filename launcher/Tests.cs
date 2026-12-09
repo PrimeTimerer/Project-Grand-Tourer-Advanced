@@ -28,6 +28,10 @@ namespace GT6Launcher
                 TestDiagnosis0xC0000409();
                 TestSetupLogRotationOnRetry(root);
                 TestMergeErrorFormattingAndRecovery(root);
+                TestMergeRunEnvironment();
+                TestMergeFailureTailAndEventViewer(root);
+                TestAudioBufferFloorInBatSamples(root);
+                TestAudioBufferFloorInPackageBat();
                 return 0;
             }
             finally
@@ -318,6 +322,83 @@ namespace GT6Launcher
             Check(!File.Exists(statePath), "ResetMergeFailureState must remove merge failure state file");
             Check(!SetupRunner.RecordMergeFailure(statePath, 10291, 0),
                   "after reset, first failure must start streak back at 1");
+        }
+
+        // Public issue #66: the headless merge run must write every game line at once (a fail-fast exit loses the buffered tail).
+        static void TestMergeRunEnvironment()
+        {
+            var env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            env["PS3_FSLOG"] = "1";
+            SetupRunner.ApplyMergeRunEnvironment(env);
+            string v;
+            Check(env.TryGetValue("PS3_STDIO_UNBUFFERED", out v) && v == "1", "merge run environment must set PS3_STDIO_UNBUFFERED=1");
+            Check(env.TryGetValue("GT6_DATA_INSTALL", out v) && v == "1", "merge run environment must set GT6_DATA_INSTALL=1");
+            Check(!env.ContainsKey("PS3_FSLOG"), "merge run environment must remove PS3_FSLOG");
+        }
+
+        static void TestMergeFailureTailAndEventViewer(string root)
+        {
+            var lines = new List<string>();
+            for (int i = 1; i <= 12; i++)
+                lines.Add("tail line number " + i.ToString("D2"));
+            string tail = string.Join("\n", lines.ToArray()) + "\n";
+            string dir = Path.Combine(root, "tailcheck");
+            string failFast = SetupRunner.FormatGameInstallFailure(unchecked((int)0xC0000409), tail, 100, 90, false, dir);
+            for (int i = 3; i <= 12; i++)
+                Check(failFast.IndexOf("tail line number " + i.ToString("D2"), StringComparison.Ordinal) >= 0, "failure message must show tail line " + i);
+            Check(failFast.IndexOf("tail line number 01", StringComparison.Ordinal) < 0 &&
+                  failFast.IndexOf("tail line number 02", StringComparison.Ordinal) < 0,
+                  "failure message must show only the last 10 tail lines");
+            Check(failFast.IndexOf("setup_game_err.txt", StringComparison.Ordinal) >= 0 &&
+                  failFast.IndexOf("setup_game_err.prev.txt", StringComparison.Ordinal) >= 0 &&
+                  failFast.IndexOf("Event Viewer", StringComparison.Ordinal) >= 0 &&
+                  failFast.IndexOf("Application Error", StringComparison.Ordinal) >= 0,
+                  "0xC0000409 failure message must ask for both logs and the Event Viewer Application Error entry");
+            string other = SetupRunner.FormatGameInstallFailure(1, tail, 100, 90, false, dir);
+            Check(other.IndexOf("Event Viewer", StringComparison.Ordinal) < 0, "other exit codes must not mention the Event Viewer");
+            Check(other.IndexOf("tail line number 12", StringComparison.Ordinal) >= 0, "other exit codes must still show the tail");
+        }
+
+        // Public issue #59: patch 0136 made 60 ms the audio buffer default; a bat that sets less defeats it.
+        const int AudioBufferFloorMs = 60;
+
+        static bool AudioBufferBelowFloor(GameBuild b)
+        {
+            string v;
+            int ms;
+            return b.Env.TryGetValue("PS3_AUDIO_BUF_MS", out v) && int.TryParse(v, out ms) && ms < AudioBufferFloorMs;
+        }
+
+        static GameBuild ReadBatSample(string root, string name, string setLine)
+        {
+            string dir = Path.Combine(root, name);
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "PLAY_GT6.bat"), string.Join("\r\n", new[]
+            {
+                "@echo off",
+                setLine,
+                "\"%~dp0GT6Recomp.exe\" >\"logs\\play_out.txt\" 2>\"logs\\play_err.txt\""
+            }), new UTF8Encoding(false));
+            return GameBuild.Read(new Launcher(dir), "release");
+        }
+
+        static void TestAudioBufferFloorInBatSamples(string root)
+        {
+            Check(AudioBufferBelowFloor(ReadBatSample(root, "abuf40", "set \"PS3_AUDIO_BUF_MS=40\"")), "set PS3_AUDIO_BUF_MS=40 must be below the 60 ms floor");
+            Check(!AudioBufferBelowFloor(ReadBatSample(root, "abuf60", "set \"PS3_AUDIO_BUF_MS=60\"")), "set PS3_AUDIO_BUF_MS=60 must be fine");
+            Check(!AudioBufferBelowFloor(ReadBatSample(root, "abufnone", "rem no audio setting")), "a bat without PS3_AUDIO_BUF_MS must be fine");
+        }
+
+        // A PLAY_GT6.bat lying beside the running launcher (a package; absent in the build folder) must not set less than 60 ms.
+        static void TestAudioBufferFloorInPackageBat()
+        {
+            string dir = AppDomain.CurrentDomain.BaseDirectory.TrimEnd('\\');
+            if (!File.Exists(Path.Combine(dir, "PLAY_GT6.bat")))
+                return;
+            GameBuild b = GameBuild.Read(new Launcher(dir), "release");
+            string v;
+            b.Env.TryGetValue("PS3_AUDIO_BUF_MS", out v);
+            Check(!AudioBufferBelowFloor(b), "the package PLAY_GT6.bat must not set PS3_AUDIO_BUF_MS below 60 (is " + v + ")");
         }
     }
 }

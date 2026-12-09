@@ -1,0 +1,385 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index c963177..e80b7d9 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -4776,9 +4776,11 @@ static u32 ld_ww_harvest_locked(const u8* p, u32 n)
+                         const u32 nsub = (c1 - c0 + 1u) * 16u;
+                         u8 want[256];
+                         for (u32 b = c0; b <= c1; b++) {
+-                            const u16 m = ld_ww_block_predicted(b, fr);
++                            u16 done = 0;
++                            for (u32 s = 0; s < 16u; s++) if (g_ww_sub_epoch[b * 16u + s] == ep) done |= (u16)(1u << s);
++                            const u16 m = rsx_ww_sub_scan_mask(ld_ww_block_predicted(b, fr), b == mb ? ask : (u16)0, done);
+                             for (u32 s = 0; s < 16u; s++)
+-                                want[(b - c0) * 16u + s] = (u8)((m >> s & 1u) && g_ww_sub_epoch[b * 16u + s] != ep);
++                                want[(b - c0) * 16u + s] = (u8)(m >> s & 1u);
+                         }
+                         { const u32 gap = c0 == c1 ? 1u : mode >= 3 ? 15u : 3u;
+                           int last = -1;
+diff --git a/libs/video/rsx_write_watch_plan.h b/libs/video/rsx_write_watch_plan.h
+index 9fccf29..a305de7 100644
+--- a/libs/video/rsx_write_watch_plan.h
++++ b/libs/video/rsx_write_watch_plan.h
+@@ -18,4 +18,12 @@ static int rsx_ww_widen_first_block(uint32_t first, uint32_t end,
+         if (block_epochs[b] == epoch) return 0;
+     return 1;
+ }
++/* [GT6 0137] Sub-blocks of one 1,024-page block that a harvest must scan: the ones predicted from the last frames
++ * plus the ones this (possibly trimmed) request asks about, minus those already scanned in this epoch (done).
++ * 16 sub-blocks, one bit each. */
++static inline uint16_t rsx_ww_sub_scan_mask(uint16_t predicted, uint16_t ask, uint16_t done)
++{
++    /* The trimmed request of a multi-block ask never registered its bits in the block's prediction mask. */
++    return (uint16_t)((predicted | ask) & ~done);
++}
+ #endif
+diff --git a/runtime/platform/ps3_stdio.c b/runtime/platform/ps3_stdio.c
+index 994da63..ca698d6 100644
+--- a/runtime/platform/ps3_stdio.c
++++ b/runtime/platform/ps3_stdio.c
+@@ -73,11 +73,29 @@ static void ps3_stdio_at_exit(void)
+     ps3_stdio_flush();
+ }
+ 
+-/* abort(): flush, then whatever was installed before. Returning lets abort()
+- * end the process as it would have. */
++/* [GT6 0137] abort(): flush what the run printed before, say that abort() was
++ * called and from where (return addresses as offsets from the main module, the
++ * same " rvas:" format as main.cpp's fatal log), flush that too, then whatever
++ * was installed before. Returning lets abort() end the process as it would
++ * have (0xC0000409 on Windows). Runs in buffered and unbuffered mode alike. */
+ static void ps3_stdio_on_abort(int sig)
+ {
+     ps3_stdio_flush_crash();
++    fprintf(stderr, "[gt6-fatal] abort() called (tid=%lu)", (unsigned long)GetCurrentThreadId());
++#ifdef _WIN32
++    {
++        void* frames[20];
++        const USHORT n = CaptureStackBackTrace(1, 20, frames, NULL);
++        const HMODULE hmod = GetModuleHandleA(NULL);
++        const uintptr_t mod = (uintptr_t)hmod;
++        fprintf(stderr, " rvas:");
++        for (USHORT i = 0; i < n && i < 16; i++)
++            fprintf(stderr, " %llX", (unsigned long long)((uintptr_t)frames[i] - mod));
++    }
++#endif
++    fprintf(stderr, "\n");
++    if (__atomic_load_n(&s_buffered, __ATOMIC_ACQUIRE)) ps3_stdio_flush_crash();
++    else ps3_stdio_flush();
+     if (s_prev_abort && s_prev_abort != SIG_DFL && s_prev_abort != SIG_IGN)
+         s_prev_abort(sig);
+ }
+@@ -106,6 +124,13 @@ static unsigned ps3_stdio_env_ms(const char* name, unsigned def)
+     return (unsigned)v;
+ }
+ 
++/* [GT6 0137] every init path installs the abort() reporter. */
++static void ps3_stdio_install_abort(void)
++{
++    void (*prev)(int) = signal(SIGABRT, ps3_stdio_on_abort);
++    s_prev_abort = (prev == SIG_ERR) ? NULL : prev;
++}
++
+ void ps3_stdio_init(void)
+ {
+     if (__atomic_exchange_n(&s_init_done, 1, __ATOMIC_ACQ_REL)) return;
+@@ -113,12 +138,13 @@ void ps3_stdio_init(void)
+     const char* unbuf = getenv("PS3_STDIO_UNBUFFERED");
+     if (unbuf && unbuf[0] == '1') {
+         setvbuf(stdout, NULL, _IONBF, 0);
++        ps3_stdio_install_abort();
+         return;
+     }
+ 
+     s_flush_ms = ps3_stdio_env_ms("PS3_STDIO_FLUSH_MS", PS3_STDIO_FLUSH_MS_DEFAULT);
+     s_wake = CreateEventA(NULL, FALSE, FALSE, NULL);
+-    if (!s_wake) { setvbuf(stdout, NULL, _IONBF, 0); return; }
++    if (!s_wake) { setvbuf(stdout, NULL, _IONBF, 0); ps3_stdio_install_abort(); return; }
+ 
+     /* setvbuf on a stream that has been written to: flush first, which is
+      * what the C libraries this builds against need to switch modes cleanly
+@@ -133,14 +159,14 @@ void ps3_stdio_init(void)
+         setvbuf(stdout, NULL, _IONBF, 0);
+         setvbuf(stderr, NULL, _IONBF, 0);
+         fprintf(stderr, "[stdio] flush thread failed to start; stdout/stderr unbuffered\n");
++        ps3_stdio_install_abort();
+         return;
+     }
+     CloseHandle(t);
+     __atomic_store_n(&s_buffered, 1, __ATOMIC_RELEASE);
+ 
+     atexit(ps3_stdio_at_exit);
+-    void (*prev)(int) = signal(SIGABRT, ps3_stdio_on_abort);
+-    s_prev_abort = (prev == SIG_ERR) ? NULL : prev;
++    ps3_stdio_install_abort();
+     s_prev_filter = SetUnhandledExceptionFilter(ps3_stdio_on_crash);
+ 
+     fprintf(stderr, "[stdio] stdout/stderr buffered (%u KB each), flushed every %u ms"
+diff --git a/runtime/platform/ps3_stdio.h b/runtime/platform/ps3_stdio.h
+index 125835bd..9edde05 100644
+--- a/runtime/platform/ps3_stdio.h
++++ b/runtime/platform/ps3_stdio.h
+@@ -27,6 +27,11 @@
+  * stream's lines stay in order, but within one flush interval a stdout line
+  * and a stderr line can come out in either order.
+  *
++ * [GT6 0137] In both modes abort() (SIGABRT) first flushes, then prints one
++ * "[gt6-fatal] abort() called (tid=N) rvas: ..." line to stderr (return
++ * addresses as offsets from the main module; no rvas off Windows), flushes
++ * again and chains to the previous handler, so an abort leaves a reason line.
++ *
+  * ppu_run() calls ps3_stdio_init(). A host may call it earlier itself, to
+  * cover its own startup output; later calls do nothing.
+  */
+diff --git a/tests/test_rsx_0137_fixes.c b/tests/test_rsx_0137_fixes.c
+new file mode 100644
+index 0000000..c0de015
+--- /dev/null
++++ b/tests/test_rsx_0137_fixes.c
+@@ -0,0 +1,77 @@
++/* [GT6 0137] Write-watch sub-block scan set after the 0136 trim.
++ * Build: clang-cl /std:c11 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/libs/video
++ *        ps3recomp/tests/test_rsx_0137_fixes.c /Fe:test_rsx_0137_fixes.exe */
++#include <stdio.h>
++#include <stdint.h>
++#include "../libs/video/rsx_write_watch_plan.h"
++
++static int g_pass, g_total;
++#define CHECK(c) do { g_total++; if (c) g_pass++; else printf("FAIL line %d: %s\n", __LINE__, #c); } while (0)
++
++#define SUB 64u
++static uint16_t mask_bits(uint32_t pg0, uint32_t pg1)  /* same arithmetic as ld_ww_mask_bits */
++{
++    const uint32_t s0 = (pg0 & 1023u) / SUB, s1 = ((pg1 - 1u) & 1023u) / SUB;
++    return (uint16_t)(((1u << (s1 - s0 + 1u)) - 1u) << s0);
++}
++/* The trim of ld_ww_harvest_locked: skip leading and trailing pages already harvested in this epoch. */
++static int trim(const uint32_t* page_epoch, uint32_t ep, uint32_t* pg0, uint32_t* pg1)
++{
++    uint32_t pg = *pg0;
++    while (pg < *pg1 && page_epoch[pg] == ep) pg++;
++    if (pg == *pg1) return 0;
++    uint32_t e = *pg1;
++    while (e > pg && page_epoch[e - 1u] == ep) e--;
++    *pg0 = pg; *pg1 = e;
++    return 1;
++}
++static uint32_t pe[2048];
++
++int main(void)
++{
++    const uint32_t ep = 5;
++    { const uint32_t be[8] = {0}; CHECK(rsx_ww_widen_first_block(10, 20, 1024, ep, be, 8)); }  /* header sanity */
++    /* A: asked [1000,1100) spans blocks 0 and 1; pages 0..1023 harvested already -> trimmed to [1024,1100) in block 1.
++     * The block-1 mask never got this request's bits (predicted = 0): its sub-blocks 0 and 1 must still be scanned. */
++    for (uint32_t i = 0; i < 2048; i++) pe[i] = 0;
++    for (uint32_t i = 0; i < 1024; i++) pe[i] = ep;
++    uint32_t a0 = 1000, a1 = 1100;
++    CHECK(trim(pe, ep, &a0, &a1) && a0 == 1024 && a1 == 1100);
++    uint16_t ask = mask_bits(a0, a1);
++    CHECK(ask == 0x0003);
++    CHECK((rsx_ww_sub_scan_mask(0, ask, 0) & ask) == ask);
++
++    /* B: trailing-only trim: [1000,1100) with block 1's first 76 pages harvested -> [1000,1024) in block 0 */
++    for (uint32_t i = 0; i < 2048; i++) pe[i] = 0;
++    for (uint32_t i = 1024; i < 1100; i++) pe[i] = ep;
++    a0 = 1000; a1 = 1100;
++    CHECK(trim(pe, ep, &a0, &a1) && a0 == 1000 && a1 == 1024);
++    ask = mask_bits(a0, a1);
++    CHECK(ask == 0x8000);
++    CHECK((rsx_ww_sub_scan_mask(0, ask, 0) & ask) == ask);
++
++    /* C: originally one block, predicted already holds the ask: unchanged result */
++    ask = mask_bits(64, 200);
++    CHECK(ask == 0x000E);
++    CHECK(rsx_ww_sub_scan_mask(0x000E, ask, 0) == 0x000E);
++    CHECK(rsx_ww_sub_scan_mask(0x00FE, ask, 0) == 0x00FE);   /* extra predicted sub-blocks stay */
++    CHECK(rsx_ww_sub_scan_mask(0x000E, ask, 0x0002) == 0x000C); /* done ones are skipped */
++
++    /* D: nothing trimmed */
++    for (uint32_t i = 0; i < 2048; i++) pe[i] = 0;
++    a0 = 300; a1 = 700;
++    CHECK(trim(pe, ep, &a0, &a1) && a0 == 300 && a1 == 700);
++    ask = mask_bits(a0, a1);
++    CHECK((rsx_ww_sub_scan_mask(0, ask, 0) & ask) == ask);
++
++    /* E: everything harvested already: trim says nothing to do, and a done-all block scans nothing */
++    for (uint32_t i = 0; i < 2048; i++) pe[i] = ep;
++    a0 = 1000; a1 = 1100;
++    CHECK(!trim(pe, ep, &a0, &a1));
++    CHECK(rsx_ww_sub_scan_mask(0x00FF, 0x0003, 0xFFFF) == 0);
++    /* F: ask bits that are done are not scanned again */
++    CHECK(rsx_ww_sub_scan_mask(0, 0x0003, 0x0001) == 0x0002);
++
++    printf("test_rsx_0137_fixes: %d/%d PASS\n", g_pass, g_total);
++    return g_total - g_pass;
++}
+diff --git a/tests/test_stdio_abort_0137.c b/tests/test_stdio_abort_0137.c
+new file mode 100644
+index 0000000..02f35e4
+--- /dev/null
++++ b/tests/test_stdio_abort_0137.c
+@@ -0,0 +1,163 @@
++/*
++ * [GT6 0137] abort() must leave one "[gt6-fatal] abort() called" line (public
++ * issue #66: exit 0xC0000409 with a log that ends without any reason).
++ *
++ * Links the real runtime/platform/ps3_stdio.c. The parent starts itself as a
++ * child ("child" argument) twice - PS3_STDIO_UNBUFFERED unset and =1 - with
++ * stdout and stderr redirected into one temporary file; the child calls
++ * ps3_stdio_init(), prints a marker line on each stream and abort()s.
++ * Checked per mode: both markers arrived, the fatal line is present AFTER the
++ * stderr marker, it carries " rvas:" plus a hex number, exit code non-zero.
++ *
++ * Build (Windows, clang-cl, from the repository root):
++ *   clang-cl /std:c11 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /Ips3recomp/include ^
++ *       /Ips3recomp/runtime/platform ps3recomp/tests/test_stdio_abort_0137.c ^
++ *       ps3recomp/runtime/platform/ps3_stdio.c /Fe:test_stdio_abort_0137.exe
++ */
++#define _WIN32_WINNT 0x0A00
++#ifndef _CRT_SECURE_NO_WARNINGS
++#define _CRT_SECURE_NO_WARNINGS
++#endif
++
++#include "../runtime/platform/ps3_stdio.h"
++
++#include <windows.h>
++#include <crtdbg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define MARK_ERR "T0137_STDERR_MARKER"
++#define MARK_OUT "T0137_STDOUT_MARKER"
++#define FATAL_PREFIX "[gt6-fatal] abort() called (tid="
++
++static int g_pass, g_total;
++#define CHECK(cond, what) do { \
++    g_total++; \
++    if (cond) g_pass++; \
++    else printf("FAIL: %s (%s:%d)\n", (what), __FILE__, __LINE__); \
++} while (0)
++
++static int child_main(void)
++{
++    ps3_stdio_init();
++    fprintf(stderr, "%s\n", MARK_ERR);
++    fprintf(stdout, "%s\n", MARK_OUT);
++    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
++    _set_abort_behavior(0, _WRITE_ABORT_MSG | _CALL_REPORTFAULT);
++    abort();
++    return 0;
++}
++
++/* Run self as a child; capture merged output into *out (malloc'd, NUL ended). */
++static int run_child(const char* self, int unbuffered, char** out, DWORD* exit_code)
++{
++    char tmpdir[MAX_PATH], tmpfile[MAX_PATH];
++    *out = NULL;
++    *exit_code = 0;
++    if (!GetTempPathA(sizeof tmpdir, tmpdir)) return 0;
++    if (!GetTempFileNameA(tmpdir, "t37", 0, tmpfile)) return 0;
++
++    SECURITY_ATTRIBUTES sa;
++    memset(&sa, 0, sizeof sa);
++    sa.nLength = sizeof sa;
++    sa.bInheritHandle = TRUE;
++    HANDLE h = CreateFileA(tmpfile, GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa,
++                           CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY, NULL);
++    if (h == INVALID_HANDLE_VALUE) { DeleteFileA(tmpfile); return 0; }
++
++    if (unbuffered) SetEnvironmentVariableA("PS3_STDIO_UNBUFFERED", "1");
++    else            SetEnvironmentVariableA("PS3_STDIO_UNBUFFERED", NULL);
++
++    char cmd[2 * MAX_PATH + 16];
++    snprintf(cmd, sizeof cmd, "\"%s\" child", self);
++    STARTUPINFOA si;
++    PROCESS_INFORMATION pi;
++    memset(&si, 0, sizeof si);
++    memset(&pi, 0, sizeof pi);
++    si.cb = sizeof si;
++    si.dwFlags = STARTF_USESTDHANDLES;
++    si.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
++    si.hStdOutput = h;
++    si.hStdError = h;
++    BOOL ok = CreateProcessA(NULL, cmd, NULL, NULL, TRUE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi);
++    SetEnvironmentVariableA("PS3_STDIO_UNBUFFERED", NULL);
++    if (!ok) { CloseHandle(h); DeleteFileA(tmpfile); return 0; }
++
++    int finished = WaitForSingleObject(pi.hProcess, 20000) == WAIT_OBJECT_0;
++    if (!finished) TerminateProcess(pi.hProcess, 0xDEAD);
++    GetExitCodeProcess(pi.hProcess, exit_code);
++    CloseHandle(pi.hProcess);
++    CloseHandle(pi.hThread);
++    CloseHandle(h);
++
++    FILE* f = fopen(tmpfile, "rb");
++    if (f) {
++        fseek(f, 0, SEEK_END);
++        long n = ftell(f);
++        fseek(f, 0, SEEK_SET);
++        if (n < 0) n = 0;
++        *out = (char*)calloc((size_t)n + 1, 1);
++        if (*out) { size_t got = fread(*out, 1, (size_t)n, f); (*out)[got] = 0; }
++        fclose(f);
++    }
++    DeleteFileA(tmpfile);
++    return finished && *out != NULL;
++}
++
++static void check_mode(const char* self, int unbuffered)
++{
++    const char* tag = unbuffered ? "UNBUFFERED=1" : "buffered";
++    char* out = NULL;
++    DWORD code = 0;
++    int ran = run_child(self, unbuffered, &out, &code);
++    char what[128];
++    snprintf(what, sizeof what, "%s: child ran and finished in time", tag);
++    CHECK(ran, what);
++    if (!out) return;
++
++    const char* me = strstr(out, MARK_ERR);
++    const char* mo = strstr(out, MARK_OUT);
++    const char* fatal = strstr(out, FATAL_PREFIX);
++    snprintf(what, sizeof what, "%s: stderr marker arrived", tag);
++    CHECK(me != NULL, what);
++    snprintf(what, sizeof what, "%s: stdout marker arrived", tag);
++    CHECK(mo != NULL, what);
++    snprintf(what, sizeof what, "%s: [gt6-fatal] abort() line present", tag);
++    CHECK(fatal != NULL, what);
++    snprintf(what, sizeof what, "%s: fatal line comes after the stderr marker", tag);
++    CHECK(fatal != NULL && me != NULL && fatal > me, what);
++
++    int has_rvas = 0;
++    if (fatal) {
++        const char* eol = strchr(fatal, '\n');
++        const char* r = strstr(fatal, " rvas:");
++        if (r && (!eol || r < eol)) {
++            const char* p = r + 6;
++            while (*p == ' ') p++;
++            has_rvas = (*p >= '0' && *p <= '9') || (*p >= 'A' && *p <= 'F') ||
++                       (*p >= 'a' && *p <= 'f');
++        }
++    }
++    snprintf(what, sizeof what, "%s: fatal line has rvas with a hex number", tag);
++    CHECK(has_rvas, what);
++    snprintf(what, sizeof what, "%s: child exit code non-zero", tag);
++    CHECK(code != 0, what);
++    if (g_pass != g_total) printf("---- %s child output ----\n%s\n----\n", tag, out);
++    free(out);
++}
++
++int main(int argc, char** argv)
++{
++    if (argc > 1 && strcmp(argv[1], "child") == 0) return child_main();
++
++    char self[MAX_PATH];
++    DWORD n = GetModuleFileNameA(NULL, self, sizeof self);
++    CHECK(n > 0 && n < sizeof self, "own path resolved");
++    if (n > 0 && n < sizeof self) {
++        check_mode(self, 0);
++        check_mode(self, 1);
++    }
++    printf("test_stdio_abort_0137: %d/%d PASS\n", g_pass, g_total);
++    return g_total - g_pass;
++}

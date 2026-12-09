@@ -332,7 +332,7 @@ namespace GT6Launcher
             if (launcher.On("LowEnd"))
             {
                 env["GT6_AA"] = "off";                               // no AA pass at all (the lightest; wins over the AA choice above)
-                env["PS3_AUDIO_BUF_MS"] = "80";                      // the bat sets 40: a longer audio buffer rarely runs dry on a busy CPU (public issue #13)
+                env["PS3_AUDIO_BUF_MS"] = "80";                      // the default is 60 ms (patch 0136; the bat sets no smaller value): a longer audio buffer rarely runs dry on a busy CPU (public issue #13)
                 if (!launcher.On("Cap30"))
                     env["LD_SYNC_INTERVAL"] = "0";                   // avoid double-buffered 30fps VSync quantization on 20-25ms iGPU/low-end laptops while Cap30 still applies its 30fps limit
             }
