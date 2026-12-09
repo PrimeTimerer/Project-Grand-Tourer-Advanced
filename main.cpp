@@ -18,6 +18,7 @@
  */
 
 #include <algorithm>
+#include <exception>
 #include "ppu_recomp.h"
 #include "gt6_trainer.h"
 extern "C" void gt6_menu_install(void);
@@ -60,6 +61,8 @@ void     gt6_install(void);                   /* gt6_host.cpp: syscalls and hook
 
 extern const char* ppu_vfs_root;
 void     ps3_host_quit(const char* why);
+int      ps3_host_quitting(void);
+void     ps3_stdio_init(void);
 
 extern uint32_t g_ppu_main_stack_addr;
 extern uint32_t g_ppu_main_stack_size;
@@ -452,7 +455,9 @@ static DWORD WINAPI freeze_watchdog(LPVOID)
     ULONGLONG since = GetTickCount64(), next = 0, beat_t = since;
     int reports = 0;
     for (;;) {
+        if (ps3_host_quitting()) return 0;
         Sleep(200);
+        if (ps3_host_quitting()) return 0;
         const ULONGLONG now = GetTickCount64();
         const LONG b = g_frame_clock_beats;
         if (b != beats) { beats = b; beat_t = now; }
@@ -1087,9 +1092,70 @@ static LONG WINAPI crash_report(EXCEPTION_POINTERS* ep)
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
+/* Log host stack RVAs and flush stderr before fatal CRT/C++ termination so
+ * UCRT fast-fail paths (0xC0000409) never exit silently with an empty log. */
+static void gt6_log_fatal_rvas(void)
+{
+    void* frames[20];
+    const USHORT n = CaptureStackBackTrace(1, 20, frames, NULL);
+    const uintptr_t mod = (uintptr_t)GetModuleHandleA(NULL);
+    fprintf(stderr, " rvas:");
+    for (USHORT i = 0; i < n && i < 16; i++)
+        fprintf(stderr, " %llX", (unsigned long long)((uintptr_t)frames[i] - mod));
+    fprintf(stderr, "\n");
+    fflush(stderr);
+    fflush(stdout);
+}
+
+#ifdef _MSC_VER
+static void __cdecl gt6_invalid_parameter_handler(const wchar_t* expr, const wchar_t* func,
+                                                  const wchar_t* file, unsigned int line,
+                                                  uintptr_t reserved)
+{
+    (void)reserved;
+    fprintf(stderr, "[gt6-fatal] invalid CRT parameter (tid=%lu line=%u expr=%ls func=%ls file=%ls)",
+            GetCurrentThreadId(), line,
+            expr ? expr : L"<none>", func ? func : L"<none>", file ? file : L"<none>");
+    gt6_log_fatal_rvas();
+    TerminateProcess(GetCurrentProcess(), 0xC0000409u);
+}
+
+static void __cdecl gt6_purecall_handler(void)
+{
+    fprintf(stderr, "[gt6-fatal] pure virtual call (tid=%lu)", GetCurrentThreadId());
+    gt6_log_fatal_rvas();
+    TerminateProcess(GetCurrentProcess(), 0xC0000409u);
+}
+#endif
+
+static void gt6_terminate_handler(void)
+{
+    const char* what = "unknown";
+    if (std::exception_ptr ep = std::current_exception()) {
+        try {
+            std::rethrow_exception(ep);
+        } catch (const std::exception& ex) {
+            what = ex.what() ? ex.what() : "std::exception";
+        } catch (...) {
+            what = "non-std exception";
+        }
+    }
+    fprintf(stderr, "[gt6-fatal] std::terminate (tid=%lu): %s", GetCurrentThreadId(), what);
+    gt6_log_fatal_rvas();
+    TerminateProcess(GetCurrentProcess(), 0xC0000409u);
+}
+
+static void gt6_install_fatal_handlers(void)
+{
+#ifdef _MSC_VER
+    _set_invalid_parameter_handler(gt6_invalid_parameter_handler);
+    _set_purecall_handler(gt6_purecall_handler);
+#endif
+    std::set_terminate(gt6_terminate_handler);
+}
+
 static bool alloc_guest_vm(void)
 {
-    SetUnhandledExceptionFilter(crash_report);
     AddVectoredExceptionHandler(1, vm_commit_veh);
     /* MEM_WRITE_WATCH: the live renderer re-hashes a cached texture / vertex range only when its
      * pages were written. PS3_VM_WRITE_WATCH=0 reserves without it. */
@@ -1181,11 +1247,19 @@ static const char* locate_game(const char* elf_arg)
 
 int main(int argc, char** argv)
 {
+    /* Install crash + CRT/C++ fatal handlers and initialize stdio buffering
+     * BEFORE any worker thread starts writing to stdout/stderr (preventing
+     * UCRT setvbuf races and ensuring 0xC0000409 paths leave a [gt6-fatal]
+     * line in stderr). crash_report is installed before ps3_stdio_init() so
+     * ps3_stdio_on_crash chains into it and flushes before/after. */
+    SetUnhandledExceptionFilter(crash_report);
+    gt6_install_fatal_handlers();
+    ps3_stdio_init();
+
     const char* elf = locate_game(argc > 1 ? argv[1] : NULL);
 
 #pragma comment(lib, "winmm.lib")
     timeBeginPeriod(1);
-    setvbuf(stdout, NULL, _IONBF, 0);
     /* Opt out of Windows 11 power throttling (EcoQoS ignores the 1 ms timer resolution for a
      * hidden or occluded window). GT6_POWER_THROTTLING=1 keeps Windows' default. */
     {
@@ -1236,6 +1310,7 @@ int main(int argc, char** argv)
     /* Match the packaged SGX scheduling on a direct EXE launch as well.
      * A full FIFO without backpressure discards the oldest PCM block. */
     if (!getenv("GT6_AUDIO_FIFO_WAIT")) _putenv_s("GT6_AUDIO_FIFO_WAIT", "1");
+    if (!getenv("GT6_AUDIO_FIFO_CAP")) _putenv_s("GT6_AUDIO_FIFO_CAP", "8");
     if (!getenv("GT6_AUDIO_PERSISTENT_WORKER")) _putenv_s("GT6_AUDIO_PERSISTENT_WORKER", "1");
     if (!getenv("RSX_LIVE_DRAW")) _putenv_s("RSX_LIVE_DRAW", "1");
     /* Retain unchanged vertex arrays on the GPU. LD_VTX_SLAB=0 keeps the
@@ -1247,12 +1322,12 @@ int main(int argc, char** argv)
      * with this it is about ten seconds at 25 and no stop (b10_on1), the scene filling in during the first of them.
      * LD_ASYNC_PSO=0 = the synchronous path. Six pipeline workers (and six compile workers) at lower priority. */
     if (!getenv("LD_ASYNC_PSO")) _putenv_s("LD_ASYNC_PSO", "1");
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
     if (!getenv("LD_PSO_PREWARM_THREADS")) {
         /* Scale background compile workers to half the logical processors,
          * clamped to [2, 6], so 4-8 thread laptops do not saturate all cores
          * while 12+ thread desktops stay at 6 workers. */
-        SYSTEM_INFO si;
-        GetSystemInfo(&si);
         DWORD workers = si.dwNumberOfProcessors / 2u;
         if (workers < 2u) workers = 2u;
         if (workers > 6u) workers = 6u;
@@ -1260,6 +1335,8 @@ int main(int argc, char** argv)
         snprintf(wbuf, sizeof(wbuf), "%lu", (unsigned long)workers);
         _putenv_s("LD_PSO_PREWARM_THREADS", wbuf);
     }
+    if (!getenv("GT6_LOWCORE_PRIO") && si.dwNumberOfProcessors <= 8u)
+        _putenv_s("GT6_LOWCORE_PRIO", "1");
     /* PC default: edge-directed AA on the completed
      * GPU display image. The old SPU path remains GT6_AA=spu. A legacy
      * GT6_NO_MLAA override keeps its old meaning unless GT6_AA is explicit. */
@@ -1285,7 +1362,7 @@ int main(int argc, char** argv)
      * table's file is GT6Wheel.txt beside the exe: read at start, written with the table in use the first time a
      * wheel is found. */
     if (!getenv("PAD_WHEEL_MAP")) {
-        char path[MAX_PATH];
+        char path[1024];
         const DWORD n = GetModuleFileNameA(nullptr, path, (DWORD)sizeof path);
         char* slash = (n && n < sizeof path - 16) ? strrchr(path, '\\') : nullptr;
         if (slash) { strcpy(slash + 1, "GT6Wheel.txt"); _putenv_s("PAD_WHEEL_MAP", path); }
@@ -1452,7 +1529,10 @@ int main(int argc, char** argv)
     lv2_init_syscalls();     /* the lv2 syscall table */
     gt6_install();           /* GT6: syscalls and hooks on top of the tables above */
     gt6_trainer_init();      /* Optional trainer bridge; incompatible images fail closed. */
-    gt6_menu_install();      /* The trainer inside the game: F2 menu + its engine (gt6_menu.h). GT6_TRAINER_MENU=0 = off. */
+    /* Suppress overlay menu hook during headless first-start data install. */
+    { const char* di = getenv("GT6_DATA_INSTALL");
+      if (!(di && *di && *di != '0'))
+          gt6_menu_install(); }
     g_ps3_samp_frame_fn = cellGcm_flip_request_count;        /* each sample names the frame the game is building */
     /* SPU code under MXCSR round toward zero + flush-to-zero + denormals-are-zero [0036, 2026-11-16]: the lifted
      * job code then does fa/fs/fm/fma with one native op a vector instead of a widening to double (a third of the

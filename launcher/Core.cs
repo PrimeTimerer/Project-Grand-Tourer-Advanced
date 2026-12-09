@@ -854,8 +854,8 @@ namespace GT6Launcher
             uint status = unchecked((uint)code);
             if (code == 0)
                 return null;
-            // What the game itself said last before it stopped: its own "ERROR:" line or the reason it logs as [gt6-fatal].
-            string own = text.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith("ERROR:") || l.Contains("[gt6-fatal]"));
+            // What the game itself said last before it stopped: its own "ERROR:" line or the reason it logs as [gt6-fatal] / [crash].
+            string own = text.Split('\n').Select(l => l.Trim()).LastOrDefault(l => l.StartsWith("ERROR:") || l.Contains("[gt6-fatal]") || l.Contains("[crash]"));
             if (Regex.IsMatch(text, "cannot open ELF|failed to load ELF|ELF load failed|not an ELF|not a 64-bit big-endian ELF|could not load .*\\.ELF", RegexOptions.IgnoreCase))
                 return Make(L.T("EMAIN.ELF를 읽지 못했습니다"), own ?? LastError(text, L.T("game\\EMAIN.ELF가 손상되었거나 1.22 ELF가 아닙니다.")), L.T("game\\EMAIN.ELF가 손상되었거나 1.22 ELF가 아닙니다. 패키지의 game 폴더가 온전한지 확인해 주세요."));
             if (Regex.IsMatch(text, "DXGI_ERROR|DEVICE_REMOVED|DEVICE_HUNG|device removed|D3D12CreateDevice", RegexOptions.IgnoreCase))
@@ -868,6 +868,10 @@ namespace GT6Launcher
                 return Make(L.T("이 PC의 CPU로는 게임을 실행할 수 없습니다"), L.T("게임이 이 PC의 CPU에 없는 명령에서 멈췄습니다 (0xC000001D).") + Cpu.MissingText(), L.T("이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다. 펜티엄 · 셀러론 · 아톰에는 없는 모델이 많습니다."));
             if (status == Cpu.ExitCode)   // ([GT6 0232]) the exe's own check at its first instruction (gt6_cpu_check.c) found something missing
                 return Make(L.T("이 PC의 CPU로는 게임을 실행할 수 없습니다"), L.T("게임이 시작하자마자 CPU를 검사하고 멈췄습니다.") + Cpu.OwnReport(text) + Cpu.MissingText(), L.T("이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다. 펜티엄 · 셀러론 · 아톰에는 없는 모델이 많습니다."));
+            if (status == 0xC0000409u)   // STATUS_STACK_BUFFER_OVERRUN / Windows UCRT fast-fail
+                return Make("Windows runtime fast-fail abort (0xC0000409)",
+                            "Exit code " + code + " (0xC0000409, STATUS_STACK_BUFFER_OVERRUN / UCRT fast-fail)." + (own != null ? "\n" + own : ""),
+                            "Check logs\\launcher\\setup_game_err.txt and logs\\launcher\\setup_game_err.prev.txt (or logs\\play_err.txt). Try moving the install folder to a shorter ASCII path (for example C:\\GT6), disabling third-party overlays (RTSS, Discord), updating GPU drivers, or deleting partial merge data in game\\dev_hdd0\\game\\BCES01893 before retrying setup.");
             if (own != null && status < 0xC0000000u)
                 return Make(L.T("게임이 스스로 멈췄습니다"), own + L.T(" (종료 코드 ") + code + ")", L.T("로그 페이지에서 그 줄의 앞뒤를 확인해 주세요. 계속되면 로그를 함께 알려 주세요."));
             if (status == 0xFFFFFFFFu || code == 1)   // also what the task manager's "작업 끝내기" leaves

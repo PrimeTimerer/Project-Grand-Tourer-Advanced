@@ -25,6 +25,9 @@ namespace GT6Launcher
                 TestWheelOverrides(root);
                 TestWheelL10n();
                 TestBakedPdipfsDetection(root);
+                TestDiagnosis0xC0000409();
+                TestSetupLogRotationOnRetry(root);
+                TestMergeErrorFormattingAndRecovery(root);
                 return 0;
             }
             finally
@@ -228,6 +231,93 @@ namespace GT6Launcher
             WriteSizedFile(Path.Combine(altUsr, "PDIPFS\\9\\H4\\MS"), 123456);
             List<string> altHits = GameMods.DetectBakedPdipfsSignatures(altUsr);
             Check(altHits.Count == 1 && altHits[0] == "PDIPFS\\K\\4D", "non-vanilla K\\4D vs altered 9\\H4\\MS must flag PDIPFS\\K\\4D");
+        }
+
+        static void TestDiagnosis0xC0000409()
+        {
+            const int code = -1073740791; // 0xC0000409 STATUS_STACK_BUFFER_OVERRUN
+            Diagnosis withFatal = Diagnosis.Of(code, "[info] merging\n[gt6-fatal] invalid CRT parameter (tid=42)\n");
+            Check(withFatal != null, "0xC0000409 diagnosis must be non-null");
+            Check(withFatal.Title.IndexOf("0xC0000409", StringComparison.Ordinal) >= 0,
+                  "0xC0000409 diagnosis title must mention hex code");
+            Check(withFatal.Detail.IndexOf("-1073740791", StringComparison.Ordinal) >= 0 &&
+                  withFatal.Detail.IndexOf("0xC0000409", StringComparison.Ordinal) >= 0 &&
+                  withFatal.Detail.IndexOf("[gt6-fatal] invalid CRT parameter", StringComparison.Ordinal) >= 0,
+                  "0xC0000409 diagnosis detail must include decimal, hex, and [gt6-fatal] line");
+            Check(withFatal.Advice.IndexOf("setup_game_err.txt", StringComparison.Ordinal) >= 0 &&
+                  withFatal.Advice.IndexOf("BCES01893", StringComparison.Ordinal) >= 0,
+                  "0xC0000409 advice must mention setup_game_err.txt and partial merge recovery");
+
+            Diagnosis emptyLog = Diagnosis.Of(code, "");
+            Check(emptyLog != null &&
+                  emptyLog.Detail.IndexOf("0xC0000409", StringComparison.Ordinal) >= 0 &&
+                  !string.IsNullOrEmpty(emptyLog.Advice),
+                  "0xC0000409 diagnosis must still provide actionable guidance when stderr log is empty");
+        }
+
+        static void TestSetupLogRotationOnRetry(string root)
+        {
+            string logDir = Path.Combine(root, "rotate_logs");
+            Directory.CreateDirectory(logDir);
+            string errPath = Path.Combine(logDir, "setup_game_err.txt");
+            string prevPath = Path.Combine(logDir, "setup_game_err.prev.txt");
+
+            // Non-existent log: RotateLogFile must be a clean no-op.
+            SetupRunner.RotateLogFile(errPath);
+            Check(!File.Exists(prevPath), "rotating missing log must not create .prev.txt");
+
+            // Non-empty crash log: rotated into .prev.txt.
+            File.WriteAllText(errPath, "[gt6-fatal] first crash evidence\n", new UTF8Encoding(false));
+            SetupRunner.RotateLogFile(errPath);
+            Check(File.Exists(prevPath) &&
+                  File.ReadAllText(prevPath, Encoding.UTF8).IndexOf("first crash evidence", StringComparison.Ordinal) >= 0,
+                  "rotating non-empty setup_game_err.txt must copy bytes into setup_game_err.prev.txt");
+
+            // Subsequent empty log must NOT wipe non-empty .prev.txt.
+            File.WriteAllText(errPath, "", new UTF8Encoding(false));
+            SetupRunner.RotateLogFile(errPath);
+            Check(File.ReadAllText(prevPath, Encoding.UTF8).IndexOf("first crash evidence", StringComparison.Ordinal) >= 0,
+                  "rotating empty setup_game_err.txt must preserve prior non-empty .prev.txt");
+        }
+
+        static void TestMergeErrorFormattingAndRecovery(string root)
+        {
+            const int code = -1073740791; // 0xC0000409
+            string unicodeDir = Path.Combine(root, "\uAC8C\uC784_GT6");
+            Check(SetupRunner.CheckPathLengthWarning(unicodeDir) == null,
+                  "short Unicode path must not trigger >180 char warning or throw");
+            string deepDir = Path.Combine(root, new string('a', 190));
+            string deepWarn = SetupRunner.CheckPathLengthWarning(deepDir);
+            Check(deepWarn != null && deepWarn.IndexOf("> 180", StringComparison.Ordinal) >= 0,
+                  "path >180 chars must emit length warning");
+
+            string statePath = Path.Combine(root, "merge_state", "setup_merge_state.txt");
+            bool firstFail = SetupRunner.RecordMergeFailure(statePath, 10291, 0);
+            Check(!firstFail, "first zero-progress merge failure must not immediately trigger repeated flag");
+            bool secondFail = SetupRunner.RecordMergeFailure(statePath, 10291, 0);
+            Check(secondFail, "second consecutive zero-progress failure at same file count must trigger recovery flag");
+
+            string msg = SetupRunner.FormatGameInstallFailure(
+                code,
+                "[boot] started\n[gt6-fatal] invalid CRT parameter (tid=7)\n",
+                10291, 10291, secondFail, deepDir);
+            Check(msg.IndexOf("-1073740791", StringComparison.Ordinal) >= 0 &&
+                  msg.IndexOf("0xC0000409", StringComparison.Ordinal) >= 0,
+                  "merge failure message must include both decimal and hex exit code");
+            Check(msg.IndexOf("merged 0 of 10291", StringComparison.Ordinal) >= 0,
+                  "merge failure message must include merge progress counts");
+            Check(msg.IndexOf("[gt6-fatal] invalid CRT parameter", StringComparison.Ordinal) >= 0,
+                  "merge failure message must surface diagnostic stderr line");
+            Check(msg.IndexOf("BCES01893", StringComparison.Ordinal) >= 0 &&
+                  msg.IndexOf("UPDATING", StringComparison.Ordinal) >= 0,
+                  "repeated zero-progress failure must provide BCES01893 / UPDATING clean recovery steps");
+            Check(msg.IndexOf("setup_game_err.prev.txt", StringComparison.Ordinal) >= 0,
+                  "merge failure message must mention preserved setup_game_err.prev.txt");
+
+            SetupRunner.ResetMergeFailureState(statePath);
+            Check(!File.Exists(statePath), "ResetMergeFailureState must remove merge failure state file");
+            Check(!SetupRunner.RecordMergeFailure(statePath, 10291, 0),
+                  "after reset, first failure must start streak back at 1");
         }
     }
 }

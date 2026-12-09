@@ -2002,6 +2002,160 @@ namespace GT6Launcher
             At(1, null);
         }
 
+        // Preserve non-empty previous setup logs before CREATE_ALWAYS truncates them on retry.
+        internal static void RotateLogFile(string logPath)
+        {
+            if (string.IsNullOrEmpty(logPath))
+                return;
+            try
+            {
+                if (!File.Exists(logPath))
+                    return;
+                var info = new FileInfo(logPath);
+                if (info.Length <= 0)
+                    return;
+                string ext = Path.GetExtension(logPath);
+                string prevPath = Path.ChangeExtension(logPath, ".prev" + ext);
+                File.Copy(logPath, prevPath, true);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        // Pre-flight check for very deep install folders that risk path truncation during merge.
+        internal static string CheckPathLengthWarning(string dir)
+        {
+            if (string.IsNullOrEmpty(dir))
+                return null;
+            if (dir.Length > 180)
+                return "Install folder path is " + dir.Length + " characters long (> 180); moving the folder to a shorter path such as C:\\GT6 is recommended.";
+            return null;
+        }
+
+        // Track consecutive zero-progress merge exits on the same remaining patch count so
+        // repeated retries against corrupt partial dev_hdd0 state surface a clean recovery path.
+        internal static bool RecordMergeFailure(string statePath, int leftFiles, int mergedFiles)
+        {
+            int prevLeft = -1;
+            int streak = 0;
+            try
+            {
+                if (File.Exists(statePath))
+                {
+                    string[] parts = File.ReadAllText(statePath, Encoding.ASCII).Trim().Split('|');
+                    if (parts.Length == 2)
+                    {
+                        int.TryParse(parts[0], out prevLeft);
+                        int.TryParse(parts[1], out streak);
+                    }
+                }
+            }
+            catch (Exception)
+            {
+            }
+            if (mergedFiles <= 0 && prevLeft == leftFiles && streak >= 1)
+                streak++;
+            else if (mergedFiles <= 0)
+                streak = 1;
+            else
+                streak = 0;
+            try
+            {
+                string parent = Path.GetDirectoryName(statePath);
+                if (!string.IsNullOrEmpty(parent))
+                    Directory.CreateDirectory(parent);
+                File.WriteAllText(statePath, leftFiles + "|" + streak, new UTF8Encoding(false));
+            }
+            catch (Exception)
+            {
+            }
+            return streak >= 2;
+        }
+
+        internal static void ResetMergeFailureState(string statePath)
+        {
+            try
+            {
+                if (!string.IsNullOrEmpty(statePath) && File.Exists(statePath))
+                    File.Delete(statePath);
+            }
+            catch (Exception)
+            {
+            }
+        }
+
+        internal static string FormatGameInstallFailure(int exitCode, string errTail, int startFiles, int leftFiles, bool repeatedZeroProgress, string dir)
+        {
+            uint status = unchecked((uint)exitCode);
+            string hex = "0x" + status.ToString("X8");
+            int merged = Math.Max(0, startFiles - leftFiles);
+            Diagnosis diag = Diagnosis.Of(exitCode, errTail);
+
+            var sb = new StringBuilder();
+            sb.Append("The game closed while merging its data (code ").Append(exitCode).Append(" / ").Append(hex).Append("). ");
+            sb.Append("Progress: merged ").Append(merged).Append(" of ").Append(startFiles).Append(" patch files (").Append(leftFiles).Append(" remaining).");
+            if (diag != null)
+            {
+                if (!string.IsNullOrEmpty(diag.Title))
+                    sb.Append("\nDiagnosis: ").Append(diag.Title).Append(".");
+                if (!string.IsNullOrEmpty(diag.Detail))
+                    sb.Append("\n").Append(diag.Detail);
+            }
+
+            // Surface the last few non-empty diagnostic lines from setup_game_err.txt.
+            if (!string.IsNullOrEmpty(errTail))
+            {
+                string[] raw = errTail.Split(new[] { '\r', '\n' }, StringSplitOptions.RemoveEmptyEntries);
+                var picked = new List<string>();
+                for (int i = raw.Length - 1; i >= 0 && picked.Count < 3; i--)
+                {
+                    string line = raw[i].Trim();
+                    if (line.Length == 0)
+                        continue;
+                    if (line.IndexOf("[gt6-fatal]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        line.IndexOf("[crash]", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        line.IndexOf("ERROR:", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                        line.IndexOf("FAIL", StringComparison.OrdinalIgnoreCase) >= 0)
+                        picked.Add(line);
+                }
+                if (picked.Count == 0)
+                {
+                    for (int i = Math.Max(0, raw.Length - 3); i < raw.Length; i++)
+                    {
+                        string line = raw[i].Trim();
+                        if (line.Length > 0)
+                            picked.Add(line);
+                    }
+                }
+                else
+                {
+                    picked.Reverse();
+                }
+                if (picked.Count > 0)
+                {
+                    string joined = string.Join("\n", picked.ToArray());
+                    if (diag == null || string.IsNullOrEmpty(diag.Detail) || diag.Detail.IndexOf(picked[picked.Count - 1], StringComparison.Ordinal) < 0)
+                        sb.Append("\nLast log lines:\n").Append(joined);
+                }
+            }
+
+            string pathWarn = CheckPathLengthWarning(dir);
+            if (!string.IsNullOrEmpty(pathWarn))
+                sb.Append("\n").Append(pathWarn);
+
+            if (repeatedZeroProgress)
+            {
+                sb.Append("\nRecovery: repeated merge attempts made zero progress (possible corrupt partial merge in game\\dev_hdd0\\game\\BCES01893 or stale USRDIR\\UPDATING). Delete game\\dev_hdd0\\game\\BCES01893 and start setup again to rebuild the update data cleanly.");
+            }
+            else if (diag != null && !string.IsNullOrEmpty(diag.Advice))
+            {
+                sb.Append("\n").Append(diag.Advice);
+            }
+            sb.Append("\nLogs: logs\\launcher\\setup_game_err.txt (previous run saved to setup_game_err.prev.txt).");
+            return sb.ToString();
+        }
+
         // 8. The game's own installation: on a first start it merges the update packages' patch folders into its data
         // (about ten minutes). The game runs for that hidden, muted and with the keyboard off; the patch files going
         // away are the progress. Its last step is removing its mark USRDIR\UPDATING; then it waits for a button
@@ -2019,6 +2173,14 @@ namespace GT6Launcher
             if (problem != null)
                 throw new SetupFailed(problem);
             Directory.CreateDirectory(launcher.LauncherLogsDir);
+            string outPath = Path.Combine(launcher.LauncherLogsDir, "setup_game_out.txt");
+            string errPath = Path.Combine(launcher.LauncherLogsDir, "setup_game_err.txt");
+            string mergeStatePath = Path.Combine(launcher.LauncherLogsDir, "setup_merge_state.txt");
+            RotateLogFile(outPath);
+            RotateLogFile(errPath);
+            string pathWarn = CheckPathLengthWarning(launcher.Dir);
+            if (pathWarn != null)
+                Note("warning: " + pathWarn);
             var environment = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (System.Collections.DictionaryEntry pair in Environment.GetEnvironmentVariables())
                 environment[(string)pair.Key] = (string)pair.Value;
@@ -2029,13 +2191,13 @@ namespace GT6Launcher
             environment.Remove("PS3_USRDIR_OVERLAY");   // no mod may stand in while the game merges its own files
             environment.Remove("PS3_FSLOG");            // set at all (the bat's "0" too) = a line for every file operation
             environment.Remove("PS3_VERBOSE");
+            environment["GT6_DATA_INSTALL"] = "1";      // signal headless first-start data merge mode
             environment["GT6_CPU_CHECK_QUIET"] = "1";   // ([GT6 0232]) the exe's own CPU check reports by its exit code, no message box here
             environment["PS3_MUTE"] = "1";
             environment["PAD_NO_KEYBOARD"] = "1";        // what the user types meanwhile goes elsewhere
             environment["PS3_OSK_TEXT"] = "Player";      // and no text box can open
             Note("game installation: " + start + " patch files, " + build.ExeName);
-            using (Child game = Child.Start(build.Exe, "", launcher.Dir, null, true, environment,
-                                            Path.Combine(launcher.LauncherLogsDir, "setup_game_out.txt"), Path.Combine(launcher.LauncherLogsDir, "setup_game_err.txt")))
+            using (Child game = Child.Start(build.Exe, "", launcher.Dir, null, true, environment, outPath, errPath))
             {
                 try
                 {
@@ -2079,10 +2241,18 @@ namespace GT6Launcher
                             throw new SetupFailed((unchecked((uint)game.ExitCode) == Cpu.ExitCode ? L.T("게임이 시작하자마자 CPU를 검사하고 멈췄습니다.") + Cpu.OwnReport(Logs.Tail(Path.Combine(launcher.LauncherLogsDir, "setup_game_err.txt"), 50))
                                                                                                       : L.T("게임이 이 PC의 CPU에 없는 명령에서 멈췄습니다 (0xC000001D).")) + Cpu.MissingText() + L.T(" 이 포트는 AVX2가 있는 CPU가 필요합니다 - 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후입니다."));
                         else if (exited)
-                            throw new SetupFailed(L.T("게임이 데이터를 합치다가 꺼졌습니다 (코드 ") + game.ExitCode + L.T("). logs\\launcher\\setup_game_err.txt를 봐 주세요."));
+                        {
+                            string errTail = Logs.Tail(errPath, 40);
+                            int merged = Math.Max(0, start - left);
+                            bool repeatedZero = RecordMergeFailure(mergeStatePath, left, merged);
+                            Note("game installation failed: exit=" + game.ExitCode + " (0x" + unchecked((uint)game.ExitCode).ToString("X8") +
+                                 ") merged=" + merged + "/" + start + " left=" + left + " repeatedZero=" + repeatedZero);
+                            throw new SetupFailed(FormatGameInstallFailure(game.ExitCode, errTail, start, left, repeatedZero, launcher.Dir));
+                        }
                         else if (watch.ElapsedMilliseconds - lastChange > 900000)
                             throw new SetupFailed(L.T("게임이 데이터를 합치다가 15분 동안 진행이 없었습니다. logs\\launcher\\setup_game_err.txt를 봐 주세요."));
                     }
+                    ResetMergeFailureState(mergeStatePath);
                     Note("game installation done in " + watch.ElapsedMilliseconds / 1000 + " s");
                 }
                 finally
