@@ -1,0 +1,113 @@
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index 2df72cd..f8a6ad1 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -996,7 +996,14 @@ static int rsx_fp_decompile_internal(
+         case OP_COS: snprintf(rhs, sizeof(rhs), "cos((%s).x)", a); break;
+         case OP_SIN: snprintf(rhs, sizeof(rhs), "sin((%s).x)", a); break;
+         case OP_POW: snprintf(rhs, sizeof(rhs), "_rsx_pow((%s).x, (%s).x)", a, b); break;
+-        case OP_DIV: snprintf(rhs, sizeof(rhs), "_rsx_div((%s), (%s).x)", a, b); break;
++        case OP_DIV:
++            /* SAT consumes the quotient after the result scale. Positive
++             * coverage over +0 saturates to one at a collapsed UI edge. */
++            if (w0 & FP_OUT_SAT)
++                snprintf(rhs, sizeof(rhs), "((%s) / (%s).x)", a, b);
++            else
++                snprintf(rhs, sizeof(rhs), "_rsx_div((%s), (%s).x)", a, b);
++            break;
+         /* Real RSX DIVSQ shares RSQ's sign-ignoring sqrt on the denominator
+          * (oracle: RPCS3 FragmentProgramDecompiler.cpp's _builtin_sqrt macro,
+          * reused by _builtin_divsq) AND forces the result to exactly 0,
+diff --git a/tests/test_rsx_0139_fixes.c b/tests/test_rsx_0139_fixes.c
+new file mode 100644
+index 0000000..b778227
+--- /dev/null
++++ b/tests/test_rsx_0139_fixes.c
+@@ -0,0 +1,87 @@
++/* Standalone RSX regression with the 0136 FXC/WARP fixture. All fragment
++ * programs here are synthetic. Build from the repository root (clang-cl):
++ *   clang-cl /std:c11 /W4 /WX /D_CRT_SECURE_NO_WARNINGS ^
++ *     /Ips3recomp/include /Ips3recomp/libs/video ^
++ *     ps3recomp/tests/test_rsx_0139_fixes.c ^
++ *     ps3recomp/libs/video/rsx_fp_decompiler.c ^
++ *     ps3recomp/libs/video/rsx_vp_decompiler.c ^
++ *     ps3recomp/libs/video/rsx_vertex_compact.c ^
++ *     ps3recomp/libs/video/rsx_dispatch.c /Fe:test_rsx_0139_fixes.exe
++ */
++#define main test_rsx_0136_fixture_main
++#include "test_rsx_0136_fixes.c"
++#undef main
++
++static void check_div_sat(warp_ctx* ctx, u32 control)
++{
++    static char hlsl[RSX_FP_HLSL_BUFFER_SIZE];
++    const u32 half = control == CTRL_16BIT ? FP_OUTHALF : 0u;
++    const u32 div_sat = FP_OPC(0x3Au) | (1u << 31);
++    u8 program[64];
++
++    /* Keep RGB and calculate coverage from a numerator and the width of
++     * an edge interval. A collapsed interval gives a hard edge. */
++    fp_emit(program, FP_OPC(0x01u) | FP_OUTMASK_ALL | FP_OUTREG(1) | FP_INSRC(4),
++            FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0u, 0u);
++    fp_emit(program + 16, FP_OPC(0x01u) | FP_OUTMASK_ALL | half | FP_INSRC(4),
++            FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0u, 0u);
++    fp_emit(program + 32, FP_OPC(0x03u) | (1u << 9) | FP_OUTREG(5) | FP_INSRC(5),
++            FP_T_INPUT | FP_SWZ(3, 3, 3, 3) | FP_EXEC_ALWAYS,
++            FP_T_INPUT | FP_SWZ(2, 2, 2, 2) | (1u << 17), 0u);
++    fp_emit(program + 48, div_sat | (1u << 12) | half | FP_END,
++            FP_T_TEMP | FP_REG(1) | FP_SWZ_IDENT | FP_EXEC_ALWAYS,
++            FP_T_TEMP | FP_REG(5) | FP_SWZ_XXXX, 0u);
++
++    const int decoded = rsx_fp_decompile(program, sizeof(program), control,
++                                         hlsl, sizeof(hlsl));
++    check_true("coverage shader decompiled", decoded == 4);
++    if (decoded != 4) return;
++
++    static const struct {
++        const char* name;
++        float numerator, low, high, alpha;
++    } cases[] = {
++        { "collapsed edge keeps opaque pixels",        0.25f, 0.5f, 0.5f, 1.0f },
++        { "collapsed edge clips negative coverage",  -0.25f, 0.5f, 0.5f, 0.0f },
++        { "saturated zero over zero is transparent",   0.0f,  0.5f, 0.5f, 0.0f },
++        { "finite edge keeps fractional coverage",     0.25f, 0.0f, 0.5f, 0.5f },
++        { "narrow finite edge keeps coverage",         1e-36f, 0.0f, 2e-36f, 0.5f },
++    };
++    fp_exec_inputs input = {0};
++    input.tc0[0] = 1.0f;
++    input.tc0[1] = 0.75f;
++    input.tc0[2] = 0.5f;
++    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
++        input.tc0[3] = cases[i].numerator;
++        input.tc1[2] = cases[i].low;
++        input.tc1[3] = cases[i].high;
++        float pixel[4] = {0};
++        const int rendered = warp_run_decompiled_fp(ctx, cases[i].name, hlsl, &input, pixel);
++        const int match = rendered && pixel[0] == input.tc0[0] &&
++                          pixel[1] == input.tc0[1] && pixel[2] == input.tc0[2] &&
++                          fabsf(pixel[3] - cases[i].alpha) < 1e-6f;
++        if (!match)
++            fprintf(stderr, "FP%u RGBA=(%g, %g, %g, %g), expected alpha=%g\n",
++                    half ? 16u : 32u, pixel[0], pixel[1], pixel[2], pixel[3], cases[i].alpha);
++        check_true(cases[i].name, match);
++    }
++}
++
++int main(void)
++{
++    warp_ctx ctx;
++    if (!warp_init(&ctx) || !ctx.info_queue) {
++        fprintf(stderr, "[FAIL] D3D12 WARP with Debug Layer is required\n");
++        warp_shutdown(&ctx);
++        return 1;
++    }
++    check_div_sat(&ctx, CTRL_16BIT);
++    check_div_sat(&ctx, CTRL_32BIT);
++    warp_drain_info_queue(&ctx);
++    printf("D3D12 Debug Layer: %llu errors / %llu warnings\n",
++           ctx.total_errors, ctx.total_warnings);
++    check_true("D3D12 Debug Layer clean", !ctx.total_errors && !ctx.total_warnings);
++    warp_shutdown(&ctx);
++    printf("Patch 0139 test suite: %d passed, %d failed\n", g_pass, g_fail);
++    return g_fail != 0;
++}
