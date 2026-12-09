@@ -1,0 +1,445 @@
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 834f8e7..7a3dccc 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -41,6 +41,7 @@
+ #endif
+ #include <time.h>
+ #include "../platform/win32_compat.h"
++#include "spu_jmp_unwind.h"        /* [GT6 0138] which longjmp the C runtime accepts */
+ #include "ps3emu/log_first.h"
+ #include "../ps3_log.h"            /* ps3_log_verbose */
+ 
+@@ -180,13 +181,14 @@ static SPU_TLS int     s_spu_halt_armed = 0;
+  * a halt back to spu_run_with_halt, an iret back to the drain loop that took
+  * the interrupt -- only cross C frames of this runtime and of lifted code,
+  * which have no destructors or __finally blocks to run. SPU_LONGJMP_UNWIND=1
+- * keeps the unwinding jump. */
++ * keeps the unwinding jump.
++ * [GT6 0138] The C runtime ends the process (0xC0000409, inside longjmp) on a
++ * buffer without a Frame while it enforces Control Flow Guard checks, so the
++ * unwinding jump is kept there as well: spu_jmp_unwind.h reads that state. */
+ void spu_jmp_no_unwind(void* env)
+ {
+ #if defined(_WIN64) && defined(_MSC_VER)
+-    static int s_unwind = -1;
+-    if (s_unwind < 0) s_unwind = getenv("SPU_LONGJMP_UNWIND") ? 1 : 0;
+-    if (!s_unwind) ((_JUMP_BUFFER*)env)->Frame = 0;
++    spu_jmp_no_unwind_impl(env);
+ #else
+     (void)env;
+ #endif
+diff --git a/runtime/spu/spu_jmp_unwind.h b/runtime/spu/spu_jmp_unwind.h
+new file mode 100644
+index 0000000..f3791f0
+--- /dev/null
++++ b/runtime/spu/spu_jmp_unwind.h
+@@ -0,0 +1,151 @@
++/* spu_jmp_unwind.h -- may an SPU halt / interrupt-return jump skip the host unwind?
++ *
++ * spu_jmp_no_unwind() clears the Frame member of a jump buffer right after
++ * setjmp. longjmp then restores the registers directly instead of walking every
++ * host frame through RtlUnwindEx (a function-table lookup and a virtual unwind
++ * per frame, several microseconds per jump).
++ *
++ * The Microsoft C runtime refuses such a buffer when it enforces Control Flow
++ * Guard checks. Before it jumps, longjmp validates the buffer and raises
++ * __fastfail(FAST_FAIL_INVALID_SET_OF_CONTEXT) -- the process ends with status
++ * 0xC0000409 inside the runtime DLL -- when the saved stack pointer is outside
++ * the thread's stack or when Frame is zero. It validates only while its guard
++ * check pointer (the one its load configuration names) no longer points at the
++ * no-op stub inside the runtime itself, which is the case once the loader has
++ * redirected the pointer for a process that runs with Control Flow Guard. An
++ * image built without /guard:cf normally runs without it; a PC that forces the
++ * mitigation onto every program turns it on for this one too.
++ *
++ * So the Frame may be cleared only when the runtime that implements longjmp
++ * does not validate. This header reads the answer from the same pointer the
++ * runtime tests, asks the process mitigation policy as a second witness, and
++ * keeps the unwinding jump -- always valid -- whenever the answer is "yes" or
++ * cannot be read.
++ */
++#ifndef SPU_JMP_UNWIND_H
++#define SPU_JMP_UNWIND_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* Why the unwinding jump is kept; SPU_JMP_FAST = the Frame may be cleared. */
++enum {
++    SPU_JMP_FAST          = 0,
++    SPU_JMP_UNWIND_ENV    = 1,   /* SPU_LONGJMP_UNWIND is set */
++    SPU_JMP_UNWIND_CFG    = 2,   /* the C runtime validates jump buffers */
++    SPU_JMP_UNWIND_UNSURE = 3    /* the runtime's guard state could not be read */
++};
++
++/* 1 = a guard check pointer holding `target` has been redirected away from the
++ * module [base, base + size) that owns it. The no-op stub the pointer starts
++ * out with is part of that module; the checker the loader installs is not. */
++static inline int spu_jmp_guard_slot_redirected(uintptr_t base, size_t size, uintptr_t target)
++{
++    return !(target >= base && target - base < size);
++}
++
++/* runtime_enforced: 1 the runtime validates, 0 it does not, -1 unknown.
++ * process_enabled:  1 the process runs with Control Flow Guard, 0 not, -1 unknown. */
++static inline int spu_jmp_unwind_decide(int env_set, int runtime_enforced, int process_enabled)
++{
++    if (env_set) return SPU_JMP_UNWIND_ENV;
++    if (runtime_enforced > 0 || process_enabled > 0) return SPU_JMP_UNWIND_CFG;
++    if (runtime_enforced < 0) return SPU_JMP_UNWIND_UNSURE;
++    return SPU_JMP_FAST;
++}
++
++#if defined(_WIN64) && defined(_MSC_VER)
++
++#include <windows.h>
++#include <setjmp.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++/* The module that implements longjmp for this image: the runtime DLL, or the
++ * image itself when the runtime is linked statically. */
++static inline HMODULE spu_jmp_runtime_module(void)
++{
++    static const char* const names[] = { "vcruntime140.dll", "vcruntime140d.dll" };
++    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
++        HMODULE m = GetModuleHandleA(names[i]);
++        if (m && GetProcAddress(m, "longjmp")) return m;
++    }
++    return GetModuleHandleA(NULL);
++}
++
++/* 1 the module's guard check pointer is redirected, 0 it still names a stub of
++ * the module itself, -1 the module has no readable guard check pointer. */
++static inline int spu_jmp_module_guard_enforced(HMODULE module)
++{
++    const unsigned char* base = (const unsigned char*)module;
++    if (!base) return -1;
++    const IMAGE_DOS_HEADER* dos = (const IMAGE_DOS_HEADER*)base;
++    if (dos->e_magic != IMAGE_DOS_SIGNATURE || dos->e_lfanew <= 0) return -1;
++    const IMAGE_NT_HEADERS64* nt = (const IMAGE_NT_HEADERS64*)(base + dos->e_lfanew);
++    if (nt->Signature != IMAGE_NT_SIGNATURE ||
++        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
++        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG)
++        return -1;
++    const size_t image = nt->OptionalHeader.SizeOfImage;
++    const IMAGE_DATA_DIRECTORY* dir =
++        &nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG];
++    const size_t need =
++        offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, GuardCFCheckFunctionPointer) + sizeof(ULONGLONG);
++    if (!dir->VirtualAddress || dir->VirtualAddress >= image ||
++        image - dir->VirtualAddress < need)
++        return -1;
++    const IMAGE_LOAD_CONFIG_DIRECTORY64* lc =
++        (const IMAGE_LOAD_CONFIG_DIRECTORY64*)(base + dir->VirtualAddress);
++    if (lc->Size < need) return -1;
++    const uintptr_t slot = (uintptr_t)lc->GuardCFCheckFunctionPointer;
++    if (image < sizeof(uintptr_t) || slot < (uintptr_t)base ||
++        slot - (uintptr_t)base > image - sizeof(uintptr_t))
++        return -1;
++    const uintptr_t target = *(const uintptr_t*)slot;
++    return spu_jmp_guard_slot_redirected((uintptr_t)base, image, target);
++}
++
++/* 1 the process runs with Control Flow Guard, 0 it does not, -1 unknown. */
++static inline int spu_jmp_process_guard_enabled(void)
++{
++    typedef BOOL (WINAPI* policy_fn)(HANDLE, int, PVOID, SIZE_T);
++    const HMODULE kernel = GetModuleHandleA("kernel32.dll");
++    const policy_fn query = kernel
++        ? (policy_fn)(void*)GetProcAddress(kernel, "GetProcessMitigationPolicy") : NULL;
++    DWORD flags = 0;                                  /* PROCESS_MITIGATION_CONTROL_FLOW_GUARD_POLICY */
++    if (!query || !query(GetCurrentProcess(), 7 /* ProcessControlFlowGuardPolicy */, &flags, sizeof flags))
++        return -1;
++    return (int)(flags & 1u);                         /* EnableControlFlowGuard */
++}
++
++static inline int spu_jmp_unwind_reason(void)
++{
++    return spu_jmp_unwind_decide(getenv("SPU_LONGJMP_UNWIND") != NULL,
++                                 spu_jmp_module_guard_enforced(spu_jmp_runtime_module()),
++                                 spu_jmp_process_guard_enabled());
++}
++
++/* Call right after a setjmp returned 0. Clears the buffer's Frame where the
++ * runtime accepts that; leaves the unwinding jump in place where it does not. */
++static inline void spu_jmp_no_unwind_impl(void* env)
++{
++    static int s_reason = -1;
++    if (s_reason < 0) {
++        const int reason = spu_jmp_unwind_reason();
++        if (reason == SPU_JMP_UNWIND_CFG || reason == SPU_JMP_UNWIND_UNSURE) {
++            static LONG s_told;
++            if (!InterlockedExchange(&s_told, 1))
++                fprintf(stderr,
++                        "[spu-jmp] %s -- SPU halt and interrupt-return jumps keep the host unwind\n",
++                        reason == SPU_JMP_UNWIND_CFG
++                            ? "the C runtime validates jump buffers (Control Flow Guard is active)"
++                            : "the C runtime's guard state could not be read");
++        }
++        s_reason = reason;
++    }
++    if (s_reason == SPU_JMP_FAST) ((_JUMP_BUFFER*)env)->Frame = 0;
++}
++
++#endif /* _WIN64 && _MSC_VER */
++
++#endif /* SPU_JMP_UNWIND_H */
+diff --git a/tests/test_0138_fixes.c b/tests/test_0138_fixes.c
+new file mode 100644
+index 0000000..fb6fa53
+--- /dev/null
++++ b/tests/test_0138_fixes.c
+@@ -0,0 +1,251 @@
++/* test_0138_fixes.c -- Patch 0138 regression tests.
++ *
++ * [#66] The process ended with status 0xC0000409 at VCRUNTIME140.dll+0xEA24
++ * right after the SPURS kernel threads started. That address is the second
++ * __fastfail(FAST_FAIL_INVALID_SET_OF_CONTEXT) of the runtime's jump-buffer
++ * validation: longjmp was handed a buffer whose Frame is zero while the
++ * runtime enforces Control Flow Guard checks. spu_jmp_no_unwind() cleared the
++ * Frame on every PC.
++ *
++ * The test runs itself again as a child process, once as it is and once with
++ * Control Flow Guard forced on through the process-creation mitigation policy,
++ * and takes the production path (spu_jmp_no_unwind_impl) through a setjmp /
++ * longjmp across a few host frames:
++ *   - a child that runs with the guard forced on must arrive, by the unwinding
++ *     jump (it ended with 0xC0000409 before the fix);
++ *   - a child without it must still arrive by the direct jump (the fast path
++ *     stays where the runtime accepts it);
++ *   - a child that clears the Frame the old way under the forced guard must
++ *     end with 0xC0000409, which pins the mechanism to the runtime under test.
++ *
++ * Build with the DLL runtime (/MD): the validation lives in vcruntime140.dll.
++ */
++#include "../runtime/spu/spu_jmp_unwind.h"
++
++#include <stdio.h>
++#include <string.h>
++
++#pragma comment(lib, "version.lib")
++
++static int g_pass, g_fail;
++
++static void check_true(int ok, const char* what)
++{
++    if (ok) g_pass++; else g_fail++;
++    printf("  [%s] %s\n", ok ? "PASS" : "FAIL", what);
++}
++
++/* ---- child side ---------------------------------------------------------- */
++
++#define EXIT_PROBE_BASE   0x40u     /* | 1 process guard on | 2 runtime validates | 4 runtime unknown | 8 process unknown */
++#define EXIT_ARRIVED_FAST 0x5Au     /* the jump arrived, the Frame was cleared */
++#define EXIT_ARRIVED_KEPT 0x5Cu     /* the jump arrived, the Frame was kept    */
++#define EXIT_NOT_ARRIVED  0x5Fu
++#define STATUS_FAST_FAIL  0xC0000409u
++
++static jmp_buf g_env;
++
++__declspec(noinline) static void hop3(volatile int* depth) { *depth = 3; longjmp(g_env, 7); }
++__declspec(noinline) static void hop2(volatile int* depth) { *depth = 2; hop3(depth); *depth = -2; }
++__declspec(noinline) static void hop1(volatile int* depth) { *depth = 1; hop2(depth); *depth = -1; }
++
++static unsigned child_probe(void)
++{
++    const int runtime = spu_jmp_module_guard_enforced(spu_jmp_runtime_module());
++    const int process = spu_jmp_process_guard_enabled();
++    return EXIT_PROBE_BASE | (process > 0 ? 1u : 0u) | (runtime > 0 ? 2u : 0u) |
++           (runtime < 0 ? 4u : 0u) | (process < 0 ? 8u : 0u);
++}
++
++/* legacy = 0: the production helper decides. legacy = 1: the Frame is cleared
++ * without asking, as spu_jmp_no_unwind did up to Patch 0137. */
++static unsigned child_jump(int legacy)
++{
++    volatile int depth = 0;
++    volatile int kept = 0;
++    switch (setjmp(g_env)) {
++    case 0:
++        if (legacy) ((_JUMP_BUFFER*)g_env)->Frame = 0;
++        else        spu_jmp_no_unwind_impl(g_env);
++        kept = ((_JUMP_BUFFER*)g_env)->Frame != 0;
++        hop1(&depth);
++        return EXIT_NOT_ARRIVED;
++    case 7:
++        if (depth != 3) return EXIT_NOT_ARRIVED;
++        return kept ? EXIT_ARRIVED_KEPT : EXIT_ARRIVED_FAST;
++    default:
++        return EXIT_NOT_ARRIVED;
++    }
++}
++
++/* ---- parent side --------------------------------------------------------- */
++
++/* Runs this program again with one argument; returns its exit code, or
++ * 0xFFFFFFFF when it could not be started or did not end in time. */
++static DWORD run_child(const char* mode, int force_guard)
++{
++    char exe[MAX_PATH];
++    char cmd[MAX_PATH + 64];
++    const DWORD n = GetModuleFileNameA(NULL, exe, sizeof exe);
++    if (!n || n >= sizeof exe) return 0xFFFFFFFFu;
++    snprintf(cmd, sizeof cmd, "\"%s\" %s", exe, mode);
++
++    STARTUPINFOEXA si;
++    PROCESS_INFORMATION pi;
++    ZeroMemory(&si, sizeof si);
++    ZeroMemory(&pi, sizeof pi);
++    si.StartupInfo.cb = sizeof si;
++
++    SIZE_T size = 0;
++    DWORD64 policy = PROCESS_CREATION_MITIGATION_POLICY_CONTROL_FLOW_GUARD_ALWAYS_ON;
++    if (force_guard) {
++        InitializeProcThreadAttributeList(NULL, 1, 0, &size);
++        si.lpAttributeList = (LPPROC_THREAD_ATTRIBUTE_LIST)HeapAlloc(GetProcessHeap(), 0, size);
++        if (!si.lpAttributeList ||
++            !InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &size) ||
++            !UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_MITIGATION_POLICY,
++                                       &policy, sizeof policy, NULL, NULL)) {
++            printf("  (the mitigation attribute could not be set: error %lu)\n", GetLastError());
++            return 0xFFFFFFFFu;
++        }
++    }
++    DWORD code = 0xFFFFFFFFu;
++    if (CreateProcessA(NULL, cmd, NULL, NULL, TRUE,
++                       force_guard ? EXTENDED_STARTUPINFO_PRESENT : 0, NULL, NULL,
++                       &si.StartupInfo, &pi)) {
++        if (WaitForSingleObject(pi.hProcess, 60000) == WAIT_OBJECT_0)
++            GetExitCodeProcess(pi.hProcess, &code);
++        else
++            TerminateProcess(pi.hProcess, 0xFFFFFFFEu);
++        CloseHandle(pi.hThread);
++        CloseHandle(pi.hProcess);
++    } else {
++        printf("  (the child could not be started: error %lu)\n", GetLastError());
++    }
++    if (si.lpAttributeList) {
++        DeleteProcThreadAttributeList(si.lpAttributeList);
++        HeapFree(GetProcessHeap(), 0, si.lpAttributeList);
++    }
++    return code;
++}
++
++static void print_runtime(void)
++{
++    char path[MAX_PATH];
++    const HMODULE m = spu_jmp_runtime_module();
++    const DWORD n = GetModuleFileNameA(m, path, sizeof path);
++    const char* name = "?";
++    if (n && n < sizeof path) {
++        name = strrchr(path, '\\');
++        name = name ? name + 1 : path;
++    }
++    unsigned v[4] = { 0, 0, 0, 0 };
++    if (n && n < sizeof path) {
++        DWORD handle = 0;
++        const DWORD size = GetFileVersionInfoSizeA(path, &handle);
++        void* data = size ? HeapAlloc(GetProcessHeap(), 0, size) : NULL;
++        VS_FIXEDFILEINFO* info = NULL;
++        UINT len = 0;
++        if (data && GetFileVersionInfoA(path, 0, size, data) &&
++            VerQueryValueA(data, "\\", (LPVOID*)&info, &len) && info && len >= sizeof *info) {
++            v[0] = HIWORD(info->dwFileVersionMS); v[1] = LOWORD(info->dwFileVersionMS);
++            v[2] = HIWORD(info->dwFileVersionLS); v[3] = LOWORD(info->dwFileVersionLS);
++        }
++        if (data) HeapFree(GetProcessHeap(), 0, data);
++    }
++    printf("  runtime under test: %s %u.%u.%u.%u\n", name, v[0], v[1], v[2], v[3]);
++}
++
++static void test_slot_classification(void)
++{
++    const uintptr_t base = 0x180000000ull;
++    const size_t size = 0x1E000u;
++    printf("[#66] guard check pointer classification\n");
++    check_true(!spu_jmp_guard_slot_redirected(base, size, base + 0x5A70u),
++               "a pointer at the module's own stub is not redirected");
++    check_true(!spu_jmp_guard_slot_redirected(base, size, base),
++               "the first byte of the module is inside");
++    check_true(!spu_jmp_guard_slot_redirected(base, size, base + size - 1u),
++               "the last byte of the module is inside");
++    check_true(spu_jmp_guard_slot_redirected(base, size, base + size),
++               "one past the module is redirected");
++    check_true(spu_jmp_guard_slot_redirected(base, size, base - 1u),
++               "one below the module is redirected");
++    check_true(spu_jmp_guard_slot_redirected(base, size, 0x7FFB12340000ull),
++               "a checker in another module is redirected");
++}
++
++static void test_decision(void)
++{
++    printf("[#66] which jump is used\n");
++    check_true(spu_jmp_unwind_decide(0, 0, 0) == SPU_JMP_FAST,
++               "no guard anywhere: the Frame may be cleared");
++    check_true(spu_jmp_unwind_decide(0, 0, -1) == SPU_JMP_FAST,
++               "the runtime does not validate, policy unknown: the Frame may be cleared");
++    check_true(spu_jmp_unwind_decide(0, 1, 0) == SPU_JMP_UNWIND_CFG,
++               "the runtime validates: the unwinding jump is kept");
++    check_true(spu_jmp_unwind_decide(0, 1, 1) == SPU_JMP_UNWIND_CFG,
++               "runtime and process agree on the guard: the unwinding jump is kept");
++    check_true(spu_jmp_unwind_decide(0, 0, 1) == SPU_JMP_UNWIND_CFG,
++               "the process runs with the guard: the unwinding jump is kept");
++    check_true(spu_jmp_unwind_decide(0, -1, 0) == SPU_JMP_UNWIND_UNSURE,
++               "the runtime's state is unreadable: the unwinding jump is kept");
++    check_true(spu_jmp_unwind_decide(0, -1, 1) == SPU_JMP_UNWIND_CFG,
++               "unreadable runtime, guarded process: the unwinding jump is kept");
++    check_true(spu_jmp_unwind_decide(1, 0, 0) == SPU_JMP_UNWIND_ENV,
++               "SPU_LONGJMP_UNWIND keeps the unwinding jump");
++    check_true(spu_jmp_unwind_decide(1, 1, 1) == SPU_JMP_UNWIND_ENV,
++               "SPU_LONGJMP_UNWIND wins over the guard as the reason");
++}
++
++static void test_children(void)
++{
++    printf("[#66] setjmp / longjmp through the production helper\n");
++    print_runtime();
++    check_true(spu_jmp_module_guard_enforced(spu_jmp_runtime_module()) >= 0,
++               "the runtime's guard check pointer can be read");
++
++    const DWORD plain_probe = run_child("probe", 0);
++    printf("  plain child probe:  exit 0x%08lX\n", plain_probe);
++    check_true((plain_probe & ~0xFu) == EXIT_PROBE_BASE && !(plain_probe & 0xCu),
++               "a child started as it is reports its guard state");
++    const int plain_guarded = (plain_probe & 3u) != 0u;
++
++    const DWORD plain_jump = run_child("jump", 0);
++    printf("  plain child jump:   exit 0x%08lX\n", plain_jump);
++    check_true(plain_jump == (plain_guarded ? EXIT_ARRIVED_KEPT : EXIT_ARRIVED_FAST),
++               plain_guarded ? "this PC guards every process: the jump arrives with the Frame kept"
++                             : "without the guard the jump arrives with the Frame cleared (fast path)");
++
++    const DWORD forced_probe = run_child("probe", 1);
++    printf("  forced child probe: exit 0x%08lX\n", forced_probe);
++    check_true(forced_probe == (EXIT_PROBE_BASE | 3u),
++               "a child with the guard forced on: the process has it and the runtime validates");
++
++    const DWORD forced_jump = run_child("jump", 1);
++    printf("  forced child jump:  exit 0x%08lX\n", forced_jump);
++    check_true(forced_jump == EXIT_ARRIVED_KEPT,
++               "with the guard forced on the jump arrives, by the unwinding jump (#66)");
++
++    const DWORD forced_legacy = run_child("legacy", 1);
++    printf("  forced child, Frame cleared the old way: exit 0x%08lX\n", forced_legacy);
++    check_true(forced_legacy == STATUS_FAST_FAIL,
++               "the old way ends with 0xC0000409 under the forced guard (the #66 crash)");
++}
++
++int main(int argc, char** argv)
++{
++    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
++    if (argc >= 2) {
++        if (!strcmp(argv[1], "probe"))  return (int)child_probe();
++        if (!strcmp(argv[1], "jump"))   return (int)child_jump(0);
++        if (!strcmp(argv[1], "legacy")) return (int)child_jump(1);
++        return (int)EXIT_NOT_ARRIVED;
++    }
++    setvbuf(stdout, NULL, _IONBF, 0);
++    test_slot_classification();
++    test_decision();
++    test_children();
++    printf("test_0138_fixes: %d passed, %d failed\n", g_pass, g_fail);
++    return g_fail ? 1 : 0;
++}
