@@ -1,0 +1,829 @@
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -970,7 +970,13 @@
+         case OP_FLR: snprintf(rhs, sizeof(rhs), "floor(%s)", a); break;
+         case OP_DDX: snprintf(rhs, sizeof(rhs), "ddx(%s)", a); break;
+         case OP_DDY: snprintf(rhs, sizeof(rhs), "ddy(%s)", a); break;
+-        case OP_RCP: snprintf(rhs, sizeof(rhs), "_rsx_rcp((%s).x)", a); break;
++        case OP_RCP:
++            /* Let SAT consume the signed reciprocal, including at zero. */
++            if (w0 & FP_OUT_SAT)
++                snprintf(rhs, sizeof(rhs), "(1.0 / (%s).x)", a);
++            else
++                snprintf(rhs, sizeof(rhs), "_rsx_rcp((%s).x)", a);
++            break;
+         /* Pack/unpack (RPCS3 FragmentProgramDecompiler PK/UP cases and the pkg/upg
+          * builtins): the packed word is a scalar that replicates. */
+         case OP_PK4UB: uses_pack = 1; snprintf(rhs, sizeof(rhs), "asfloat(_rsx_pk4ub(%s))", a); break;
+@@ -2115,6 +2121,47 @@
+     return 1;
+ }
+ 
++int rsx_fp_apply_polygon_stipple_cb(char* hlsl, u32 capacity)
++{
++    static const char cbuffer[] = "cbuffer PSConstants : register(b1) {\n";
++    static const char alpha[] = "    float4 fp_alpha;\n";
++    static const char wpos[] = "    float4 fp_wpos;\n";
++    static const char stipple[] = "    uint4 fp_stipple[8];\n";
++    static const char mask[] =
++        "    uint2 _rsx_sp = uint2(input.position.xy);\n"
++        "    if (((fp_stipple[(_rsx_sp.y & 31u) >> 2u][_rsx_sp.y & 3u] >> "
++        "(31u - (_rsx_sp.x & 31u))) & 1u) == 0u) discard;\n";
++    static const char* const entries[] = { "main(PSInput input) : SV_TARGET {\n",
++                                           "main(PSInput input) {\n" };
++    if (!hlsl || !capacity) return -1;
++    size_t len = 0;
++    while (len < capacity && hlsl[len]) ++len;
++    if (len == capacity || strstr(hlsl, "fp_stipple[")) return -1;
++    char* cb = strstr(hlsl, cbuffer);
++    if (!cb) return -1;
++    char* end = strstr(cb, "};\n");
++    const char* alpha_decl = strstr(cb, alpha);
++    if (!end || !alpha_decl || alpha_decl >= end) return -1;
++    const char* wpos_decl = strstr(alpha_decl, wpos);
++    const size_t wpos_bytes = (wpos_decl && wpos_decl < end) ? 0 : sizeof wpos - 1;
++    const size_t cb_bytes = wpos_bytes + sizeof stipple - 1;
++    char* body = NULL;
++    for (size_t i = 0; i < sizeof entries / sizeof entries[0] && !body; ++i) {
++        char* at = strstr(end + sizeof "};\n" - 1, entries[i]);
++        if (at) body = at + strlen(entries[i]);
++    }
++    const size_t mask_bytes = sizeof mask - 1;
++    if (!body || cb_bytes + mask_bytes > capacity - len - 1) return -1;
++    /* Test physical SV_POSITION before the WPOS scale. */
++    memmove(body + mask_bytes, body, len - (size_t)(body - hlsl) + 1);
++    memcpy(body, mask, mask_bytes);
++    /* The upload reserves WPOS even when the program has no WPOS input. */
++    memmove(end + cb_bytes, end, len - (size_t)(end - hlsl) + mask_bytes + 1);
++    if (wpos_bytes) memcpy(end, wpos, wpos_bytes);
++    memcpy(end + wpos_bytes, stipple, sizeof stipple - 1);
++    return 1;
++}
++
+ /* NV4097_SET_SHADER_PACKER accepts any nonzero value. Floating surfaces and
+  * 32-bit exports bypass the integer framebuffer's RGB transfer function. */
+ int rsx_fp_srgb_output_enabled(u32 packer, u32 ctrl, u32 color_format)
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -116,6 +116,10 @@
+ int rsx_fp_apply_wpos_scale(char* hlsl, u32 capacity, float sx, float sy);
+ /* [GT6 0112] the same from the pixel constants: fp_wpos.xy after fp_alpha (buffered programs) */
+ int rsx_fp_apply_wpos_scale_cb(char* hlsl, u32 capacity);
++
++/* Append the per-draw polygon mask to PSConstants after WPOS and depth
++ * scale post-passes. Discard using physical pixel coordinates. */
++int rsx_fp_apply_polygon_stipple_cb(char* hlsl, u32 capacity);
+ 
+ /* Decode NV4097_SET_ALPHA_REF for the active surface color format. Ordinary
+  * integer render targets use the low 8 bits as UNORM8; W16Z16Y16X16 uses a
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2219,6 +2219,15 @@
+     return !disabled && (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u);
+ }
+ 
++static u8 ld_polygon_stipple_enabled(void)
++{
++    const u8 enabled = (u8)(rsx_dsp_reg(&g.rsx, 0x147Cu) & 1u);
++    if (!enabled) return 0;
++    static int disabled = -1;
++    if (disabled < 0) disabled = getenv("LD_NO_POLYGON_STIPPLE") != NULL;
++    return !disabled;
++}
++
+ static void decode_render_state(render_state_t* rs)
+ {
+     memset(rs, 0, sizeof(*rs));
+@@ -2289,21 +2298,13 @@
+     rs->bs_fail      = rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_FAIL);
+     rs->bs_zfail     = rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_ZFAIL);
+     rs->bs_zpass     = rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_ZPASS);
+-    rs->polygon_stipple = (u8)(rsx_dsp_reg(&g.rsx, 0x147Cu) & 1u);
+-    if (rs->polygon_stipple) {
+-        static int no_stipple = -1;
+-        if (no_stipple < 0) no_stipple = getenv("LD_NO_POLYGON_STIPPLE") != NULL;
+-        if (no_stipple) {
+-            rs->polygon_stipple = 0;
+-            rs->stipple_hash = 0;
+-        } else {
+-            u32 pat[32];
+-            for (u32 i = 0; i < 32u; i++)
+-                pat[i] = rsx_dsp_reg(&g.rsx, 0x1480u + i * 4u);
+-            rs->stipple_hash = fnv1a(pat, sizeof(pat), 1469598103934665603ull);
+-        }
+-    } else {
+-        rs->stipple_hash = 0;
++    rs->polygon_stipple = ld_polygon_stipple_enabled();
++    rs->stipple_hash = 0;
++    if (rs->polygon_stipple && !ld_fp_constants_buffered()) {
++        u32 pat[32];
++        for (u32 i = 0; i < 32u; i++)
++            pat[i] = rsx_dsp_reg(&g.rsx, 0x1480u + i * 4u);
++        rs->stipple_hash = fnv1a(pat, sizeof(pat), 1469598103934665603ull);
+     }
+     /* Disabled register leftovers must not manufacture new GPU pipelines. */
+     { static int raw = -1;
+@@ -11700,9 +11701,11 @@
+     LD_HASH_RENDER_FIELD(bs_zpass);
+ #undef LD_HASH_RENDER_FIELD
+     if (state->polygon_stipple) {
+-        const u32 stp_tag = 0x31505453u; /* STP1: 32x32 polygon stipple */
++        const int buffered = ld_fp_constants_buffered();
++        const u32 stp_tag = buffered ? 0x32505453u : 0x31505453u; /* STP2: CBV, STP1: literal */
+         hash = fnv1a(&stp_tag, sizeof(stp_tag), hash);
+-        hash = fnv1a(&state->stipple_hash, sizeof(state->stipple_hash), hash);
++        if (!buffered)
++            hash = fnv1a(&state->stipple_hash, sizeof(state->stipple_hash), hash);
+     }
+     return hash;
+ }
+@@ -14705,8 +14708,12 @@
+             fprintf(stderr, "[unnorm-depth] mask=%04X shadow=%04X late-bound sites=%d\n",
+                     depth_unnorm_mask, shadow_unnorm_mask, patched);
+     }
+-    if (fi > 0 && rs.polygon_stipple && ld_apply_polygon_stipple(ps_hlsl, sizeof ps_hlsl) < 0)
+-        fi = -1;
++    if (fi > 0 && rs.polygon_stipple) {
++        const int patched = ld_fp_constants_buffered()
++            ? rsx_fp_apply_polygon_stipple_cb(ps_hlsl, sizeof ps_hlsl)
++            : ld_apply_polygon_stipple(ps_hlsl, sizeof ps_hlsl);
++        if (patched < 0) fi = -1;
++    }
+     /* LD_FORCE_GREEN=1: make every fragment program return solid green.
+      *
+      * The same trick as LD_CLEAR_TEST, applied one stage later. Clears are
+@@ -14782,13 +14789,12 @@
+       } }
+     int ap_pending = 0;
+     if (vi > 0 && fi > 0) {
+-        /* (not a point/line draw or polygon-stippled draw: GS and stipple patterns
+-         * build cleanly on the synchronous path with zero stale async state) */
+-        if (!g_ld_la_mode && !g_ld_la_busy && !point_draw && !line_draw && !rs.polygon_stipple && ld_ap_eligible(&rs))
++        /* The buffered polygon mask is bound by the draw, after PSO lookup. */
++        if (!g_ld_la_mode && !g_ld_la_busy && !point_draw && !line_draw && (!rs.polygon_stipple || ld_fp_constants_buffered()) && ld_ap_eligible(&rs))
+             pso = ld_ap_begin(vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload, key, gs_mode, vertex_pull, &ap_pending);
+         /* (with asynchronous pipelines on, nothing is scanned ahead: a scan decompiles up to 256 programs on
+          * this thread - 109 scans took 4.5 s on a first visit to a track - for draws that would not wait) */
+-        else if (!g_ld_la_mode && !g_ld_la_busy && !line_draw && !rs.polygon_stipple && ld_la_enabled() && !ld_ap_on())
++        else if (!g_ld_la_mode && !g_ld_la_busy && !line_draw && (!rs.polygon_stipple || ld_fp_constants_buffered()) && ld_la_enabled() && !ld_ap_on())
+             pso=ld_la_build(vs_hlsl,ps_hlsl,&rs,masked_layout,packed_payload,key,gs_mode,vertex_pull);
+         else pso = build_pso(
+             vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload, key, gs_mode, vertex_pull);
+@@ -15101,7 +15107,8 @@
+ }
+ 
+ static int ld_upload_pixel_constants(u32* out_offset,
+-                                     const float depth_uv[16][2], u32 depth_slots)
++                                     const float depth_uv[16][2], u32 depth_slots,
++                                     const u32* stipple_words)
+ {
+     if (out_offset)
+         *out_offset = 0;
+@@ -15114,7 +15121,8 @@
+      * constants so fp_alpha retains a valid 16-byte slot. */
+     const u32 value_slots =
+         g.fp_constants.count ? g.fp_constants.count : 1u;
+-    const u32 data_bytes = (value_slots + 2u + depth_slots) * 16u; /* alpha, WPOS, packed depth scales */
++    const u32 stipple_slots = stipple_words ? 8u : 0u;
++    const u32 data_bytes = (value_slots + 2u + depth_slots + stipple_slots) * 16u;
+     u32 offset = 0;
+     u32 allocation_bytes = 0;
+     int plan = rsx_fp_constant_ring_plan(
+@@ -15193,6 +15201,9 @@
+         for (u32 q = 0; q < depth_slots && q < 16u; q++)
+             memcpy(destination + (value_slots + 2u + q) * 16u, depth_uv[q], sizeof(depth_uv[q]));
+     }
++    if (stipple_words)
++        memcpy(destination + (value_slots + 2u + depth_slots) * 16u,
++               stipple_words, 32u * sizeof(u32));
+     g.ps_cb_used += allocation_bytes;
+ #if defined(YZ_PERF_PROFILE)
+     g_ld_profile.total.ps_constant_allocations++;
+@@ -21084,8 +21095,16 @@
+     /* Upload pixel constants AFTER any descriptor-ring flush so g.ps_cb and
+      * g.ps_cb_mapped belong to the live frame context, and BEFORE command-list
+      * draw/barrier recording in case pixel-CB wrap triggers LD_FLUSH_PIXEL_CONSTANT_RING. */
++    u32 pattern[32];
++    const u32* stipple_words = NULL;
++    if (ld_fp_constants_buffered() && prim != PRIM_POINTS && !ld_prim_is_line(prim) &&
++        ld_polygon_stipple_enabled()) {
++        for (u32 i = 0; i < 32u; ++i)
++            pattern[i] = rsx_dsp_reg(&g.rsx, 0x1480u + i * 4u);
++        stipple_words = pattern;
++    }
+     u32 ps_cb_offset = 0;
+-    if (!ld_upload_pixel_constants(&ps_cb_offset, depth_uv_vals, depth_uv_slots)) {
++    if (!ld_upload_pixel_constants(&ps_cb_offset, depth_uv_vals, depth_uv_slots, stipple_words)) {
+         live_draw_csv_emit(prim, n_tri, "drop_ps_cbring");
+         g_ld_stats.group_drop_ring++;
+         return;
+@@ -22220,6 +22239,11 @@
+     g.guest_ptr = guest_fn; g.guest_user = guest_user;
+     {
+         const char* requested = getenv("RSX_FP_CONSTANT_MODE");
++        if (!requested || !*requested) {
++            const char* inline_mode = getenv("LD_FP_CONSTANTS");
++            if (inline_mode && _stricmp(inline_mode, "inline") == 0)
++                requested = "literal";
++        }
+         char mode = 'B';
+         if (requested && requested[0]) {
+             if ((requested[0] == 'L' || requested[0] == 'l') &&
+diff --git a/libs/video/tests/generate_render_state_fixture.py b/libs/video/tests/generate_render_state_fixture.py
+--- a/libs/video/tests/generate_render_state_fixture.py
++++ b/libs/video/tests/generate_render_state_fixture.py
+@@ -19,6 +19,7 @@
+     "/* Exact production routines; generated, do not edit. */",
+     '#include "rsx_commands.h"\n#include "rsx_depth_bias.h"',
+     "static int g_ld_alpha_blend_factor;",
++    "static int ld_fp_constants_buffered(void) { return 1; }",
+     text[start:end],
+ ]
+ for name in ("ld_bias_scale", "gcm_cmp", "gcm_blend_factor", "gcm_blend_op", "gcm_stencil_op",
+diff --git a/tests/generate_rsx_0142_fixture.py b/tests/generate_rsx_0142_fixture.py
+new file mode 100644
+--- /dev/null
++++ b/tests/generate_rsx_0142_fixture.py
+@@ -0,0 +1,39 @@
++"""Extract the exact live-draw routines used by the standalone 0142 fixture.
++
++Usage: python generate_rsx_0142_fixture.py <rsx_live_draw.c> <existing output dir>
++Pass /DRSX_0142_BEFORE with a pre-0142 source and decompiler for the baseline.
++"""
++from pathlib import Path
++import hashlib
++import re
++import sys
++
++
++def function(text, name):
++    match = re.search(r"^static [^\n]+\b" + name + r"\([^;{}]*\)\n\{.*?^\}",
++                      text, re.M | re.S)
++    if match:
++        return match.group()
++    raise ValueError(f"No definition for {name}")
++
++
++if __name__ == "__main__":
++    source = Path(sys.argv[1])
++    out = Path(sys.argv[2])
++    text = source.read_text(encoding="utf-8")
++    end = text.index("} render_state_t;") + len("} render_state_t;")
++    start = text.rfind("typedef struct {", 0, end)
++    parts = ["/* Exact live-draw functions; generated. */", text[start:end]]
++    for name in ("fnv1a", "ld_hash_structural_render_state",
++                 "ld_apply_polygon_stipple", "ld_upload_pixel_constants"):
++        parts.append(function(text, name))
++    get_pso = function(text, "get_pso")
++    gate = re.search(r"!line_draw && (.+) && ld_ap_eligible\(&rs\)", get_pso)
++    lookahead = re.search(r"!line_draw && (.+) && ld_la_enabled\(\) && !ld_ap_on\(\)", get_pso)
++    if not gate or not lookahead or gate[1] != lookahead[1]:
++        raise ValueError("Async and lookahead stipple gates differ")
++    parts.append(f"static int stipple_prepare_gate(render_state_t rs) {{ return {gate[1]}; }}")
++    (out / "rsx_0142_production.inc").write_text("\n\n".join(parts) + "\n", encoding="ascii", newline="\n")
++    (out / "live_source_sha256.txt").write_text(hashlib.sha256(source.read_bytes()).hexdigest() + "\n",
++                                               encoding="ascii", newline="\n")
++
+diff --git a/tests/test_rsx_0142_fixes.c b/tests/test_rsx_0142_fixes.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0142_fixes.c
+@@ -0,0 +1,535 @@
++#define main rsx_0136_fixture_main
++#include "test_rsx_0136_fixes.c"
++#undef main
++
++#include <d3d11shader.h>
++#include "rsx_dispatch.h"
++#ifndef RSX_0142_BEFORE
++#include "rsx_fp_compile_init.h"
++#include "rsx_fp_compile_scalar.h"
++#endif
++
++#define SS 32u
++#define PATTERNS 5u
++#define COL_PITCH (SS * 16u)
++#define Z_PITCH 256u
++#define READ_SIZE ((COL_PITCH + Z_PITCH) * SS)
++#define TEX_OFFSET 2048u
++#define SAT_BIT (1u << 31)
++
++static struct {
++    rsx_dispatch rsx;
++    ID3D12Resource* ps_cb;
++    u8* ps_cb_mapped;
++    u32 ps_cb_used;
++    rsx_fp_constant_block fp_constants;
++    float fp_alpha_ref;
++    int ready;
++} g;
++static int fixture_buffered = 1;
++static int g_ld_draw_up = 1;
++static float g_up_x = 4.0f, g_up_y = 2.0f;
++static u32 g_ld_ps_cb_bytes;
++enum { LD_FLUSH_PIXEL_CONSTANT_RING };
++
++static int ld_fp_constants_buffered(void) { return fixture_buffered; }
++static void ld_flush(int why) { (void)why; abort(); }
++
++/* The synthetic fixture leaves SET_SHADER_WINDOW at its reset value. */
++static void ld_surface_target_origin_and_extent(const rsx_dsp_surface* s, u32 i, DXGI_FORMAT fmt,
++    u32* loc, u32* off, u32* x, u32* y, u32* w, u32* h)
++{
++    (void)s; (void)i; (void)fmt; (void)loc; (void)off; (void)x; (void)y; (void)w; (void)h;
++    abort();
++}
++
++#include "rsx_0142_production.inc"
++
++static u32 streak[PATTERNS][32];
++
++static void setup_patterns(void)
++{
++    for (u32 y = 0; y < 32; ++y) {
++        streak[0][y] = y & 1 ? 0x55555555u : 0xAAAAAAAAu;
++        streak[1][y] = ~streak[0][y];
++        streak[2][y] = 0x88888888u >> (y % 4);
++        streak[3][y] = UINT32_MAX;
++        streak[4][y] = 0;
++        g.rsx.regs[(0x1480u >> 2) + y] = streak[0][y];
++    }
++}
++
++static void check_keys(void)
++{
++    render_state_t a = {0}, b;
++    a.depth_test = 1;
++    a.polygon_stipple = 1;
++    a.stipple_hash = 123;
++    b = a;
++    b.stipple_hash = 907;
++    const u64 basis = 1469598103934665603ull;
++    const u64 ca = ld_hash_structural_render_state(&a, basis);
++    const u64 cb = ld_hash_structural_render_state(&b, basis);
++    check_true("different masks share the buffered PSO key", ca == cb);
++    check_true("buffered stipple passes async and lookahead stipple gate", stipple_prepare_gate(a));
++    fixture_buffered = 0;
++    const u64 la = ld_hash_structural_render_state(&a, basis);
++    const u64 lb = ld_hash_structural_render_state(&b, basis);
++    check_true("inline patterns keep distinct keys", la != lb);
++    check_true("legacy and buffered key tags differ", la != ca);
++    check_true("inline stipple still uses the synchronous route", !stipple_prepare_gate(a));
++    fixture_buffered = 1;
++    printf("PSO_KEY buffered_equal=%d inline_distinct=%d tags_distinct=%d\n", ca == cb, la != lb, ca != la);
++}
++
++static int prepare_stipple_shader(char* hlsl, u32 cap, int wpos, int depth, int constants)
++{
++    u8 fp[112] = {0};
++    u32 pos = 0, last = 0, op = 0;
++    fp_emit(fp, FP_OPC(1) | FP_OUTMASK_ALL | FP_INSRC(4),
++            FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0, 0);
++    pos += 16;
++    if (wpos) {
++        last = pos;
++        op = FP_OPC(1) | (1u << 9) | FP_INSRC(0);
++        fp_emit(fp + pos, op, FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0, 0);
++        pos += 16;
++    }
++    if (depth) {
++        last = pos;
++        op = FP_OPC(0x17) | (2u << 9) | FP_INSRC(4);
++        fp_emit(fp + pos, op, FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0, 0);
++        pos += 16;
++    }
++    if (constants) {
++        for (unsigned i = 0; i < 2; ++i) {
++            last = pos;
++            op = FP_OPC(1) | (1u << (11 + i));
++            fp_emit(fp + pos, op, 2u | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0, 0);
++            fp_emit(fp + pos + 16, 0u, 0u, 0x3EC00000u, 0x3F400000u);
++            pos += 32;
++        }
++    }
++    if (!last) op = FP_OPC(1) | FP_OUTMASK_ALL | FP_INSRC(4);
++    put_fp_word(fp + last, op | FP_END);
++    u32 collected = 0;
++    const int count = rsx_fp_decompile_buffered_ex(fp, pos, CTRL_32BIT, 0, hlsl, cap, &collected);
++    if (count < 1 || collected != (constants ? 2u : 0u) ||
++        rsx_fp_collect_constants(fp, pos, &g.fp_constants) != (int)collected)
++        return 0;
++    if (rsx_fp_apply_wpos_scale_cb(hlsl, cap) != wpos) return 0;
++    if (depth && rsx_fp_apply_depth_unnorm_cb(hlsl, cap, 1, 0) != 1) return 0;
++#ifdef RSX_0142_BEFORE
++    return ld_apply_polygon_stipple(hlsl, cap) == 1;
++#else
++    return rsx_fp_apply_polygon_stipple_cb(hlsl, cap) == 1;
++#endif
++}
++
++static int check_offsets(ID3DBlob* shader, u32 values, int depth)
++{
++    ID3D11ShaderReflection* reflection = NULL;
++    if (FAILED(D3DReflect(shader->lpVtbl->GetBufferPointer(shader),
++        shader->lpVtbl->GetBufferSize(shader), &IID_ID3D11ShaderReflection, (void**)&reflection))) return 0;
++    ID3D11ShaderReflectionConstantBuffer* cb = reflection->lpVtbl->GetConstantBufferByName(reflection, "PSConstants");
++    D3D11_SHADER_VARIABLE_DESC wpos = {0}, d = {0}, mask = {0};
++    ID3D11ShaderReflectionVariable* v = cb->lpVtbl->GetVariableByName(cb, "fp_wpos");
++    const int has_wpos = SUCCEEDED(v->lpVtbl->GetDesc(v, &wpos));
++    v = cb->lpVtbl->GetVariableByName(cb, "fp_depth_uv");
++    const int has_depth = SUCCEEDED(v->lpVtbl->GetDesc(v, &d));
++    v = cb->lpVtbl->GetVariableByName(cb, "fp_stipple");
++    const int has_pattern = SUCCEEDED(v->lpVtbl->GetDesc(v, &mask));
++    reflection->lpVtbl->Release(reflection);
++    printf("LAYOUT values=%u depth=%d wpos=%u uv=%u stipple=%u size=%u present=%d\n",
++           values, depth, wpos.StartOffset, d.StartOffset, mask.StartOffset, mask.Size, has_pattern);
++    return has_wpos && wpos.StartOffset == (values + 1) * 16 &&
++        has_depth == depth && (!depth || d.StartOffset == (values + 2) * 16) &&
++        has_pattern && mask.StartOffset == (values + 2 + (u32)depth) * 16 && mask.Size == 128;
++}
++
++static HRESULT resource(warp_ctx* ctx, D3D12_HEAP_TYPE heap, D3D12_RESOURCE_DIMENSION dim,
++    UINT64 width, UINT height, DXGI_FORMAT fmt, D3D12_RESOURCE_FLAGS flags,
++    D3D12_RESOURCE_STATES state, const D3D12_CLEAR_VALUE* clear, ID3D12Resource** out)
++{
++    const D3D12_HEAP_PROPERTIES hp = {heap, 0, 0, 1, 1};
++    const D3D12_RESOURCE_DESC desc = {.Dimension = dim, .Width = width, .Height = height,
++        .DepthOrArraySize = 1, .MipLevels = 1, .Format = fmt, .SampleDesc = {1, 0},
++        .Layout = dim == D3D12_RESOURCE_DIMENSION_BUFFER ? D3D12_TEXTURE_LAYOUT_ROW_MAJOR : 0, .Flags = flags};
++    return ctx->dev->lpVtbl->CreateCommittedResource(ctx->dev, &hp, 0, &desc, state,
++                                                      clear, &IID_ID3D12Resource, (void**)out);
++}
++
++static void barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* tex,
++    D3D12_RESOURCE_STATES before, D3D12_RESOURCE_STATES after)
++{
++    const D3D12_RESOURCE_BARRIER b = {.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++        .Transition = {tex, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, before, after}};
++    list->lpVtbl->ResourceBarrier(list, 1, &b);
++}
++
++static void copy_out(ID3D12GraphicsCommandList* list, ID3D12Resource* tex, ID3D12Resource* rb,
++    UINT64 offset, DXGI_FORMAT fmt, u32 pitch)
++{
++    const D3D12_TEXTURE_COPY_LOCATION src = {.pResource = tex, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
++    const D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = rb, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++        .PlacedFootprint = {offset, {fmt, SS, SS, 1, pitch}}};
++    list->lpVtbl->CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
++}
++
++static unsigned verify_patterns(const u8* result)
++{
++    unsigned passed = 0;
++    static const u32 counts[PATTERNS] = {512, 512, 256, 1024, 0};
++    for (u32 p = 0; p < PATTERNS; ++p) {
++        u32 kept = 0, bad_color = 0, bad_depth = 0;
++        for (u32 y = 0; y < SS; ++y) {
++            for (u32 x = 0; x < SS; ++x) {
++                const int visible = (streak[p][y] >> (31 - x)) & 1;
++                float rgba[4], z;
++                memcpy(rgba, result + p * READ_SIZE + y * COL_PITCH + x * 16, sizeof rgba);
++                memcpy(&z, result + p * READ_SIZE + COL_PITCH * SS + y * Z_PITCH + x * 4, sizeof z);
++                kept += z == 0.25f;
++                bad_depth += z != (visible ? 0.25f : 1.0f);
++                if (visible) {
++                    const float expected_x = ((float)x + .5f) * .25f;
++                    const int wrong = !feq(rgba[0], expected_x, .00001f) ||
++                        rgba[1] != .625f || rgba[2] != .375f || rgba[3] != .75f;
++                    if (wrong && !bad_color)
++                        printf("First color mismatch (%u,%u): got (%g,%g,%g,%g) expected (%g,0.625,0.375,0.75)\n",
++                               x, y, rgba[0], rgba[1], rgba[2], rgba[3], expected_x);
++                    bad_color += wrong;
++                } else {
++                    bad_color += rgba[0] != 0 || rgba[1] != 0 || rgba[2] != 1 || rgba[3] != 1;
++                }
++            }
++        }
++        const int pass = kept == counts[p] && !bad_color && !bad_depth;
++        printf("STIPPLE pattern=%u kept=%u expected=%u color_bad=%u depth_bad=%u\n",
++               p, kept, counts[p], bad_color, bad_depth);
++        check_true("pattern, WPOS/depth/inline constants and depth writes", pass);
++        passed += pass;
++    }
++    return passed;
++}
++
++static int render_patterns(warp_ctx* ctx, ID3DBlob* ps, unsigned* hits)
++{
++    static const char vs_src[] =
++        "struct V { float4 p:SV_Position; float4 col0:COLOR0; float4 col1:COLOR1;"
++        " float4 fog:FOG; float4 tc:TEXCOORD0; float4 t1:TEXCOORD1; float4 t2:TEXCOORD2;"
++        " float4 t3:TEXCOORD3; float4 t4:TEXCOORD4; float4 t5:TEXCOORD5;"
++        " float4 t6:TEXCOORD6; float4 t7:TEXCOORD7; };"
++        "V main(uint i:SV_VertexID) { V o=(V)0; float2 p=float2((i<<1)&2,i&2);"
++        "o.p=float4(p*float2(2,-2)+float2(-1,1),0.25,1);"
++        "o.tc=float4(0.3125,0.3125,0.25,1); return o; }";
++    ID3DBlob* vs = compile_hlsl_strict("stipple_vs", vs_src, "main", "vs_5_0");
++    if (!vs) return 0;
++    ID3DBlob* sig = NULL;
++    ID3D12RootSignature* root = NULL;
++    ID3D12PipelineState* pso = NULL;
++    ID3D12Resource *rt = NULL, *ds = NULL, *rb = NULL, *up = NULL, *sample = NULL;
++    ID3D12DescriptorHeap *rtv = NULL, *dsv = NULL, *srv = NULL;
++    ID3D12CommandAllocator* alloc = NULL;
++    ID3D12GraphicsCommandList* list = NULL;
++    void* mapped = NULL;
++    int ok = 0;
++    ID3D12Device* dev = ctx->dev;
++    const DXGI_FORMAT color = DXGI_FORMAT_R32G32B32A32_FLOAT, zfmt = DXGI_FORMAT_D32_FLOAT;
++    const D3D12_CLEAR_VALUE background = {color, {.Color = {0, 0, 1, 1}}};
++    const D3D12_CLEAR_VALUE depth_clear = {zfmt, {.DepthStencil = {1, 0}}};
++#define TRY(expr) do { HRESULT hr_ = (expr); if (FAILED(hr_)) { \
++    fprintf(stderr, "WARP HRESULT=0x%08lX %s\n", (unsigned long)hr_, #expr); goto cleanup; } } while (0)
++#define RELEASE(p) do { if (p) (p)->lpVtbl->Release(p); } while (0)
++    TRY(resource(ctx, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, SS, SS, color,
++        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET, &background, &rt));
++    TRY(resource(ctx, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, SS, SS, zfmt,
++        D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear, &ds));
++    TRY(resource(ctx, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_DIMENSION_TEXTURE2D, 4, 4, color, 0,
++        D3D12_RESOURCE_STATE_COPY_DEST, NULL, &sample));
++    TRY(resource(ctx, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_DIMENSION_BUFFER, READ_SIZE * PATTERNS, 1, 0, 0,
++        D3D12_RESOURCE_STATE_COPY_DEST, NULL, &rb));
++    TRY(resource(ctx, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_DIMENSION_BUFFER, 4096, 1, 0, 0,
++        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &up));
++    D3D12_DESCRIPTOR_HEAP_DESC heap = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0, 0};
++    TRY(dev->lpVtbl->CreateDescriptorHeap(dev, &heap, &IID_ID3D12DescriptorHeap, (void**)&rtv));
++    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
++    TRY(dev->lpVtbl->CreateDescriptorHeap(dev, &heap, &IID_ID3D12DescriptorHeap, (void**)&dsv));
++    heap.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
++    heap.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
++    TRY(dev->lpVtbl->CreateDescriptorHeap(dev, &heap, &IID_ID3D12DescriptorHeap, (void**)&srv));
++    D3D12_CPU_DESCRIPTOR_HANDLE rc, dc, sc;
++    D3D12_GPU_DESCRIPTOR_HANDLE sg;
++    rtv->lpVtbl->GetCPUDescriptorHandleForHeapStart(rtv, &rc);
++    dsv->lpVtbl->GetCPUDescriptorHandleForHeapStart(dsv, &dc);
++    srv->lpVtbl->GetCPUDescriptorHandleForHeapStart(srv, &sc);
++    srv->lpVtbl->GetGPUDescriptorHandleForHeapStart(srv, &sg);
++    dev->lpVtbl->CreateRenderTargetView(dev, rt, NULL, rc);
++    dev->lpVtbl->CreateDepthStencilView(dev, ds, NULL, dc);
++    dev->lpVtbl->CreateShaderResourceView(dev, sample, NULL, sc);
++
++    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
++    const D3D12_ROOT_PARAMETER params[] = {
++        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_CBV, .Descriptor = {1, 0}, .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL},
++        {.ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE, .DescriptorTable = {1, &range},
++         .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL}
++    };
++    const D3D12_STATIC_SAMPLER_DESC sampler = {.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT,
++        .AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
++        .AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP, .MaxAnisotropy = 1, .ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS,
++        .MaxLOD = D3D12_FLOAT32_MAX, .ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL};
++    const D3D12_ROOT_SIGNATURE_DESC rd = {2, params, 1, &sampler, 0};
++    TRY(D3D12SerializeRootSignature(&rd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, NULL));
++    TRY(dev->lpVtbl->CreateRootSignature(dev, 0, sig->lpVtbl->GetBufferPointer(sig), sig->lpVtbl->GetBufferSize(sig),
++                                         &IID_ID3D12RootSignature, (void**)&root));
++    const D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {
++        .pRootSignature = root,
++        .VS = {vs->lpVtbl->GetBufferPointer(vs), vs->lpVtbl->GetBufferSize(vs)},
++        .PS = {ps->lpVtbl->GetBufferPointer(ps), ps->lpVtbl->GetBufferSize(ps)},
++        .BlendState.RenderTarget = {{.RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL}},
++        .SampleMask = UINT_MAX,
++        .RasterizerState = {.FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE, .DepthClipEnable = TRUE},
++        .DepthStencilState = {.DepthEnable = TRUE, .DepthFunc = D3D12_COMPARISON_FUNC_LESS,
++                              .DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL},
++        .PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++        .NumRenderTargets = 1, .RTVFormats = {color}, .DSVFormat = zfmt, .SampleDesc = {1, 0}
++    };
++    TRY(dev->lpVtbl->CreateGraphicsPipelineState(dev, &pd, &IID_ID3D12PipelineState, (void**)&pso));
++    TRY(dev->lpVtbl->CreateCommandAllocator(dev, 0, &IID_ID3D12CommandAllocator, (void**)&alloc));
++    TRY(dev->lpVtbl->CreateCommandList(dev, 0, 0, alloc, pso, &IID_ID3D12GraphicsCommandList, (void**)&list));
++    const D3D12_RANGE empty = {0, 0};
++    TRY(up->lpVtbl->Map(up, 0, &empty, &mapped));
++    g.ps_cb = up; g.ps_cb_mapped = mapped; g.ps_cb_used = 0; g.ready = 1;
++    g_ld_ps_cb_bytes = TEX_OFFSET;
++    const float uv[16][2] = {{2.0f, 1.0f}};
++    u32 cb[PATTERNS];
++    for (u32 p = 0; p < PATTERNS; ++p) {
++#ifdef RSX_0142_BEFORE
++        if (!ld_upload_pixel_constants(&cb[p], uv, 1)) goto cleanup;
++#else
++        if (!ld_upload_pixel_constants(&cb[p], uv, 1, streak[p])) goto cleanup;
++#endif
++        check_true("256-byte CBV starts", cb[p] == p * 256);
++    }
++    for (u32 y = 0; y < 4; ++y) {
++        for (u32 x = 0; x < 4; ++x) {
++            const float rgba[] = {0, (float)x * .25f + .125f, 0, 1};
++            memcpy((u8*)mapped + TEX_OFFSET + y * 256 + x * 16, rgba, sizeof rgba);
++        }
++    }
++    up->lpVtbl->Unmap(up, 0, NULL);
++    mapped = NULL;
++    const D3D12_TEXTURE_COPY_LOCATION src = {.pResource = up, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++        .PlacedFootprint = {TEX_OFFSET, {color, 4, 4, 1, 256}}};
++    const D3D12_TEXTURE_COPY_LOCATION dst = {.pResource = sample, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX};
++    list->lpVtbl->CopyTextureRegion(list, &dst, 0, 0, 0, &src, NULL);
++    barrier(list, sample, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    const D3D12_VIEWPORT vp = {0, 0, SS, SS, 0, 1};
++    const D3D12_RECT rect = {0, 0, SS, SS};
++    list->lpVtbl->SetDescriptorHeaps(list, 1, &srv);
++    list->lpVtbl->SetGraphicsRootSignature(list, root);
++    list->lpVtbl->SetGraphicsRootDescriptorTable(list, 1, sg);
++    list->lpVtbl->RSSetViewports(list, 1, &vp);
++    list->lpVtbl->RSSetScissorRects(list, 1, &rect);
++    list->lpVtbl->IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    const D3D12_GPU_VIRTUAL_ADDRESS addr = up->lpVtbl->GetGPUVirtualAddress(up);
++    for (u32 p = 0; p < PATTERNS; ++p) {
++        list->lpVtbl->ClearRenderTargetView(list, rc, background.Color, 0, NULL);
++        list->lpVtbl->ClearDepthStencilView(list, dc, D3D12_CLEAR_FLAG_DEPTH, 1, 0, 0, NULL);
++        list->lpVtbl->OMSetRenderTargets(list, 1, &rc, FALSE, &dc);
++        list->lpVtbl->SetGraphicsRootConstantBufferView(list, 0, addr + cb[p]);
++        list->lpVtbl->DrawInstanced(list, 3, 1, 0, 0);
++        barrier(list, rt, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
++        barrier(list, ds, D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_COPY_SOURCE);
++        copy_out(list, rt, rb, (UINT64)p * READ_SIZE, color, COL_PITCH);
++        copy_out(list, ds, rb, (UINT64)p * READ_SIZE + COL_PITCH * SS, zfmt, Z_PITCH);
++        barrier(list, rt, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
++        barrier(list, ds, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_WRITE);
++    }
++    TRY(list->lpVtbl->Close(list));
++    ID3D12CommandList* lists[] = {(ID3D12CommandList*)list};
++    ctx->queue->lpVtbl->ExecuteCommandLists(ctx->queue, 1, lists);
++    if (!warp_wait_queue(ctx)) goto cleanup;
++    TRY(rb->lpVtbl->Map(rb, 0, NULL, &mapped));
++    *hits = verify_patterns(mapped);
++    rb->lpVtbl->Unmap(rb, 0, &empty);
++    mapped = NULL;
++    ok = 1;
++
++cleanup:
++    if (mapped) up->lpVtbl->Unmap(up, 0, NULL);
++    g.ps_cb = NULL; g.ps_cb_mapped = NULL;
++    RELEASE(list); RELEASE(alloc); RELEASE(pso); RELEASE(root);
++    RELEASE(rtv); RELEASE(dsv); RELEASE(srv); RELEASE(rt); RELEASE(ds); RELEASE(sample);
++    RELEASE(up); RELEASE(rb); RELEASE(sig); RELEASE(vs);
++#undef TRY
++#undef RELEASE
++    return ok;
++}
++
++#ifndef RSX_0142_BEFORE
++static void check_stipple_compile_passes(const char* hlsl)
++{
++    const size_t len = strlen(hlsl);
++    rsx_fp_scalar_result scalar = {0};
++    char* specialized = rsx_fp_scalarize_temporaries(hlsl, len, &scalar);
++    check_true("scalar shortcut defers conditional discard to the regular compiler", specialized == NULL);
++    free(specialized);
++
++    char* trimmed = malloc(len + 1);
++    check_true("initializer pass has a private compile buffer", trimmed != NULL);
++    if (!trimmed) return;
++    memcpy(trimmed, hlsl, len + 1);
++    rsx_fp_init_reduction init;
++    const int reduced = rsx_fp_reduce_unused_init(trimmed, len, &init);
++    check_true("initializer pass keeps stipple and reduces temporary initialization",
++               reduced && strstr(trimmed, "uint4 fp_stipple[8];") != NULL && strstr(trimmed, "discard;") != NULL);
++    ID3DBlob* shader = compile_hlsl_strict("rsx_0142_stipple_trimmed", trimmed, "main", "ps_5_0");
++    check_true("strict FXC accepts the initializer pass output", shader != NULL);
++    if (shader) shader->lpVtbl->Release(shader);
++    free(trimmed);
++}
++#endif
++
++static void group_a(warp_ctx* ctx, char* hlsl, u32 cap)
++{
++    setup_patterns();
++    check_keys();
++    unsigned layouts = 0, patterns = 0, shared = 0;
++    for (unsigned i = 0; i < 4; ++i) {
++        const int wpos = (i & 1) != 0, depth = (i & 2) != 0;
++        const int built = prepare_stipple_shader(hlsl, cap, wpos, depth, wpos);
++        check_true("real fragment program with requested post passes", built);
++        if (!built) continue;
++        const int emitted = strstr(hlsl, "uint4 fp_stipple[8];") != NULL &&
++                            strstr(hlsl, "static const uint _rsx_stipple") == NULL;
++        check_true("dynamic PSConstants stipple declaration", emitted);
++        ID3DBlob* shader = compile_hlsl_strict("rsx_0142_stipple", hlsl, "main", "ps_5_0");
++        check_true("strict FXC accepts the layout", shader != NULL);
++        if (!shader) continue;
++        const int offsets = check_offsets(shader, wpos ? 2 : 1, depth);
++        check_true("reflection agrees with the CBV slots", offsets);
++        layouts += offsets;
++        if (i == 3) {
++#ifndef RSX_0142_BEFORE
++            check_stipple_compile_passes(hlsl);
++#endif
++            shared = render_patterns(ctx, shader, &patterns);
++            check_true("five WARP draws through one PSO", shared);
++        }
++        shader->lpVtbl->Release(shader);
++    }
++    printf("STIPPLE_PATTERNS=%u/%u SHARED_PSO=%u PSCONSTANTS_LAYOUTS=%u/4\n",
++           patterns, PATTERNS, shared, layouts);
++#ifndef RSX_0142_BEFORE
++    char untouched[64] = "float4 main(PSInput input) : SV_TARGET {\n";
++    check_true("reject missing cbuffer atomically", rsx_fp_apply_polygon_stipple_cb(untouched, sizeof untouched) < 0 &&
++        !strcmp(untouched, "float4 main(PSInput input) : SV_TARGET {\n"));
++    check_true("reject duplicate", rsx_fp_apply_polygon_stipple_cb(hlsl, cap) < 0);
++    char tight[] = "cbuffer PSConstants : register(b1) {\n    float4 fp_alpha;\n};\n"
++                   "float4 main(PSInput input) : SV_TARGET {\n";
++    char snapshot[sizeof tight];
++    memcpy(snapshot, tight, sizeof tight);
++    check_true("reject insufficient capacity atomically",
++        rsx_fp_apply_polygon_stipple_cb(tight, sizeof tight) < 0 && !memcmp(tight, snapshot, sizeof tight));
++#endif
++    (void)ld_apply_polygon_stipple;
++}
++
++static void make_rcp(u8 program[80], u32 opc, u32 mods)
++{
++    fp_emit(program + 0, FP_OPC(1) | FP_OUTMASK_ALL | FP_OUTREG(5) | FP_INSRC(4),
++            FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0, 0);
++    fp_emit(program + 16, FP_OPC(1) | FP_OUTMASK_ALL | FP_OUTREG(6) | FP_INSRC(5),
++            FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0, 0);
++    fp_emit(program + 32, FP_OPC(2) | FP_OUTMASK_ALL | FP_OUTREG(7),
++            FP_T_TEMP | FP_REG(5) | FP_SWZ_IDENT | FP_EXEC_ALWAYS, FP_T_TEMP | FP_REG(5) | FP_SWZ_IDENT, 0);
++    fp_emit(program + 48, FP_OPC(2) | FP_OUTMASK_ALL | FP_OUTREG(8),
++            FP_T_TEMP | FP_REG(7) | FP_SWZ_IDENT | FP_EXEC_ALWAYS, FP_T_TEMP | FP_REG(6) | FP_SWZ_IDENT, 0);
++    fp_emit(program + 64, FP_OPC(opc) | FP_OUTMASK_ALL | FP_END | mods,
++            FP_T_TEMP | FP_REG(8) | FP_SWZ_XXXX | FP_EXEC_ALWAYS, FP_T_TEMP | FP_REG(6) | FP_SWZ_XXXX, 0);
++}
++
++static void group_b(warp_ctx* ctx, char* hlsl, u32 cap)
++{
++    static const struct {const char* label; float a, b, expected;} cases[] = {
++        {"+0", 0, 1, 1}, {"-0", 0, -1, 0}, {"tiny+", 1, 1e-36f, 1},
++        {"0.5", 1, .5f, 1}, {"2", 1, 2, .5f}, {"-2", 1, -2, 0}, {"NaN", 1e25f, 0, 0}
++    };
++    unsigned passed = 0;
++    for (u32 half = 0; half <= 1; ++half) {
++        u8 program[80];
++        const u32 ctrl = half ? CTRL_16BIT : CTRL_32BIT;
++        make_rcp(program, 0x1Au, SAT_BIT | (half ? FP_OUTHALF : 0));
++        check_true("decompile RCP SAT", rsx_fp_decompile(program, sizeof program, ctrl, hlsl, cap) == 5);
++        for (u32 i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
++            fp_exec_inputs in = {0};
++            in.tc0[0] = cases[i].a; in.tc1[0] = cases[i].b;
++            float out[4] = {0};
++            const int ran = warp_run_decompiled_fp(ctx, cases[i].label, hlsl, &in, out);
++            const int ok = ran && out[0] == cases[i].expected && out[1] == out[0] &&
++                           out[2] == out[0] && out[3] == out[0];
++            printf("RCP_SAT FP%u input=%s out=%g expected=%g\n",
++                   half ? 16u : 32u, cases[i].label, out[0], cases[i].expected);
++            check_true(cases[i].label, ok);
++            passed += ok;
++        }
++        make_rcp(program, 0x1Au, half ? FP_OUTHALF : 0);
++        check_true("decompile unsaturated RCP", rsx_fp_decompile(program, sizeof program, ctrl, hlsl, cap) == 5);
++        const fp_exec_inputs in = {.tc1 = {1, 0, 0, 0}};
++        float out[4] = {0};
++        check_true("unsaturated zero remains finite zero", warp_run_decompiled_fp(ctx, "rcp_unsat", hlsl, &in, out)
++                   && out[0] == 0.0f && strstr(hlsl, "float _rsx_rcp(float x)") != NULL);
++    }
++    printf("RCP_SAT_CASES=%u/14\n", passed);
++}
++
++static void audit_sat_sqrt(warp_ctx* ctx, char* hlsl, u32 cap)
++{
++    u8 program[48];
++    fp_exec_inputs in = {.tc0 = {1.0f, 0.0f, -1.0f, 0.5f}};
++    float out[4] = {0};
++    fp_emit(program, FP_OPC(0x1Bu) | FP_OUTMASK_ALL | FP_INSRC(5) | FP_END | SAT_BIT,
++            FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0, 0);
++    int ok = rsx_fp_decompile(program, 16, CTRL_32BIT, hlsl, cap) == 1 &&
++             warp_run_decompiled_fp(ctx, "rsq_sat_zero", hlsl, &in, out);
++    printf("RSQ_SAT(+0)=%g\n", out[0]);
++    check_true("RSQ SAT zero reaches one", ok && out[0] == 1.0f);
++    fp_emit(program, FP_OPC(1) | FP_OUTMASK_ALL | FP_OUTREG(5) | FP_INSRC(4),
++            FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0, 0);
++    fp_emit(program + 16, FP_OPC(1) | FP_OUTMASK_ALL | FP_OUTREG(6) | FP_INSRC(5),
++            FP_T_INPUT | FP_SWZ_IDENT | FP_EXEC_ALWAYS, 0, 0);
++    fp_emit(program + 32, FP_OPC(0x3Bu) | FP_OUTMASK_ALL | FP_END | SAT_BIT,
++            FP_T_TEMP | FP_REG(5) | FP_SWZ_IDENT | FP_EXEC_ALWAYS,
++            FP_T_TEMP | FP_REG(6) | FP_SWZ_XXXX, 0);
++    ok = rsx_fp_decompile(program, sizeof program, CTRL_32BIT, hlsl, cap) == 3 &&
++         warp_run_decompiled_fp(ctx, "divsq_sat_zero", hlsl, &in, out);
++    printf("DIVSQ_SAT((1,0,-1,0.5),+0)=(%g,%g,%g,%g)\n", out[0], out[1], out[2], out[3]);
++    check_true("DIVSQ SAT zero denominator preserves component semantics",
++               ok && out[0] == 1.0f && out[1] == 0.0f && out[2] == 0.0f && out[3] == 1.0f);
++}
++
++int main(void)
++{
++    warp_ctx ctx;
++    if (!warp_init(&ctx) || !ctx.debug_enabled || !ctx.info_queue) {
++        warp_shutdown(&ctx);
++        return 2;
++    }
++    static char hlsl[262144];
++    group_a(&ctx, hlsl, sizeof hlsl);
++    group_b(&ctx, hlsl, sizeof hlsl);
++    audit_sat_sqrt(&ctx, hlsl, sizeof hlsl);
++    warp_drain_info_queue(&ctx);
++    printf("DEBUG_ERRORS=%llu WARNINGS=%llu\n",
++           (unsigned long long)ctx.total_errors, (unsigned long long)ctx.total_warnings);
++    check_true("clean D3D12 debug layer", !ctx.total_errors && !ctx.total_warnings);
++    ID3D12Device* dev = ctx.dev;
++    ctx.dev = NULL;
++    warp_shutdown(&ctx);
++    const ULONG refs = dev->lpVtbl->Release(dev);
++    printf("COM_FINAL_REFS=%lu\n", (unsigned long)refs);
++    check_true("all D3D12 children released", refs == 0);
++    printf("RESULT %s checks=%d failures=%d\n", g_fail ? "FAIL" : "PASS", g_pass, g_fail);
++    return g_fail ? 1 : 0;
++}
++
