@@ -1,0 +1,652 @@
+diff --git a/libs/video/rsx_d3d12_depth_probe.h b/libs/video/rsx_d3d12_depth_probe.h
+new file mode 100644
+index 0000000..762fa89
+--- /dev/null
++++ b/libs/video/rsx_d3d12_depth_probe.h
+@@ -0,0 +1,256 @@
++#ifndef RSX_D3D12_DEPTH_PROBE_H
++#define RSX_D3D12_DEPTH_PROBE_H
++
++#include <d3d12.h>
++#include <d3dcompiler.h>
++#include <limits.h>
++#include <stdint.h>
++#include <string.h>
++
++#define LD_DEPTH_PROBE_GREEN 0xFF00FF00u
++
++enum ld_depth_probe_mode {
++    LD_PROBE_STATIC_BIAS,
++    LD_PROBE_DYNAMIC_BIAS,
++    LD_PROBE_DYNAMIC_AND_RESET
++};
++
++/* The optional timestamp measures only the GPU work. The queue belongs to
++ * the caller, and all state and synchronization used by the probe are local. */
++static inline HRESULT ld_probe_depth_bias(ID3D12Device* dev, ID3D12CommandQueue* queue,
++    enum ld_depth_probe_mode mode, float z, float units, INT static_units,
++    UINT* rgba, double* gpu_ms)
++{
++    static const char shader[] =
++        "struct V { float4 p:SV_Position; float4 c:COLOR; };"
++        "V vs(float3 p:POSITION,float4 c:COLOR) { V o; o.p=float4(p,1); o.c=c; return o; }"
++        "float4 ps(V i):SV_Target { return i.c; }";
++    static const D3D12_INPUT_ELEMENT_DESC input[] = {
++        {"POSITION", 0, DXGI_FORMAT_R32G32B32_FLOAT, 0, 0, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0},
++        {"COLOR", 0, DXGI_FORMAT_R32G32B32A32_FLOAT, 0, 12, D3D12_INPUT_CLASSIFICATION_PER_VERTEX_DATA, 0}
++    };
++    static const float xy[3][2] = {{-1, -1}, {-1, 3}, {3, -1}};
++    static const float colors[4][4] = {{1, 0, 0, 1}, {0, 1, 0, 1}, {0, 0, 1, 1}, {1, 1, 0, 1}};
++    static const float black[4] = {0, 0, 0, 1};
++    struct probe_vertex { float pos[3], color[4]; } vertices[4][3];
++    ID3D12Resource *rt = NULL, *depth = NULL, *readback = NULL, *vb = NULL;
++    ID3D12DescriptorHeap *rtv_heap = NULL, *dsv_heap = NULL;
++    ID3D12RootSignature* root = NULL;
++    ID3D12PipelineState *base = NULL, *decal = NULL, *static_check = NULL;
++    ID3D12CommandAllocator* allocator = NULL;
++    ID3D12GraphicsCommandList* list = NULL;
++    ID3D12GraphicsCommandList9* list9 = NULL;
++    ID3D12Fence* fence = NULL;
++    ID3D12QueryHeap* timestamps = NULL;
++    ID3DBlob *vs = NULL, *ps = NULL, *serialized = NULL;
++    UINT64 frequency = 0;
++    HRESULT hr;
++
++    *rgba = 0;
++    if (gpu_ms) *gpu_ms = -1.0;
++    if (!dev || !queue) return E_POINTER;
++
++#define PROBE_TRY(call) do { hr = (call); if (FAILED(hr)) goto done; } while (0)
++#define PROBE_RELEASE(obj) do { if (obj) (obj)->lpVtbl->Release(obj); } while (0)
++
++    const D3D12_HEAP_PROPERTIES default_heap = {D3D12_HEAP_TYPE_DEFAULT, 0, 0, 1, 1};
++    const D3D12_HEAP_PROPERTIES readback_heap = {D3D12_HEAP_TYPE_READBACK, 0, 0, 1, 1};
++    const D3D12_HEAP_PROPERTIES upload_heap = {D3D12_HEAP_TYPE_UPLOAD, 0, 0, 1, 1};
++    D3D12_RESOURCE_DESC tex = {
++        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 4, .Height = 4,
++        .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
++        .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET
++    };
++    const D3D12_CLEAR_VALUE color_clear = {DXGI_FORMAT_R8G8B8A8_UNORM, {.Color = {0, 0, 0, 1}}};
++    PROBE_TRY(dev->lpVtbl->CreateCommittedResource(dev, &default_heap, D3D12_HEAP_FLAG_NONE,
++        &tex, D3D12_RESOURCE_STATE_RENDER_TARGET, &color_clear, &IID_ID3D12Resource, (void**)&rt));
++    tex.Format = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
++    tex.Flags = D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
++    const D3D12_CLEAR_VALUE depth_clear = {DXGI_FORMAT_D32_FLOAT_S8X24_UINT, {.DepthStencil = {1.0f, 0}}};
++    PROBE_TRY(dev->lpVtbl->CreateCommittedResource(dev, &default_heap, D3D12_HEAP_FLAG_NONE,
++        &tex, D3D12_RESOURCE_STATE_DEPTH_WRITE, &depth_clear, &IID_ID3D12Resource, (void**)&depth));
++
++    D3D12_RESOURCE_DESC buffer = {
++        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = 256, .Height = 1,
++        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0}, .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR
++    };
++    PROBE_TRY(dev->lpVtbl->CreateCommittedResource(dev, &readback_heap, D3D12_HEAP_FLAG_NONE,
++        &buffer, D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&readback));
++    buffer.Width = sizeof vertices;
++    PROBE_TRY(dev->lpVtbl->CreateCommittedResource(dev, &upload_heap, D3D12_HEAP_FLAG_NONE,
++        &buffer, D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&vb));
++    for (UINT pass = 0; pass < 4; ++pass) {
++        for (UINT i = 0; i < 3; ++i) {
++            vertices[pass][i].pos[0] = xy[i][0];
++            vertices[pass][i].pos[1] = xy[i][1];
++            vertices[pass][i].pos[2] = z;
++            memcpy(vertices[pass][i].color, colors[pass], sizeof colors[pass]);
++        }
++    }
++    void* mapped = NULL;
++    const D3D12_RANGE no_read = {0, 0};
++    PROBE_TRY(vb->lpVtbl->Map(vb, 0, &no_read, &mapped));
++    memcpy(mapped, vertices, sizeof vertices);
++    vb->lpVtbl->Unmap(vb, 0, NULL);
++
++    D3D12_DESCRIPTOR_HEAP_DESC heap_desc = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0, 0};
++    PROBE_TRY(dev->lpVtbl->CreateDescriptorHeap(dev, &heap_desc, &IID_ID3D12DescriptorHeap, (void**)&rtv_heap));
++    heap_desc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_DSV;
++    PROBE_TRY(dev->lpVtbl->CreateDescriptorHeap(dev, &heap_desc, &IID_ID3D12DescriptorHeap, (void**)&dsv_heap));
++    D3D12_CPU_DESCRIPTOR_HANDLE rtv, dsv;
++    rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(rtv_heap, &rtv);
++    dsv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(dsv_heap, &dsv);
++    dev->lpVtbl->CreateRenderTargetView(dev, rt, NULL, rtv);
++    dev->lpVtbl->CreateDepthStencilView(dev, depth, NULL, dsv);
++
++    const D3D12_ROOT_SIGNATURE_DESC rs = {.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT};
++    PROBE_TRY(D3D12SerializeRootSignature(&rs, D3D_ROOT_SIGNATURE_VERSION_1, &serialized, NULL));
++    PROBE_TRY(dev->lpVtbl->CreateRootSignature(dev, 0, serialized->lpVtbl->GetBufferPointer(serialized),
++        serialized->lpVtbl->GetBufferSize(serialized), &IID_ID3D12RootSignature, (void**)&root));
++    PROBE_TRY(D3DCompile(shader, sizeof shader - 1, NULL, NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, NULL));
++    PROBE_TRY(D3DCompile(shader, sizeof shader - 1, NULL, NULL, NULL, "ps", "ps_5_0", 0, 0, &ps, NULL));
++
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {
++        .pRootSignature = root,
++        .VS = {vs->lpVtbl->GetBufferPointer(vs), vs->lpVtbl->GetBufferSize(vs)},
++        .PS = {ps->lpVtbl->GetBufferPointer(ps), ps->lpVtbl->GetBufferSize(ps)},
++        .BlendState.RenderTarget = {{
++            FALSE, FALSE, D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD,
++            D3D12_BLEND_ONE, D3D12_BLEND_ZERO, D3D12_BLEND_OP_ADD, D3D12_LOGIC_OP_NOOP,
++            D3D12_COLOR_WRITE_ENABLE_ALL
++        }},
++        .SampleMask = UINT_MAX,
++        .RasterizerState = {
++            .FillMode = D3D12_FILL_MODE_SOLID, .CullMode = D3D12_CULL_MODE_NONE,
++            .DepthClipEnable = TRUE, .ConservativeRaster = D3D12_CONSERVATIVE_RASTERIZATION_MODE_OFF
++        },
++        .DepthStencilState = {
++            .DepthEnable = TRUE, .DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL, .DepthFunc = D3D12_COMPARISON_FUNC_LESS_EQUAL,
++            .StencilReadMask = D3D12_DEFAULT_STENCIL_READ_MASK, .StencilWriteMask = D3D12_DEFAULT_STENCIL_WRITE_MASK,
++            .FrontFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS},
++            .BackFace = {D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_STENCIL_OP_KEEP, D3D12_COMPARISON_FUNC_ALWAYS}
++        },
++        .InputLayout = {input, 2},
++        .PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE,
++        .NumRenderTargets = 1, .RTVFormats = {DXGI_FORMAT_R8G8B8A8_UNORM},
++        .DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT, .SampleDesc = {1, 0}
++    };
++    PROBE_TRY(dev->lpVtbl->CreateGraphicsPipelineState(dev, &pd, &IID_ID3D12PipelineState, (void**)&base));
++    pd.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_LESS;
++    pd.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ZERO;
++    if (mode == LD_PROBE_DYNAMIC_AND_RESET)
++        PROBE_TRY(dev->lpVtbl->CreateGraphicsPipelineState(dev, &pd, &IID_ID3D12PipelineState, (void**)&static_check));
++    pd.RasterizerState.DepthBias = static_units;
++    if (mode != LD_PROBE_STATIC_BIAS) pd.Flags = D3D12_PIPELINE_STATE_FLAG_DYNAMIC_DEPTH_BIAS;
++    PROBE_TRY(dev->lpVtbl->CreateGraphicsPipelineState(dev, &pd, &IID_ID3D12PipelineState, (void**)&decal));
++
++    PROBE_TRY(dev->lpVtbl->CreateCommandAllocator(dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
++        &IID_ID3D12CommandAllocator, (void**)&allocator));
++    PROBE_TRY(dev->lpVtbl->CreateCommandList(dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocator, base,
++        &IID_ID3D12GraphicsCommandList, (void**)&list));
++    if (mode != LD_PROBE_STATIC_BIAS)
++        PROBE_TRY(list->lpVtbl->QueryInterface(list, &IID_ID3D12GraphicsCommandList9, (void**)&list9));
++    PROBE_TRY(dev->lpVtbl->CreateFence(dev, 0, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void**)&fence));
++    if (gpu_ms) {
++        const D3D12_QUERY_HEAP_DESC query_desc = {D3D12_QUERY_HEAP_TYPE_TIMESTAMP, 2, 0};
++        PROBE_TRY(queue->lpVtbl->GetTimestampFrequency(queue, &frequency));
++        PROBE_TRY(dev->lpVtbl->CreateQueryHeap(dev, &query_desc, &IID_ID3D12QueryHeap, (void**)&timestamps));
++        list->lpVtbl->EndQuery(list, timestamps, D3D12_QUERY_TYPE_TIMESTAMP, 0);
++    }
++
++    const D3D12_VIEWPORT viewport = {0, 0, 4, 4, 0, 1};
++    const D3D12_RECT scissor = {0, 0, 4, 4};
++    const D3D12_VERTEX_BUFFER_VIEW vbv = {vb->lpVtbl->GetGPUVirtualAddress(vb), sizeof vertices, sizeof vertices[0][0]};
++    list->lpVtbl->ClearRenderTargetView(list, rtv, black, 0, NULL);
++    list->lpVtbl->ClearDepthStencilView(list, dsv, D3D12_CLEAR_FLAG_DEPTH | D3D12_CLEAR_FLAG_STENCIL, 1, 0, 0, NULL);
++    list->lpVtbl->OMSetRenderTargets(list, 1, &rtv, FALSE, &dsv);
++    list->lpVtbl->RSSetViewports(list, 1, &viewport);
++    list->lpVtbl->RSSetScissorRects(list, 1, &scissor);
++    list->lpVtbl->SetGraphicsRootSignature(list, root);
++    list->lpVtbl->IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    list->lpVtbl->IASetVertexBuffers(list, 0, 1, &vbv);
++    list->lpVtbl->DrawInstanced(list, 3, 1, 0, 0);
++    list->lpVtbl->SetPipelineState(list, decal);
++    if (list9) list9->lpVtbl->RSSetDepthBias(list9, units, 0, 0);
++    list->lpVtbl->DrawInstanced(list, 3, 1, 3, 0);
++    if (mode == LD_PROBE_DYNAMIC_AND_RESET) {
++        list9->lpVtbl->RSSetDepthBias(list9, 1, 0, 0);
++        list->lpVtbl->DrawInstanced(list, 3, 1, 6, 0);
++        list9->lpVtbl->RSSetDepthBias(list9, -8, 0, 0);
++        list->lpVtbl->SetPipelineState(list, static_check);
++        list->lpVtbl->DrawInstanced(list, 3, 1, 9, 0);
++    }
++
++    const D3D12_RESOURCE_BARRIER barrier = {
++        .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
++        .Transition = {rt, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
++            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE}
++    };
++    const D3D12_TEXTURE_COPY_LOCATION src = {rt, D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, {.SubresourceIndex = 0}};
++    const D3D12_TEXTURE_COPY_LOCATION dst = {
++        .pResource = readback, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
++        .PlacedFootprint = {0, {DXGI_FORMAT_R8G8B8A8_UNORM, 1, 1, 1, 256}}
++    };
++    const D3D12_BOX pixel = {2, 2, 0, 3, 3, 1};
++    list->lpVtbl->ResourceBarrier(list, 1, &barrier);
++    list->lpVtbl->CopyTextureRegion(list, &dst, 0, 0, 0, &src, &pixel);
++    if (timestamps) {
++        list->lpVtbl->EndQuery(list, timestamps, D3D12_QUERY_TYPE_TIMESTAMP, 1);
++        list->lpVtbl->ResolveQueryData(list, timestamps, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, readback, 8);
++    }
++
++    PROBE_TRY(list->lpVtbl->Close(list));
++    ID3D12CommandList* commands[] = {(ID3D12CommandList*)list};
++    queue->lpVtbl->ExecuteCommandLists(queue, 1, commands);
++    PROBE_TRY(queue->lpVtbl->Signal(queue, fence, 1));
++    hr = fence->lpVtbl->SetEventOnCompletion(fence, 1, NULL);
++    if (FAILED(hr)) {
++        /* Keep the resources alive if event registration failed after submission. */
++        while (fence->lpVtbl->GetCompletedValue(fence) < 1) Sleep(1);
++        goto done;
++    }
++    if (fence->lpVtbl->GetCompletedValue(fence) == UINT64_MAX) {
++        hr = dev->lpVtbl->GetDeviceRemovedReason(dev);
++        goto done;
++    }
++    const D3D12_RANGE result_range = {0, timestamps ? 24 : sizeof *rgba};
++    PROBE_TRY(readback->lpVtbl->Map(readback, 0, &result_range, &mapped));
++    memcpy(rgba, mapped, sizeof *rgba);
++    if (timestamps && frequency) {
++        UINT64 ticks[2];
++        memcpy(ticks, (const char*)mapped + 8, sizeof ticks);
++        *gpu_ms = (double)(ticks[1] - ticks[0]) * 1000.0 / (double)frequency;
++    }
++    readback->lpVtbl->Unmap(readback, 0, &no_read);
++
++done:
++    PROBE_RELEASE(timestamps);
++    PROBE_RELEASE(fence);
++    PROBE_RELEASE(list9);
++    PROBE_RELEASE(list);
++    PROBE_RELEASE(allocator);
++    PROBE_RELEASE(static_check);
++    PROBE_RELEASE(decal);
++    PROBE_RELEASE(base);
++    PROBE_RELEASE(root);
++    PROBE_RELEASE(ps);
++    PROBE_RELEASE(vs);
++    PROBE_RELEASE(serialized);
++    PROBE_RELEASE(dsv_heap);
++    PROBE_RELEASE(rtv_heap);
++    PROBE_RELEASE(vb);
++    PROBE_RELEASE(readback);
++    PROBE_RELEASE(depth);
++    PROBE_RELEASE(rt);
++#undef PROBE_RELEASE
++#undef PROBE_TRY
++    return hr;
++}
++
++static inline HRESULT ld_probe_dynamic_depth_bias(ID3D12Device* dev, ID3D12CommandQueue* queue,
++    UINT* rgba, double* gpu_ms)
++{
++    return ld_probe_depth_bias(dev, queue, LD_PROBE_DYNAMIC_AND_RESET, 0.5f, -1.0f, 0, rgba, gpu_ms);
++}
++
++#endif
+diff --git a/libs/video/rsx_depth_bias.h b/libs/video/rsx_depth_bias.h
+new file mode 100644
+index 0000000..09328ce
+--- /dev/null
++++ b/libs/video/rsx_depth_bias.h
+@@ -0,0 +1,30 @@
++#ifndef RSX_DEPTH_BIAS_H
++#define RSX_DEPTH_BIAS_H
++
++#include <math.h>
++#include <windows.h>
++
++static inline float rsx_scale_depth_bias_units(float raw_units, float scale)
++{
++    if (!isfinite(raw_units) || raw_units == 0.0f || !isfinite(scale) || scale <= 0.0f)
++        return 0.0f;
++    float scaled = raw_units * scale;
++    if (!isfinite(scaled))
++        return copysignf(16777216.0f, raw_units);
++    /* A nonzero constant offset needs at least one D32_FLOAT exponent ULP.
++     * A half ULP can round back to the original depth on even mantissas. */
++    if (fabsf(scaled) < 1.0f)
++        scaled = copysignf(1.0f, raw_units);
++    return fmaxf(-16777216.0f, fminf(16777216.0f, scaled));
++}
++
++static inline INT rsx_depth_bias_to_int(float scaled_units)
++{
++    if (!isfinite(scaled_units) || scaled_units == 0.0f)
++        return 0;
++    const float mag = ceilf(fabsf(scaled_units));
++    const float clamped = fminf(16777216.0f, mag);
++    return (INT)copysignf(clamped, scaled_units);
++}
++
++#endif
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 1542c82..21d601d 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -552,6 +552,13 @@ static int eng_topology_rebuild(u32 primitive, int refs_remapped, int* indexed)
+         *indexed = 1;
+         return 1;
+     }
++    /* The live renderer plans lines for its quad expansion. This engine
++     * submits them through the native line topologies without rebuilding. */
++    if (primitive == RSX_PRIMITIVE_LINES || primitive == RSX_PRIMITIVE_LINE_LOOP ||
++        primitive == RSX_PRIMITIVE_LINE_STRIP) {
++        *indexed = 0;
++        return 0;
++    }
+     return rsx_vertex_topology_plan(primitive, refs_remapped, indexed);
+ }
+ 
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index e80b7d9..5b434af 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -148,6 +148,8 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include <dxgi1_4.h>
+ #include <dxgi1_6.h>   /* [GT6 0106] IDXGIFactory6::EnumAdapterByGpuPreference */
+ #include <d3dcompiler.h>
++#include "rsx_d3d12_depth_probe.h"
++#include "rsx_depth_bias.h"
+ #include "rsx_pso_warmup.h"
+ #include "rsx_fp_compile_init.h"
+ #include "rsx_fp_compile_scalar.h"
+@@ -2373,9 +2375,8 @@ static void apply_render_state(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+     memcpy(&offset_slope, &rs->polygon_offset_factor, sizeof offset_slope);
+     memcpy(&offset_units, &rs->polygon_offset_units, sizeof offset_units);
+     pd->RasterizerState.SlopeScaledDepthBias = isfinite(offset_slope) ? offset_slope : 0.0f;
+-    const float units_scaled = offset_units * ld_bias_scale();
+-    pd->RasterizerState.DepthBias = isfinite(units_scaled)
+-        ? (INT)fmaxf(-16777216.0f, fminf(16777216.0f, units_scaled)) : 0;
++    pd->RasterizerState.DepthBias = rsx_depth_bias_to_int(
++        rsx_scale_depth_bias_units(offset_units, ld_bias_scale()));
+     pd->RasterizerState.DepthClipEnable = rs->depth_clip ? TRUE : FALSE;
+     if (rs->cull_enable && rs->cull_face) {
+         const u32 f = rs->cull_face;
+@@ -14278,8 +14279,7 @@ static ID3D12PipelineState* get_pso(
+         memcpy(&slope, &rs.polygon_offset_factor, sizeof slope);
+         memcpy(&units, &rs.polygon_offset_units, sizeof units);
+         g_ld_draw_bias_slope = isfinite(slope) ? slope : 0.0f;
+-        const float units_scaled = units * ld_bias_scale();
+-        g_ld_draw_bias_units = isfinite(units_scaled) ? fmaxf(-16777216.0f, fminf(16777216.0f, units_scaled)) : 0.0f;
++        g_ld_draw_bias_units = rsx_scale_depth_bias_units(units, ld_bias_scale());
+         g_ld_draw_bias_on = 1;
+         rs.polygon_offset_factor = LD_DYN_BIAS_MARK;
+         rs.polygon_offset_units = 0;
+@@ -22293,15 +22293,32 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+         }
+         fprintf(stderr, "[gpu] Windows' default adapter\n");
+     }
+-#if defined(YZ_PERF_PROFILE)
+     {
+         LUID luid = {0};
++        IDXGIAdapter1* adapter = NULL;
+         g.dev->lpVtbl->GetAdapterLuid(g.dev, &luid);
+-        factory->lpVtbl->EnumAdapterByLuid(
+-            factory, luid, &IID_IDXGIAdapter3,
+-            (void**)&g_ld_profile.adapter);
+-    }
++        HRESULT hr = factory->lpVtbl->EnumAdapterByLuid(factory, luid, &IID_IDXGIAdapter1, (void**)&adapter);
++        if (SUCCEEDED(hr)) {
++            DXGI_ADAPTER_DESC1 desc;
++            hr = adapter->lpVtbl->GetDesc1(adapter, &desc);
++            if (SUCCEEDED(hr)) {
++                char name[128];
++                unsigned i = 0;
++                for (; i < ARRAYSIZE(name) - 1 && desc.Description[i]; ++i) {
++                    const WCHAR ch = desc.Description[i];
++                    name[i] = ch >= 32 && ch <= 126 ? (char)ch : '?';
++                }
++                name[i] = '\0';
++                fprintf(stderr, "[d3d12] adapter: %s (vendor=0x%04X device=0x%04X subsys=0x%08X rev=%u)\n",
++                        name, desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision);
++            }
++            adapter->lpVtbl->Release(adapter);
++        }
++        if (FAILED(hr)) fprintf(stderr, "[d3d12] adapter: unavailable (hr=0x%08lX)\n", (unsigned long)hr);
++#if defined(YZ_PERF_PROFILE)
++        factory->lpVtbl->EnumAdapterByLuid(factory, luid, &IID_IDXGIAdapter3, (void**)&g_ld_profile.adapter);
+ #endif
++    }
+     ld_vram_init(factory);   /* the budget decides the cache, pool and upload buffer sizes: before the upload buffer */
+     ld_open_info_queue();
+     D3D12_COMMAND_QUEUE_DESC qd = {0};
+@@ -22320,23 +22337,38 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+           options.AlphaBlendFactorSupported;
+       fprintf(stderr, "[blend-constant] independent hardware constant alpha: %s\n",
+               g_ld_alpha_blend_factor ? "on" : "legacy mapping"); }
+-    /* Depth bias as command-list state (ld_dynamic_depth_bias): the device has to offer it and the list has to be
+-     * the version that carries RSSetDepthBias. LD_DYNAMIC_DEPTH_BIAS=0 = not used. */
++    /* Feature support and List9 are required even when force bypasses the startup probe. */
+     g.list9 = NULL;
+     { const char* e = getenv("LD_DYNAMIC_DEPTH_BIAS");
+-      D3D12_FEATURE_DATA_D3D12_OPTIONS16 o16; memset(&o16, 0, sizeof o16);
+       const int want = !(e && *e == '0');
+-      const int offered = SUCCEEDED(g.dev->lpVtbl->CheckFeatureSupport(g.dev, D3D12_FEATURE_D3D12_OPTIONS16, &o16, sizeof o16)) &&
+-                          o16.DynamicDepthBiasSupported;
+-      if (want && offered && g.list &&
++      const int force = e && !_stricmp(e, "force");
++      D3D12_FEATURE_DATA_D3D12_OPTIONS16 o16 = {0};
++      const int offered = want &&
++          SUCCEEDED(g.dev->lpVtbl->CheckFeatureSupport(g.dev, D3D12_FEATURE_D3D12_OPTIONS16, &o16, sizeof o16)) &&
++          o16.DynamicDepthBiasSupported;
++      if (offered && g.list &&
+           FAILED(g.list->lpVtbl->QueryInterface(g.list, &IID_ID3D12GraphicsCommandList9, (void**)&g.list9)))
+           g.list9 = NULL;
+-      fprintf(stderr, "[live-draw] dynamic depth bias: %s%s\n",
+-              g.list9 ? "on (a polygon offset is command-list state, not part of a pipeline state)"
+-                      : !want ? "off (LD_DYNAMIC_DEPTH_BIAS=0)"
+-                      : offered ? "off (no ID3D12GraphicsCommandList9)" : "off (not offered by this device)",
+-              g.list9 ? "" : getenv("LD_BIAS_EXACT") ? " - offsets exact in the pipeline states (LD_BIAS_EXACT)"
+-                                                     : " - offsets rounded up to 5 bits in the pipeline states ([GT6 0157])"); }
++      if (g.list9 && !force) {
++          UINT rgba;
++          const HRESULT hr = ld_probe_dynamic_depth_bias(g.dev, g.queue, &rgba, NULL);
++          if (FAILED(hr) || rgba != LD_DEPTH_PROBE_GREEN) {
++              g.list9->lpVtbl->Release(g.list9);
++              g.list9 = NULL;
++              fprintf(stderr, "[live-draw] dynamic depth bias: off (hardware probe failed: rgba=0x%08X; using %s PSO bias)\n",
++                      rgba, getenv("LD_BIAS_EXACT") ? "exact" : "rounded");
++              if (FAILED(hr)) fprintf(stderr, "[d3d12] depth bias probe HRESULT=0x%08lX\n", (unsigned long)hr);
++          } else {
++              fprintf(stderr, "[live-draw] dynamic depth bias: on (hardware probe ok; command-list state, not part of a pipeline state)\n");
++          }
++      } else {
++          fprintf(stderr, "[live-draw] dynamic depth bias: %s%s\n",
++                  g.list9 ? "on (hardware probe bypassed by LD_DYNAMIC_DEPTH_BIAS=force)"
++                          : !want ? "off (LD_DYNAMIC_DEPTH_BIAS=0)"
++                          : offered ? "off (no ID3D12GraphicsCommandList9)" : "off (not offered by this device)",
++                  g.list9 ? "" : getenv("LD_BIAS_EXACT") ? " - offsets exact in the pipeline states (LD_BIAS_EXACT)"
++                                                         : " - offsets rounded up to 5 bits in the pipeline states ([GT6 0157])");
++      } }
+     fprintf(stderr, "[live-draw] depth clip (0x1D78): %s\n",
+             ld_depth_clip_on() ? "on (LD_DEPTH_CLIP)" : "off (LD_DEPTH_CLIP=0)");
+     fprintf(stderr, "[live-draw] polygon offset units scale: %.3f (LD_BIAS_SCALE)\n", ld_bias_scale());
+diff --git a/libs/video/tests/generate_render_state_fixture.py b/libs/video/tests/generate_render_state_fixture.py
+index 886d8e9..e6eaf91 100644
+--- a/libs/video/tests/generate_render_state_fixture.py
++++ b/libs/video/tests/generate_render_state_fixture.py
+@@ -15,8 +15,13 @@ if not destination.is_dir():
+ text = source.read_text(encoding="utf-8")
+ end = text.index("} render_state_t;") + len("} render_state_t;")
+ start = text.rfind("typedef struct {", 0, end)
+-parts = ["/* Exact production routines; generated, do not edit. */", text[start:end]]
+-for name in ("gcm_cmp", "gcm_blend_factor", "gcm_blend_op", "gcm_stencil_op",
++parts = [
++    "/* Exact production routines; generated, do not edit. */",
++    '#include "rsx_commands.h"\n#include "rsx_depth_bias.h"',
++    "static int g_ld_alpha_blend_factor;",
++    text[start:end],
++]
++for name in ("ld_bias_scale", "gcm_cmp", "gcm_blend_factor", "gcm_blend_op", "gcm_stencil_op",
+              "apply_render_state", "fnv1a", "ld_hash_structural_render_state"):
+     found = next((match for match in re.finditer(r"^static [^\n]+\b" + name + r"\s*\(", text, re.M)
+                   if text.index("{", match.end()) < text.index(";", match.end())), None)
+diff --git a/libs/video/tests/test_rsx_0140_fixes.c b/libs/video/tests/test_rsx_0140_fixes.c
+new file mode 100644
+index 0000000..18be6d1
+--- /dev/null
++++ b/libs/video/tests/test_rsx_0140_fixes.c
+@@ -0,0 +1,186 @@
++#include <windows.h>
++#include <initguid.h>
++#include <d3d12.h>
++#include <d3d12sdklayers.h>
++#include <dxgi1_6.h>
++#include <float.h>
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "rsx_d3d12_depth_probe.h"
++
++#pragma comment(lib, "d3d12.lib")
++#pragma comment(lib, "dxgi.lib")
++#pragma comment(lib, "d3dcompiler.lib")
++
++#ifndef RSX_0140_BEFORE
++#include "rsx_depth_bias.h"
++#else
++/* Frozen pre-0140 math from get_pso and apply_render_state. */
++static float rsx_scale_depth_bias_units(float units, float scale)
++{
++    const float scaled = units * scale;
++    return isfinite(scaled) ? fmaxf(-16777216.0f, fminf(16777216.0f, scaled)) : 0.0f;
++}
++static INT rsx_depth_bias_to_int(float units)
++{
++    return isfinite(units) ? (INT)fmaxf(-16777216.0f, fminf(16777216.0f, units)) : 0;
++}
++#endif
++
++#define BASE_RED 0xFF0000FFu
++static unsigned failures;
++
++static void check(BOOL pass, const char* what)
++{
++    if (!pass) {
++        ++failures;
++        printf("FAIL %s\n", what);
++    }
++}
++
++static void test_math(void)
++{
++    static const struct {
++        float input;
++        float half, full;
++        INT half_int, full_int;
++    } cases[] = {
++        {0.0f, 0.0f, 0.0f, 0, 0},
++        {0.1f, 1.0f, 1.0f, 1, 1}, {-0.1f, -1.0f, -1.0f, -1, -1},
++        {1.0f, 1.0f, 1.0f, 1, 1}, {-1.0f, -1.0f, -1.0f, -1, -1},
++        {1.5f, 1.0f, 1.5f, 1, 2}, {-1.5f, -1.0f, -1.5f, -1, -2},
++        {2.0f, 1.0f, 2.0f, 1, 2}, {-2.0f, -1.0f, -2.0f, -1, -2},
++        {-33804.0f, -16902.0f, -33804.0f, -16902, -33804},
++        {NAN, 0.0f, 0.0f, 0, 0}, {INFINITY, 0.0f, 0.0f, 0, 0}, {-INFINITY, 0.0f, 0.0f, 0, 0},
++        {1.0e9f, 16777216.0f, 16777216.0f, 16777216, 16777216},
++        {-1.0e9f, -16777216.0f, -16777216.0f, -16777216, -16777216}
++    };
++    unsigned passed = 0;
++    for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
++        const float input = cases[i].input;
++        const float half = rsx_scale_depth_bias_units(input, 0.5f);
++        const float full = rsx_scale_depth_bias_units(input, 1.0f);
++        const float zero = rsx_scale_depth_bias_units(input, 0.0f);
++        if (half == cases[i].half && full == cases[i].full && zero == 0.0f &&
++            rsx_depth_bias_to_int(half) == cases[i].half_int &&
++            rsx_depth_bias_to_int(full) == cases[i].full_int) {
++            ++passed;
++        } else {
++            ++failures;
++            printf("FAIL math input=%g half=%g full=%g zero=%g\n", input, half, full, zero);
++        }
++    }
++    check(rsx_scale_depth_bias_units(FLT_MAX, 16.0f) == 16777216.0f &&
++          rsx_scale_depth_bias_units(-FLT_MAX, 16.0f) == -16777216.0f, "overflow saturation");
++    check(rsx_scale_depth_bias_units(-FLT_MIN, FLT_MIN) == -1.0f, "underflow retains sign");
++    check(rsx_scale_depth_bias_units(1.0f, NAN) == 0.0f &&
++          rsx_scale_depth_bias_units(1.0f, INFINITY) == 0.0f &&
++          rsx_scale_depth_bias_units(1.0f, -INFINITY) == 0.0f &&
++          rsx_scale_depth_bias_units(1.0f, -1.0f) == 0.0f, "invalid scales");
++    check(rsx_depth_bias_to_int(NAN) == 0 && rsx_depth_bias_to_int(INFINITY) == 0 &&
++          rsx_depth_bias_to_int(-INFINITY) == 0 && rsx_depth_bias_to_int(-0.0f) == 0 &&
++          rsx_depth_bias_to_int(1.25f) == 2 && rsx_depth_bias_to_int(-1.25f) == -2 &&
++          rsx_depth_bias_to_int(FLT_MAX) == 16777216 &&
++          rsx_depth_bias_to_int(-FLT_MAX) == -16777216, "static conversion");
++    printf("MATH table=%u/%zu\n", passed, sizeof cases / sizeof cases[0]);
++}
++
++static void test_decal(ID3D12Device* dev, ID3D12CommandQueue* queue, BOOL dynamic)
++{
++    const float z[] = {0.5f, 0.75f};
++    const float scaled = rsx_scale_depth_bias_units(-1.0f, 0.5f);
++    const INT integer = rsx_depth_bias_to_int(scaled);
++    for (size_t i = 0; i < sizeof z / sizeof z[0]; ++i) {
++        UINT rgba = 0;
++        HRESULT hr = ld_probe_depth_bias(dev, queue, LD_PROBE_STATIC_BIAS, z[i], 0.0f, integer, &rgba, NULL);
++        printf("WARP static z=%g bias=%d pixel(2,2)=0x%08X hr=0x%08lX\n", z[i], integer, rgba, (ULONG)hr);
++        check(SUCCEEDED(hr) && rgba == LD_DEPTH_PROBE_GREEN, "static coplanar LESS");
++        if (dynamic) {
++            hr = ld_probe_depth_bias(dev, queue, LD_PROBE_DYNAMIC_BIAS, z[i], scaled, 0, &rgba, NULL);
++            printf("WARP dynamic z=%g bias=%g pixel(2,2)=0x%08X hr=0x%08lX\n", z[i], scaled, rgba, (ULONG)hr);
++            check(SUCCEEDED(hr) && rgba == LD_DEPTH_PROBE_GREEN, "dynamic coplanar LESS");
++        }
++    }
++    if (dynamic) {
++        UINT rgba;
++        double gpu_ms;
++        const HRESULT hr = ld_probe_dynamic_depth_bias(dev, queue, &rgba, &gpu_ms);
++        printf("WARP dynamic probe neg/pos/static-reset pixel(2,2)=0x%08X gpu_ms=%.4f hr=0x%08lX\n",
++               rgba, gpu_ms, (ULONG)hr);
++        check(SUCCEEDED(hr) && rgba == LD_DEPTH_PROBE_GREEN, "production startup probe");
++        check(gpu_ms >= 0.0 && gpu_ms < 1.0, "startup probe GPU budget");
++
++        const HRESULT positive = ld_probe_depth_bias(dev, queue, LD_PROBE_DYNAMIC_BIAS, 0.5f, 1.0f, 0, &rgba, NULL);
++        printf("WARP dynamic positive-only z=0.5 bias=1 pixel(2,2)=0x%08X\n", rgba);
++        check(SUCCEEDED(positive) && rgba == BASE_RED, "positive dynamic bias rejects");
++    }
++}
++
++
++int main(void)
++{
++    ID3D12Debug* debug = NULL;
++    IDXGIFactory4* factory = NULL;
++    IDXGIAdapter1* warp = NULL;
++    ID3D12Device* dev = NULL;
++    ID3D12CommandQueue* queue = NULL;
++    ID3D12InfoQueue* messages = NULL;
++    const D3D12_COMMAND_QUEUE_DESC queue_desc = {.Type = D3D12_COMMAND_LIST_TYPE_DIRECT};
++    HRESULT hr;
++#define TEST_TRY(call) do { \
++    hr = (call); \
++    if (FAILED(hr)) { printf("FAIL %s hr=0x%08lX\n", #call, (ULONG)hr); ++failures; goto done; } \
++} while (0)
++#define TEST_RELEASE(obj) do { if (obj) (obj)->lpVtbl->Release(obj); } while (0)
++
++    test_math();
++    TEST_TRY(D3D12GetDebugInterface(&IID_ID3D12Debug, (void**)&debug));
++    debug->lpVtbl->EnableDebugLayer(debug);
++    TEST_TRY(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory));
++    TEST_TRY(factory->lpVtbl->EnumWarpAdapter(factory, &IID_IDXGIAdapter1, (void**)&warp));
++    TEST_TRY(D3D12CreateDevice((IUnknown*)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&dev));
++    TEST_TRY(dev->lpVtbl->QueryInterface(dev, &IID_ID3D12InfoQueue, (void**)&messages));
++    TEST_TRY(dev->lpVtbl->CreateCommandQueue(dev, &queue_desc, &IID_ID3D12CommandQueue, (void**)&queue));
++    D3D12_FEATURE_DATA_D3D12_OPTIONS16 options = {0};
++    const BOOL dynamic = SUCCEEDED(dev->lpVtbl->CheckFeatureSupport(dev, D3D12_FEATURE_D3D12_OPTIONS16,
++        &options, sizeof options)) && options.DynamicDepthBiasSupported;
++    printf("WARP options16 dynamic_bias=%s\n", dynamic ? "supported" : "unsupported");
++    test_decal(dev, queue, dynamic);
++    unsigned errors = 0, warnings = 0;
++    const UINT64 count = messages->lpVtbl->GetNumStoredMessages(messages);
++    for (UINT64 i = 0; i < count; ++i) {
++        SIZE_T len = 0;
++        TEST_TRY(messages->lpVtbl->GetMessage(messages, i, NULL, &len));
++        D3D12_MESSAGE* msg = malloc(len);
++        if (!msg) { check(FALSE, "allocate debug message"); goto done; }
++        hr = messages->lpVtbl->GetMessage(messages, i, msg, &len);
++        if (SUCCEEDED(hr)) {
++            if (msg->Severity <= D3D12_MESSAGE_SEVERITY_ERROR) ++errors;
++            if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING) ++warnings;
++            if (msg->Severity <= D3D12_MESSAGE_SEVERITY_WARNING)
++                printf("D3D12 debug id=%u severity=%u: %s\n", (unsigned)msg->ID, (unsigned)msg->Severity, msg->pDescription);
++        }
++        free(msg);
++        check(SUCCEEDED(hr), "read debug message");
++    }
++    printf("D3D12 DEBUG errors=%u warnings=%u\n", errors, warnings);
++    check(errors == 0 && warnings == 0, "clean D3D12 debug layer");
++
++done:
++    TEST_RELEASE(messages);
++    TEST_RELEASE(queue);
++    if (dev) {
++        const ULONG refs = dev->lpVtbl->Release(dev);
++        printf("D3D12 device final_refs=%lu\n", refs);
++        check(refs == 0, "release D3D12 device children");
++    }
++    TEST_RELEASE(warp);
++    TEST_RELEASE(factory);
++    TEST_RELEASE(debug);
++    printf("RESULT %s failures=%u\n", failures ? "FAIL" : "PASS", failures);
++#undef TEST_RELEASE
++#undef TEST_TRY
++    return failures ? 1 : 0;
++}
