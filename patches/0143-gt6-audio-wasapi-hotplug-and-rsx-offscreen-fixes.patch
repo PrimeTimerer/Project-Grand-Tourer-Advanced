@@ -1,0 +1,1524 @@
+diff --git a/libs/audio/audio_wasapi_hotplug.h b/libs/audio/audio_wasapi_hotplug.h
+new file mode 100644
+--- /dev/null
++++ b/libs/audio/audio_wasapi_hotplug.h
+@@ -0,0 +1,132 @@
++#ifndef PS3_AUDIO_WASAPI_HOTPLUG_H
++#define PS3_AUDIO_WASAPI_HOTPLUG_H
++
++#include <windows.h>
++#include <mmdeviceapi.h>
++#include <audioclient.h>
++#include <wchar.h>
++
++typedef struct AudioWasapiNotification {
++    IMMNotificationClient iface;
++    volatile LONG refs;
++    volatile LONG reopen_requested;
++    volatile LONG pinned;
++    SRWLOCK lock;
++    wchar_t device_id[256];
++    int stream_open;
++} AudioWasapiNotification;
++
++static ULONG STDMETHODCALLTYPE audio_wasapi_notify_add_ref(IMMNotificationClient* iface)
++{
++    return (ULONG)InterlockedIncrement(&((AudioWasapiNotification*)iface)->refs);
++}
++
++static ULONG STDMETHODCALLTYPE audio_wasapi_notify_release(IMMNotificationClient* iface)
++{
++    return (ULONG)InterlockedDecrement(&((AudioWasapiNotification*)iface)->refs);
++}
++
++static HRESULT STDMETHODCALLTYPE audio_wasapi_notify_query(IMMNotificationClient* iface, REFIID iid, void** out)
++{
++    static const GUID unknown = {0, 0, 0, {0xc0, 0, 0, 0, 0, 0, 0, 0x46}};
++    static const GUID notification =
++        {0x7991eec9, 0x7e89, 0x4d85, {0x83, 0x90, 0x6c, 0x70, 0x3c, 0xec, 0x60, 0xc0}};
++    if (!out) return E_POINTER;
++    *out = NULL;
++    if (!IsEqualGUID(iid, &unknown) && !IsEqualGUID(iid, &notification)) return E_NOINTERFACE;
++    *out = iface;
++    audio_wasapi_notify_add_ref(iface);
++    return S_OK;
++}
++
++static void audio_wasapi_request_reopen(AudioWasapiNotification* state)
++{
++    InterlockedExchange(&state->reopen_requested, 1);
++}
++
++/* MMDevice callbacks cannot block. If the mixer is publishing a new stream,
++ * check the endpoint again on its next iteration instead of waiting here. */
++static HRESULT STDMETHODCALLTYPE audio_wasapi_notify_default(IMMNotificationClient* iface,
++    EDataFlow flow, ERole role, LPCWSTR id)
++{
++    AudioWasapiNotification* state = (AudioWasapiNotification*)iface;
++    if (flow != eRender || role != eConsole || InterlockedCompareExchange(&state->pinned, 0, 0))
++        return S_OK;
++    int reopen = 1;
++    if (TryAcquireSRWLockShared(&state->lock)) {
++        reopen = !state->stream_open || !id || wcscmp(id, state->device_id) != 0;
++        ReleaseSRWLockShared(&state->lock);
++    }
++    if (reopen) audio_wasapi_request_reopen(state);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE audio_wasapi_notify_state(IMMNotificationClient* iface, LPCWSTR id, DWORD status)
++{
++    AudioWasapiNotification* state = (AudioWasapiNotification*)iface;
++    int reopen = 1;
++    if (TryAcquireSRWLockShared(&state->lock)) {
++        reopen = state->stream_open
++            ? status != DEVICE_STATE_ACTIVE && id && wcscmp(id, state->device_id) == 0
++            : status == DEVICE_STATE_ACTIVE;
++        ReleaseSRWLockShared(&state->lock);
++    }
++    if (reopen) audio_wasapi_request_reopen(state);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE audio_wasapi_notify_added(IMMNotificationClient* iface, LPCWSTR id)
++{
++    return audio_wasapi_notify_state(iface, id, DEVICE_STATE_ACTIVE);
++}
++
++static HRESULT STDMETHODCALLTYPE audio_wasapi_notify_removed(IMMNotificationClient* iface, LPCWSTR id)
++{
++    return audio_wasapi_notify_state(iface, id, DEVICE_STATE_NOTPRESENT);
++}
++
++static HRESULT STDMETHODCALLTYPE audio_wasapi_notify_property(IMMNotificationClient* iface, LPCWSTR id, const PROPERTYKEY key)
++{
++    (void)iface; (void)id; (void)key;
++    return S_OK;
++}
++
++static IMMNotificationClientVtbl audio_wasapi_notify_vtable = {
++    .QueryInterface = audio_wasapi_notify_query,
++    .AddRef = audio_wasapi_notify_add_ref,
++    .Release = audio_wasapi_notify_release,
++    .OnDeviceStateChanged = audio_wasapi_notify_state,
++    .OnDeviceAdded = audio_wasapi_notify_added,
++    .OnDeviceRemoved = audio_wasapi_notify_removed,
++    .OnDefaultDeviceChanged = audio_wasapi_notify_default,
++    .OnPropertyValueChanged = audio_wasapi_notify_property,
++};
++
++static void audio_wasapi_publish_endpoint(AudioWasapiNotification* state, int open, const wchar_t* id)
++{
++    AcquireSRWLockExclusive(&state->lock);
++    wcsncpy_s(state->device_id, ARRAYSIZE(state->device_id), id ? id : L"", _TRUNCATE);
++    state->stream_open = open;
++    ReleaseSRWLockExclusive(&state->lock);
++}
++
++static int audio_wasapi_is_device_lost(HRESULT hr, IMMDevice* device)
++{
++    switch (hr) {
++    case AUDCLNT_E_DEVICE_INVALIDATED:
++    case AUDCLNT_E_SERVICE_NOT_RUNNING:
++    case AUDCLNT_E_RESOURCES_INVALIDATED:
++    case AUDCLNT_E_ENDPOINT_CREATE_FAILED:
++    case AUDCLNT_E_DEVICE_IN_USE:
++        return 1;
++    case E_INVALIDARG:
++    case E_FAIL: {
++        DWORD status = DEVICE_STATE_ACTIVE;
++        return device && SUCCEEDED(device->lpVtbl->GetState(device, &status)) && status != DEVICE_STATE_ACTIVE;
++    }
++    default:
++        return 0;
++    }
++}
++
++#endif
+diff --git a/libs/audio/cellAudio.c b/libs/audio/cellAudio.c
+--- a/libs/audio/cellAudio.c
++++ b/libs/audio/cellAudio.c
+@@ -584,6 +584,20 @@
+ 
+ #if AUDIO_BACKEND_WASAPI
+ 
++#include "audio_wasapi_hotplug.h"
++
++static IMMDeviceEnumerator* s_wasapi_enumerator;
++static IMMDevice*           s_wasapi_device;
++static AudioWasapiNotification s_wasapi_notify = {
++    .iface = { &audio_wasapi_notify_vtable },
++    .lock = SRWLOCK_INIT,
++};
++static int                  s_wasapi_registered;
++static int                  s_wasapi_com_ready;
++static int                  s_wasapi_uninit_com;
++static wchar_t              s_wasapi_wanted_name[128];
++static u64                  s_wasapi_retry_at;
++static u64                  s_wasapi_log_at;
+ static IAudioClient*        s_wasapi_client = NULL;
+ static IAudioRenderClient*  s_wasapi_render = NULL;
+ static IAudioClock*         s_wasapi_clock = NULL;
+@@ -636,34 +650,60 @@
+            audio_name_has(n, L"DUALSHOCK");
+ }
+ 
++static void audio_backend_close_stream(void);
++
++/* Open, retry and release this apartment's objects on the mix thread. */
+ static int audio_backend_init(void)
+ {
++    const HRESULT hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
++    s_wasapi_uninit_com = SUCCEEDED(hr);
++    s_wasapi_com_ready = s_wasapi_uninit_com || hr == RPC_E_CHANGED_MODE;
++    if (!s_wasapi_com_ready) {
++        fprintf(stderr, "[cellAudio] CoInitializeEx failed: 0x%08lX\n", (unsigned long)hr);
++        return -1;
++    }
++
++    const char* wanted = getenv("PS3_AUDIO_DEVICE");
++    s_wasapi_wanted_name[0] = 0;
++    if (wanted && *wanted && !MultiByteToWideChar(CP_UTF8, 0, wanted, -1,
++            s_wasapi_wanted_name, ARRAYSIZE(s_wasapi_wanted_name)))
++        s_wasapi_wanted_name[0] = 0;
++    InterlockedExchange(&s_wasapi_notify.pinned, wanted && *wanted);
++    s_wasapi_retry_at = s_wasapi_log_at = 0;
++    return 0;
++}
++
++static void audio_backend_listen(void)
++{
++    if (s_wasapi_registered) return;
++    IMMNotificationClient* listener = &s_wasapi_notify.iface;
++    listener->lpVtbl->AddRef(listener);
++    const HRESULT hr = s_wasapi_enumerator->lpVtbl->RegisterEndpointNotificationCallback(s_wasapi_enumerator, listener);
++    if (SUCCEEDED(hr)) s_wasapi_registered = 1;
++    else {
++        listener->lpVtbl->Release(listener);
++        static u32 said;
++        if (PS3_LOG_FIRST(said, 1))
++            fprintf(stderr, "[cellAudio] Audio endpoint notification registration failed: 0x%08lX\n", (unsigned long)hr);
++    }
++}
++
++static HRESULT audio_backend_open_stream(wchar_t name[256])
++{
+     HRESULT hr;
+-
+-    hr = CoInitializeEx(NULL, COINIT_MULTITHREADED);
+-    if (FAILED(hr) && hr != S_FALSE && hr != RPC_E_CHANGED_MODE) {
+-        printf("[cellAudio] CoInitializeEx failed: 0x%08lX\n", hr);
+-        return -1;
+-    }
+-
+-    IMMDeviceEnumerator* enumerator = NULL;
+-    hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
+-                          &IID_IMMDeviceEnumerator, (void**)&enumerator);
+-    if (FAILED(hr)) {
+-        printf("[cellAudio] Failed to create device enumerator: 0x%08lX\n", hr);
+-        return -1;
+-    }
+-
++    if (!s_wasapi_enumerator) {
++        hr = CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
++            &IID_IMMDeviceEnumerator, (void**)&s_wasapi_enumerator);
++        if (FAILED(hr)) return hr;
++    }
++    IMMDeviceEnumerator* enumerator = s_wasapi_enumerator;
++    audio_backend_listen();
+     IMMDevice* device = NULL;
+-    hr = enumerator->lpVtbl->GetDefaultAudioEndpoint(enumerator, eRender,
+-                                                      eConsole, &device);
++    hr = enumerator->lpVtbl->GetDefaultAudioEndpoint(enumerator, eRender, eConsole, &device);
+     {
+-        wchar_t name[256] = L"", want[128] = L"";
+-        const char* w = getenv("PS3_AUDIO_DEVICE");
+-        if (w && *w) MultiByteToWideChar(CP_UTF8, 0, w, -1, want, 128);
+-        if (SUCCEEDED(hr) && device) audio_device_name(device, name, 256);
+-        const int pick = !(SUCCEEDED(hr) && device) ||
+-                         (want[0] ? !audio_name_has(name, want) : audio_is_controller(name));
++        const wchar_t* want = s_wasapi_wanted_name;
++        if (device) audio_device_name(device, name, 256);
++        const int pick = !device || (want[0] ? !audio_name_has(name, want) : audio_is_controller(name));
+         if (pick) {
+             IMMDeviceCollection* col = NULL;
+             if (SUCCEEDED(enumerator->lpVtbl->EnumAudioEndpoints(enumerator, eRender,
+@@ -686,22 +726,13 @@
+                 col->lpVtbl->Release(col);
+             }
+         }
+-        fprintf(stderr, "[cellAudio] output device: %ls%s\n", name[0] ? name : L"(default)",
+-                pick ? " (chosen over the Windows default)" : "");
+-    }
+-    enumerator->lpVtbl->Release(enumerator);
+-    if (FAILED(hr) || !device) {
+-        printf("[cellAudio] Failed to get default audio endpoint: 0x%08lX\n", hr);
+-        return -1;
+-    }
+-
++    }
++    if (!device) return FAILED(hr) ? hr : E_FAIL;
++
++    s_wasapi_device = device;
+     hr = device->lpVtbl->Activate(device, &IID_IAudioClient, CLSCTX_ALL,
+                                    NULL, (void**)&s_wasapi_client);
+-    device->lpVtbl->Release(device);
+-    if (FAILED(hr)) {
+-        printf("[cellAudio] Failed to activate audio client: 0x%08lX\n", hr);
+-        return -1;
+-    }
++    if (FAILED(hr)) goto failed;
+ 
+     WAVEFORMATEX wfx;
+     wfx.wFormatTag      = WAVE_FORMAT_IEEE_FLOAT;
+@@ -732,42 +763,32 @@
+ #define AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY 0x08000000
+ #endif
+     const DWORD convert = AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
+-    hr = s_wasapi_client->lpVtbl->Initialize(
++    hr = s_wasapi_event ? s_wasapi_client->lpVtbl->Initialize(
+         s_wasapi_client,
+         AUDCLNT_SHAREMODE_SHARED,
+         AUDCLNT_STREAMFLAGS_EVENTCALLBACK | convert,
+-        buf_duration, 0, &wfx, NULL);
++        buf_duration, 0, &wfx, NULL) : E_FAIL;
+ 
+     if (FAILED(hr)) {
+-        /* Fallback: try without event callback */
++        if (s_wasapi_event) {
++            CloseHandle(s_wasapi_event);
++            s_wasapi_event = NULL;
++        }
+         hr = s_wasapi_client->lpVtbl->Initialize(
+             s_wasapi_client,
+             AUDCLNT_SHAREMODE_SHARED,
+             convert, buf_duration, 0, &wfx, NULL);
+-        if (FAILED(hr)) {
+-            printf("[cellAudio] WASAPI Initialize failed: 0x%08lX\n", hr);
+-            s_wasapi_client->lpVtbl->Release(s_wasapi_client);
+-            s_wasapi_client = NULL;
+-            CloseHandle(s_wasapi_event);
+-            s_wasapi_event = NULL;
+-            return -1;
+-        }
+-        CloseHandle(s_wasapi_event);
+-        s_wasapi_event = NULL;
+     } else {
+-        s_wasapi_client->lpVtbl->SetEventHandle(s_wasapi_client, s_wasapi_event);
+-    }
+-
+-    s_wasapi_client->lpVtbl->GetBufferSize(s_wasapi_client, &s_wasapi_buf_frames);
++        hr = s_wasapi_client->lpVtbl->SetEventHandle(s_wasapi_client, s_wasapi_event);
++    }
++    if (FAILED(hr)) goto failed;
++
++    hr = s_wasapi_client->lpVtbl->GetBufferSize(s_wasapi_client, &s_wasapi_buf_frames);
++    if (FAILED(hr)) goto failed;
+ 
+     hr = s_wasapi_client->lpVtbl->GetService(
+         s_wasapi_client, &IID_IAudioRenderClient, (void**)&s_wasapi_render);
+-    if (FAILED(hr)) {
+-        printf("[cellAudio] Failed to get render client: 0x%08lX\n", hr);
+-        s_wasapi_client->lpVtbl->Release(s_wasapi_client);
+-        s_wasapi_client = NULL;
+-        return -1;
+-    }
++    if (FAILED(hr)) goto failed;
+ 
+     /* Position and its correlated QPC let us distribute 256-frame reads
+      * between engine events; padding alone can free two blocks at once. */
+@@ -783,32 +804,36 @@
+     /* Prime with silence, without advancing guest ports. Filling this queue by
+      * immediately consuming 6-12 guest blocks outran SGX's two-block lead. */
+     BYTE* prime = NULL;
+-    ++s_wasapi_stream_generation;
+-    s_wasapi_submitted_frames = 0;
+-    s_wasapi_last_l = 0.0f;
+-    s_wasapi_last_r = 0.0f;
+     hr = s_wasapi_render->lpVtbl->GetBuffer(s_wasapi_render, s_wasapi_buf_frames, &prime);
+-    if (SUCCEEDED(hr)) {
+-        hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, s_wasapi_buf_frames,
+-                                                  AUDCLNT_BUFFERFLAGS_SILENT);
+-        if (SUCCEEDED(hr)) s_wasapi_submitted_frames = s_wasapi_buf_frames;
+-    }
++    if (FAILED(hr)) goto failed;
++    hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, s_wasapi_buf_frames,
++                                               AUDCLNT_BUFFERFLAGS_SILENT);
++    if (FAILED(hr)) goto failed;
+     REFERENCE_TIME latency = 0;
+     if (SUCCEEDED(s_wasapi_client->lpVtbl->GetStreamLatency(s_wasapi_client, &latency)))
+         s_wasapi_latency_us = (u64)latency / 10;
++    hr = s_wasapi_client->lpVtbl->Start(s_wasapi_client);
++    if (FAILED(hr)) goto failed;
++
++    LPWSTR id = NULL;
++    hr = device->lpVtbl->GetId(device, &id);
++    audio_wasapi_publish_endpoint(&s_wasapi_notify, 1, SUCCEEDED(hr) ? id : NULL);
++    CoTaskMemFree(id);
++    s_wasapi_submitted_frames = s_wasapi_buf_frames;
++    ++s_wasapi_stream_generation;
+     fprintf(stderr, "[cellAudio] device buffer %.2f ms, reported max stream latency %.2f ms; 256-frame cadence (%s)\n",
+             s_wasapi_buf_frames * 1000.0 / CELL_AUDIO_SAMPLE_RATE,
+             s_wasapi_latency_us / 1000.0, s_wasapi_clock ? "IAudioClock/QPC" : "QPC fallback");
+-    hr = s_wasapi_client->lpVtbl->Start(s_wasapi_client);
+-    if (FAILED(hr)) {
+-        fprintf(stderr, "[cellAudio] Start failed: 0x%08lX\n", (unsigned long)hr);
+-        return -1;
+-    }
+-    return 0;
+-}
+-
+-static void audio_backend_shutdown(void)
+-{
++    return S_OK;
++
++failed:
++    audio_backend_close_stream();
++    return hr;
++}
++
++static void audio_backend_close_stream(void)
++{
++    audio_wasapi_publish_endpoint(&s_wasapi_notify, 0, NULL);
+     if (s_wasapi_client) {
+         s_wasapi_client->lpVtbl->Stop(s_wasapi_client);
+     }
+@@ -829,8 +854,38 @@
+         CloseHandle(s_wasapi_event);
+         s_wasapi_event = NULL;
+     }
++    if (s_wasapi_device) {
++        s_wasapi_device->lpVtbl->Release(s_wasapi_device);
++        s_wasapi_device = NULL;
++    }
++    s_wasapi_buf_frames = s_wasapi_padding = 0;
++    s_wasapi_latency_us = s_wasapi_submitted_frames = 0;
+     s_wasapi_last_l = 0.0f;
+     s_wasapi_last_r = 0.0f;
++}
++
++static void audio_backend_shutdown(void)
++{
++    audio_backend_close_stream();
++    if (s_wasapi_enumerator) {
++        if (s_wasapi_registered) {
++            IMMNotificationClient* listener = &s_wasapi_notify.iface;
++            s_wasapi_enumerator->lpVtbl->UnregisterEndpointNotificationCallback(s_wasapi_enumerator, listener);
++            listener->lpVtbl->Release(listener);
++            s_wasapi_registered = 0;
++        }
++        s_wasapi_enumerator->lpVtbl->Release(s_wasapi_enumerator);
++        s_wasapi_enumerator = NULL;
++    }
++    InterlockedExchange(&s_wasapi_notify.reopen_requested, 0);
++    if (s_wasapi_uninit_com) CoUninitialize();
++    s_wasapi_com_ready = s_wasapi_uninit_com = 0;
++}
++
++static void audio_backend_check_loss(HRESULT hr)
++{
++    if (audio_wasapi_is_device_lost(hr, s_wasapi_device))
++        audio_wasapi_request_reopen(&s_wasapi_notify);
+ }
+ 
+ static void audio_backend_submit(const float* stereo_samples, u32 num_samples)
+@@ -850,7 +905,10 @@
+     UINT32 padding = 0;
+     const HRESULT padding_hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+     if (trace) { out.padding_result = padding_hr; out.padding = padding; }
+-    if (FAILED(padding_hr)) goto observed;
++    if (FAILED(padding_hr)) {
++        audio_backend_check_loss(padding_hr);
++        goto observed;
++    }
+ 
+     UINT32 available = padding < s_wasapi_buf_frames ? (s_wasapi_buf_frames - padding) : 0;
+     if (num_samples > available) {
+@@ -862,6 +920,7 @@
+     BYTE* buf = NULL;
+     HRESULT hr = s_wasapi_render->lpVtbl->GetBuffer(s_wasapi_render, num_samples, &buf);
+     if (trace) { out.attempted = num_samples; out.get_result = hr; }
++    if (FAILED(hr)) audio_backend_check_loss(hr);
+     if (SUCCEEDED(hr) && buf) {
+         /* PS3_MUTE=1: silence at the device, nothing else changes -- the
+          * title still gets a working cellAudio and the device still paces
+@@ -896,18 +955,15 @@
+         }
+         if (!ramped)
+             memcpy(dst, stereo_samples, num_samples * 2 * sizeof(float));
++        const float last_l = mute ? 0.0f : dst[(num_samples - 1u) * 2u + 0u];
++        const float last_r = mute ? 0.0f : dst[(num_samples - 1u) * 2u + 1u];
+         hr = s_wasapi_render->lpVtbl->ReleaseBuffer(s_wasapi_render, num_samples,
+                                                   mute ? AUDCLNT_BUFFERFLAGS_SILENT : 0);
+         if (SUCCEEDED(hr)) {
+             s_wasapi_submitted_frames += num_samples;
+-            if (mute) {
+-                s_wasapi_last_l = 0.0f;
+-                s_wasapi_last_r = 0.0f;
+-            } else {
+-                s_wasapi_last_l = dst[(num_samples - 1u) * 2u + 0u];
+-                s_wasapi_last_r = dst[(num_samples - 1u) * 2u + 1u];
+-            }
+-        }
++            s_wasapi_last_l = last_l;
++            s_wasapi_last_r = last_r;
++        } else audio_backend_check_loss(hr);
+         if (trace) {
+             out.release_result = hr; out.muted = mute != 0;
+             if (SUCCEEDED(hr)) out.accepted = num_samples;
+@@ -927,8 +983,8 @@
+     UINT32 padding = 0;
+     const HRESULT hr = s_wasapi_client->lpVtbl->GetCurrentPadding(s_wasapi_client, &padding);
+     if (FAILED(hr)) {
+-        /* Device gone (AUDCLNT_E_DEVICE_INVALIDATED on a default-device
+-         * change, sleep, ...): pace on the clock rather than spin. */
++        audio_backend_check_loss(hr);
++        /* A lost device is clock-paced until the mix thread can reopen it. */
+         static int _n = 0; if (PS3_LOG_FIRST(_n, 4))
+             fprintf(stderr, "[cellAudio] GetCurrentPadding failed 0x%08lX -- clock pacing%c", (unsigned long)hr, 10);
+         return -1;
+@@ -967,7 +1023,9 @@
+     qpc_s = (double)now.QuadPart / (double)frequency.QuadPart;
+ #endif
+ #if AUDIO_BACKEND_WASAPI
+-    if (s_wasapi_client) padding = s_wasapi_padding;
++    clock_snapshot_lock();
++    if (s_clock_device_capacity) padding = s_clock_device_padding;
++    clock_snapshot_unlock();
+ #endif
+     const AudioPortSlot* port = &s_ports[port_num];
+     fprintf(stderr, "[audio-clock] event=%s port=%u tag=%llu read_index=%llu port_timestamp_us=%llu returned_us=%llu guest_now_us=%llu mix_present_us=%llu padding_frames=%u nblock=%llu block_no=%llu qpc_s=%.9f\n",
+@@ -1568,6 +1626,39 @@
+     int initialized, mixed;
+ } AudioCadence;
+ 
++static int audio_backend_refresh(u64 now, AudioDeviceClock* device_clock, AudioCadence* cadence)
++{
++    if (!s_wasapi_com_ready) return 0;
++    const int requested = InterlockedExchange(&s_wasapi_notify.reopen_requested, 0) != 0;
++    if (!requested && now < s_wasapi_retry_at) return 0;
++    if (!requested && s_wasapi_client) {
++        if (!s_wasapi_registered) {
++            s_wasapi_retry_at = now + 250;
++            audio_backend_listen();
++        }
++        return 0;
++    }
++
++    audio_backend_close_stream();
++    memset(device_clock, 0, sizeof(*device_clock));
++    memset(cadence, 0, sizeof(*cadence));
++    audio_clock_observe_device(0, 0, 0, 0, 0, 0);
++    s_wasapi_retry_at = now + 250;
++    wchar_t name[256] = L"";
++    const HRESULT hr = audio_backend_open_stream(name);
++    if (SUCCEEDED(hr)) {
++        fprintf(stderr, "[cellAudio] %s: %ls\n",
++                s_wasapi_stream_generation > 1 ? "audio device changed/invalidated -- reopened" : "output device",
++                name[0] ? name : L"(default)");
++        s_wasapi_log_at = 0;
++    } else if (now >= s_wasapi_log_at) {
++        fprintf(stderr, "[cellAudio] Audio endpoint unavailable (0x%08lX); clock pacing until recovery\n",
++                (unsigned long)hr);
++        s_wasapi_log_at = now + 5000;
++    }
++    return 1;
++}
++
+ static u64 audio_clock_scale(u64 value, u64 frequency)
+ {
+     return value / frequency * 10000000ULL + value % frequency * 10000000ULL / frequency;
+@@ -1693,12 +1784,16 @@
+     AudioDeviceClock device_clock = {0};
+     AudioCadence cadence = {0};
+     u64 wait_overshoot = 0;
++    audio_backend_init();
+     HANDLE cadence_timer = CreateWaitableTimerExW(NULL, NULL, 0x00000002 /* HIGH_RESOLUTION */,
+                                                  TIMER_MODIFY_STATE | SYNCHRONIZE);
+     if (!cadence_timer) cadence_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
+ #endif
+     unsigned long long blocks = 0;
+     while (s_mix_thread_running) {
++#if AUDIO_BACKEND_WASAPI
++        if (audio_backend_refresh(GetTickCount64(), &device_clock, &cadence)) wait_overshoot = 0;
++#endif
+         const int room = audio_backend_room();
+         if (room >= 0 && room < CELL_AUDIO_BLOCK_SAMPLES) { audio_backend_wait(); continue; }
+ #if AUDIO_BACKEND_WASAPI
+@@ -1798,6 +1893,7 @@
+ 
+ #if AUDIO_BACKEND_WASAPI
+     if (cadence_timer) { CancelWaitableTimer(cadence_timer); CloseHandle(cadence_timer); }
++    audio_backend_shutdown();
+ #endif
+     printf("[cellAudio] Mixing thread stopped\n");
+     return 0;
+@@ -1854,7 +1950,11 @@
+     s_mix_thread_running = 0;
+ #ifdef _WIN32
+     if (s_mix_thread) {
++#if AUDIO_BACKEND_WASAPI
++        WaitForSingleObject(s_mix_thread, INFINITE);
++#else
+         WaitForSingleObject(s_mix_thread, 2000);
++#endif
+         CloseHandle(s_mix_thread);
+         s_mix_thread = NULL;
+     }
+@@ -1910,11 +2010,12 @@
+           registered = 1;
+       } }
+ 
++#if !AUDIO_BACKEND_WASAPI
+     if (audio_backend_init() < 0) {
+         printf("[cellAudio] WARNING: Audio backend init failed, continuing silently\n");
+         /* Don't fail -- games should still run without audio */
+     }
+-
++#endif
+ 
+     s_mix_present_us = ppu_system_time_us();
+     s_audio_stamp_calls = s_audio_stamp_waits = 0;
+@@ -1935,7 +2036,9 @@
+ 
+     audio_stop_mix_thread();
+     audio_flow_quit();
++#if !AUDIO_BACKEND_WASAPI
+     audio_backend_shutdown();
++#endif
+ 
+     /* Port buffers live in the guest vm_base arena (bump-allocated, not host
+      * malloc) -- just drop the references; never free() them. */
+diff --git a/libs/audio/tests/test_audio_wasapi_hotplug.c b/libs/audio/tests/test_audio_wasapi_hotplug.c
+new file mode 100644
+--- /dev/null
++++ b/libs/audio/tests/test_audio_wasapi_hotplug.c
+@@ -0,0 +1,357 @@
++/* Standalone WASAPI recovery test. The driver includes the selected
++ * cellAudio.c snapshot with a fake Windows endpoint and real mixer code.
++ * The final test registers the production callback with MMDeviceAPI.
++ * Build with clang-cl /std:c11 /W4 /WX /D_CRT_SECURE_NO_WARNINGS
++ * /clang:-Wno-sign-compare, the ps3recomp include directory, and
++ * winmm.lib ole32.lib. The baseline run supplies a fixture include. */
++#include <windows.h>
++#include <mmdeviceapi.h>
++#include <audioclient.h>
++
++static HRESULT WINAPI fixture_create(REFCLSID, LPUNKNOWN, DWORD, REFIID, LPVOID*);
++static HRESULT WINAPI fixture_com_init(LPVOID, DWORD);
++void WINAPI fixture_com_shutdown(void);
++
++#define CoCreateInstance fixture_create
++#define CoInitializeEx fixture_com_init
++#define CoUninitialize fixture_com_shutdown
++#define main audio_ring_fixture_main
++#if defined(AUDIO_0143_BASELINE)
++#include "audio_0143_fixture.inc"
++#else
++#define FIXTURE_HAS_REFRESH 1
++#include "test_audio_ring.c"
++#endif
++#undef main
++#undef CoUninitialize
++#undef CoInitializeEx
++#undef CoCreateInstance
++
++static IMMNotificationClient* callback;
++static int default_index, selected_index, probes, starts, registered, unregistered;
++static int com_joins, com_leaves;
++static DWORD device_state[2];
++static HRESULT pad_error, get_error, release_error, com_result;
++static AudioDeviceClock device_clock;
++static AudioCadence cadence;
++static const wchar_t* const ids[] = { L"endpoint-0", L"endpoint-1" };
++
++static IMMDevice devices[2];
++static IAudioClient client;
++static IAudioRenderClient render;
++static IMMDeviceEnumerator enumerator;
++static float samples[512 * 2];
++static int passes, failures;
++
++static void check(const char* label, int ok)
++{
++    printf("[%s] %s\n", ok ? "PASS" : "FAIL", label);
++    if (ok) ++passes;
++    else ++failures;
++}
++
++static HRESULT WINAPI fixture_create(REFCLSID cls, LPUNKNOWN outer, DWORD flags, REFIID iid, LPVOID* out)
++{
++    (void)outer; (void)flags;
++    if (memcmp(cls, &CLSID_MMDeviceEnumerator, sizeof(GUID)) ||
++        memcmp(iid, &IID_IMMDeviceEnumerator, sizeof(GUID))) return E_NOINTERFACE;
++    *out = &enumerator;
++    return S_OK;
++}
++
++static HRESULT WINAPI fixture_com_init(LPVOID reserved, DWORD flags)
++{
++    (void)reserved; (void)flags; ++com_joins;
++    return com_result;
++}
++
++void WINAPI fixture_com_shutdown(void) { ++com_leaves; }
++
++static HRESULT STDMETHODCALLTYPE get_default(IMMDeviceEnumerator* e, EDataFlow flow, ERole role, IMMDevice** out)
++{
++    (void)e;
++    ++probes;
++    if (flow != eRender || role != eConsole || default_index < 0) {
++        *out = NULL;
++        return HRESULT_FROM_WIN32(ERROR_NOT_FOUND);
++    }
++    *out = &devices[default_index];
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE list_devices(IMMDeviceEnumerator* e, EDataFlow f, DWORD s, IMMDeviceCollection** out)
++{ (void)e; (void)f; (void)s; *out = NULL; return E_NOTIMPL; }
++
++static HRESULT STDMETHODCALLTYPE add_listener(IMMDeviceEnumerator* e, IMMNotificationClient* c)
++{
++    (void)e;
++    callback = c; ++registered;
++    c->lpVtbl->AddRef(c);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE remove_listener(IMMDeviceEnumerator* e, IMMNotificationClient* c)
++{
++    (void)e;
++    if (c != callback) return E_INVALIDARG;
++    callback = NULL; ++unregistered;
++    c->lpVtbl->Release(c);
++    return S_OK;
++}
++
++static ULONG STDMETHODCALLTYPE release_enum(IMMDeviceEnumerator* e) { (void)e; return 0; }
++static ULONG STDMETHODCALLTYPE release_dev(IMMDevice* d) { (void)d; return 0; }
++static ULONG STDMETHODCALLTYPE release_client(IAudioClient* c) { (void)c; return 0; }
++static ULONG STDMETHODCALLTYPE release_render(IAudioRenderClient* r) { (void)r; return 0; }
++
++static HRESULT STDMETHODCALLTYPE device_id(IMMDevice* d, LPWSTR* out)
++{
++    LPCWSTR id = ids[d == &devices[1]];
++    const size_t bytes = (wcslen(id) + 1) * sizeof(*id);
++    *out = CoTaskMemAlloc(bytes);
++    if (!*out) return E_OUTOFMEMORY;
++    memcpy(*out, id, bytes);
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE state(IMMDevice* d, DWORD* out)
++{ *out = device_state[d == &devices[1]]; return S_OK; }
++
++static HRESULT STDMETHODCALLTYPE props(IMMDevice* d, DWORD flags, IPropertyStore** out)
++{ (void)d; (void)flags; *out = NULL; return E_NOTIMPL; }
++
++static HRESULT STDMETHODCALLTYPE activate(IMMDevice* d, REFIID iid, DWORD flags, PROPVARIANT* p, void** out)
++{
++    (void)iid; (void)flags; (void)p;
++    selected_index = d == &devices[1];
++    *out = &client;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE init_client(IAudioClient* c, AUDCLNT_SHAREMODE mode, DWORD flags,
++    REFERENCE_TIME duration, REFERENCE_TIME period, const WAVEFORMATEX* fmt, LPCGUID id)
++{
++    (void)c; (void)mode; (void)flags; (void)duration; (void)period; (void)fmt; (void)id;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE event_handle(IAudioClient* c, HANDLE event)
++{ (void)c; return event ? S_OK : E_HANDLE; }
++static HRESULT STDMETHODCALLTYPE buffer_size(IAudioClient* c, UINT32* out)
++{ (void)c; *out = 512; return S_OK; }
++static HRESULT STDMETHODCALLTYPE latency(IAudioClient* c, REFERENCE_TIME* out)
++{ (void)c; *out = 100000; return S_OK; }
++static HRESULT STDMETHODCALLTYPE padding(IAudioClient* c, UINT32* out)
++{ (void)c; *out = 0; return pad_error; }
++static HRESULT STDMETHODCALLTYPE start(IAudioClient* c) { (void)c; ++starts; return S_OK; }
++static HRESULT STDMETHODCALLTYPE stop(IAudioClient* c) { (void)c; return S_OK; }
++
++static HRESULT STDMETHODCALLTYPE service(IAudioClient* c, REFIID iid, void** out)
++{
++    (void)c;
++    *out = NULL;
++    if (memcmp(iid, &IID_IAudioRenderClient, sizeof(GUID))) return E_NOINTERFACE;
++    *out = &render;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE get_buffer(IAudioRenderClient* r, UINT32 frames, BYTE** data)
++{
++    (void)r;
++    *data = (BYTE*)samples;
++    return frames <= 512 ? get_error : E_INVALIDARG;
++}
++
++static HRESULT STDMETHODCALLTYPE release_buffer(IAudioRenderClient* r, UINT32 frames, DWORD flags)
++{
++    (void)r; (void)frames; (void)flags;
++    return release_error;
++}
++
++static IMMDeviceEnumeratorVtbl enum_vtable = {
++    .Release = release_enum, .EnumAudioEndpoints = list_devices, .GetDefaultAudioEndpoint = get_default,
++    .RegisterEndpointNotificationCallback = add_listener, .UnregisterEndpointNotificationCallback = remove_listener,
++};
++static IMMDeviceVtbl device_vtable = {
++    .Release = release_dev, .Activate = activate, .OpenPropertyStore = props, .GetId = device_id, .GetState = state,
++};
++static IAudioClientVtbl client_vtable = {
++    .Release = release_client, .Initialize = init_client, .GetBufferSize = buffer_size,
++    .GetStreamLatency = latency, .GetCurrentPadding = padding, .Start = start, .Stop = stop,
++    .SetEventHandle = event_handle, .GetService = service,
++};
++static IAudioRenderClientVtbl render_vtable = {
++    .Release = release_render, .GetBuffer = get_buffer, .ReleaseBuffer = release_buffer,
++};
++
++static void refresh(u64 now)
++{
++#if FIXTURE_HAS_REFRESH
++    audio_backend_refresh(now, &device_clock, &cadence);
++#else
++    /* The baseline mix loop has no reopen step before its room query. */
++    (void)now;
++#endif
++}
++
++static void boot(int index, const char* pin, HRESULT com)
++{
++    default_index = index; selected_index = -1;
++    probes = starts = registered = unregistered = com_joins = com_leaves = 0;
++    device_state[0] = device_state[1] = DEVICE_STATE_ACTIVE;
++    pad_error = get_error = release_error = S_OK; com_result = com;
++    memset(&device_clock, 0, sizeof(device_clock));
++    memset(&cadence, 0, sizeof(cadence));
++    _putenv(pin);
++    audio_backend_init();
++    refresh(1000);
++}
++
++static void notify_default(EDataFlow flow, ERole role, int index)
++{
++    default_index = index;
++    if (callback) callback->lpVtbl->OnDefaultDeviceChanged(callback, flow, role, ids[index]);
++}
++
++static void switch_test(void)
++{
++    boot(0, "PS3_AUDIO_DEVICE=", S_FALSE);
++    check("opened default and registered callback", starts == 1 && selected_index == 0 && registered == 1);
++    notify_default(eRender, eConsole, 0);
++    refresh(1001);
++    check("duplicate endpoint stays open", starts == 1);
++    notify_default(eCapture, eConsole, 1);
++    notify_default(eRender, eCommunications, 1);
++    refresh(1002);
++    check("unrelated flow and role leave stream alone", starts == 1);
++    const u64 old_generation = s_wasapi_stream_generation;
++    const u64 epoch = 900000000;
++    audio_device_clock_update(&device_clock, epoch, 1, 960000, epoch, 96000);
++    audio_cadence_delay(&cadence, epoch, epoch, 512);
++    notify_default(eRender, eConsole, 1);
++    check("callback leaves working client alone until mixer polls", starts == 1 && audio_backend_room() == 512);
++    refresh(1003);
++    check("default change reopens even though padding returned S_OK", starts == 2 && selected_index == 1);
++    check("stream generation advances and timing state resets",
++          s_wasapi_stream_generation == old_generation + 1 && !device_clock.initialized && cadence.due == 0);
++    const u64 next = epoch + 100000;
++    check("new device position and frequency start with one block deadline",
++          audio_device_clock_update(&device_clock, next, 1, 0, next, 48000) == next &&
++          audio_cadence_delay(&cadence, next, next, 512) == 53333);
++    audio_backend_shutdown();
++    check("notification unregistered and COM S_FALSE balanced", !callback && unregistered == 1 && com_leaves == 1);
++}
++
++static void loss_test(void)
++{
++    boot(0, "PS3_AUDIO_DEVICE=", S_OK);
++    static const HRESULT losses[] = {
++        AUDCLNT_E_DEVICE_INVALIDATED, AUDCLNT_E_SERVICE_NOT_RUNNING,
++        AUDCLNT_E_RESOURCES_INVALIDATED, AUDCLNT_E_ENDPOINT_CREATE_FAILED, AUDCLNT_E_DEVICE_IN_USE,
++    };
++    for (size_t i = 0; i < sizeof(losses) / sizeof(losses[0]); ++i) {
++        const int old = starts;
++        pad_error = losses[i];
++        check("device-loss padding uses clock pacing", audio_backend_room() == -1);
++        pad_error = S_OK;
++        refresh(1001 + i);
++        check("device-loss HRESULT reopens stream", starts == old + 1);
++    }
++
++    const float block[512] = {0};
++    int old = starts;
++    get_error = AUDCLNT_E_DEVICE_INVALIDATED;
++    audio_backend_submit(block, 256);
++    get_error = S_OK;
++    refresh(1010);
++    check("GetBuffer loss requests reopen", starts == old + 1);
++    old = starts;
++    release_error = AUDCLNT_E_RESOURCES_INVALIDATED;
++    audio_backend_submit(block, 256);
++    release_error = S_OK;
++    refresh(1011);
++    check("ReleaseBuffer loss requests reopen", starts == old + 1);
++    old = starts;
++    pad_error = AUDCLNT_E_DEVICE_INVALIDATED;
++    audio_backend_submit(block, 256);
++    pad_error = S_OK;
++    refresh(1012);
++    check("submit padding loss requests reopen", starts == old + 1);
++    old = starts;
++    pad_error = E_INVALIDARG;
++    audio_backend_room();
++    refresh(1013);
++    check("ambiguous error on active endpoint does not reopen", starts == old);
++    device_state[0] = DEVICE_STATE_UNPLUGGED;
++    default_index = 1;
++    pad_error = E_FAIL;
++    audio_backend_room();
++    pad_error = S_OK;
++    refresh(1014);
++    check("ambiguous error plus disconnected endpoint reopens", starts == old + 1 && selected_index == 1);
++    audio_backend_shutdown();
++}
++
++static void retry_test(void)
++{
++    boot(-1, "PS3_AUDIO_DEVICE=", S_OK);
++    check("startup with no devices still listens", registered == 1 && audio_backend_room() == -1);
++    for (u64 t = 1001; t < 1250; ++t) refresh(t);
++    check("device lookup paced for 250 ms", probes == 1);
++    refresh(1250);
++    check("retry after 250 ms", probes == 2);
++    default_index = 1;
++    if (callback) callback->lpVtbl->OnDeviceStateChanged(callback, ids[1], DEVICE_STATE_ACTIVE);
++    refresh(1251);
++    check("new active endpoint skips the retry delay", starts == 1 && selected_index == 1);
++    audio_backend_shutdown();
++
++    boot(0, "PS3_AUDIO_DEVICE=chosen", RPC_E_CHANGED_MODE);
++    notify_default(eRender, eConsole, 1);
++    refresh(1001);
++    check("named pin ignores default change", starts == 1 && selected_index == 0);
++    if (callback) callback->lpVtbl->OnDeviceRemoved(callback, ids[0]);
++    refresh(1002);
++    check("named pin still recovers after endpoint removal", starts == 2 && selected_index == 1);
++    audio_backend_shutdown();
++    check("existing COM apartment is not uninitialized", com_joins == 1 && com_leaves == 0);
++    _putenv("PS3_AUDIO_DEVICE=");
++}
++
++static void smoke_test(void)
++{
++#if FIXTURE_HAS_REFRESH
++    const HRESULT init = CoInitializeEx(NULL, COINIT_MULTITHREADED);
++    IMMDeviceEnumerator* real = NULL;
++    HRESULT hr = SUCCEEDED(init) ? CoCreateInstance(&CLSID_MMDeviceEnumerator, NULL, CLSCTX_ALL,
++        &IID_IMMDeviceEnumerator, (void**)&real) : init;
++    IMMNotificationClient* listener = &s_wasapi_notify.iface;
++    listener->lpVtbl->AddRef(listener);
++    if (SUCCEEDED(hr)) {
++        hr = real->lpVtbl->RegisterEndpointNotificationCallback(real, listener);
++        if (SUCCEEDED(hr)) hr = real->lpVtbl->UnregisterEndpointNotificationCallback(real, listener);
++        real->lpVtbl->Release(real);
++    }
++    const ULONG refs = listener->lpVtbl->Release(listener);
++    if (SUCCEEDED(init)) CoUninitialize();
++    check("real MMDevice notification register/unregister", SUCCEEDED(hr));
++    printf("COM_FINAL_REFS=%lu\n", (unsigned long)refs);
++    check("notification reference balance", refs == 0);
++#else
++    check("real MMDevice notification register/unregister", callback != NULL);
++#endif
++}
++
++int main(void)
++{
++    enumerator.lpVtbl = &enum_vtable;
++    devices[0].lpVtbl = devices[1].lpVtbl = &device_vtable;
++    client.lpVtbl = &client_vtable;
++    render.lpVtbl = &render_vtable;
++    switch_test();
++    loss_test();
++    retry_test();
++    smoke_test();
++    printf("RESULT %s checks=%d failures=%d\n", failures ? "FAIL" : "PASS", passes + failures, failures);
++    return failures != 0;
++}
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -8685,8 +8685,8 @@
+  * of the drawing thread (run234). Now the copy is recorded into a readback buffer and written to guest memory when
+  * the GPU has done it, a frame or two later. The console's own copy is asynchronous as well, and an exposure
+  * control works on a brightness that is a frame old. The first picture for a destination is still taken at once.
+- * LD_BLIT_ASYNC_PX=<pixels> (default 4096, 0 = always at once) is the largest picture handled this way; larger
+- * ones (the 1280x720 scene the SPU post-process reads) stay synchronous. Waits for LD_NEW_AT_SEC. */
++ * Only the 16x2 probe from a scene-sized surface tolerates the delay. Other copies can be consumed immediately
++ * by the guest, including small thumbnail tiles. LD_BLIT_ASYNC_PX can disable the probe deferral. */
+ #define LD_ARB_N 8
+ static struct { ID3D12Resource* rb; u8* dst; u32 w, h, dst_pitch, pitch, bpp; u64 fence; int busy; } g_arb[LD_ARB_N];
+ static void ld_arb_deliver(void)
+@@ -8728,8 +8728,9 @@
+     static int max_px = -1;
+     if (max_px < 0) { const char* e = getenv("LD_BLIT_ASYNC_PX"); max_px = e ? atoi(e) : 4096; if (max_px < 0) max_px = 0; }
+     ld_arb_deliver();
+-    if (!max_px || !ld_new_paths_on() || !s || !s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !dst ||
+-        !w || !h || (u64)w * h > (u64)max_px || sx + w > s->w || sy + h > s->h) return 0;
++    if (w != 16u || h != 2u || !s || s->gw < 640u || s->gh < 360u ||
++        (u32)max_px < w * h || !ld_new_paths_on() || !s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !dst ||
++        sx + w > s->w || sy + h > s->h) return 0;
+     { static u8* seen[16]; static u32 n_seen; u32 q = 0;       /* the first picture for a destination: at once */
+       for (; q < n_seen; q++) if (seen[q] == dst) break;
+       if (q == n_seen) { if (n_seen < 16u) seen[n_seen++] = dst; return 0; } }
+@@ -13044,10 +13045,25 @@
+     return on;
+ }
+ static u32 current_surface(void);
+-static int ld_ap_target_alive(void)
+-{
+-    const u32 cs = current_surface();
+-    if (cs == LD_INVALID_SURFACE) return 0;
++static int ld_ap_target_can_defer(u32 cs)
++{
++    /* Depth-only passes may still resolve to an allocated dummy color slot. */
++    if (cs >= g.n_surfaces || !rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET)) return 0;
++    const surface_t* t = &g.surfaces[cs];
++    if (!t->tex || t->gw < 640u || t->gh < 360u) return 0;
++    /* An atlas or capture may be large, or even alias the display's base.
++     * Use guest dimensions so upscaling cannot make it a scene target. */
++    for (u32 i = 0; i < 8u; ++i) {
++        const display_buffer_t* d = &g.display_buffers[i];
++        if (!d->valid || d->location != t->location || !d->width || !d->height) continue;
++        if ((t->gw == d->width && t->gh == d->height) ||
++            (t->offset == d->offset && t->gw >= d->width && t->gh >= d->height)) return 1;
++    }
++    return 0;
++}
++
++static int ld_ap_target_alive(u32 cs)
++{
+     const surface_t* t = &g.surfaces[cs];
+     return t->ap_last == g_ld_frames ? t->ap_prev + 1u == g_ld_frames : t->ap_last + 1u == g_ld_frames;
+ }
+@@ -13062,10 +13078,11 @@
+      * then, and a job waited its 600 frames out in the menu before the first race, b10_on1) */
+     /* Stencil draws can write a mask that subsequent HUD or post-process
+      * draws test. Dropping either draw changes the rest of this frame. */
+-    return ld_ap_on() && rs->depth_test && !rs->stencil_enable &&
+-           !g_ld_movie_mode && g_ld_pw.active && g_ld_ap_count < LD_AP_JOBS &&
+-           g_ld_compile_jobs.state == LD_SCJ_RUNNING && !InterlockedCompareExchange(&g_ld_prepare_paused, 0, 0) &&
+-           (!alive_only || ld_ap_target_alive());
++    if (!ld_ap_on() || !rs->depth_test || rs->stencil_enable || g_ld_movie_mode ||
++        !g_ld_pw.active || g_ld_ap_count >= LD_AP_JOBS || g_ld_compile_jobs.state != LD_SCJ_RUNNING ||
++        InterlockedCompareExchange(&g_ld_prepare_paused, 0, 0)) return 0;
++    const u32 cs = current_surface();
++    return ld_ap_target_can_defer(cs) && (!alive_only || ld_ap_target_alive(cs));
+ }
+ 
+ static ID3D12PipelineState* build_pso(
+@@ -14077,6 +14094,19 @@
+     return 0;
+ }
+ 
++static void ld_ap_finish_sync(u32 slot);
++
++static ID3D12PipelineState* ld_pso_cached(u32 slot)
++{
++    /* A live scene may already have queued this same key. A one-shot target
++     * must get its pipeline even on a hit in the pending cache. */
++    if (g_ld_ap_pending[slot] && !g_ld_la_mode && !ld_ap_target_can_defer(current_surface()))
++        ld_ap_finish_sync(slot);
++    g.psos[slot].last_used = (u64)g_ld_frames;
++    g_ld_ap_last_pending = g_ld_ap_pending[slot];
++    return g.psos[slot].pso;
++}
++
+ static ID3D12PipelineState* get_pso(
+     const rsx_vertex_layout_plan* masked_layout, int packed_payload, int vertex_pull)
+ {
+@@ -14561,9 +14591,7 @@
+ #if defined(YZ_PERF_PROFILE)
+                   g_ld_profile.total.pso_hits++;
+ #endif
+-                  g.psos[i].last_used = (u64)g_ld_frames;
+-                  g_ld_ap_last_pending = g_ld_ap_pending[i];
+-                  return g.psos[i].pso;
++                  return ld_pso_cached(i);
+               }
+           }
+       } else
+@@ -14575,9 +14603,7 @@
+ #if defined(YZ_PERF_PROFILE)
+             g_ld_profile.total.pso_hits++;
+ #endif
+-            g.psos[i].last_used = (u64)g_ld_frames;
+-            g_ld_ap_last_pending = g_ld_ap_pending[i];
+-            return g.psos[i].pso;
++            return ld_pso_cached(i);
+         }
+     } }
+ #if defined(YZ_PERF_PROFILE)
+@@ -15011,6 +15037,34 @@
+     *pending = 1;
+     return NULL;
+ }
++
++static void ld_ap_complete(u32 index, ID3D12PipelineState* pso)
++{
++    ld_ap_job* job = &g_ld_ap_jobs[index];
++    const u32 slot = job->pso_index;
++    if (slot < g.n_psos && g.psos[slot].key == job->key && g_ld_ap_pending[slot]) {
++        g.psos[slot].pso = pso;
++        g.psos[slot].last_used = (u64)g_ld_frames;
++        g_ld_ap_pending[slot] = 0;
++    } else if (pso) pso->lpVtbl->Release(pso);
++    free(job->vs);
++    free(job->ps);
++    *job = g_ld_ap_jobs[--g_ld_ap_count];
++}
++
++static void ld_ap_finish_sync(u32 slot)
++{
++    for (u32 i = 0; i < g_ld_ap_count; ++i) {
++        const ld_ap_job* job = &g_ld_ap_jobs[i];
++        if (job->pso_index != slot || job->key != g.psos[slot].key) continue;
++        ID3D12PipelineState* pso = build_pso(job->vs, job->ps, &job->state,
++            job->have_layout ? &job->layout : NULL, job->packed, job->key, job->point, job->pull);
++        ++g_ld_ap.sync_final;
++        ld_ap_complete(i, pso);
++        return;
++    }
++}
++
+ /* Once a frame, on the renderer owner between two frames: finish what the workers have finished. A job costs a
+  * hash-table look while its sources compile and about 20 us once they have; LD_AP_BUDGET_US bounds a frame's share. */
+ static void ld_ap_pump(void)
+@@ -15084,15 +15138,8 @@
+             }
+         }
+         looked++;
+-        if (done) {
+-            if (job->pso_index < g.n_psos && g.psos[job->pso_index].key == job->key && g_ld_ap_pending[job->pso_index]) {
+-                g.psos[job->pso_index].pso = pso;
+-                g.psos[job->pso_index].last_used = (u64)g_ld_frames;
+-                g_ld_ap_pending[job->pso_index] = 0;
+-            } else if (pso) pso->lpVtbl->Release(pso);
+-            free(job->vs); free(job->ps);
+-            *job = g_ld_ap_jobs[--g_ld_ap_count];
+-        } else g_ld_ap_cursor++;
++        if (done) ld_ap_complete(g_ld_ap_cursor, pso);
++        else g_ld_ap_cursor++;
+     }
+     if (resume >= 0) g_ld_ap_cursor = (u32)resume < g_ld_ap_count ? (u32)resume : 0u;
+     if (g_ld_frames - g_ld_ap.report_frame >= 300u) {
+diff --git a/tests/generate_rsx_0143_fixture.py b/tests/generate_rsx_0143_fixture.py
+new file mode 100644
+--- /dev/null
++++ b/tests/generate_rsx_0143_fixture.py
+@@ -0,0 +1,62 @@
++"""Extract the selected live-draw implementation for the 0143 WARP test."""
++from pathlib import Path
++import re
++import sys
++
++from generate_rsx_0142_fixture import function
++
++
++def typedef(source, name):
++    end = source.index(f"}} {name};") + len(f"}} {name};")
++    return source[source.rfind("typedef struct {", 0, end):end]
++
++
++def main():
++    source = Path(sys.argv[1]).read_text(encoding="utf-8")
++    out = Path(sys.argv[2])
++    target_gate = "static int ld_ap_target_can_defer(" in source
++    state = ["/* Generated from the selected rsx_live_draw.c. */",
++             f"#define FIXTURE_HAS_TARGET_GATE {int(target_gate)}",
++             *(typedef(source, name) for name in ("render_state_t", "psocache_t", "ld_ap_job"))]
++    (out / "rsx_0143_types.inc").write_text("\n\n".join(state) + "\n", encoding="ascii")
++
++    async_storage = source[source.index("#define LD_ARB_N "):source.index("static void ld_arb_deliver(")]
++    sync_download = function(source, "ld_surface_download")
++    # The fixture releases the renderer's process-lifetime scratch buffer at exit.
++    storage = "    static ID3D12Resource* rb; static UINT64 rb_cap;\n"
++    if sync_download.count(storage) != 1:
++        raise ValueError("Synchronous readback storage changed")
++    sync_download = sync_download.replace(storage, "")
++    wrapper = re.search(r"else if \(dst && \((ld_blit_download_async\(.*?\|\|\s*"
++                        r"ld_surface_download\([^;]+?\))\)\) \{", source, re.S)
++    if not wrapper:
++        raise ValueError("Expected the 1:1 blit readback condition")
++
++    get_pso = function(source, "get_pso")
++    begin = get_pso.index("    { static int linear = -1;")
++    end = get_pso.index("#if defined(YZ_PERF_PROFILE)\n    g_ld_profile.total.pso_misses++;", begin)
++    lookup = get_pso[begin:end]
++    current_mode = '    { static int linear = -1;\n      if (linear < 0) linear = getenv("LD_PSO_LINEAR") ? 1 : 0;\n'
++    if not lookup.startswith(current_mode) or "!line_draw" not in get_pso or "ld_ap_eligible(&rs)" not in get_pso:
++        raise ValueError("PSO cache lookup or eligibility entry changed")
++    parts = [async_storage,
++             *(function(source, name) for name in ("ld_arb_deliver", "ld_blit_download_async")),
++             sync_download,
++             "static int fixture_download(surface_t* src, u32 cw, u32 ch, u8* dst, u32 dst_pitch)\n"
++             "{\n    struct { u32 sx, sy; } copied = {0};\n"
++             f"    return dst && ({wrapper[1]});\n}}",
++             function(source, "ld_ap_on")]
++    if target_gate:
++        parts.append(function(source, "ld_ap_target_can_defer"))
++    parts.extend(function(source, name) for name in ("ld_ap_target_alive", "ld_ap_eligible", "ld_pso_hash_slot"))
++    if target_gate:
++        parts.extend(function(source, name) for name in ("ld_ap_complete", "ld_ap_finish_sync", "ld_pso_cached"))
++        if lookup.count("return ld_pso_cached(i);") != 2:
++            raise ValueError("Both lookups must use the same cache-hit path")
++    parts.append("static ID3D12PipelineState* fixture_lookup(u64 key, int linear)\n{\n    {\n"
++                 + lookup[len(current_mode):] + "    return NULL;\n}")
++    (out / "rsx_0143_production.inc").write_text("\n\n".join(parts) + "\n", encoding="ascii")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_rsx_0143_fixes.c b/tests/test_rsx_0143_fixes.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0143_fixes.c
+@@ -0,0 +1,332 @@
++/* Exact live-draw PSO admission, cache lookup and GPU readback on D3D12 WARP.
++ * Generate the matching includes with generate_rsx_0143_fixture.py. */
++#define main rsx_0136_fixture_main
++#include "test_rsx_0136_fixes.c"
++#undef main
++#include "../libs/video/rsx_dispatch.h"
++
++typedef struct ld_scj_job ld_scj_job;
++#include "rsx_0143_types.inc"
++
++typedef struct {
++    u32 location, offset, w, h, gw, gh, pitch, ap_last, ap_prev;
++    DXGI_FORMAT fmt;
++    ID3D12Resource* tex;
++} surface_t;
++typedef struct { u32 location, offset, pitch, width, height; int valid; } display_buffer_t;
++
++#define LD_AP_JOBS 2u
++#define LD_PSO_HASH_N 8u
++#define LD_SCJ_RUNNING 1u
++#define LD_FLUSH_READBACK 0
++#define LD_INVALID_SURFACE UINT32_MAX
++
++static struct {
++    ID3D12Device* dev;
++    ID3D12Fence* fence;
++    u64 fence_value;
++    int ready;
++    rsx_dispatch rsx;
++    surface_t surfaces[1];
++    u32 n_surfaces;
++    display_buffer_t display_buffers[8];
++    psocache_t psos[1];
++    u32 n_psos;
++} g;
++static u32 g_ld_frames = 12;
++static u32 g_ld_ap_count;
++static int g_ld_ap_last_pending, g_ld_movie_mode;
++static ld_ap_job g_ld_ap_jobs[LD_AP_JOBS];
++static u8 g_ld_ap_pending[1];
++static u16 g_pso_hash[LD_PSO_HASH_N];
++static struct { int active; } g_ld_pw = {1};
++static struct { u32 state; } g_ld_compile_jobs = {LD_SCJ_RUNNING};
++static volatile LONG g_ld_prepare_paused;
++#if FIXTURE_HAS_TARGET_GATE
++static int g_ld_la_mode;
++static struct { u64 sync_final; } g_ld_ap;
++#endif
++
++static u32 fixture_target;
++static ID3D12GraphicsCommandList* list;
++static ID3D12CommandAllocator* alloc;
++static ID3D12RootSignature* root;
++static ID3D12Resource* rb;
++static UINT64 rb_cap;
++static warp_ctx* warp;
++static u32 g_arb_queued, g_arb_delivered, g_gcm_ww_epoch;
++static u64 g_ld_dl_calls, g_ld_dl_px;
++static u8 guest[4][64 * 272];
++static u8* vm_base = &guest[0][0];
++static u32 guest_writes[ARRAYSIZE(guest)];
++
++static u32 current_surface(void) { return fixture_target; }
++static int ld_new_paths_on(void) { return 1; }
++static u32 ld_surface_bpp(const surface_t* s) { (void)s; return 4; }
++static void rsx_ww_note_write(u32 offset, u32 length)
++{
++    if ((u64)offset + length <= sizeof(guest)) ++guest_writes[offset / sizeof(guest[0])];
++}
++static void retire_texture(ID3D12Resource* resource) { resource->lpVtbl->Release(resource); }
++
++static void ld_flush(int reason)
++{
++    (void)reason;
++    ID3D12CommandList* submitted[] = { (ID3D12CommandList*)list };
++    g.ready = 0;
++    if (FAILED(list->lpVtbl->Close(list))) return;
++    warp->queue->lpVtbl->ExecuteCommandLists(warp->queue, 1, submitted);
++    if (!warp_wait_queue(warp)) return;
++    g.fence_value = warp->fence_val;
++    g.ready = SUCCEEDED(alloc->lpVtbl->Reset(alloc)) &&
++              SUCCEEDED(list->lpVtbl->Reset(list, alloc, NULL));
++}
++
++/* Compile both queued sources and construct a WARP PSO. The cache/job logic
++ * and both copy implementations below come from the selected renderer. */
++static ID3D12PipelineState* build_pso(const char* vs, const char* ps,
++    const render_state_t* state, const rsx_vertex_layout_plan* layout, int packed,
++    u64 key, int point, int pull)
++{
++    (void)state; (void)layout; (void)packed; (void)key; (void)point; (void)pull;
++    ID3DBlob* vert = compile_hlsl_strict("0143 queued vertex shader", vs, "main", "vs_5_0");
++    ID3DBlob* frag = compile_hlsl_strict("0143 queued pixel shader", ps, "main", "ps_5_0");
++    ID3D12PipelineState* pso = NULL;
++    if (vert && frag) {
++        D3D12_GRAPHICS_PIPELINE_STATE_DESC desc = {0};
++        desc.pRootSignature = root;
++        desc.VS.pShaderBytecode = vert->lpVtbl->GetBufferPointer(vert);
++        desc.VS.BytecodeLength = vert->lpVtbl->GetBufferSize(vert);
++        desc.PS.pShaderBytecode = frag->lpVtbl->GetBufferPointer(frag);
++        desc.PS.BytecodeLength = frag->lpVtbl->GetBufferSize(frag);
++        desc.SampleMask = UINT_MAX;
++        desc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++        desc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++        desc.RasterizerState.DepthClipEnable = TRUE;
++        desc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++        desc.NumRenderTargets = 1;
++        desc.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
++        desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++        desc.SampleDesc.Count = 1;
++        g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &desc, &IID_ID3D12PipelineState, (void**)&pso);
++    }
++    if (vert) vert->lpVtbl->Release(vert);
++    if (frag) frag->lpVtbl->Release(frag);
++    return pso;
++}
++
++#define LDL_ResourceBarrier(n, barriers) list->lpVtbl->ResourceBarrier(list, n, barriers)
++#define LDL_CopyTextureRegion(dst, x, y, z, src, box) list->lpVtbl->CopyTextureRegion(list, dst, x, y, z, src, box)
++#include "rsx_0143_production.inc"
++
++static void target(u32 w, u32 h, u32 off, u32 color_target)
++{
++    g.surfaces[0].gw = w;
++    g.surfaces[0].gh = h;
++    g.surfaces[0].offset = off;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = color_target;
++}
++
++static void check_eligibility(void)
++{
++    static const struct { const char* name; u32 w, h, off, color; int expected; } cases[] = {
++        {"1280x720 scene at a separate offset may defer", 1280, 720, 0x1f00000, 1, 1},
++        {"1440x1080 scene at a separate offset may defer", 1440, 1080, 0x1f00000, 1, 1},
++        {"1536x1408 backing surface at display offset may defer", 1536, 1408, 0x660000, 1, 1},
++        {"256x256 cube face stays synchronous", 256, 256, 0x3dc0000, 1, 0},
++        {"258x3174 bordered cube atlas stays synchronous", 258, 3174, 0x3dc0000, 1, 0},
++        {"64x64 thumbnail stays synchronous", 64, 64, 0xa00000, 1, 0},
++        {"320x180 thumbnail stays synchronous", 320, 180, 0xa00000, 1, 0},
++        {"512x256 thumbnail stays synchronous", 512, 256, 0xa00000, 1, 0},
++        {"1024x1024 alias at a display offset stays synchronous", 1024, 1024, 0x660000, 1, 0},
++        {"2048x2176 non-display atlas stays synchronous", 2048, 2176, 0x2560000, 1, 0},
++        {"depth-only draw stays synchronous despite scene-size dummy target", 1440, 1080, 0x660000, 0, 0},
++    };
++    render_state_t rs = { .depth_test = 1 };
++    const u32 original_w = g.surfaces[0].w, original_h = g.surfaces[0].h;
++    g.surfaces[0].w = 2880; g.surfaces[0].h = 2160;
++    for (unsigned i = 0; i < ARRAYSIZE(cases); ++i) {
++        target(cases[i].w, cases[i].h, cases[i].off, cases[i].color);
++        check_true(cases[i].name, ld_ap_eligible(&rs) == cases[i].expected);
++    }
++    target(1440, 1080, 0x660000, 1);
++    fixture_target = LD_INVALID_SURFACE;
++    check_true("an invalid color target stays synchronous", !ld_ap_eligible(&rs));
++    fixture_target = 0;
++    rs.stencil_enable = 1;
++    check_true("stencil stays synchronous", !ld_ap_eligible(&rs));
++    rs.stencil_enable = 0;
++    g_ld_prepare_paused = 1;
++    check_true("paused preparation stays synchronous", !ld_ap_eligible(&rs));
++    g_ld_prepare_paused = 0;
++    g.surfaces[0].w = original_w; g.surfaces[0].h = original_h;
++}
++
++static const char triangle_vs[] =
++    "float4 main(uint i:SV_VertexID):SV_Position {"
++    "return float4(i == 2 ? 3.0 : -1.0, i == 1 ? -3.0 : 1.0, 0.0, 1.0); }";
++static const char orange_ps[] =
++    "float4 main():SV_Target { return float4(1.0, 0.5, 0.0, 1.0); }";
++
++static ID3D12PipelineState* check_pending(int linear)
++{
++    const u64 key = 0x143u;
++    g.n_psos = 1;
++    g.psos[0] = (psocache_t){ .key = key };
++    g_pso_hash[ld_pso_hash_slot(key)] = 1;
++    g_ld_ap_pending[0] = 1;
++    g_ld_ap_count = 1;
++    g_ld_ap_jobs[0] = (ld_ap_job){ .vs = _strdup(triangle_vs), .ps = _strdup(orange_ps), .key = key };
++    if (!g_ld_ap_jobs[0].vs || !g_ld_ap_jobs[0].ps) {
++        free(g_ld_ap_jobs[0].vs); free(g_ld_ap_jobs[0].ps);
++        check_true("allocate queued shaders", 0);
++        return NULL;
++    }
++    target(1440, 1080, 0x1f00000, 1);
++    ID3D12PipelineState* pso = fixture_lookup(key, linear);
++    check_true(linear ? "linear scene hit stays pending" : "hash scene hit stays pending",
++               !pso && g_ld_ap_last_pending && g_ld_ap_count == 1);
++    target(258, 3174, 0x3dc0000, 1);
++    pso = fixture_lookup(key, linear);
++    check_true(linear ? "linear pending hit builds PSO for cube" : "hash pending hit builds PSO for cube",
++               pso && !g_ld_ap_last_pending && g_ld_ap_count == 0);
++    if (g_ld_ap_count) {
++        free(g_ld_ap_jobs[0].vs); free(g_ld_ap_jobs[0].ps);
++        g_ld_ap_count = 0;
++    }
++    g_ld_ap_pending[0] = 0;
++    g.psos[0].pso = NULL;
++    return pso;
++}
++
++static void draw_orange(D3D12_CPU_DESCRIPTOR_HANDLE rtv, ID3D12PipelineState* pso)
++{
++    const D3D12_VIEWPORT viewport = {0, 0, 640, 360, 0, 1};
++    const D3D12_RECT rect = {0, 0, 640, 360};
++    list->lpVtbl->SetGraphicsRootSignature(list, root);
++    list->lpVtbl->SetPipelineState(list, pso);
++    list->lpVtbl->RSSetViewports(list, 1, &viewport);
++    list->lpVtbl->RSSetScissorRects(list, 1, &rect);
++    list->lpVtbl->OMSetRenderTargets(list, 1, &rtv, FALSE, NULL);
++    list->lpVtbl->IASetPrimitiveTopology(list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    list->lpVtbl->DrawInstanced(list, 3, 1, 0, 0);
++}
++
++static void check_readback(D3D12_CPU_DESCRIPTOR_HANDLE rtv, ID3D12PipelineState* pso)
++{
++    static const float blue[] = {0, 0, 1, 1};
++    static const u8 guest_orange[] = {255, 255, 128, 0}, guest_blue[] = {255, 0, 0, 255};
++    const u32 widths[] = {32, 64, 16, 16}, heights[] = {32, 64, 2, 2};
++    const char* const first[] = {"32x32 first copy reads current draw", "64x64 first copy reads current draw",
++                                 "16x2 first thumbnail tile reads current draw",
++                                 "16x2 first exposure copy reads current draw"};
++    const char* const second[] = {"32x32 repeated copy publishes new bytes before returning",
++                                  "64x64 repeated copy publishes new bytes before returning",
++                                  "16x2 repeated thumbnail tile publishes new bytes before returning",
++                                  "only the repeated scene exposure probe may stay deferred"};
++    memset(guest, 0xc7, sizeof(guest));
++    for (unsigned i = 0; i < ARRAYSIZE(widths); ++i) {
++        const u32 w = widths[i], h = heights[i], pitch = 272, row = (h - 1u) * pitch;
++        const u32 right = row + (w - 1u) * 4u;
++        surface_t* s = &g.surfaces[0];
++        const int exposure = i == 3;
++        target(exposure ? 640 : 64, exposure ? 360 : 64, 0x2500000, 1);
++        draw_orange(rtv, pso);
++        check_true(first[i], fixture_download(s, w, h, guest[i], pitch) &&
++                   !memcmp(guest[i], guest_orange, 4) && !memcmp(&guest[i][right], guest_orange, 4));
++        list->lpVtbl->ClearRenderTargetView(list, rtv, blue, 0, NULL);
++        const u32 before = guest_writes[i];
++        const int read = fixture_download(s, w, h, guest[i], pitch);
++        const u8* expected = exposure ? guest_orange : guest_blue;
++        check_true(second[i], read && !memcmp(guest[i], expected, 4) &&
++                   !memcmp(&guest[i][right], expected, 4) && guest[i][row + w * 4u] == 0xc7 &&
++                   guest_writes[i] == before + (exposure ? 0u : 1u));
++    }
++    ld_flush(LD_FLUSH_READBACK);
++    ld_arb_deliver();
++    check_true("fence completion delivers the delayed exposure bytes",
++               g.ready && g_arb_delivered == g_arb_queued && !memcmp(guest[3], guest_blue, 4));
++}
++
++static int run_fixture(warp_ctx* ctx)
++{
++    g.dev = ctx->dev; g.fence = ctx->fence; warp = ctx;
++    ID3D12DescriptorHeap* heap = NULL;
++    ID3DBlob* sig = NULL;
++    ID3D12PipelineState *pso = NULL, *alternate = NULL;
++    surface_t* t = &g.surfaces[0];
++    int ran = 0;
++    D3D12_ROOT_SIGNATURE_DESC root_desc = {0};
++    if (FAILED(D3D12SerializeRootSignature(&root_desc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, NULL)) ||
++        FAILED(g.dev->lpVtbl->CreateRootSignature(g.dev, 0, sig->lpVtbl->GetBufferPointer(sig),
++            sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&root)) ||
++        FAILED(g.dev->lpVtbl->CreateCommandAllocator(g.dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
++            &IID_ID3D12CommandAllocator, (void**)&alloc)) ||
++        FAILED(g.dev->lpVtbl->CreateCommandList(g.dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc,
++            NULL, &IID_ID3D12GraphicsCommandList, (void**)&list))) goto cleanup;
++    const D3D12_DESCRIPTOR_HEAP_DESC descriptors = {D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0, 0};
++    const D3D12_HEAP_PROPERTIES hp = { .Type = D3D12_HEAP_TYPE_DEFAULT };
++    const D3D12_RESOURCE_DESC tex = {
++        .Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D, .Width = 640, .Height = 360,
++        .DepthOrArraySize = 1, .MipLevels = 1, .Format = DXGI_FORMAT_R8G8B8A8_UNORM,
++        .SampleDesc = {1, 0}, .Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
++    };
++    const D3D12_CLEAR_VALUE clear = { .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .Color = {0, 0, 1, 1} };
++    if (FAILED(g.dev->lpVtbl->CreateDescriptorHeap(g.dev, &descriptors, &IID_ID3D12DescriptorHeap, (void**)&heap)) ||
++        FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &tex,
++            D3D12_RESOURCE_STATE_RENDER_TARGET, &clear, &IID_ID3D12Resource, (void**)&t->tex))) goto cleanup;
++    D3D12_CPU_DESCRIPTOR_HANDLE rtv;
++    heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &rtv);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev, t->tex, NULL, rtv);
++    t->w = (u32)tex.Width; t->h = tex.Height; t->fmt = tex.Format;
++    g.n_surfaces = 1;
++    g.display_buffers[0] = (display_buffer_t){0, 0x660000, 6144, 1440, 1080, 1};
++    g.display_buffers[1] = (display_buffer_t){0, 0xcc0000, 5120, 1280, 720, 1};
++    check_eligibility();
++    pso = check_pending(0);
++    alternate = check_pending(1);
++    if (!pso) pso = build_pso(triangle_vs, orange_ps, NULL, NULL, 0, 0, 0, 0);
++    if (pso) {
++        check_readback(rtv, pso);
++        ran = 1;
++    }
++cleanup:
++    for (int i = 0; i < LD_ARB_N; ++i)
++        if (g_arb[i].rb) retire_texture(g_arb[i].rb);
++    if (rb) retire_texture(rb);
++    if (t->tex) retire_texture(t->tex);
++    if (heap) heap->lpVtbl->Release(heap);
++    if (list) list->lpVtbl->Release(list);
++    if (alloc) alloc->lpVtbl->Release(alloc);
++    if (pso) pso->lpVtbl->Release(pso);
++    if (alternate) alternate->lpVtbl->Release(alternate);
++    if (sig) sig->lpVtbl->Release(sig);
++    if (root) root->lpVtbl->Release(root);
++    return ran;
++}
++
++int main(void)
++{
++    warp_ctx ctx;
++    if (!warp_init(&ctx) || !ctx.debug_enabled || !ctx.info_queue) {
++        warp_shutdown(&ctx);
++        return 2;
++    }
++    _putenv("LD_ASYNC_PSO=1");
++    _putenv("LD_ASYNC_PSO_ALIVE=");
++    _putenv("LD_BLIT_ASYNC_PX=4096");
++    const int ran = run_fixture(&ctx);
++    check_true("WARP rendered and read the fixture", ran);
++    warp_drain_info_queue(&ctx);
++    printf("DEBUG_ERRORS=%llu WARNINGS=%llu\n",
++           (unsigned long long)ctx.total_errors, (unsigned long long)ctx.total_warnings);
++    check_true("clean D3D12 debug layer", !ctx.total_errors && !ctx.total_warnings);
++    ID3D12Device* dev = ctx.dev;
++    ctx.dev = NULL;
++    warp_shutdown(&ctx);
++    const ULONG refs = dev->lpVtbl->Release(dev);
++    printf("COM_FINAL_REFS=%lu\n", (unsigned long)refs);
++    check_true("all D3D12 children released", refs == 0);
++    printf("RESULT %s checks=%d failures=%d\n", g_fail ? "FAIL" : "PASS", g_pass + g_fail, g_fail);
++    return !ran ? 2 : g_fail != 0;
++}
