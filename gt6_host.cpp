@@ -414,43 +414,57 @@ extern "C" int gt6_no_spu_post(void)
     return on;
 }
 /* r3 = display buffer descriptor, r4 = scene buffer descriptor: { u32 address, u32 pitch, ..., u16 width @0x14,
- * u16 height @0x16, u16 viewport x0 @0x18, y0 @0x1A, x1 @0x1C, y1 @0x1E }. Sets up
+ * u16 height @0x16, s16 viewport x0 @0x18, y0 @0x1A, x1 @0x1C, y1 @0x1E }. Sets up
  * func_00C3E050(dst address, dst pitch, dst x, dst y, src address, src pitch, src x, src y, width, height, 4)
  * in a frame of its own, as the patch's code cave does. */
 extern "C" int gt6_scene_copy_args(ppu_context* ctx)
 {
     const uint32_t d = (uint32_t)ctx->gpr[3], s = (uint32_t)ctx->gpr[4];
+    const int32_t dw = (int32_t)vm_read16(d + 0x14), dh = (int32_t)vm_read16(d + 0x16);
+    const int32_t sw = (int32_t)vm_read16(s + 0x14), sh = (int32_t)vm_read16(s + 0x16);
+    const int32_t dx0 = (int16_t)vm_read16(d + 0x18), dy0 = (int16_t)vm_read16(d + 0x1A);
+    const int32_t dx1 = (int16_t)vm_read16(d + 0x1C), dy1 = (int16_t)vm_read16(d + 0x1E);
+    const int32_t sx0 = (int16_t)vm_read16(s + 0x18), sy0 = (int16_t)vm_read16(s + 0x1A);
+    const int32_t sx1 = (int16_t)vm_read16(s + 0x1C), sy1 = (int16_t)vm_read16(s + 0x1E);
     { static unsigned n = 0, shown = 0; static uint32_t last_d = 1, last_s = 1;   /* whenever the pair of buffers changes */
       const int changed = d != last_d || s != last_s || (n % 500u) == 0;
       last_d = d; last_s = s;
       if (changed && shown < 80 && ++shown)
-          fprintf(stderr, "[gt6-nomlaa] #%u dst %08X {addr %08X pitch %u size %ux%u viewport %u,%u-%u,%u} "
-                          "src %08X {addr %08X pitch %u size %ux%u viewport %u,%u-%u,%u}%s\n", n,
-                  d, vm_read32(d), vm_read32(d + 4), vm_read16(d + 0x14), vm_read16(d + 0x16),
-                  vm_read16(d + 0x18), vm_read16(d + 0x1A), vm_read16(d + 0x1C), vm_read16(d + 0x1E),
-                  s, vm_read32(s), vm_read32(s + 4), vm_read16(s + 0x14), vm_read16(s + 0x16),
-                  vm_read16(s + 0x18), vm_read16(s + 0x1A), vm_read16(s + 0x1C), vm_read16(s + 0x1E),
+          fprintf(stderr, "[gt6-nomlaa] #%u dst %08X {addr %08X pitch %u size %dx%d viewport %d,%d-%d,%d} "
+                          "src %08X {addr %08X pitch %u size %dx%d viewport %d,%d-%d,%d}%s\n", n,
+                  d, vm_read32(d), vm_read32(d + 4), dw, dh, dx0, dy0, dx1, dy1,
+                  s, vm_read32(s), vm_read32(s + 4), sw, sh, sx0, sy0, sx1, sy1,
                   vm_read32(d) == vm_read32(s) ? "  (the same buffer: nothing copied)" : "");
       n++; }
     if (vm_read32(d) == vm_read32(s)) return 0;                 /* the same buffer */
+    int32_t sx = sx0, sy = sy0, dx = dx0, dy = dy0;
+    int32_t w = sx1 - sx0, h = sy1 - sy0;
+    if (w <= 0 || h <= 0) {                                     /* no scene viewport: the whole buffer */
+        sx = sy = dx = dy = 0;
+        w = sw; h = sh;
+    }
+    /* Viewport origins are signed s16 (Photo Travel camera menu shifts dst.x0 negative, e.g. -110).
+     * Clip negative origins and clamp extents against both surfaces before pushing the callee frame. */
+    if (dx < 0) { sx -= dx; w += dx; dx = 0; }
+    if (dy < 0) { sy -= dy; h += dy; dy = 0; }
+    if (sx < 0) { dx -= sx; w += sx; sx = 0; }
+    if (sy < 0) { dy -= sy; h += sy; sy = 0; }
+    if (sw > 0 && w > sw - sx) w = sw - sx;
+    if (sh > 0 && h > sh - sy) h = sh - sy;
+    if (dw > 0 && w > dw - dx) w = dw - dx;
+    if (dh > 0 && h > dh - dy) h = dh - dy;
+    if (w <= 0 || h <= 0) return 0;
     const uint64_t sp = ctx->gpr[1];
     vm_write64((uint32_t)sp + 0x10, ctx->lr);                   /* a callee's LR slot in the caller's frame */
     vm_write64((uint32_t)sp - 0x100, sp);                       /* stdu r1, -0x100(r1) */
     ctx->gpr[1] = sp - 0x100;
-    uint32_t sx = vm_read16(s + 0x18), sy = vm_read16(s + 0x1A);
-    int32_t w = (int32_t)vm_read16(s + 0x1C) - (int32_t)sx, h = (int32_t)vm_read16(s + 0x1E) - (int32_t)sy;
-    uint32_t dx = vm_read16(d + 0x18), dy = vm_read16(d + 0x1A);
-    if (w <= 0 || h <= 0) {                                     /* no scene viewport: the whole buffer */
-        sx = sy = dx = dy = 0;
-        w = (int32_t)vm_read16(s + 0x14); h = (int32_t)vm_read16(s + 0x16);
-    }
     const uint32_t r1 = (uint32_t)ctx->gpr[1];
     vm_write64(r1 + 0x70, (uint64_t)(uint32_t)w);
     vm_write64(r1 + 0x78, (uint64_t)(uint32_t)h);
     vm_write64(r1 + 0x80, 4);                                   /* bytes per pixel */
     ctx->gpr[7] = vm_read32(s);     ctx->gpr[8] = vm_read32(s + 4);
-    ctx->gpr[9] = sx;               ctx->gpr[10] = sy;
-    ctx->gpr[5] = dx;               ctx->gpr[6] = dy;
+    ctx->gpr[9] = (uint32_t)sx;     ctx->gpr[10] = (uint32_t)sy;
+    ctx->gpr[5] = (uint32_t)dx;     ctx->gpr[6] = (uint32_t)dy;
     ctx->gpr[4] = vm_read32(d + 4); ctx->gpr[3] = vm_read32(d);
     return 1;
 }
