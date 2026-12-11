@@ -1,0 +1,222 @@
+From 284b95f4b9a644889832232ff38aebcbf9577063 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Tue, 1 Dec 2026 02:56:43 +0100
+Subject: [PATCH] Convert contiguous DRAW_ARRAYS with existing linear SIMD
+ fetch
+
+---
+ libs/video/rsx_draw_batches.h             | 21 ++++++
+ libs/video/rsx_live_draw.c                | 33 ++++++---
+ libs/video/tests/test_vertex_fetch_plan.c | 85 ++++++++++++++++++++++-
+ 3 files changed, 130 insertions(+), 9 deletions(-)
+
+diff --git a/libs/video/rsx_draw_batches.h b/libs/video/rsx_draw_batches.h
+index 00d48777..30dc5bee 100644
+--- a/libs/video/rsx_draw_batches.h
++++ b/libs/video/rsx_draw_batches.h
+@@ -11,6 +11,27 @@ typedef struct rsx_draw_batch { u32 first, count; } rsx_draw_batch;
+ #define RSX_DRAW_BATCH_REALLOC realloc
+ #endif
+ 
++/* DRAW_ARRAYS packets in the same BEGIN/END group concatenate in order.
++ * A contiguous run has unique references and needs no vertex remap. Keep
++ * the general path for gaps, overlaps, reordering and the 20-bit wrap. */
++static inline int rsx_draw_batch_contiguous(const rsx_draw_batch* batches, u32 count,
++                                            u32* first, u32* vertices)
++{
++    u32 start = 0, end = 0;
++    int seen = 0;
++    for (u32 b = 0; b < count; ++b) {
++        if (!batches[b].count) continue;
++        const u64 next = (u64)batches[b].first + batches[b].count;
++        if (next > 0x100000ull || (seen && batches[b].first != end)) return 0;
++        if (!seen) { start = batches[b].first; seen = 1; }
++        end = (u32)next;
++    }
++    if (!seen) return 0;
++    *first = start;
++    *vertices = end - start;
++    return 1;
++}
++
+ /* Failure leaves the pointer, live count, capacity and existing spans intact.
+  * The sink must mark the whole primitive incomplete rather than draw a prefix. */
+ static inline int rsx_draw_batch_push(rsx_draw_batch** data, u32* count, u32* capacity,
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index b3612400..d73ff2d1 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -12544,6 +12544,19 @@ static void fetch_batches(void)
+ static void fetch_batches_hoisted(
+     const rsx_vertex_layout_plan* layout, int packed_payload)
+ {
++    static int array_run_on = -1, fetch_one_loop = -1;
++    if (array_run_on < 0) {
++        const char* e = getenv("LD_ARRAY_RUN");
++        array_run_on = !(e && *e == '0');
++    }
++    if (fetch_one_loop < 0) {
++        const char* e = getenv("LD_FETCH_ONE");
++        fetch_one_loop = (e && *e == '1');
++    }
++    u32 run_first = 0, run_count = 0;
++    const int array_run = array_run_on && packed_payload && !fetch_one_loop &&
++        layout->stride && !dc.inl && !dc.n_idx &&
++        rsx_draw_batch_contiguous(dc.arr, dc.n_arr, &run_first, &run_count);
+     for (u32 batch = 0; batch < dc.n_arr && dc.fetch_ok; batch++)
+         for (u32 i = 0; i < dc.arr[batch].count && dc.fetch_ok; i++)
+             push_compact_ref(dc.arr[batch].first + i, 0);
+@@ -12607,7 +12620,7 @@ static void fetch_batches_hoisted(
+     if (!dc.fetch_ok)
+         return;
+     dc.n_source_refs = dc.n_refs;
+-    if (packed_payload && dc.n_refs > 1) {
++    if (packed_payload && dc.n_refs > 1 && !array_run) {
+         u32 unique_refs = dc.n_refs;
+         if (rsx_vertex_remap_build(
+                 &dc.ref_remap, dc.refs, dc.n_refs, &unique_refs)) {
+@@ -12620,7 +12633,7 @@ static void fetch_batches_hoisted(
+         &dc.fetch_plan, &g.rsx, layout,
+         (rsx_vertex_guest_ptr_fn)g.guest_ptr, g.guest_user);
+     rsx_vertex_fetch_plan_set_inline(&dc.fetch_plan, &g.rsx, dc.inl, dc.inl_bytes);
+-    rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, dc.refs, dc.n_refs);
++    if (!array_run) rsx_vertex_fetch_plan_prepare(&dc.fetch_plan, dc.refs, dc.n_refs);
+     for (u32 slot = 0; slot < layout->count; slot++) {
+         const u32 attr = layout->attrs[slot];
+         if (dc.fetch_plan.attr[attr].desc.frequency >= 2)
+@@ -12637,12 +12650,16 @@ static void fetch_batches_hoisted(
+          * rsx_vertex_fetch_one per vertex, which re-ran the switch for every
+          * component: ~17% of the RSX thread in a Sakatsuku match.
+          * LD_FETCH_ONE=1 restores the per-vertex loop. */
+-        static int fetch_one_loop = -1;
+-        if (fetch_one_loop < 0) {
+-            const char* e = getenv("LD_FETCH_ONE");
+-            fetch_one_loop = (e && *e == '1') ? 1 : 0;
+-        }
+-        if (!fetch_one_loop && layout->stride) {
++        if (array_run) {
++            /* Exact ordinal references are still kept for cache source
++             * validation and diagnostics. No deduplication is necessary,
++             * and the contiguous decoder resolves each attribute's span once. */
++            if (!rsx_vertex_fetch_run(&dc.fetch_plan, run_first, run_count,
++                                      dc.compact_verts)) {
++                dc.fetch_ok = 0;
++                return;
++            }
++        } else if (!fetch_one_loop && layout->stride) {
+             if (!rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, dc.n_refs,
+                                        dc.compact_verts)) {
+                 dc.fetch_ok = 0;
+diff --git a/libs/video/tests/test_vertex_fetch_plan.c b/libs/video/tests/test_vertex_fetch_plan.c
+index ed04a52d..92e10762 100644
+--- a/libs/video/tests/test_vertex_fetch_plan.c
++++ b/libs/video/tests/test_vertex_fetch_plan.c
+@@ -23,6 +23,8 @@
+  */
+ #include "rsx_vertex_compact.h"
+ #include "rsx_vertex_formats.h"
++#include "rsx_draw_batches.h"
++#include <time.h>
+ 
+ #include <limits.h>
+ #include <stdint.h>
+@@ -230,7 +232,86 @@ static void test_modulo_frequency_one(void)
+     }
+ }
+ 
+-int main(void)
++static void test_array_runs(void)
++{
++    const rsx_draw_batch adjacent[]={{5,0},{16,7},{23,9},{99,0},{32,16}};
++    u32 first=0,count=0;
++    CHECK(rsx_draw_batch_contiguous(adjacent,5,&first,&count) && first==16 && count==32,"contiguous batches");
++    const rsx_draw_batch bad[][2]={{{1,4},{6,2}},{{1,4},{4,2}},{{5,4},{1,4}},{{0xfffffu,2},{0,0}},{{UINT32_MAX,1},{0,0}},{{1,0},{2,0}}};
++    for (u32 b=0;b<sizeof bad/sizeof bad[0];++b)
++        CHECK(!rsx_draw_batch_contiguous(bad[b],2,&first,&count),"reject non-contiguous batch %u",b);
++    const rsx_draw_batch endpoint[]={{0xffff0u,16}};
++    CHECK(rsx_draw_batch_contiguous(endpoint,1,&first,&count) && count==16,"last 20-bit vertex");
++    enum { RUNS=20000, MAX_RUN=128 };
++    static rsx_vertex_ref refs[MAX_RUN];
++    static u8 old[MAX_RUN*256], fast[MAX_RUN*256];
++    rsx_vertex_remap remap={0};
++    u32 successful=0;
++    for (u32 draw=0;draw<RUNS;++draw) {
++        rsx_vertex_fetch_plan a,b;
++        random_plan(&a,0,NULL,0); b=a;
++        mapped_end[0]=mapped_end[1]=GUEST;
++        if (draw&1u) mapped_end[draw&1u]=rnd()%GUEST;
++        u32 n=1u+rnd()%MAX_RUN, start=rnd()%512u;
++        if (!(draw&31u)) start=0x100000u-n;
++        for (u32 i=0;i<n;++i) refs[i]=(rsx_vertex_ref){start+i,0};
++        u32 unique=n;
++        CHECK(rsx_vertex_remap_build(&remap,refs,n,&unique) && unique==n,"run has unique refs");
++        rsx_vertex_fetch_plan_prepare(&a,refs,n);
++        const int expected=rsx_vertex_fetch_many(&a,refs,n,old);
++        const int actual=rsx_vertex_fetch_run(&b,start,n,fast);
++        CHECK(expected==actual,"run status draw %u",draw);
++        CHECK(!expected || !memcmp(old,fast,(size_t)n*a.layout.stride),"run bytes draw %u",draw);
++        successful+=expected&&actual;
++    }
++    rsx_vertex_remap_destroy(&remap);
++    CHECK(successful>RUNS/3,"run successful cases %u",successful);
++    printf("DRAW_ARRAYS linear CPU path: %u plans, %u successful, %d failures\n",RUNS,successful,fails);
++}
++
++static volatile u64 array_bench_sink;
++static void benchmark_array_runs(void)
++{
++    /* Real compact fetch: four separate vertex attributes with 4 float
++     * components, tightly packed; four successful stream reads per vertex. */
++    rsx_vertex_fetch_plan a={0};
++    rsx_vertex_layout_plan_init(&a.layout,15u);
++    a.guest_ptr=guest_ptr;
++    for (u32 i=0;i<4;++i) {
++        rsx_vertex_fetch_attr* f=&a.attr[i];
++        f->desc.type=RSX_VTX_TYPE_FLOAT; f->desc.size=4;
++        f->desc.offset=i*8192u; f->desc.stride=f->stride=f->elem_size=16u;
++    }
++    mapped_end[0]=mapped_end[1]=GUEST;
++    static rsx_vertex_ref refs[512]; static u8 vertices[512*64];
++    rsx_vertex_remap remap={0};
++    for (u32 n=32;n<=512;n*=4) {
++        for (u32 i=0;i<n;++i) refs[i]=(rsx_vertex_ref){i,0};
++        double best[2]={1e9,1e9}; u64 results[2]={0};
++        for (u32 mode=0;mode<2;++mode) for (u32 trial=0;trial<3;++trial) {
++            const u32 iterations=50000u;
++            const clock_t t=clock(); u64 sum=0;
++            for (u32 draw=0;draw<iterations;++draw) {
++                rsx_vertex_fetch_plan plan=a;
++                if (mode) rsx_vertex_fetch_run(&plan,0,n,vertices);
++                else {
++                    u32 unique=n; rsx_vertex_remap_build(&remap,refs,n,&unique);
++                    rsx_vertex_fetch_plan_prepare(&plan,refs,unique);
++                    rsx_vertex_fetch_many(&plan,refs,unique,vertices);
++                }
++                sum+=vertices[(draw*17u)%(n*64u)];
++            }
++            array_bench_sink=sum; results[mode]=sum;
++            const double ns=(double)(clock()-t)*1e9/CLOCKS_PER_SEC/iterations;
++            if (ns<best[mode]) best[mode]=ns;
++        }
++        CHECK(results[0]==results[1],"bench equivalence");
++        printf("DRAW_ARRAYS %u vertices: %.2f -> %.2f ns/draw, %.2fx\n",n,best[0],best[1],best[0]/best[1]);
++    }
++    rsx_vertex_remap_destroy(&remap);
++}
++
++int main(int argc, char** argv)
+ {
+     test_offset_wraps_at_28_bits();
+     test_modulo_frequency_one();
+@@ -289,6 +370,8 @@ int main(void)
+         }
+     }
+ 
++    test_array_runs();
++    if (argc>1 && !strcmp(argv[1],"--bench")) benchmark_array_runs();
+     printf("test_vertex_fetch_plan: %d plans, %d stable ranges (%d divided), %d fetched, %d failure(s)\n",
+            PLANS, stable, divided, fetched, fails);
+     if (stable < PLANS || divided < 100 || fetched < PLANS / 2) {
+-- 
+2.56.1
+

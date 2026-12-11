@@ -1,0 +1,192 @@
+From ba581eb2ea7113b1676ed94932f26eb2979f69ee Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Mon, 30 Nov 2026 22:12:59 +0100
+Subject: [PATCH 121/128] Preserve full D24 precision in live guest texture
+ uploads
+
+---
+ libs/video/rsx_texture_layout.c               |  2 +-
+ libs/video/rsx_texture_layout.h               |  8 +++
+ libs/video/rsx_texture_typed.h                | 17 ++++-
+ .../tests/test_live_draw_depth_textures.c     | 17 +++++
+ .../video/tests/test_live_texture_typed_cpu.c | 64 +++++++++++++++++++
+ 5 files changed, 104 insertions(+), 4 deletions(-)
+ create mode 100644 libs/video/tests/test_live_texture_typed_cpu.c
+
+diff --git a/libs/video/rsx_texture_layout.c b/libs/video/rsx_texture_layout.c
+index 51a30a23..1d824dae 100644
+--- a/libs/video/rsx_texture_layout.c
++++ b/libs/video/rsx_texture_layout.c
+@@ -244,7 +244,7 @@ static void decode_texel(const rsx_tex_layout* tl, const u8* s, u8* d,
+     }
+ 
+     case 0x90: {              /* DEPTH24_D8: depth in the top 24 bits */
+-        const float f = (float)(be32(s) >> 8) / 16777215.0f;
++        const float f = rsx_depth24_unorm(s);
+         memcpy(d, &f, sizeof f);
+         return;
+     }
+diff --git a/libs/video/rsx_texture_layout.h b/libs/video/rsx_texture_layout.h
+index 1ac2845e..85e23f4a 100644
+--- a/libs/video/rsx_texture_layout.h
++++ b/libs/video/rsx_texture_layout.h
+@@ -169,6 +169,14 @@ u32 rsx_log2_ceil(u32 v);
+  * the destination and its pitch -- it needs to know nothing about swizzling,
+  * channel order, endianness or block sizes.
+  */
++/* Guest DEPTH24_D8 is big-endian depth24 followed by an ignored byte.
++ * Both GPU texture upload paths must preserve the same 24-bit precision. */
++static inline float rsx_depth24_unorm(const u8* pixel)
++{
++    const u32 depth = ((u32)pixel[0] << 16) | ((u32)pixel[1] << 8) | pixel[2];
++    return (float)depth / 16777215.0f;
++}
++
+ void rsx_texture_decode(void* dst, u32 dst_pitch,
+                         const u8* src, u32 w, u32 h,
+                         const rsx_tex_layout* tl, int argb_as_rgba);
+diff --git a/libs/video/rsx_texture_typed.h b/libs/video/rsx_texture_typed.h
+index 97fe1e67..342e063f 100644
+--- a/libs/video/rsx_texture_typed.h
++++ b/libs/video/rsx_texture_typed.h
+@@ -9,12 +9,14 @@
+ #define PS3RECOMP_RSX_TEXTURE_TYPED_H
+ 
+ #include "ps3emu/ps3types.h"
++#include "rsx_texture_layout.h"
+ #include <dxgiformat.h>
+ #include <string.h>
+ 
+ typedef struct {
+     DXGI_FORMAT dxgi;
+     u32 bytes, component_bytes;
++    int depth24; /* packed guest D24S8 -> normalized host float */
+     u8 argb[4]; /* source ARGB selector -> raw uploaded component, 4=0, 5=1 */
+ } rsx_typed_texture;
+ 
+@@ -34,6 +36,10 @@ static inline int rsx_typed_texture_format(u32 format, rsx_typed_texture* f)
+     case 0x8B: /* G8B8: two physical bytes, presented as G,R,G,R */
+         f->dxgi = DXGI_FORMAT_R8G8_UNORM; f->bytes = 2;
+         f->argb[0] = f->argb[2] = 1; f->argb[1] = f->argb[3] = 0; break;
++    case 0x90: /* DEPTH24_D8 */
++        f->dxgi = DXGI_FORMAT_R32_FLOAT; f->bytes = f->component_bytes = 4;
++        f->depth24 = 1;
++        memset(f->argb, 0, sizeof(f->argb)); break;
+     case 0x92: /* DEPTH16 */
+         f->dxgi = DXGI_FORMAT_R16_UNORM; f->bytes = f->component_bytes = 2;
+         memset(f->argb, 0, sizeof(f->argb)); break;
+@@ -139,9 +145,14 @@ static inline void rsx_typed_texture_decode(u8* dst, const u8* src,
+             const u8* p = src + (linear ? (size_t)y * pitch + (size_t)x * f->bytes
+                                       : (size_t)(xoff | yoff) * f->bytes);
+             u8* q = row + (size_t)x * f->bytes;
+-            for (u32 c = 0; c < f->bytes; c += f->component_bytes)
+-                for (u32 b = 0; b < f->component_bytes; ++b)
+-                    q[c + b] = p[c + f->component_bytes - 1u - b];
++            if (f->depth24) {
++                const float depth = rsx_depth24_unorm(p);
++                memcpy(q, &depth, sizeof depth);
++            } else {
++                for (u32 c = 0; c < f->bytes; c += f->component_bytes)
++                    for (u32 b = 0; b < f->component_bytes; ++b)
++                        q[c + b] = p[c + f->component_bytes - 1u - b];
++            }
+             xoff = (xoff - xmask) & xmask;
+         }
+     }
+diff --git a/libs/video/tests/test_live_draw_depth_textures.c b/libs/video/tests/test_live_draw_depth_textures.c
+index 245c6a07..f499a2bb 100644
+--- a/libs/video/tests/test_live_draw_depth_textures.c
++++ b/libs/video/tests/test_live_draw_depth_textures.c
+@@ -74,5 +74,22 @@ int main(void)
+         snprintf(name, sizeof name, "E holds ZA's depth (%d of 256 texels)", good);
+         ldh_check(name, good == 256);
+     }
++    /* Two RAM depths sharing the same high byte must compare differently.
++     * A legacy 8-bit expansion makes both comparisons identical. */
++    const u32 ram_depth=0x00300000u, out=0x00008000u;
++    for (u32 y=0;y<16;++y) for (u32 x=0;x<16;++x) {
++        u8* p=ldh_local+ram_depth+y*64+x*4;
++        p[0]=0x80; p[1]=x<8 ? 0x10 : 0xF0; p[2]=0; p[3]=0xFF;
++    }
++    ldh_setup_quad(VTX,1,1,0.502f,0.502f);
++    ldh_surface(FMT_ARGB_Z24,out,64,ZA+0x20000u,64,16,16);
++    ldh_texture0(ram_depth,0xB0u,16,16,64);
++    ldh_m(NV4097_SET_TEXTURE_ADDRESS,3u|(3u<<8)|(3u<<16)|(1u<<28)); /* depth < reference */
++    ldh_draw(FP_TX,X32,0,0,ALWAYS);
++    u32 passed=0;
++    if (ldh_read_rgb(out,"depth_ram_precision.ppm",rgb,16,16,&w,&h)==0 && w==16 && h==16)
++        for (u32 y=0;y<16;++y) for (u32 x=0;x<16;++x)
++            passed += x<8 ? rgb[(y*16+x)*3]>250 : rgb[(y*16+x)*3]<5;
++    ldh_check("RAM D24 compares the lower depth bits",passed==256);
+     return ldh_done(T);
+ }
+diff --git a/libs/video/tests/test_live_texture_typed_cpu.c b/libs/video/tests/test_live_texture_typed_cpu.c
+new file mode 100644
+index 00000000..aaa32aa2
+--- /dev/null
++++ b/libs/video/tests/test_live_texture_typed_cpu.c
+@@ -0,0 +1,64 @@
++/* Typed live upload compared against the neutral texture decoder. */
++#include "../rsx_texture_typed.h"
++#include <stdio.h>
++#include <math.h>
++
++static unsigned checks;
++#define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); return 1; } } while (0)
++
++static void store_depth(u8* p, u32 d, u8 stencil)
++{
++    p[0]=(u8)(d>>16); p[1]=(u8)(d>>8); p[2]=(u8)d; p[3]=stencil;
++}
++
++int main(void)
++{
++    rsx_typed_texture t, snapshot, plain;
++    CHECK(rsx_typed_texture_format(0xB0u,&t));
++    CHECK(t.dxgi==DXGI_FORMAT_R32_FLOAT && t.depth24 && t.bytes==4);
++    CHECK(rsx_typed_depth_snapshot_format(0xB0u,&snapshot));
++    CHECK(snapshot.dxgi==t.dxgi && !snapshot.depth24 && snapshot.bytes==4);
++    CHECK(rsx_typed_texture_format(0x9Cu,&plain) && !plain.depth24);
++    for (u32 remap=0; remap<65536; ++remap) {
++        const u32 mapping=rsx_typed_texture_mapping(&t,0x90u,remap);
++        CHECK(mapping==rsx_typed_texture_mapping(&snapshot,0x90u,remap));
++    }
++    /* Every 24-bit integer round-trips through the normalized float, rather
++     * than collapsing 65536 adjacent values into the same 8-bit depth. */
++    for (u32 d=0; d<0x1000000u; ++d) {
++        u8 p[4]; store_depth(p,d,(u8)d);
++        const float value=rsx_depth24_unorm(p);
++        CHECK((u32)((double)value*16777215.0+0.5)==d);
++    }
++    u8 padded[8*40], swizzled[8*8*4], bordered[16*16*4];
++    float decoded[64], reference[64], actual[64];
++    memset(padded,0x55,sizeof padded); memset(bordered,0x77,sizeof bordered);
++    for (u32 y=0;y<8;++y) for (u32 x=0;x<8;++x) {
++        const u32 i=y*8+x, d=0x451000u+i*101u;
++        u8 pixel[4]; store_depth(pixel,d,(u8)i);
++        memcpy(padded+y*40+x*4,pixel,4);
++        memcpy(swizzled+rsx_swizzle_offset(x,y,3,3)*4,pixel,4);
++        memcpy(bordered+rsx_swizzle_offset(x+4,y+4,4,4)*4,pixel,4);
++        reference[i]=(float)d/16777215.0f;
++    }
++    rsx_typed_texture_decode((u8*)decoded,padded,8,8,40,1,3,3,0,&t);
++    CHECK(!memcmp(decoded,reference,sizeof decoded));
++    rsx_typed_texture_decode((u8*)actual,swizzled,8,8,32,0,3,3,0,&t);
++    CHECK(!memcmp(actual,decoded,sizeof actual));
++    rsx_typed_texture_decode((u8*)actual,bordered,8,8,64,0,4,4,4,&t);
++    CHECK(!memcmp(actual,decoded,sizeof actual));
++    rsx_tex_layout layout;
++    rsx_texture_layout_pitched(0xB0u,8,8,40,&layout);
++    rsx_texture_decode(actual,32,padded,8,8,&layout,0);
++    CHECK(!memcmp(actual,decoded,sizeof actual));
++    rsx_texture_layout(0x90u,8,8,&layout);
++    rsx_texture_decode(actual,32,swizzled,8,8,&layout,0);
++    CHECK(!memcmp(actual,decoded,sizeof actual));
++    /* Ordinary float payload isn't normalized as D24. */
++    const u8 float_be[]={0x40,0x20,0,0};
++    float ordinary=0;
++    rsx_typed_texture_decode((u8*)&ordinary,float_be,1,1,4,1,0,0,0,&plain);
++    CHECK(ordinary==2.5f);
++    printf("Live typed D24 depth precision: %u checks PASS\n",checks);
++    return 0;
++}

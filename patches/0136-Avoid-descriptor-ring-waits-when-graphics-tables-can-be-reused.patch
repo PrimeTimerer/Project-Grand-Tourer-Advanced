@@ -1,0 +1,271 @@
+From 5b26989d4811d1da121cfb163bc2979b4691103c Mon Sep 17 00:00:00 2001
+From: Codex <codex@openai.com>
+Date: Tue, 1 Dec 2026 03:03:01 +0100
+Subject: [PATCH] Avoid descriptor-ring waits when graphics tables can be
+ reused
+
+---
+ libs/video/rsx_live_draw.c                    | 109 +++++++++++++-----
+ .../tests/generate_live_descriptor_fixture.py |   2 +-
+ libs/video/tests/test_live_descriptor_cpu.c   |  48 ++++++++
+ 3 files changed, 132 insertions(+), 27 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 3de3be37..3034c97f 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -898,6 +898,7 @@ static void ld_fctx_save(u32 i)
+ static ID3D12DescriptorHeap* g_smp_extra[LD_FRAME_CTX][LD_SMP_HEAPS - 1u];
+ static u32 g_smp_heap_idx;                       /* 0 = the context's own heap */
+ static unsigned g_ld_smp_heap_switches, g_ld_desc_flush_srv, g_ld_desc_flush_smp;
++static unsigned g_ld_srv_preflight_avoided, g_ld_srv_memo_avoided;
+ static u64 g_ld_zwin_direct_passes, g_ld_zwin_direct_pixels;   /* since the last [ld-flush] line */
+ static void ld_smp_first_heap(void)
+ {
+@@ -2509,13 +2510,34 @@ static void uav_write_zdepth(u32 slot, ID3D12Resource* tex)
+     ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+     LDD_CreateUnorderedAccessView(tex, NULL, &ud, srv_cpu_write(slot));
+ }
+-static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
++static int ld_srv_table_memo_on(void)
+ {
+-    static int memo_on = -1;
+-    if (memo_on < 0) {
++    static int enabled = -1;
++    if (enabled < 0) {
+         const char* e = getenv("LD_SRV_TABLE_MEMO");
+-        memo_on = !(e && e[0] == '0' && !e[1]);
++        enabled = !(e && e[0] == '0' && !e[1]);
+     }
++    return enabled;
++}
++
++/* Called only when the ring may be full. Simulate both ordered table binds
++ * on a copy: the first miss can evict the second table, or populate it. */
++static u32 ld_srv_graphics_rows_needed(const u32* fragment, const u32* vertex)
++{
++    if (!ld_srv_table_memo_on()) return 1u + (vertex != NULL);
++    rsx_srv_table_memo simulated = g.srv_memo;
++    u32 rows = 0;
++    if (rsx_srv_memo_find(&simulated, fragment) == UINT32_MAX) {
++        rsx_srv_memo_store(&simulated, fragment, g.srv_ring_used);
++        ++rows;
++    }
++    if (vertex && rsx_srv_memo_find(&simulated, vertex) == UINT32_MAX) ++rows;
++    return rows;
++}
++
++static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
++{
++    const int memo_on = ld_srv_table_memo_on();
+     if (memo_on) {
+         const u32 table = rsx_srv_memo_find(&g.srv_memo, slots);
+         if (table != UINT32_MAX) {
+@@ -3007,6 +3029,10 @@ static void ld_flush(ld_flush_reason reason)
+                             (unsigned long long)g_ld_zwin_direct_passes,
+                             (unsigned long long)g_ld_zwin_direct_pixels);
+           g_ld_zwin_direct_passes = g_ld_zwin_direct_pixels = 0;
++          if (g_ld_srv_preflight_avoided || g_ld_srv_memo_avoided)
++              fprintf(stderr, "[srv-reserve] deferred conservative flushes=%u, avoided full-ring graphics waits=%u\n",
++                      g_ld_srv_preflight_avoided, g_ld_srv_memo_avoided);
++          g_ld_srv_preflight_avoided = g_ld_srv_memo_avoided = 0;
+           g_ld_smp_heap_switches = g_ld_desc_flush_srv = g_ld_desc_flush_smp = 0;
+           fprintf(stderr, "[ld-flush] last 5 s:%s  memo vp %u/%u fp %u/%u (hit/miss; fp misses: %u not kept, %u changed, "
+                           "%u too large)  psos=%u (new by program %u, flags %u, "
+@@ -3831,6 +3857,15 @@ static int ld_tex_reads_depth(u32 format)
+     return d16 && (base == 0x92u || base == 0x94u);
+ }
+ 
++/* Only these fragment formats can enter zdepth_window or zstencil_view.
++ * The caller also checks whether a tracked zeta exists at the exact address. */
++static int ld_srv_compute_format(const rsx_dsp_texture* t, int color_writes)
++{
++    const u32 base = t->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
++    return t->enabled && (ld_tex_reads_depth(t->format) ||
++           (color_writes && base == TEX_FMT_A8R8G8B8));
++}
++
+ /* A cube texture whose data carries border texels (SET_TEXTURE_FORMAT bit 3 clear, "border type = texture").
+  * The layout is the one RPCS3 reads (TextureUtils.cpp, get_subresources_layout_impl), checked against two Gran
+  * Turismo 6 textures:
+@@ -16337,6 +16372,31 @@ static void ld_draw_surface_barriers(const u32 surfaces[LD_DRAW_SURFACE_CAP], u3
+     LDL_ResourceBarrier(count, barriers);
+ }
+ 
++static void ld_fragment_binding_read(u32 unit, rsx_dsp_texture* t)
++{
++    rsx_live_texture_bind_read(&g_ld_current_pso.texture_registers, &g.rsx, unit, t);
++    /* Preserve the PS1 diagnostic override in both reservation and bind. */
++    static int fb0 = -1;
++    if (fb0 < 0) fb0 = getenv("LD_PS1_BUF0") ? 1 : 0;
++    if (fb0 && t->location == 1u && t->offset == 0x4003C0u)
++        t->offset = 0x400000u;
++}
++
++static u32 ld_srv_compute_candidates(u32 bind_mask)
++{
++    u32 candidates = 0;
++    const int color_writes = rsx_dsp_reg(&g.rsx, M_COLOR_MASK) != 0;
++    for (u32 scan = bind_mask; scan; scan &= scan - 1u) {
++        const u32 unit = (u32)__builtin_ctz(scan);
++        rsx_dsp_texture t;
++        ld_fragment_binding_read(unit, &t);
++        if (ld_srv_compute_format(&t, color_writes) &&
++            ld_zdepth_find(t.location, t.offset) != LD_INVALID_SURFACE)
++            candidates |= 1u << unit;
++    }
++    return candidates;
++}
++
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
+@@ -16936,32 +16996,24 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     const u32 shadow_unnorm_mask = g_ld_current_pso.shadow_unnorm_mask;
+     u8* depth_uv = depth_unnorm_mask ? g.ps_cb_mapped + ps_cb_offset +
+         ((g.fp_constants.count ? g.fp_constants.count : 1u) + 2u) * 16u : NULL;
+-    /* Reserve space before resolving any textures; no stale depth view or
+-     * half-built draw may result from a full descriptor ring. The common
+-     * case skips the reservation calculation entirely. */
+-    if (g.srv_ring_used > SRV_RING_TABLES - 18u &&
+-        !ld_srv_reserve(ld_srv_draw_reserve(bind_mask, g_ld_current_pso.vtex_mask != 0 || vertex_pull)))
+-        return;
++    /* Reserve the conservative number of compute rows before any depth
++     * binding. Ordinary color/RAM texture binds allocate no compute rows;
++     * their graphics tables can be checked exactly after descriptor writes. */
++    if (g.srv_ring_used > SRV_RING_TABLES - 18u) {
++        const int vertex_table = g_ld_current_pso.vtex_mask != 0 || vertex_pull;
++        const u32 remaining = SRV_RING_TABLES - g.srv_ring_used;
++        const u32 candidates = ld_srv_compute_candidates(bind_mask);
++        const u32 reserve = candidates ? ld_srv_draw_reserve(candidates, vertex_table) : 0u;
++        if (reserve > remaining && !ld_srv_reserve(reserve)) return;
++        if (reserve <= remaining && ld_srv_draw_reserve(bind_mask, vertex_table) > remaining)
++            ++g_ld_srv_preflight_avoided;
++    }
+     /* The unused slots already contain SRV_WHITE/SMP_DEFAULT. Traverse the
+      * exact same subset as the previous post-decode test, in unit order. */
+     for (u32 scan = bind_mask; scan; scan &= scan - 1u) {
+         const u32 u = (u32)__builtin_ctz(scan);
+         rsx_dsp_texture t;
+-        rsx_live_texture_bind_read(&g_ld_current_pso.texture_registers, &g.rsx, u, &t);
+-        /* LD_PS1_BUF0=1 -- DIAGNOSTIC, not a fix. Force a 24-bit PS1 VRAM
+-         * bind at buffer 1 (offset 0x4003C0) to sample buffer 0 (0x400000).
+-         *
+-         * After the intro FMV both the driven and undriven paths end on a blank
+-         * screen, and during it every bind is 0x4003C0 while the content that
+-         * exists -- the decoded FMV frame -- sits in buffer 0. That is the shape
+-         * of a display flip parked on the buffer the game is not drawing into.
+-         * If forcing buffer 0 puts a picture back on screen the flip is the bug;
+-         * if the screen stays blank it is not. Nothing else distinguishes those
+-         * two, and the override is one line. */
+-        { static int fb0 = -1;
+-          if (fb0 < 0) fb0 = getenv("LD_PS1_BUF0") ? 1 : 0;
+-          if (fb0 && t.location == 1u && t.offset == 0x4003C0u)
+-              t.offset = 0x400000u; }
++        ld_fragment_binding_read(u, &t);
+         if (!t.enabled) continue;
+         u8* depth_uv_slot = NULL;
+         if ((depth_unnorm_mask >> u) & 1u) {
+@@ -17390,7 +17442,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     }
+     const int have_vertex_table = vtex_mask != 0 || vertex_pull;
+     const u32 required_srv_tables = 1u + have_vertex_table;
+-    const int srv_full = g.srv_ring_used + required_srv_tables > SRV_RING_TABLES;
++    const u32 remaining_srv_tables = SRV_RING_TABLES - g.srv_ring_used;
++    int srv_full = required_srv_tables > remaining_srv_tables;
++    if (srv_full && ld_srv_graphics_rows_needed(slots, have_vertex_table ? vtex_slots : NULL) <= remaining_srv_tables) {
++        srv_full = 0;
++        ++g_ld_srv_memo_avoided;
++    }
+     const int smp_full = sampler_table_needs_flush(smp_slots);
+     if (smp_full && !srv_full && ld_smp_next_heap()) {
+         /* [GT6 0036, block 6] A frame with more than SMP_RING_TABLES different sampler sets: the next sampler
+diff --git a/libs/video/tests/generate_live_descriptor_fixture.py b/libs/video/tests/generate_live_descriptor_fixture.py
+index f36b970d..0ef6dcb5 100644
+--- a/libs/video/tests/generate_live_descriptor_fixture.py
++++ b/libs/video/tests/generate_live_descriptor_fixture.py
+@@ -18,7 +18,7 @@ def extract(name):
+     return src[match.start():end]
+ 
+ sets = {
+-    "live_srv_fixture.inc": ("srv_cpu", "srv_cpu_write", "ld_srv_ring_reset", "srv_bind_unit_view", "srv_forget_unit_view", "srv_write_zdepth_view", "srv_table", "ld_srv_compute_pack_on", "srv_compute_alloc", "ld_srv_draw_reserve", "depth_snapshot_descriptors"),
++    "live_srv_fixture.inc": ("srv_cpu", "srv_cpu_write", "ld_srv_ring_reset", "srv_bind_unit_view", "srv_forget_unit_view", "srv_write_zdepth_view", "ld_srv_table_memo_on", "ld_srv_graphics_rows_needed", "srv_table", "ld_srv_compute_pack_on", "srv_compute_alloc", "ld_srv_draw_reserve", "depth_snapshot_descriptors", "ld_tex_reads_depth", "ld_srv_compute_format"),
+     "live_sampler_fixture.inc": ("gcm_wrap", "ld_sampler_aniso", "sampler_key", "decode_sampler", "smp_cpu",
+         "sampler_slot", "smp_tab_hash_of", "sampler_table_find", "sampler_table", "sampler_table_needs_flush"),
+     "live_lru_fixture.inc": ("ld_tex_lru_less", "ld_tex_lru_sift", "ld_tex_lru_rebuild",
+diff --git a/libs/video/tests/test_live_descriptor_cpu.c b/libs/video/tests/test_live_descriptor_cpu.c
+index 1d75eaf8..fe31dea4 100644
+--- a/libs/video/tests/test_live_descriptor_cpu.c
++++ b/libs/video/tests/test_live_descriptor_cpu.c
+@@ -23,6 +23,8 @@
+ #define TEX_FMT_UNNORM 0x40u
+ #define TEX_FMT_LINEAR 0x20u
+ #define TEX_FMT_BASE_MASK 0x9Fu
++#define TEX_FMT_DEPTH24_D8 0x90u
++#define TEX_FMT_A8R8G8B8 0x85u
+ #define SRV_TABLE_SIZE RSX_SRV_MEMO_WIDTH
+ #define SRV_RING_TABLES 64
+ #define SMP_CACHE_SLOTS RSX_SAMPLER_KEY_CAPACITY
+@@ -542,6 +544,51 @@ static void test_compute_descriptors(void)
+     CHECK(srv_compute_alloc(2,&cpu,&gpu) && gpu.ptr==GPU_SRV_BASE);
+     printf("Disjoint compute/graphics descriptors and reservation: %u checks PASS\n",checks-before);
+ }
++static void test_exact_graphics_reserve(void)
++{
++    const u32 before=checks;
++    const int memo=ld_srv_table_memo_on();
++    u32 slots[4][16]={{0}};
++    for (u32 i=0;i<4;++i) slots[i][0]=i+1u;
++    for (u32 trial=0;trial<10000;++trial) {
++        ld_srv_ring_reset();
++        const u32 history=random_u32()%5u;
++        for (u32 i=0;i<history;++i) bind_srv(slots[random_u32()%4u]);
++        if (trial&1u) rsx_srv_memo_invalidate(&g.srv_memo,(random_u32()%4u)+1u);
++        const u32* first=slots[random_u32()%4u];
++        const u32* second=trial&2u?slots[random_u32()%4u]:NULL;
++        const u32 used=g.srv_ring_used;
++        const rsx_srv_table_memo saved=g.srv_memo;
++        const u32 rows=ld_srv_graphics_rows_needed(first,second);
++        CHECK(!memcmp(&saved,&g.srv_memo,sizeof saved));
++        CHECK(srv_table(first).ptr!=0);
++        if (second) CHECK(srv_table(second).ptr!=0);
++        CHECK(rows==g.srv_ring_used-used);
++    }
++    ld_srv_ring_reset();
++    const D3D12_GPU_DESCRIPTOR_HANDLE a=srv_table(slots[0]),b=srv_table(slots[1]);
++    g.srv_ring_used=SRV_RING_TABLES;
++    CHECK(ld_srv_graphics_rows_needed(slots[0],slots[1])==(memo?0u:2u));
++    if (memo) {
++        const u32 copies=srv_copies;
++        for (u32 i=0;i<1000;++i) {
++            CHECK(ld_srv_graphics_rows_needed(slots[0],slots[1])==0);
++            CHECK(srv_table(slots[0]).ptr==a.ptr && srv_table(slots[1]).ptr==b.ptr);
++        }
++        CHECK(srv_copies==copies && g.srv_ring_used==SRV_RING_TABLES);
++    }
++    rsx_dsp_texture t={0};
++    const char* d16=getenv("LD_DEPTH16_READ");
++    for (u32 format=0;format<256;++format) for (u32 enabled=0;enabled<2;++enabled) for (u32 write=0;write<2;++write) {
++        t.format=format; t.enabled=enabled;
++        const u32 base=format&0x9fu;
++        const int expected=enabled&&(base==0x90u||(!(d16&&*d16=='0')&&(base==0x92u||base==0x94u))||(write&&base==0x85u));
++        CHECK(ld_srv_compute_format(&t,write)==expected);
++    }
++    ld_srv_ring_reset();
++    printf("Memo-aware graphics reservation: %u checks PASS; full ring reused for %u pairs\n",checks-before,memo?1000u:0u);
++}
++
+ static ID3D12Resource buffer_a, buffer_b;
+ static D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE buffer_start(ID3D12Resource* self)
+ {
+@@ -604,6 +651,7 @@ int main(void)
+     test_sampler_lookup();
+     test_depth_views();
+     test_compute_descriptors();
++    test_exact_graphics_reserve();
+     test_address_memo();
+     return 0;
+ }
+-- 
+2.56.1
+

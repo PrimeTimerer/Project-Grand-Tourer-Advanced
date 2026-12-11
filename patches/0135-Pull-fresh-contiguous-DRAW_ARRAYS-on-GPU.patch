@@ -1,0 +1,388 @@
+From 7d8f62c2335de067c5a36344d959486cecdb2f62 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Tue, 1 Dec 2026 02:59:50 +0100
+Subject: [PATCH] Pull fresh contiguous DRAW_ARRAYS on GPU without slab
+ promotion
+
+---
+ libs/video/rsx_live_draw.c                   | 67 ++++++++++++++----
+ libs/video/rsx_live_draw.h                   |  3 +
+ libs/video/rsx_vertex_pull.h                 | 30 ++++++++
+ libs/video/tests/test_live_draw_array_pull.c | 74 ++++++++++++++++++++
+ libs/video/tests/test_vertex_fetch_plan.c    | 49 +++++++++++++
+ 5 files changed, 211 insertions(+), 12 deletions(-)
+ create mode 100644 libs/video/tests/test_live_draw_array_pull.c
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index d73ff2d1..3de3be37 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -61,6 +61,7 @@ void rsx_live_draw_present_rgba(const uint8_t* r, u32 w, u32 h) { (void)r; (void
+ u32  rsx_live_draw_get_frames(void) { return 0; }
+ void* rsx_live_draw_get_present_thread_handle(void) { return NULL; }
+ u32  rsx_live_draw_get_last_draws(void) { return 0; }
++u64  rsx_live_draw_get_array_pull_draws(void) { return 0; }
+ unsigned long long rsx_live_draw_fence_wait_us(unsigned* w) { if (w) *w = 0; return 0; }
+ void rsx_live_draw_set_present_nowait(int on) { (void)on; }
+ int rsx_live_draw_present_stretch = 0;
+@@ -13530,7 +13531,7 @@ typedef struct { u64 sig; u32 frame, sample, sample_at, until; u8 state, misses;
+ typedef struct ld_vs_free { struct ld_vs_free* next; u64 fence; u32 chunk, offset; } ld_vs_free;
+ /* What ld_vs_prepare found for a group. slab != NULL: its vertices lie in that block. Else (the "direct" way, see
+  * ld_vs_direct_fetch) elements [vmin, vmin + span) are to be converted as they stand for this draw alone. */
+-typedef struct { const ld_vs_slab* slab; u32 n_index, total, bias, vmin, span; } ld_vs_draw;
++typedef struct { const ld_vs_slab* slab; u32 n_index, total, bias, vmin, span; int arrays_direct, arrays_indexed; } ld_vs_draw;
+ 
+ static struct { ID3D12Resource* res; u8* cpu; D3D12_GPU_VIRTUAL_ADDRESS va; u32 used; } g_vs_chunk[LD_VS_MAX_CHUNKS];
+ static u32 g_vs_chunks, g_vs_chunk_cap, g_vs_cur;
+@@ -14383,9 +14384,22 @@ static int ld_vertex_pull_on(void)
+ }
+ static struct {
+     u64 candidates, draws, vertices, bytes, cpu_bytes, vtex, bounds, size_guard, pso;
++    u64 array_draws, array_vertices;
+     u32 frame;
+ } g_vpull;
+ 
++u64 rsx_live_draw_get_array_pull_draws(void) { return g_vpull.array_draws; }
++
++static int ld_vertex_array_pull_on(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("LD_GPU_ARRAY_PULL");
++        enabled = !(e && *e == '0') && !getenv("LD_DRAW_DUMP") && !g.vertex_diag_dir[0];
++    }
++    return enabled && ld_vertex_pull_on();
++}
++
+ static int ld_vertex_pull_prepare(rsx_vertex_pull_plan* plan, const ld_vs_draw* d)
+ {
+     if (!ld_vertex_pull_on()) return 0;
+@@ -14412,14 +14426,16 @@ static void ld_vertex_pull_note(const rsx_vertex_pull_plan* plan, const ld_vs_dr
+ {
+     g_vpull.draws++; g_vpull.vertices += d->span; g_vpull.bytes += plan->bytes;
+     g_vpull.cpu_bytes += (u64)d->span * dc.fetch_plan.layout.stride;
++    if (d->arrays_direct) { g_vpull.array_draws++; g_vpull.array_vertices += d->span; }
+     if (g_ld_frames >= g_vpull.frame + 300u) {
+         g_vpull.frame = g_ld_frames;
+-        fprintf(stderr, "[vertex-pull] frame=%u candidates=%llu draws=%llu vertices=%llu raw_bytes=%llu cpu_bytes=%llu fallback_vtex=%llu bounds=%llu small=%llu pso=%llu\n",
++        fprintf(stderr, "[vertex-pull] frame=%u candidates=%llu draws=%llu vertices=%llu raw_bytes=%llu cpu_bytes=%llu fallback_vtex=%llu bounds=%llu small=%llu pso=%llu arrays=%llu array_vertices=%llu\n",
+             g_ld_frames, (unsigned long long)g_vpull.candidates, (unsigned long long)g_vpull.draws,
+             (unsigned long long)g_vpull.vertices, (unsigned long long)g_vpull.bytes,
+             (unsigned long long)g_vpull.cpu_bytes, (unsigned long long)g_vpull.vtex,
+             (unsigned long long)g_vpull.bounds, (unsigned long long)g_vpull.size_guard,
+-            (unsigned long long)g_vpull.pso);
++            (unsigned long long)g_vpull.pso, (unsigned long long)g_vpull.array_draws,
++            (unsigned long long)g_vpull.array_vertices);
+     }
+ }
+ 
+@@ -16387,17 +16403,37 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ #endif
+     ld_vc_entry* vc = NULL;          /* vertex cache hit: its data replaces the fetch */
+     ld_vc_entry* vc_store = NULL;    /* miss on a known key: keep this group's result */
+-    int vc_verify = 0;
++    int vc_verify = 0, vc_checked = 0;
+     ld_vs_draw vs;                   /* 1: the group's vertices lie in a slab on the GPU, only indices are written;
+                                       * 2: they were converted as a plain run of elements (ld_vs_direct_fetch) */
+     int vs_on = 0, vertex_pull = 0;
+     rsx_vertex_pull_plan pull_plan;
+     ID3D12PipelineState* pull_pso = NULL;
+     memset(&vs, 0, sizeof vs);
+-    if (ld_vertex_compact_payload() && !dc.inl && ld_vs_on()) {
+-        vs_on = ld_vs_prepare(&used_layout, prim, &vs);
++    if (ld_vertex_compact_payload() && !dc.inl) {
++        const int slabs_on = ld_vs_on();
++        if (slabs_on) vs_on = ld_vs_prepare(&used_layout, prim, &vs);
++        else g_vs_plan_ready = 0;
++        rsx_vertex_pull_array_draw array;
++        if (!vs_on && !dc.n_idx && !g.video_active && used_layout.stride &&
++            !ld_vs_arrays_on() && ld_vertex_array_pull_on() &&
++            rsx_vertex_pull_array_plan(dc.arr, dc.n_arr, prim, &array)) {
++            /* Preserve validated CPU cache hits and admission/verification.
++             * Only a fresh group takes the raw path; no slab promotion. */
++            vc_checked = 1;
++            if (ld_vc_on() && !ld_vc_bypass_small_arrays(prim))
++                vc = ld_vc_lookup(&used_layout, prim, &vc_store, &vc_verify);
++            if (!vc && !vc_store) {
++                rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, &used_layout,
++                    (rsx_vertex_guest_ptr_fn)g.guest_ptr, g.guest_user);
++                vs.slab = NULL; vs.n_index = array.draw_count; vs.total = array.count;
++                vs.vmin = array.first; vs.span = array.count; vs.arrays_direct = 1;
++                vs.arrays_indexed = array.indexed;
++                vs_on = 2;
++            }
++        }
+         int sparse_pull = 0;                                 /* [GT6 0048], see g_vsp */
+-        if (!vs_on && g_vs_why == 7u && vs.span >= 32u && vs.total && ld_vertex_pull_on() && ld_vs_sparse_pull_on() && g_ld_vspr_ab &&
++        if (slabs_on && !vc && !vc_store && !vs_on && g_vs_why == 7u && vs.span >= 32u && vs.total && ld_vertex_pull_on() && ld_vs_sparse_pull_on() && g_ld_vspr_ab &&
+             (u64)vs.span <= (u64)vs.total * 4u + 64u) {
+             vs_on = 2; sparse_pull = 1;
+         }
+@@ -16416,7 +16452,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                 /* Compile failure must retain the established CPU draw, not
+                  * introduce a dropped group. No draw/upload side effects yet. */
+                 pull_pso = get_pso(&used_layout, 1, 1);
+-                if (!pull_pso && g_ld_ap_last_pending) {
++                if (!pull_pso && g_ld_ap_last_pending && !vs.arrays_direct) {
+                     /* being made (LD_ASYNC_PSO): leave the draw out now, before the CPU path fetches its
+                      * vertices and asks for a second pipeline that would only be thrown away */
+                     live_draw_csv_emit(prim, 0, "wait_pso");
+@@ -16425,7 +16461,11 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                 }
+                 if (!pull_pso) { vertex_pull = 0; g_vpull.pso++; }
+             }
+-            if (sparse_pull) {
++            if (vs.arrays_direct && !vertex_pull) {
++                /* A new array PSO may still be compiling. Keep drawing with
++                 * the existing CPU path until the pull pipeline is ready. */
++                vs_on = 0;
++            } else if (sparse_pull) {
+                 if (vertex_pull) { g_vsp.draws++; g_vsp.bytes += pull_plan.bytes; g_vsp.span += vs.span; g_vsp.total += vs.total; }
+                 else { vs_on = 0; g_vsp.back++; }             /* the old way, which compacts */
+             } else
+@@ -16438,7 +16478,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             }
+         }
+     }
+-    if (!vs_on && ld_vertex_compact_payload() && !dc.inl && ld_vc_on() &&
++    if (!vc_checked && !vs_on && ld_vertex_compact_payload() && !dc.inl && ld_vc_on() &&
+         !ld_vc_bypass_small_arrays(prim))
+         vc = ld_vc_lookup(&used_layout, prim, &vc_store, &vc_verify);
+     g_vs_plan_ready = 0;
+@@ -16473,7 +16513,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     int indexed = 0;
+     u32 n_tri;
+     if (vs_on) {
+-        indexed = 1;
++        indexed = !vs.arrays_direct || vs.arrays_indexed;
++        if (vs.arrays_direct) dc.n_source_refs = vs.total;
+         n_tri = vs.n_index;
+     } else if (vc) {
+         indexed = (int)vc->indexed;
+@@ -16555,7 +16596,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     const u32* vc_ix = NULL;         /* this group's indices, kept for ld_vc_store */
+     if (indexed) {
+         u32* ib = (u32*)((u8*)g.ib_mapped + g.ib_used);
+-        if (vs_on)
++        if (vs_on && vs.arrays_direct)
++            write_topology_indices(prim, ib);
++        else if (vs_on)
+             ld_vs_write_indices(&vs, prim, ib);
+         else if (vc)
+             memcpy(ib, vc->idx, (size_t)n_tri * sizeof(u32));
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+index d9661477..9e29bc8a 100644
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -77,6 +77,9 @@ void rsx_live_draw_seed_transform_constants(const u32* words, u32 count);
+ void rsx_live_draw_upscale(float ux, float uy);
+ void rsx_live_draw_upscale_size(u32 width, u32 height);
+ 
++/* Number of successfully recorded contiguous GPU DRAW_ARRAYS groups. */
++u64 rsx_live_draw_get_array_pull_draws(void);
++
+ /* Register a scanout buffer from sys_rsx_context_attribute(0x104). A flip's
+  * argument indexes this table; it is not necessarily the current render
+  * target when the frame is submitted. */
+diff --git a/libs/video/rsx_vertex_pull.h b/libs/video/rsx_vertex_pull.h
+index 123b3b5d..a297e8e4 100644
+--- a/libs/video/rsx_vertex_pull.h
++++ b/libs/video/rsx_vertex_pull.h
+@@ -5,10 +5,40 @@
+ #ifndef PS3RECOMP_RSX_VERTEX_PULL_H
+ #define PS3RECOMP_RSX_VERTEX_PULL_H
+ #include "rsx_vertex_compact.h"
++#include "rsx_draw_batches.h"
++#include "rsx_commands.h"
+ #include "rsx_vertex_formats.h"
+ #include <stdint.h>
+ #include <string.h>
+ 
++/* A dense DRAW_ARRAYS group can use the existing raw vertex decoder without
++ * constructing a reference list, slab or index buffer for triangle lists.
++ * Other primitives use the existing ordered triangle-list expansion. */
++typedef struct {
++    u32 first, count, draw_count;
++    int indexed;
++} rsx_vertex_pull_array_draw;
++
++static inline int rsx_vertex_pull_array_plan(const rsx_draw_batch* batches, u32 n,
++                                             u32 primitive, rsx_vertex_pull_array_draw* out)
++{
++    u32 first, count;
++    if (!rsx_draw_batch_contiguous(batches,n,&first,&count) || count < 32u || count > 65536u)
++        return 0;
++    int indexed;
++    if (!rsx_vertex_topology_plan(primitive,0,&indexed)) return 0;
++    u32 draw_count;
++    switch (primitive) {
++    case RSX_PRIMITIVE_TRIANGLES: draw_count=count-count%3u; break;
++    case RSX_PRIMITIVE_TRIANGLE_STRIP:
++    case RSX_PRIMITIVE_TRIANGLE_FAN: draw_count=(count-2u)*3u; break;
++    case RSX_PRIMITIVE_QUADS: draw_count=(count/4u)*6u; break;
++    default: return 0;
++    }
++    *out=(rsx_vertex_pull_array_draw){first,count,draw_count,indexed};
++    return draw_count != 0;
++}
++
+ /* Little-endian host metadata; the payload retains guest big-endian bytes.
+  * Keep the shader offsets below in sync. No host pointers enter the buffer. */
+ typedef struct rsx_vertex_pull_attr {
+diff --git a/libs/video/tests/test_live_draw_array_pull.c b/libs/video/tests/test_live_draw_array_pull.c
+new file mode 100644
+index 00000000..6ed3e220
+--- /dev/null
++++ b/libs/video/tests/test_live_draw_array_pull.c
+@@ -0,0 +1,74 @@
++/* GPU qualification: actual raw-array path against the general CPU path.
++ * Both draws have identical ordered vertex payloads. The second uses a gap
++ * between its DRAW_ARRAYS packets to force the ordinary reference decoder. */
++#include "live_draw_test_harness.h"
++
++#define T "test_live_draw_array_pull"
++#define FMT_ARGB_Z24 (0x8u | (0x2u << 5) | (0x1u << 8))
++#define FP_COL 0x00004000u
++#define ZA 0x00100000u
++#define VTX 0u
++
++static void draw_packets(u32 prim, u32 first, u32 second, u32 target)
++{
++    ldh_surface(FMT_ARGB_Z24,target,64,ZA,64,16,16);
++    ldh_m(NV4097_SET_COLOR_MASK,0x01010101u);
++    ldh_m(NV4097_SET_DEPTH_TEST_ENABLE,0u);
++    ldh_m(NV4097_SET_DEPTH_MASK,0u);
++    ldh_m(NV4097_SET_SHADER_CONTROL,0x40u);
++    ldh_m(NV4097_SET_SHADER_PROGRAM,FP_COL|2u);
++    ldh_m(NV4097_SET_BEGIN_END,prim);
++    ldh_m(NV4097_DRAW_ARRAYS,(23u<<24)|first);
++    ldh_m(NV4097_DRAW_ARRAYS,(23u<<24)|second);
++    ldh_m(NV4097_SET_BEGIN_END,0u);
++}
++
++int main(void)
++{
++    _putenv("LD_GPU_VERTEX_PULL=1");
++    _putenv("LD_GPU_ARRAY_PULL=1");
++    _putenv("LD_VTX_SLAB=0");
++    _putenv("LD_VTX_CACHE=0");
++    _putenv("LD_ASYNC_PSO=0");
++    _putenv("RSX_VERTEX_MODE=C");
++    if (ldh_init(T)!=0) return 2;
++    rsx_test_fp_mov_r0_col0(ldh_main+FP_COL,RSX_TEST_FP_SWZ_IDENT);
++    ldh_setup_quad(VTX,1,1,0,0);
++    /* Vary corner colours so byte comparison tests the vertex payload
++     * and interpolation, rather than only testing that triangles exist. */
++    for (u32 v=0;v<4;++v) {
++        ldh_wf(VTX+v*48u+16u,(v==0||v==3)?1.0f:0.1f);
++        ldh_wf(VTX+v*48u+20u,v<2?1.0f:0.1f);
++        ldh_wf(VTX+v*48u+24u,0.25f);
++    }
++    u8 quad[4*48]; memcpy(quad,ldh_main+VTX,sizeof quad);
++    static const u32 triangle[6]={0,1,2,2,3,0};
++    const u32 prims[2]={RSX_PRIMITIVE_TRIANGLES,RSX_PRIMITIVE_QUADS};
++    for (u32 mode=0;mode<2;++mode) {
++        const u32 first=8, second=first+24, gap=120;
++        for (u32 i=0;i<48;++i) {
++            const u32 corner=mode?i%4u:triangle[i%6u];
++            memcpy(ldh_main+VTX+(first+i)*48u,quad+corner*48u,48);
++            if (i>=24) memcpy(ldh_main+VTX+(gap+i-24)*48u,quad+corner*48u,48);
++        }
++        const u32 fast_target=0x10000u+mode*0x20000u;
++        const u32 cpu_target=fast_target+0x10000u;
++        const u64 before=rsx_live_draw_get_array_pull_draws();
++        draw_packets(prims[mode],first,second,fast_target);
++        ldh_check("contiguous packets used the actual GPU array decoder",rsx_live_draw_get_array_pull_draws()==before+1u);
++        draw_packets(prims[mode],first,gap,cpu_target);
++        ldh_check("gapped packet sequence used the CPU fallback",rsx_live_draw_get_array_pull_draws()==before+1u);
++        u8 fast[16*16*3],cpu[16*16*3]; u32 fw=0,fh=0,cw=0,ch=0;
++        const int readable=ldh_read_rgb(fast_target,mode?"array_pull_quads.ppm":"array_pull_triangles.ppm",fast,16,16,&fw,&fh)==0 &&
++            ldh_read_rgb(cpu_target,mode?"array_cpu_quads.ppm":"array_cpu_triangles.ppm",cpu,16,16,&cw,&ch)==0 &&
++            fw==16 && fh==16 && cw==16 && ch==16;
++        ldh_check("both 16x16 outputs read back",readable);
++        u32 good=0,nonzero=0;
++        if (readable) for (u32 i=0;i<sizeof fast;++i) {
++            const int d=(int)fast[i]-(int)cpu[i];
++            good+=d>=-1 && d<=1; nonzero+=cpu[i]>0;
++        }
++        ldh_check("GPU and CPU colours match within one UNORM8 step",good==sizeof fast && nonzero>256);
++    }
++    return ldh_done(T);
++}
+diff --git a/libs/video/tests/test_vertex_fetch_plan.c b/libs/video/tests/test_vertex_fetch_plan.c
+index 92e10762..02ba54b1 100644
+--- a/libs/video/tests/test_vertex_fetch_plan.c
++++ b/libs/video/tests/test_vertex_fetch_plan.c
+@@ -24,6 +24,7 @@
+ #include "rsx_vertex_compact.h"
+ #include "rsx_vertex_formats.h"
+ #include "rsx_draw_batches.h"
++#include "rsx_vertex_pull.h"
+ #include <time.h>
+ 
+ #include <limits.h>
+@@ -269,6 +270,53 @@ static void test_array_runs(void)
+     printf("DRAW_ARRAYS linear CPU path: %u plans, %u successful, %d failures\n",RUNS,successful,fails);
+ }
+ 
++static void test_array_pull_plan(void)
++{
++    const rsx_draw_batch batches[]={{5,32},{37,32}};
++    rsx_vertex_pull_array_draw run;
++    const u32 prim[]={RSX_PRIMITIVE_TRIANGLES,RSX_PRIMITIVE_TRIANGLE_STRIP,RSX_PRIMITIVE_TRIANGLE_FAN,RSX_PRIMITIVE_QUADS};
++    const u32 drawn[]={63,186,186,96};
++    for (u32 p=0;p<4;++p) {
++        CHECK(rsx_vertex_pull_array_plan(batches,2,prim[p],&run),"array pull topology %u",p);
++        CHECK(run.first==5 && run.count==64 && run.draw_count==drawn[p] && run.indexed==(p!=0),"array plan metadata %u",p);
++    }
++    CHECK(!rsx_vertex_pull_array_plan(batches,2,RSX_PRIMITIVE_POINTS,&run),"unsupported pull points");
++    const rsx_draw_batch gap[]={{5,32},{38,32}}, small[]={{5,31}}, big[]={{5,65537}};
++    CHECK(!rsx_vertex_pull_array_plan(gap,2,RSX_PRIMITIVE_TRIANGLES,&run),"gap fallback");
++    CHECK(!rsx_vertex_pull_array_plan(small,1,RSX_PRIMITIVE_TRIANGLES,&run),"small fallback");
++    CHECK(!rsx_vertex_pull_array_plan(big,1,RSX_PRIMITIVE_TRIANGLES,&run),"oversize fallback");
++    CHECK(rsx_vertex_pull_array_plan(batches,2,RSX_PRIMITIVE_TRIANGLES,&run),"replan");
++    rsx_vertex_fetch_plan pl={0}, reference;
++    rsx_vertex_layout_plan_init(&pl.layout,15u);
++    pl.guest_ptr=guest_ptr;
++    mapped_end[0]=mapped_end[1]=GUEST;
++    const u32 types[]={RSX_VTX_TYPE_FLOAT,RSX_VTX_TYPE_UNORM8,RSX_VTX_TYPE_FLOAT};
++    const u32 size[]={4,4,2};
++    const u32 offsets[]={0,16,20};
++    for (u32 a=0;a<3;++a) {
++        rsx_vertex_fetch_attr* f=&pl.attr[a];
++        f->desc.type=types[a]; f->desc.size=size[a]; f->desc.offset=offsets[a];
++        f->elem_size=rsx_vertex_attrib_size(types[a],size[a]); f->desc.stride=f->stride=28u;
++    }
++    pl.attr[3].default_value[3]=1.0f;
++    reference=pl;
++    rsx_vertex_pull_plan pull;
++    CHECK(rsx_vertex_pull_plan_init(&pull,&pl,run.first,run.count),"interleaved array pull");
++    CHECK(pull.range_count==1u && pull.bytes<run.count*pl.layout.stride,"merged raw span saves bytes");
++    static u8 snapshot[8192], cpu[64*64];
++    CHECK(pull.bytes<=sizeof snapshot,"snapshot fits test");
++    rsx_vertex_pull_snapshot(&pull,snapshot);
++    CHECK(rsx_vertex_fetch_run(&reference,run.first,run.count,cpu),"reference array run");
++    for (u32 v=0;v<run.count;++v) for (u32 a=0;a<4;++a) {
++        const rsx_vertex_pull_attr* d=&pull.attr[a];
++        float out[4];
++        if (d->type) CHECK(rsx_vertex_decode_element(d->type,d->size,snapshot+d->offset+v*d->stride,out),"raw decode");
++        else memcpy(out,d->fallback,sizeof out);
++        CHECK(!memcmp(out,cpu+v*64u+a*16u,16),"rebased array raw attribute %u/%u",v,a);
++    }
++    printf("DRAW_ARRAYS raw pull: 64 vertices, %u raw vs %u compact bytes, %d failures\n",pull.bytes,run.count*pl.layout.stride,fails);
++}
++
+ static volatile u64 array_bench_sink;
+ static void benchmark_array_runs(void)
+ {
+@@ -371,6 +419,7 @@ int main(int argc, char** argv)
+     }
+ 
+     test_array_runs();
++    test_array_pull_plan();
+     if (argc>1 && !strcmp(argv[1],"--bench")) benchmark_array_runs();
+     printf("test_vertex_fetch_plan: %d plans, %d stable ranges (%d divided), %d fetched, %d failure(s)\n",
+            PLANS, stable, divided, fetched, fails);
+-- 
+2.56.1
+

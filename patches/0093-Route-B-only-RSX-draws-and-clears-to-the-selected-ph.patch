@@ -1,0 +1,207 @@
+From ff18e5f58626e53b5e650bb609e74e073a0d8e4d Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Mon, 30 Nov 2026 06:05:24 +0100
+Subject: [PATCH 093/101] Route B-only RSX draws and clears to the selected
+ physical target
+
+---
+ libs/video/rsx_commands.h                  |  7 ++++
+ libs/video/rsx_draw_engine.c               |  2 +-
+ libs/video/rsx_live_draw.c                 | 38 +++++++++++--------
+ libs/video/tests/test_live_draw_b_target.c | 43 ++++++++++++++++++++++
+ libs/video/tests/test_rsx_draw_engine.c    |  8 ++++
+ 5 files changed, 82 insertions(+), 16 deletions(-)
+ create mode 100644 libs/video/tests/test_live_draw_b_target.c
+
+diff --git a/libs/video/rsx_commands.h b/libs/video/rsx_commands.h
+index d6d48df..bb6af34 100644
+--- a/libs/video/rsx_commands.h
++++ b/libs/video/rsx_commands.h
+@@ -83,6 +83,13 @@ extern "C" {
+ #define CELL_GCM_SURFACE_TARGET_MRT2  0x17   /* A + B + C */
+ #define CELL_GCM_SURFACE_TARGET_MRT3  0x1F   /* A+B+C+D   */
+ 
++/* B-only exposes physical buffer B as shader output 0. All MRT selectors
++ * start at A; NONE retains A as a placeholder for backends needing one. */
++static inline u32 rsx_primary_color_target(u32 selector)
++{
++    return selector == CELL_GCM_SURFACE_TARGET_1 ? 1u : 0u;
++}
++
+ /* Viewport (real NV4097 numbering -- the old 0x300/0x304 values actually
+  * belong to the dither/alpha-test block, so viewport rects read garbage). */
+ #define NV4097_SET_VIEWPORT_HORIZONTAL         0x00000A00
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 3c0f419..1542c82 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -726,7 +726,7 @@ static u32 eng_current_target_set(u32 slots[RSX_BE_MAX_COLOR_TARGETS])
+     rsx_dsp_get_surface(&g.rsx, &sf);
+     /* SET_SURFACE_COLOR_TARGET 2 selects B alone; every other value starts at
+      * A, and the MRT selectors add B, C and D on top of it. */
+-    const u32 sel = (sf.color_target == CELL_GCM_SURFACE_TARGET_1) ? 1u : 0u;
++    const u32 sel = rsx_primary_color_target(sf.color_target);
+     const rsx_be_format fmt = eng_surface_format(sf.color_format);
+     const u32 aa_grid = sf.aa_sx | (sf.aa_sy << 8);
+     const u32 first = eng_surface_get(sf.color_location[sel], sf.color_offset[sel],
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 3d7f3d6..9885e6c 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1958,8 +1958,8 @@ static D3D12_BLEND_OP gcm_blend_op(u32 e)
+     }
+ }
+ 
+-/* SURFACE_COLOR_TARGET selector -> number of colour targets written, A first.
+- * 0x02 (B alone) and anything unknown draw to A only, as before. */
++/* SURFACE_COLOR_TARGET selector -> number of bound colour targets.
++ * NONE uses one write-masked placeholder; B alone also uses one RTV. */
+ static u32 ld_rt_count(u32 sel)
+ {
+     switch (sel) {
+@@ -7753,19 +7753,24 @@ static int ld_blit_gpu(u32 src_loc, u32 src_abs, u32 src_pitch,
+     return 1;
+ }
+ 
+-static u32 current_surface(void)
++static u32 ld_color_surface_get(const rsx_dsp_surface* sf, u32 index)
+ {
+-    rsx_dsp_surface sf;
+-    rsx_dsp_get_surface(&g.rsx, &sf);
+-    const u32 slot = surface_get(sf.color_location[0], sf.color_offset[0],
+-                                 sf.clip_w, sf.clip_h,
+-                                 sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
++    const u32 slot = surface_get(sf->color_location[index], sf->color_offset[index],
++                                 sf->clip_w, sf->clip_h,
++                                 sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+                                      ? DXGI_FORMAT_R16G16B16A16_FLOAT
+                                      : DXGI_FORMAT_R8G8B8A8_UNORM);
+-    if (slot != LD_INVALID_SURFACE) g.surfaces[slot].pitch = sf.color_pitch[0];
++    if (slot != LD_INVALID_SURFACE) g.surfaces[slot].pitch = sf->color_pitch[index];
+     return slot;
+ }
+ 
++static u32 current_surface(void)
++{
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    return ld_color_surface_get(&sf, rsx_primary_color_target(sf.color_target));
++}
++
+ /* On RSX each zeta (depth) address is distinct memory. The offline renderer's
+  * s31 fix proved that sharing one D3D depth resource across all of this game's
+  * shadow, scene and post-processing passes cross-contaminates later depth
+@@ -14091,11 +14096,12 @@ static void ld_trace_target(const char* event, u32 target, u32 mask)
+     if (!ld_target_trace_enabled()) return;
+     rsx_dsp_surface sf;
+     rsx_dsp_get_surface(&g.rsx, &sf);
++    const u32 color = rsx_primary_color_target(sf.color_target);
+     fprintf(stderr,
+             "[rsx-target] frame=%u event=%s target=%u loc=%u off=0x%08X "
+             "fmt=0x%X pitch=%u clip=%u,%u+%ux%u mask=0x%02X\n",
+-            g_ld_frames, event, target, sf.color_location[0], sf.color_offset[0],
+-            sf.color_format, sf.color_pitch[0], sf.clip_x, sf.clip_y,
++            g_ld_frames, event, target, sf.color_location[color], sf.color_offset[color],
++            sf.color_format, sf.color_pitch[color], sf.clip_x, sf.clip_y,
+             sf.clip_w, sf.clip_h, mask);
+ }
+ 
+@@ -14163,10 +14169,11 @@ static void ld_profile_note_rejected_pso(void)
+ 
+     rsx_dsp_surface rsx_surface;
+     rsx_dsp_get_surface(&g.rsx, &rsx_surface);
++    const u32 color = rsx_primary_color_target(rsx_surface.color_target);
+     u32 target = LD_INVALID_SURFACE;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+-        if (g.surfaces[i].location == rsx_surface.color_location[0] &&
+-            g.surfaces[i].offset == rsx_surface.color_offset[0]) {
++        if (g.surfaces[i].location == rsx_surface.color_location[color] &&
++            g.surfaces[i].offset == rsx_surface.color_offset[color]) {
+             target = i;
+             break;
+         }
+@@ -18663,10 +18670,11 @@ static void ld_vertex_diag_emit(const char* reason, int dump_surface)
+         return;
+     rsx_dsp_surface state_surface;
+     rsx_dsp_get_surface(&g.rsx, &state_surface);
++    const u32 color = rsx_primary_color_target(state_surface.color_target);
+     u32 current = LD_INVALID_SURFACE;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+-        if (g.surfaces[i].location == state_surface.color_location[0] &&
+-            g.surfaces[i].offset == state_surface.color_offset[0]) {
++        if (g.surfaces[i].location == state_surface.color_location[color] &&
++            g.surfaces[i].offset == state_surface.color_offset[color]) {
+             current = i;
+             break;
+         }
+diff --git a/libs/video/tests/test_live_draw_b_target.c b/libs/video/tests/test_live_draw_b_target.c
+new file mode 100644
+index 0000000..6807331
+--- /dev/null
++++ b/libs/video/tests/test_live_draw_b_target.c
+@@ -0,0 +1,43 @@
++/* B-only must bind physical B as output 0 for clear and draw. */
++#include "live_draw_test_harness.h"
++
++#define T "test_live_draw_b_target"
++#define A 0x00010000u
++#define B 0x00020000u
++#define FP 0x00001000u
++
++static void check_rgb(u32 offset, const char* path, u8 r, u8 g, u8 b)
++{
++    uint8_t rgb[8 * 8 * 3];
++    u32 w = 0, h = 0, good = 0;
++    if (ldh_read_rgb(offset, path, rgb, 8, 8, &w, &h) == 0 && w == 8 && h == 8)
++        for (u32 i = 0; i < 64; i++)
++            good += abs((int)rgb[i*3] - r) <= 2 &&
++                    abs((int)rgb[i*3+1] - g) <= 2 &&
++                    abs((int)rgb[i*3+2] - b) <= 2;
++    ldh_check(path, good == 64);
++}
++
++int main(void)
++{
++    if (ldh_init(T) != 0) return 2;
++    ldh_surface(0x8u | (1u << 8), A, 32, 0x200000u, 32, 8, 8);
++    ldh_m(NV4097_SET_CONTEXT_DMA_COLOR_B, CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
++    ldh_m(NV4097_SET_SURFACE_COLOR_BOFFSET, B);
++    ldh_m(NV4097_SET_SURFACE_PITCH_B, 32);
++    ldh_m(NV4097_SET_COLOR_CLEAR_VALUE, 0xFFFF0000u);
++    ldh_m(NV4097_CLEAR_SURFACE, 0xF0u);
++    ldh_m(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_1);
++    ldh_m(NV4097_SET_COLOR_CLEAR_VALUE, 0xFF00FF00u);
++    ldh_m(NV4097_CLEAR_SURFACE, 0xF0u);
++    check_rgb(A, "b_only_a_red.ppm", 255, 0, 0);
++    check_rgb(B, "b_only_b_green.ppm", 0, 255, 0);
++
++    ldh_setup_quad(0, 1, 1, 0, 0);
++    rsx_test_fp_mov_r0_col0(ldh_main + FP, RSX_TEST_FP_SWZ_IDENT);
++    ldh_m(NV4097_SET_COLOR_MASK, 0x01010101u);
++    ldh_draw(FP, 0x40u, 0, 0, 0x207u);
++    check_rgb(A, "b_only_a_still_red.ppm", 255, 0, 0);
++    check_rgb(B, "b_only_b_white.ppm", 255, 255, 255);
++    return ldh_done(T);
++}
+diff --git a/libs/video/tests/test_rsx_draw_engine.c b/libs/video/tests/test_rsx_draw_engine.c
+index 3c734ec..627531a 100644
+--- a/libs/video/tests/test_rsx_draw_engine.c
++++ b/libs/video/tests/test_rsx_draw_engine.c
+@@ -609,6 +609,14 @@ static void test_mrt_set(void)
+           "target A alone binds one and builds its own pipeline (%u bound, %d)",
+           stub.bound_rt_count, stub.n_pipeline_create);
+ 
++    m(M_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_1);
++    draw_triangle();
++    CHECK(stub.bound_rt_count == 1 && stub.bound_rt[0] == stub.cleared[1],
++          "B alone binds physical B as output 0");
++    m(M_CLEAR_BUFFERS, 0xF0u);
++    CHECK(stub.n_clear_color == 5 && stub.cleared[4] == stub.cleared[1],
++          "B alone clears physical B");
++
+     engine_down();
+ }
+ 
+-- 
+2.56.1
+
