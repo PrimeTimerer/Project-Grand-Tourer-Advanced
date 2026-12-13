@@ -337,6 +337,52 @@ def apply_scene_interval(text):
     return text, total
 
 
+# [GT6 0275] Issue #73: dynamic SmoothMesh LOD budget & floor protection.
+# Restore the game's original frame interval (2) for the I/H budget denominator in both
+# func_001FB828 (global/Showroom, 0x016D1340) and func_0021927C (scene/Race, Q+0x344),
+# and apply gt6_smooth_lod_clamp() after each update (default full PS3 tessellation,
+# GT6_SMOOTH_LOD=auto restores dynamic scaling with the corrected budget).
+SMOOTH_LOD_DECL = ('extern "C" int gt6_smooth_lod_interval(int interval);\n'
+                   'extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind);\n')
+SMOOTH_LOD_SPECS = [
+    ('void func_001FB828(ppu_context* ctx) {\n',
+     'loc_001FB940:\n        ctx->gpr[0] = (int64_t)(int32_t)ctx->gpr[31];\n',
+     'loc_001FB940:\n        ctx->gpr[0] = (int64_t)(int32_t)gt6_smooth_lod_interval((int)(int32_t)ctx->gpr[31]); /*GT6_SMOOTH_LOD_IV*/\n',
+     'loc_001FB9D8:\n',
+     'loc_001FB9D8:\n        gt6_smooth_lod_clamp((uint32_t)(ctx->gpr[28] + 0x84), 0); /*GT6_SMOOTH_LOD_CLAMP*/\n'),
+    ('void func_0021927C(ppu_context* ctx) {\n',
+     'loc_00219468:\n        ctx->gpr[0] = (int64_t)(int32_t)ctx->gpr[26];\n',
+     'loc_00219468:\n        ctx->gpr[0] = (int64_t)(int32_t)gt6_smooth_lod_interval((int)(int32_t)ctx->gpr[26]); /*GT6_SMOOTH_LOD_IV*/\n',
+     'loc_002194E4:\n',
+     'loc_002194E4:\n        gt6_smooth_lod_clamp((uint32_t)ctx->gpr[27], 1); /*GT6_SMOOTH_LOD_CLAMP*/\n'),
+]
+smooth_lod_done = 0
+
+
+def apply_smooth_lod(text):
+    total = 0
+    for head, iv_old, iv_new, cl_old, cl_new in SMOOTH_LOD_SPECS:
+        if head not in text:
+            continue
+        if iv_new in text:
+            total += 1
+        elif text.count(iv_old) == 1:
+            text = text.replace(iv_old, iv_new)
+            total += 1
+        else:
+            raise ValueError('GT6_SMOOTH_LOD: interval anchor not found once in ' + head.strip())
+        if cl_new in text:
+            total += 1
+        elif text.count(cl_old) == 1:
+            text = text.replace(cl_old, cl_new)
+            total += 1
+        else:
+            raise ValueError('GT6_SMOOTH_LOD: clamp anchor not found once in ' + head.strip())
+        if SMOOTH_LOD_DECL + head not in text:
+            text = text.replace(head, SMOOTH_LOD_DECL + head)
+    return text, total
+
+
 def apply_spurs_spus(text):
     n = 0
     for old, new, mark in SPURS_RULES:
@@ -478,6 +524,8 @@ for p in sorted(glob.glob(os.path.join(d, 'ppu_recomp_*.cpp'))):
     crs_reloc_done += crs_reloc_count
     t, scene_interval_count = apply_scene_interval(t)
     scene_interval_done += scene_interval_count
+    t, smooth_lod_count = apply_smooth_lod(t)
+    smooth_lod_done += smooth_lod_count
     t, snd_lock_count = apply_sound_stream_lock_order(t)
     snd_lock_order_done += snd_lock_count
     for m in list(TRACE_BLOCK.finditer(t)):
@@ -536,6 +584,8 @@ if crs_reloc_done != 1:
     raise SystemExit(f'GT6_CRS_RELOC: expected the one comparison of func_00C8CD90, found {crs_reloc_done}')
 if scene_interval_done != 3:
     raise SystemExit(f'GT6_SCENE_INTERVAL: expected the three interval sites (func_001F90FC x2 + func_005F0DB0), found {scene_interval_done}')
+if smooth_lod_done != 4:
+    raise SystemExit(f'GT6_SMOOTH_LOD: expected four SmoothMesh LOD sites (func_001FB828 x2 + func_0021927C x2), found {smooth_lod_done}')
 if snd_lock_order_done != 3:
     raise SystemExit(f'GT6_SND_LOCK_ORDER: expected three lock-order sites (func_0090B288 x2 + func_0090ACAC), found {snd_lock_order_done}')
 if trace - traced:

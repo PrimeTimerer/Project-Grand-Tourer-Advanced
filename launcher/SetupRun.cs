@@ -326,7 +326,7 @@ namespace GT6Launcher
             }
             catch (Exception error)
             {
-                Note("failed: " + error.GetType().Name + ": " + error.Message);
+                Note("failed: " + error.GetType().Name + ": " + Private(error.Message));
                 return Failed;
             }
         }
@@ -511,6 +511,12 @@ namespace GT6Launcher
 
         [DllImport("kernel32.dll")]
         static extern bool AllocConsole();
+        [DllImport("kernel32.dll")]
+        static extern bool FreeConsole();
+        [DllImport("kernel32.dll")]
+        static extern bool GetConsoleMode(IntPtr input, out uint mode);
+        [DllImport("kernel32.dll")]
+        static extern bool SetConsoleMode(IntPtr input, uint mode);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll")]
@@ -531,19 +537,22 @@ namespace GT6Launcher
         }
 
         // Types a line into this process's console (the one RPCS3 attaches to and reads from).
-        static void TypeIntoConsole(string line)
+        static bool TypeIntoConsole(string line)
         {
             IntPtr input = CreateFileW("CONIN$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
             if (input == new IntPtr(-1))
-                return;
+                return false;
             try
             {
+                uint mode;
+                if (!GetConsoleMode(input, out mode) || !SetConsoleMode(input, mode & ~4u)) // ENABLE_ECHO_INPUT
+                    return false;
                 var records = new List<KeyRecord>();
                 foreach (char c in line + "\r")
                     for (int down = 1; down >= 0; down--)
                         records.Add(new KeyRecord { eventType = 1, keyDown = down, repeat = 1, virtualKey = (ushort)(c == '\r' ? 0x0D : 0), character = c });
                 int written;
-                WriteConsoleInputW(input, records.ToArray(), records.Count, out written);
+                return WriteConsoleInputW(input, records.ToArray(), records.Count, out written) && written == records.Count;
             }
             finally
             {
@@ -551,39 +560,182 @@ namespace GT6Launcher
             }
         }
 
-        // rpcs3 --decrypt <file>: writes <name>.elf / <name>.prx beside the file. A file that needs a licence key is
-        // asked for on a console: RPCS3 attaches to its parent's console (this agent's, on the hidden desktop) or opens
-        // one of its own, and reads the key there or from standard input - it is given both ways, and nowhere else.
-        static bool Decrypt(string tool, string file, string key)
+        // The two streams can finish after WaitForExit(timeout). Keep only filtered lines and bound
+        // the drain too, since a child of the tool may have inherited a write handle.
+        internal sealed class DiagnosticTail
         {
-            if (key != null)
-                AllocConsole();
-            var info = new ProcessStartInfo(Path.Combine(tool, "rpcs3.exe"), "--decrypt \"" + file + "\"")
+            readonly Queue<string> lines = new Queue<string>();
+            bool done;
+
+            internal void Receive(string line, string key)
             {
-                WorkingDirectory = tool, UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
-            };
-            using (Process process = Process.Start(info))
-            {
-                process.OutputDataReceived += delegate { };
-                process.ErrorDataReceived += delegate { };
-                process.BeginOutputReadLine();
-                process.BeginErrorReadLine();
-                if (key != null)
+                lock (lines)
                 {
-                    process.StandardInput.WriteLine(key);
-                    TypeIntoConsole(key);
-                }
-                process.StandardInput.Close();
-                if (!process.WaitForExit(180000))
-                {
-                    End(process);
-                    return false;
+                    if (line == null)
+                    {
+                        done = true;
+                        Monitor.PulseAll(lines);
+                        return;
+                    }
+                    string safe = SafeLine(line, key);
+                    if (safe.Length == 0)
+                        return;
+                    if (lines.Count == 10)
+                        lines.Dequeue();
+                    lines.Enqueue("    " + safe);
                 }
             }
-            string made = Path.ChangeExtension(file, file.EndsWith(".sprx", StringComparison.OrdinalIgnoreCase) ? ".prx" : ".elf");
-            for (int i = 0; i < 20 && !File.Exists(made); i++)
-                Thread.Sleep(150);
-            return File.Exists(made);
+
+            internal string Finish()
+            {
+                lock (lines)
+                {
+                    if (!done)
+                        Monitor.Wait(lines, 500);
+                    return string.Join("\r\n", lines.ToArray());
+                }
+            }
+        }
+
+        static void RemoveToolLogs(string tool)
+        {
+            foreach (string name in new[] { "RPCS3.log", "RPCS3.log.gz" })
+                for (int attempt = 0; attempt < 5; attempt++)
+                {
+                    try
+                    {
+                        File.Delete(Path.Combine(tool, "log", name));
+                        break;
+                    }
+                    catch (DirectoryNotFoundException)
+                    {
+                        break; // No log directory was created.
+                    }
+                    catch (Exception)
+                    {
+                        if (attempt == 4)
+                            Note("could not remove temporary " + name);
+                        else
+                            Thread.Sleep(75);
+                    }
+                }
+        }
+
+        // The pinned GUI tool reopens CONIN$ after attaching. Keep the redirected pipe for
+        // startup paths that use it. Only type into a console allocated by this agent.
+        static bool Decrypt(string tool, string file, string key, int timeoutMs = 180000)
+        {
+            var watch = Stopwatch.StartNew();
+            var output = new DiagnosticTail();
+            var error = new DiagnosticTail();
+            bool ownConsole = false, queued = false, pipe = false, timeout = false, source = false;
+            long bytes = -1;
+            string reason = "start", exit = "unavailable", stdout = "", stderr = "";
+            bool success = false;
+            try
+            {
+                var input = new FileInfo(file);
+                source = input.Exists;
+                if (!source)
+                {
+                    reason = "missing source";
+                    return false;
+                }
+                bytes = input.Length;
+                string made = Path.ChangeExtension(file, file.EndsWith(".sprx", StringComparison.OrdinalIgnoreCase) ? ".prx" : ".elf");
+                // Both setup steps supply a new work directory. Never accept or delete an old result.
+                if (File.Exists(made))
+                {
+                    reason = "pre-existing output";
+                    return false;
+                }
+                ownConsole = key != null && AllocConsole();
+                var info = new ProcessStartInfo(Path.Combine(tool, "rpcs3.exe"), "--decrypt \"" + file + "\"")
+                {
+                    WorkingDirectory = tool, UseShellExecute = false, CreateNoWindow = true,
+                    RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
+                };
+                using (Process process = Process.Start(info))
+                {
+                    try
+                    {
+                        process.OutputDataReceived += delegate(object sender, DataReceivedEventArgs e) { output.Receive(e.Data, key); };
+                        process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { error.Receive(e.Data, key); };
+                        process.BeginOutputReadLine();
+                        process.BeginErrorReadLine();
+                        queued = ownConsole && TypeIntoConsole(key);
+                        try
+                        {
+                            using (StreamWriter writer = process.StandardInput)
+                            {
+                                if (key != null)
+                                    writer.WriteLine(key);
+                            }
+                            pipe = true;
+                        }
+                        catch (IOException)
+                        {
+                            // Reopening stdin on CONIN$ can close the read end of the pipe.
+                        }
+                        timeout = !process.WaitForExit(timeoutMs);
+                    }
+                    finally
+                    {
+                        if (!process.HasExited)
+                            End(process);
+                        watch.Stop();
+                        if (process.HasExited)
+                        {
+                            int code = process.ExitCode;
+                            exit = code.ToString(CultureInfo.InvariantCulture) + " (0x" + unchecked((uint)code).ToString("X8") + ")";
+                        }
+                        stdout = output.Finish();
+                        stderr = error.Finish();
+                    }
+                    if (timeout || process.ExitCode != 0)
+                    {
+                        reason = timeout ? "timeout" : "nonzero exit";
+                        return false;
+                    }
+                }
+                // The CLI can exit zero even if no file was written.
+                for (int i = 0; i < 20 && !File.Exists(made); i++)
+                    Thread.Sleep(150);
+                var result = new FileInfo(made);
+                reason = result.Exists ? "empty output" : "missing output";
+                success = result.Exists && result.Length > 0;
+                return success;
+            }
+            catch (Exception ex)
+            {
+                reason = ex.GetType().Name;
+                return false;
+            }
+            finally
+            {
+                try
+                {
+                    if (!success)
+                    {
+                        Note("decrypt: " + reason + ", exit=" + exit + ", elapsed_s=" + watch.Elapsed.TotalSeconds.ToString("0.000", CultureInfo.InvariantCulture) +
+                            ", timeout=" + timeout + ", source=" + source + ", bytes=" + bytes + ", console=" + ownConsole + ", queued=" + queued + ", pipeClosed=" + pipe);
+                        if (stdout.Length > 0) Note("decrypt stdout:\r\n" + stdout);
+                        if (stderr.Length > 0) Note("decrypt stderr:\r\n" + stderr);
+                        string tail = Tail(Log(tool), key);
+                        if (tail.Length > 0) Note("decrypt RPCS3.log:\r\n" + tail);
+                    }
+                }
+                catch (Exception)
+                {
+                    Note("decrypt: tool log unavailable");
+                }
+                finally
+                {
+                    if (ownConsole)
+                        FreeConsole();
+                    RemoveToolLogs(tool);
+                }
+            }
         }
 
         // [GT6 0142] The titles and texts of the windows on this (hidden) desktop: RPCS3's, and those of the second
@@ -618,36 +770,54 @@ namespace GT6Launcher
         // The last lines of RPCS3's log for setup.log: its own messages only (they begin with a middle dot; the settings
         // it prints at a boot do not), no line that names a licence or a console identifier or gives a key, and none
         // with 32 hex digits in a row; the user's own folder out of the paths.
-        static string Tail(string log)
+        internal static string Tail(string log, string key = null)
         {
             string[] lines = log.Replace("\r", "").Split('\n');
             var kept = new List<string>();
             for (int i = lines.Length - 1; i >= 0 && kept.Count < 30; i--)
             {
                 string line = lines[i];
-                if (!line.StartsWith("·", StringComparison.Ordinal) ||
-                    Regex.IsMatch(line, @"KLIC|PSID|IDPS|console.?id|licen[cs]e|\.rap\b|\bkey\b[^/\\]{0,3}(0x)?[0-9A-Fa-f]{8}|[0-9A-Fa-f]{32}", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant))
+                if (!line.StartsWith("·", StringComparison.Ordinal))
                     continue;
-                kept.Insert(0, "    " + Private(line.Length > 260 ? line.Substring(0, 260) : line));
+                string safe = SafeLine(line, key);
+                if (safe.Length > 0)
+                    kept.Insert(0, "    " + safe);
             }
             return string.Join("\r\n", kept.ToArray());
+        }
+
+        // Inspect the entire line before clipping it. A value crossing the display limit
+        // must not leave a prefix in setup.log.
+        internal static string SafeLine(string line, string key)
+        {
+            if (string.IsNullOrWhiteSpace(line) || line.Length > 4096 ||
+                (!string.IsNullOrEmpty(key) && line.IndexOf(key, StringComparison.OrdinalIgnoreCase) >= 0))
+                return "";
+            string safe = Private(line);
+            return safe.Length > 260 ? safe.Substring(0, 260) : safe;
         }
 
         static string Private(string text)
         {
             try
             {
-                string home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-                if (!string.IsNullOrEmpty(home))
-                    text = Regex.Replace(text, Regex.Escape(home), "%USERPROFILE%", RegexOptions.IgnoreCase);
-                string user = Environment.UserName;
-                if (!string.IsNullOrEmpty(user) && user.Length >= 3)
-                    text = Regex.Replace(text, @"(?<![A-Za-z0-9])" + Regex.Escape(user) + @"(?![A-Za-z0-9])", "%USERNAME%", RegexOptions.IgnoreCase);
+                const RegexOptions options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+                if (Regex.IsMatch(text, @"KLIC|PSID|IDPS|console.?id|licen[cs]e|\.rap\b|\bkey\b|[0-9a-f]{32}", options) ||
+                    Regex.IsMatch(Regex.Replace(text, @"[\s:._-]", ""), @"[0-9a-f]{32}", options))
+                    return "";
+                text = Regex.Replace(text, @"%(USERPROFILE|USERNAME)%", "[...]", options);
+                foreach (string home in new[] { Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), Environment.GetEnvironmentVariable("USERPROFILE") })
+                    if (!string.IsNullOrEmpty(home))
+                        text = Regex.Replace(text, Regex.Escape(home).Replace(@"\\", @"[\\/]"), "[...]", options);
+                foreach (string user in new[] { Environment.UserName, Environment.GetEnvironmentVariable("USERNAME") })
+                    if (!string.IsNullOrEmpty(user))
+                        text = Regex.Replace(text, Regex.Escape(user), "[...]", options);
+                return text;
             }
             catch (Exception)
             {
+                return "";
             }
-            return text;
         }
 
         // The licence key of the main executable: the game's loader hands it to the system when it asks whether the
@@ -668,9 +838,10 @@ namespace GT6Launcher
             bool ended = false, refused = false;
             int exitCode = 0;
             double seconds = 0;
-            Process process = Start(tool, "--no-gui \"" + loader + "\"");
+            Process process = null;
             try
             {
+                process = Start(tool, "--no-gui \"" + loader + "\"");
                 var watch = Stopwatch.StartNew();
                 long size = -1;
                 double grew = 0;
@@ -729,15 +900,18 @@ namespace GT6Launcher
             }
             finally
             {
-                End(process);
-            }
-            try
-            {
-                File.Delete(Path.Combine(tool, "log", "RPCS3.log"));   // the line with the key goes with it
-                File.Delete(Path.Combine(tool, "log", "RPCS3.log.gz"));
-            }
-            catch (Exception)
-            {
+                try
+                {
+                    if (process != null)
+                    {
+                        End(process);
+                        process.Dispose();
+                    }
+                }
+                finally
+                {
+                    RemoveToolLogs(tool);
+                }
             }
             if (key == null)
             {

@@ -1,5 +1,5 @@
 // Self-test checks invoked by --selftest (Core.cs:Program.SelfTest).
-// Keeps all test artifacts inside a temporary directory and deletes it before returning.
+// Keeps test artifacts in a temporary directory. Set GT6_SELFTEST_KEEP=1 to retain it for inspection.
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -27,6 +27,7 @@ namespace GT6Launcher
                 TestBakedPdipfsDetection(root);
                 TestDiagnosis0xC0000409();
                 TestSetupLogRotationOnRetry(root);
+                TestDecryptDiagnostics();
                 TestMergeErrorFormattingAndRecovery(root);
                 TestMergeRunEnvironment();
                 TestMergeFailureTailAndEventViewer(root);
@@ -38,13 +39,46 @@ namespace GT6Launcher
             {
                 try
                 {
-                    if (Directory.Exists(root))
+                    if (Environment.GetEnvironmentVariable("GT6_SELFTEST_KEEP") != "1" && Directory.Exists(root))
                         Directory.Delete(root, true);
                 }
                 catch (Exception)
                 {
                 }
             }
+        }
+
+        static void TestDecryptDiagnostics()
+        {
+            string sample = Guid.NewGuid().ToString("N");
+            string other = Guid.NewGuid().ToString("N");
+            foreach (string line in new[] { "KLiC=0x" + sample, "IDPS", "psid", "file.rap", "license",
+                "a" + other.ToUpperInvariant() + "b", new string('x', 250) + other, other.Insert(16, "-") })
+                Check(SetupAgent.SafeLine(line, sample) == "", "sensitive tool output must be omitted before clipping");
+            Check(SetupAgent.SafeLine("prefix ProbeValue suffix", "probevalue") == "", "explicit value must be suppressed");
+            string tail = SetupAgent.Tail("configuration\n\u00b7 " + sample + "\n\u00b7 error 17\n");
+            Check(tail.StartsWith("    \u00b7", StringComparison.Ordinal) && !tail.Contains("\n") && !tail.Contains(sample),
+                "only a safe message from the tool log may survive");
+            string saved = Environment.GetEnvironmentVariable("USERNAME");
+            try
+            {
+                Environment.SetEnvironmentVariable("USERNAME", "qZ");
+                Check(SetupAgent.SafeLine("prefixQzsuffix", null).IndexOf("qz", StringComparison.OrdinalIgnoreCase) < 0,
+                    "even short account names must be filtered inside another word");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("USERNAME", saved);
+            }
+            var stream = new SetupAgent.DiagnosticTail();
+            stream.Receive("oldest", null);
+            for (int i = 0; i < 10; i++)
+                stream.Receive(new string('z', 300), null);
+            stream.Receive(other, null);
+            stream.Receive(null, null);
+            string[] kept = stream.Finish().Split('\n');
+            Check(kept.Length == 10 && kept[0].Trim().Length == 260 && !kept[9].Contains(other),
+                "redirected output must retain at most ten clipped, safe lines");
         }
 
         static void TestBatSetParsing(string root)

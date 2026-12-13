@@ -31,6 +31,7 @@
  */
 #pragma once
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 
 namespace {
@@ -127,6 +128,88 @@ extern "C" int gt6_scene_interval(int game)
     return game;
 }
 extern "C" int gt6_scene_interval_game(void) { return (int)g_gt6_scene_interval_game; }
+
+/* [GT6 0275] Issue #73: dynamic SmoothMesh LOD budget & floor protection.
+ *
+ * GT6 updates two dynamic SmoothMesh LOD divisors y (1/y scales G0 at 0x0171080C):
+ *   - func_001FB828 -> 0x016D1340 (global / Showroom / Dealership, range [1, 25])
+ *   - func_0021927C -> Q+0x344    (scene / Race / Replay,          range [1, 10])
+ * Both compute w = (W * 0.95) / (I / H) where I = *(graphics_root + 0x1C).
+ *
+ * Two compounding effects crushed car tessellation on PC:
+ *   1. [GT6 0145] maps I=2 -> 1 for 60 FPS Showroom/Replays, halving the frame
+ *      budget threshold from 35.12 ms to 17.56 ms so even 55 FPS slammed y -> 25
+ *      (25x lower SmoothMesh gain G0: 29.83 -> 1.19).
+ *   2. Even at I=2, a single scene-load hitch (269 ms) or 28.5 FPS close-up
+ *      (35.27 ms > 35.12 ms) trapped y at 10..22 (G0 = 1.36..2.92 vs PS3 29.83).
+ *
+ * Fix:
+ *   - gt6_smooth_lod_interval() restores the game's original interval (2) for
+ *     the I/H denominator whenever gt6_scene_interval() mapped 2 -> 1.
+ *   - gt6_smooth_lod_clamp() keeps y <= max_y after both updates:
+ *       GT6_SMOOTH_LOD unset / "full" / "1": max_y = 1.0 (full PS3 SmoothMesh)
+ *       GT6_SMOOTH_LOD="auto" / "game" / "0": dynamic (no clamp, corrected I)
+ *       GT6_SMOOTH_LOD=<float >= 1.0>: custom ceiling on y (e.g. 2.0)
+ */
+namespace {
+struct Gt6SmoothLodConfig {
+    float max_y;   /* 0.0f = dynamic (no clamp), >= 1.0f = ceiling on y */
+    Gt6SmoothLodConfig() : max_y(1.0f) {
+        const char* v = getenv("GT6_SMOOTH_LOD");
+        if (!v || !*v) return;
+        if (_stricmp(v, "auto") == 0 || _stricmp(v, "game") == 0 ||
+            (v[0] == '0' && v[1] == '\0')) {
+            max_y = 0.0f;
+            return;
+        }
+        if (_stricmp(v, "full") == 0) {
+            max_y = 1.0f;
+            return;
+        }
+        char* end = nullptr;
+        const double parsed = strtod(v, &end);
+        if (end != v && *end == '\0' && std::isfinite(parsed) && parsed >= 1.0)
+            max_y = (float)parsed;
+    }
+};
+
+const Gt6SmoothLodConfig& gt6_smooth_lod_config()
+{
+    static const Gt6SmoothLodConfig cfg;
+    return cfg;
+}
+} // namespace
+
+extern "C" int gt6_smooth_lod_interval(int interval)
+{
+    const int game = (int)g_gt6_scene_interval_game;
+    if (interval == 1 && game == 2 && gt6_frame_timing_config().own)
+        return 2;
+    return interval;
+}
+
+extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
+{
+    const float max_y = gt6_smooth_lod_config().max_y;
+    if (max_y <= 0.0f || !peek_ok(ea, 4))
+        return;
+    const uint32_t raw = vm_read32(ea);
+    float y = 1.0f;
+    memcpy(&y, &raw, 4);
+    if (!std::isfinite(y) || y > max_y) {
+        const float out_f = (!std::isfinite(y) || max_y < 1.0f) ? 1.0f : max_y;
+        uint32_t out_raw = 0;
+        memcpy(&out_raw, &out_f, 4);
+        vm_write32(ea, out_raw);
+        static volatile LONG reported_mask = 0;
+        const LONG bit = (kind == 0) ? 1L : 2L;
+        if ((InterlockedOr(&reported_mask, bit) & bit) == 0) {
+            fprintf(stderr, "[gt6-smooth-lod] clamped %s dynamic SmoothMesh LOD divisor y=%.2f -> %.2f "
+                    "(GT6_SMOOTH_LOD=auto restores dynamic scaling)\n",
+                    kind == 0 ? "global/showroom" : "scene/race", y, out_f);
+        }
+    }
+}
 
 extern "C" void gt6_render_wait_target(ppu_context* ctx)
 {
