@@ -1,0 +1,725 @@
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -312,6 +312,17 @@
+     }
+ }
+ 
++static inline void rsx_draw_word(rsx_dispatch* rsx, u32 method, u32 arg)
++{
++    const u32 first = arg & 0xFFFFFFu, count = (arg >> 24) + 1u;
++    if (method == M_VB_VERTEX_BATCH) {
++        if (rsx->sink.draw_arrays)
++            rsx->sink.draw_arrays(rsx->sink.user, rsx, first, count);
++    } else if (rsx->sink.draw_index_array) {
++        rsx->sink.draw_index_array(rsx->sink.user, rsx, first, count);
++    }
++}
++
+ void rsx_dispatch_method(rsx_dispatch* rsx, u32 method, u32 arg)
+ {
+     method &= 0xFFFFC;
+@@ -458,15 +469,8 @@
+         break;
+ 
+     case M_VB_VERTEX_BATCH:
+-        if (rsx->sink.draw_arrays)
+-            rsx->sink.draw_arrays(rsx->sink.user, rsx,
+-                                  arg & 0xFFFFFF, (arg >> 24) + 1);
+-        break;
+-
+     case M_VB_INDEX_BATCH:
+-        if (rsx->sink.draw_index_array)
+-            rsx->sink.draw_index_array(rsx->sink.user, rsx,
+-                                       arg & 0xFFFFFF, (arg >> 24) + 1);
++        rsx_draw_word(rsx, method, arg);
+         break;
+ 
+     case M_GCM_FLIP_HEAD_0:
+@@ -524,6 +528,18 @@
+         ready = 1;
+     }
+     const u8* w = (const u8*)be_words;
++    /* Fixed draw methods never upload constants or emit immediate
++     * vertices. Keep every register update visible to its own callback. */
++    if (!incrementing && (method == M_VB_VERTEX_BATCH || method == M_VB_INDEX_BATCH)) {
++        for (u32 j = 0; j < count; ++j) {
++            g_rsx_run_stat[rsx->in_begin_end ? 3 : 4]++;
++            const u32 arg = rsx_run_word(w, j);
++            rsx->seen[method >> 2]++;
++            rsx->regs[method >> 2] = arg;
++            rsx_draw_word(rsx, method, arg);
++        }
++        return;
++    }
+     u32 i = 0;
+     while (i < count) {
+         u32 m = incrementing ? method + i * 4u : method;
+diff --git a/libs/video/rsx_draw_batches.h b/libs/video/rsx_draw_batches.h
+--- a/libs/video/rsx_draw_batches.h
++++ b/libs/video/rsx_draw_batches.h
+@@ -10,6 +10,18 @@
+ #ifndef RSX_DRAW_BATCH_REALLOC
+ #define RSX_DRAW_BATCH_REALLOC realloc
+ #endif
++
++/* Extend a homogeneous BEGIN/END stream without changing packet accounting.
++ * Widen both endpoints so wrapped guest offsets cannot appear adjacent. */
++static inline int rsx_draw_batch_extend(rsx_draw_batch* data, u32 count, u32 first, u32 vertices)
++{
++    if (!data || !count || !vertices) return 0;
++    rsx_draw_batch* last = data + count - 1u;
++    if (!last->count || (u64)last->first + last->count != first ||
++        (u64)first + vertices > UINT32_MAX) return 0;
++    last->count += vertices;
++    return 1;
++}
+ 
+ /* Failure leaves the pointer, live count, capacity and existing spans intact.
+  * The sink must mark the whole primitive incomplete rather than draw a prefix. */
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1165,8 +1165,13 @@
+         if (gamma_masks && gamma_masks[tex_unit] && !(w0 & (1u << 21)) &&
+             (opcode == OP_TEX || opcode == OP_TXP || opcode == OP_TXB || opcode == OP_TXL || opcode == OP_TXD)) {
+             char sample[sizeof rhs]; memcpy(sample, rhs, sizeof sample);
+-            const int length = snprintf(rhs, sizeof rhs, "_rsx_gamma_input(%s, %uu)",
+-                                        sample, gamma_masks[tex_unit] & 15u);
++            /* fp_alpha.w is an exact integer mask of native sRGB views.
++             * A surface alias on the same program may still be linear. */
++            const int length = buffered && (gamma_masks[tex_unit] & RSX_FP_GAMMA_VIEW)
++                ? snprintf(rhs, sizeof rhs, "_rsx_gamma_input(%s, (((uint)fp_alpha.w & %uu) ? 0u : 7u))",
++                           sample, 1u << tex_unit)
++                : snprintf(rhs, sizeof rhs, "_rsx_gamma_input(%s, %uu)",
++                           sample, gamma_masks[tex_unit] & 15u);
+             if (length < 0 || (size_t)length >= sizeof rhs) return -1;
+         }
+         /* Texture sign expansion (RPCS3 _process_texel). A unit whose
+@@ -1506,7 +1511,7 @@
+     if (strstr(o.p, "_rsx_pow("))
+         out_puts(&p, "float _rsx_pow(float a, float b) { float e = b * log2(clamp(a, 1e-35, 3.4e38)); return (a > 0.0 && e >= -126.0) ? exp2(min(e, 60.0)) : 0.0; }\n");
+     if (strstr(o.p, "_rsx_nrm("))
+-        out_puts(&p, "float4 _rsx_nrm(float3 v) { float d = dot(v, v); return float4((d > 0.0 && d <= 3.4e38) ? v * rsqrt(max(d, 1e-35)) : (float3)0.0, 1.0); }\n");
++        out_puts(&p, "float4 _rsx_nrm(float3 v) { float d = dot(v, v); float3 n = (d > 0.0 && d <= 3.4e38) ? v * rsqrt(max(d, 1e-35)) : (float3)0.0; return n.xyzz; }\n");
+     /* NV40 pack/unpack. A packed word travels on in a float's bits, so the
+      * packs bitcast and the unpacks bitcast back; the sRGB forms follow
+      * RPCS3's _builtin_pkg/_builtin_upg (linear_to_srgb, srgb_to_linear).
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -11,6 +11,9 @@
+ 
+ #ifndef PS3RECOMP_RSX_FP_DECOMPILER_H
+ #define PS3RECOMP_RSX_FP_DECOMPILER_H
++
++/* Live buffered programs may select an sRGB view at bind time. */
++#define RSX_FP_GAMMA_VIEW 0x80u
+ 
+ #include "ps3emu/ps3types.h"
+ 
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -180,6 +180,7 @@
+ #include "rsx_surface_key_index.h"
+ #include "rsx_texture_watch_policy.h"
+ #include "rsx_live_texture_metadata.h"
++#include "rsx_live_srgb.h"
+ #include <sys/stat.h>
+ 
+ #pragma comment(lib, "d3d12.lib")
+@@ -273,7 +274,8 @@
+ /* [GT6 0192] one opaque-black texel: what a cleared display buffer's first texel holds (see ld_null_tex_at_display) */
+ #define SRV_BLACK_OPAQUE (SRV_VERTEX_PULL + 1)
+ #define SRV_BLACK_CUBE   (SRV_VERTEX_PULL + 2)
+-#define SRV_CPU_HEAP_SLOTS (SRV_VERTEX_PULL + 3)
++#define SRV_GAMMA_BASE (SRV_VERTEX_PULL + 3)
++#define SRV_CPU_HEAP_SLOTS (SRV_GAMMA_BASE + MAX_TEXTURES)
+ #define SRV_TABLE_SIZE   16
+ _Static_assert(SRV_TABLE_SIZE == RSX_SRV_MEMO_WIDTH, "SRV memo width");
+ #define LD_DRAW_SURFACE_CAP (RSX_DSP_NUM_TEXTURES + RSX_DSP_NUM_VERTEX_TEXTURES)
+@@ -1071,7 +1073,7 @@
+     u32 vp_start, vp_instrs;
+     u32 fp_location, fp_offset, fp_size, fp_control;
+     u32 cube_mask, vtex_mask, txl_mask;
+-    u32 depth_unnorm_mask, shadow_unnorm_mask;
++    u32 depth_unnorm_mask, shadow_unnorm_mask, gamma_view_units;
+     u32 input_mask, input_stride;
+     u32 packed_offsets;
+ } ld_pso_metadata;
+@@ -2560,7 +2562,14 @@
+ }
+ static void srv_write(u32 slot, ID3D12Resource* tex)
+ {
+-    LDD_CreateShaderResourceView(tex, NULL, srv_cpu_write(slot));
++    D3D12_RESOURCE_DESC rd;
++    tex->lpVtbl->GetDesc(tex, &rd);
++    D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
++    view.Format = rsx_color_linear(rd.Format);
++    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    view.Texture2D.MipLevels = (UINT)-1;
++    LDD_CreateShaderResourceView(tex, view.Format == rd.Format ? NULL : &view, srv_cpu_write(slot));
+ }
+ static void srv_write_zdepth(u32 slot, ID3D12Resource* tex)
+ {
+@@ -3571,6 +3580,9 @@
+ #endif
+ #if defined(__SSE4_1__)
+ #include <smmintrin.h>
++#if defined(__AVX2__)
++#include <immintrin.h>
++#endif
+ #endif
+ static int ld_texel_rows_on(void)
+ {
+@@ -3961,8 +3973,8 @@
+     D3D12_RESOURCE_DESC rd = {0};
+     rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+     rd.Width = lv[0].w; rd.Height = lv[0].h; rd.DepthOrArraySize = 1;
+-    rd.MipLevels = (u16)n; rd.Format = fmt; rd.SampleDesc.Count = 1;
+-    ID3D12Resource* tex = ld_tex_reuse_take(D3D12_RESOURCE_DIMENSION_TEXTURE2D, fmt, lv[0].w, lv[0].h, 1, n);
++    rd.MipLevels = (u16)n; rd.Format = rsx_color_storage(fmt); rd.SampleDesc.Count = 1;
++    ID3D12Resource* tex = ld_tex_reuse_take(D3D12_RESOURCE_DIMENSION_TEXTURE2D, rd.Format, lv[0].w, lv[0].h, 1, n);
+     const int reused = tex != NULL && !g_tex_pool_took;
+     if (!tex && FAILED(ld_tex_create_committed(&hp, &rd, &tex)))
+         return NULL;
+@@ -4003,8 +4015,8 @@
+     D3D12_RESOURCE_DESC rd = {0};
+     rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+     rd.Width = lv[0].w; rd.Height = lv[0].h; rd.DepthOrArraySize = 6;
+-    rd.MipLevels = (u16)n_mips; rd.Format = fmt; rd.SampleDesc.Count = 1;
+-    ID3D12Resource* tex = ld_tex_reuse_take(D3D12_RESOURCE_DIMENSION_TEXTURE2D, fmt, lv[0].w, lv[0].h, 6, n_mips);
++    rd.MipLevels = (u16)n_mips; rd.Format = rsx_color_storage(fmt); rd.SampleDesc.Count = 1;
++    ID3D12Resource* tex = ld_tex_reuse_take(D3D12_RESOURCE_DIMENSION_TEXTURE2D, rd.Format, lv[0].w, lv[0].h, 6, n_mips);
+     const int reused = tex != NULL && !g_tex_pool_took;      /* refreshed in place: the cache still owns it [GT6 0036] */
+     if (!tex && FAILED(ld_tex_create_committed(&hp, &rd, &tex)))
+         return NULL;
+@@ -4055,8 +4067,8 @@
+     D3D12_RESOURCE_DESC rd = {0};
+     rd.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+     rd.Width = lv[0].w; rd.Height = lv[0].h; rd.DepthOrArraySize = (u16)lv[0].d;
+-    rd.MipLevels = (u16)n_mips; rd.Format = fmt; rd.SampleDesc.Count = 1;
+-    ID3D12Resource* tex = ld_tex_reuse_take(D3D12_RESOURCE_DIMENSION_TEXTURE3D, fmt,
++    rd.MipLevels = (u16)n_mips; rd.Format = rsx_color_storage(fmt); rd.SampleDesc.Count = 1;
++    ID3D12Resource* tex = ld_tex_reuse_take(D3D12_RESOURCE_DIMENSION_TEXTURE3D, rd.Format,
+                                             lv[0].w, lv[0].h, lv[0].d, n_mips);
+     const int reused = tex != NULL && !g_tex_pool_took;
+     if (!tex &&
+@@ -5459,6 +5471,8 @@
+             const LONGLONG tds_t0 = ld_tds_t0();
+             rsx_typed_texture_decode(payload[count], input, mw, mh, pitch, linear,
+                 log2_u32(pw), log2_u32(ph), bordered && !linear ? 4u : 0u, format);
++            if (format->dxgi == DXGI_FORMAT_R8G8B8A8_UNORM)
++                rsx_color_argb_to_rgba(payload[count], (size_t)mw * mh);
+             /* rsx_typed_texture_decode: 8-bit linear rows = memcpy (C), everything else a per-texel loop (G) */
+             ld_tds_conv((linear && format->component_bytes == 1) ? 'C' : 'G', tds_t0);
+             levels[count].w = mw; levels[count].h = mh;
+@@ -5824,13 +5838,42 @@
+     return result;
+ }
+ 
++/* Keep a second CPU view for eligible formats. The existing table memo
++ * tracks both slots independently, including replacement and reuse. */
++static u8 g_ld_srgb_view[MAX_TEXTURES];
+ static void write_texture_srv(u32 index, const texcache_t* entry)
+ {
++    D3D12_RESOURCE_DESC rd;
++    entry->tex->lpVtbl->GetDesc(entry->tex, &rd);
++    const DXGI_FORMAT srgb = rsx_color_srgb(rd.Format);
++    g_ld_srgb_view[index] = srgb != DXGI_FORMAT_UNKNOWN;
++    if (g_ld_srgb_view[index]) {
++        D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
++        view.Format = srgb;
++        view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++        if ((entry->format & 0x9Fu) == 0x9Eu)
++            view.Shader4ComponentMapping = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0, 1, 2, 5);
++        if (entry->volume) {
++            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE3D;
++            view.Texture3D.MipLevels = (UINT)-1;
++        } else if (entry->cubemap) {
++            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
++            view.TextureCube.MipLevels = (UINT)-1;
++        } else {
++            view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++            view.Texture2D.MipLevels = (UINT)-1;
++        }
++        LDD_CreateShaderResourceView(entry->tex, &view, srv_cpu_write(SRV_GAMMA_BASE + index));
++    }
+     rsx_typed_texture typed;
+     if (!entry->volume && ld_typed_textures_on() &&
+         rsx_typed_texture_format(entry->format, &typed)) {
+         D3D12_SHADER_RESOURCE_VIEW_DESC desc = {0};
+         desc.Format = typed.dxgi;
++        if (typed.dxgi == DXGI_FORMAT_R8G8B8A8_UNORM) {
++            if (typed.argb[0] == 0u) typed.argb[0] = 3u;
++            typed.argb[1] = 0u; typed.argb[2] = 1u; typed.argb[3] = 2u;
++        }
+         desc.Shader4ComponentMapping = rsx_typed_texture_mapping(&typed, entry->format, entry->remap);
+         if (entry->cubemap) {
+             desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+@@ -13535,7 +13578,7 @@
+     int buffered;
+     u64 seed, key;
+     u32 units;                         /* rsx_fp_texture_units */
+-    u32 gamma_units, expand_units;     /* colour-state consumers, computed once per program */
++    u32 gamma_units, expand_units, bx2_units;     /* colour-state consumers, computed once per program */
+     u32 shadow_units;                  /* units using only supported TEX/TXP comparisons */
+     u32 n_const;                       /* inline constant slots; UINT32_MAX = not listed (too many, or malformed) */
+     u16 const_at[LD_FP_MEMO_CONSTS];   /* their places in 16-byte units (rsx_fp_constant_places) */
+@@ -13719,6 +13762,7 @@
+         m->loc = loc; m->off = off; m->seed = seed; m->buffered = buffered; m->key = key;
+         m->units = rsx_fp_texture_units(fp_uc, size);
+         rsx_live_texture_program_masks(fp_uc, size, &m->gamma_units, &m->expand_units);
++        m->bx2_units = rsx_fp_texture_bx2_units(fp_uc, size);
+         m->shadow_units = rsx_fp_shadow_texture_units(fp_uc, size);
+         const int places = rsx_fp_constant_places(fp_uc, size, m->const_at, LD_FP_MEMO_CONSTS);
+         m->n_const = places < 0 ? UINT32_MAX : (u32)places;
+@@ -13770,6 +13814,7 @@
+         m->loc = loc; m->off = off; m->seed = seed; m->buffered = buffered; m->key = key;
+         m->units = rsx_fp_texture_units(fp_uc, size);
+         rsx_live_texture_program_masks(fp_uc, size, &m->gamma_units, &m->expand_units);
++        m->bx2_units = rsx_fp_texture_bx2_units(fp_uc, size);
+         m->shadow_units = rsx_fp_shadow_texture_units(fp_uc, size);
+         const int places = rsx_fp_constant_places(fp_uc, size, m->const_at, LD_FP_MEMO_CONSTS);
+         m->n_const = places < 0 ? UINT32_MAX : (u32)places;
+@@ -14228,6 +14273,8 @@
+     const int shadow_metadata = ld_shadow_compare_on() && ld_fp_constants_buffered();
+     const u32 shadow_program_units = fm ? fm->shadow_units :
+         rsx_fp_shadow_texture_units(fp_uc, fp_size);
++    const u32 bx2_units = fm ? fm->bx2_units : rsx_fp_texture_bx2_units(fp_uc, fp_size);
++    u32 gamma_view_units = 0;
+     u32 color_units = 0;
+     const int color_metadata = ld_texture_metadata_on() && ld_fp_constants_buffered();
+     /* Units bound to a 3D texture that the program samples: declared Texture3D and read with three coordinates
+@@ -14277,6 +14324,10 @@
+               if (!(expand_program_units & (1u << uu))) expand = 0;
+               ld_texture_metadata_note(uu, &ut, gamma, expand, fp_off);
+               if (color_metadata) {
++                  if (rsx_native_gamma_candidate(gamma, ut.remap, ut.filter, bx2_units & (1u << uu))) {
++                      gamma |= RSX_FP_GAMMA_VIEW;
++                      gamma_view_units |= 1u << uu;
++                  }
+                   gamma_masks[uu] = gamma; expand_masks[uu] = expand;
+                   if (gamma || expand) color_units |= 1u << uu;
+               }
+@@ -14538,7 +14589,7 @@
+             &packed_payload, sizeof(packed_payload), key);
+     }
+     if (vertex_pull) {
+-        const u32 pull_tag = 0x314C5056u; /* VPL1: raw t19 / SV_VertexID, no IA */
++        const u32 pull_tag = 0x324C5056u; /* VPL2: raw t19 / SV_VertexID, no IA */
+         key = fnv1a(&pull_tag, sizeof(pull_tag), key);
+     }
+     const u64 cen_layout = key;
+@@ -14564,6 +14615,7 @@
+     g_ld_current_pso.vtex_mask = vtex_mask;
+     g_ld_current_pso.depth_unnorm_mask = depth_unnorm_mask;
+     g_ld_current_pso.shadow_unnorm_mask = shadow_unnorm_mask;
++    g_ld_current_pso.gamma_view_units = gamma_view_units;
+     g_ld_current_pso.txl_mask = txl_mask;
+     g_ld_current_pso.input_mask =
+         masked_layout ? masked_layout->mask : 0xFFFFu;
+@@ -15495,7 +15547,7 @@
+             break;
+         case RSX_VTX_TYPE_SNORM16: {
+             const s16 v = (s16)((p[c * 2] << 8) | p[c * 2 + 1]);
+-            out[c] = v / 32767.0f;
++            out[c] = (v + 0.5f) / 32767.5f;
+             break;
+         }
+         case RSX_VTX_TYPE_SINT16: {
+@@ -15509,9 +15561,9 @@
+             s32 x = (s32)(w & 0x7FF);          if (x & 0x400) x -= 0x800;
+             s32 y = (s32)((w >> 11) & 0x7FF); if (y & 0x400) y -= 0x800;
+             s32 z = (s32)((w >> 22) & 0x3FF); if (z & 0x200) z -= 0x400;
+-            out[0] = (float)x / 1023.0f;
+-            out[1] = (float)y / 1023.0f;
+-            out[2] = (float)z / 511.0f;
++            out[0] = (float)(x * 32) / 32767.0f;
++            out[1] = (float)(y * 32) / 32767.0f;
++            out[2] = (float)(z * 64) / 32767.0f;
+             out[3] = 1.0f;
+             return 1;
+         }
+@@ -17270,6 +17322,21 @@
+     if (on < 0) { const char* e = getenv("LD_VS_ARRAYS"); on = e && *e == '1'; }
+     return on;
+ }
++/* A draw waiting on any requested block cannot use this slab. Do not
++ * consume write-watch state or certify the epoch here: a later draw, even
++ * one using a different block this frame, still needs full validation. */
++static int ld_vs_pending(const ld_vs_slab* s, u32 vmin, u32 vmax, u32 frame)
++{
++    if (!s->wait_fence || !s->n_conv || s->n_conv == LD_VS_NSUB(s)) return 0;
++    const u32 first = (vmin - s->lo) / LD_VS_SUB;
++    const u32 last = (vmax - s->lo) / LD_VS_SUB;
++    for (u32 c = first; c <= last; ++c) {
++        if ((s->wait[c >> 6] & (1ull << (c & 63u))) &&
++            (int)(frame - LD_VS_WHEN(s)[c]) < 0) return 1;
++    }
++    return 0;
++}
++
+ static int ld_vs_prepare_inner(const rsx_vertex_layout_plan* layout, u32 prim, ld_vs_draw* out, int* plan_made)
+ {
+     /* A group of DRAW_ARRAYS batches names the elements first .. first + count - 1 of each batch, in order, with
+@@ -17355,6 +17422,21 @@
+             const __m128i swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+             const __m128i rv = _mm_set1_epi32((int)restart_value);
+             __m128i lo = _mm_set1_epi32(-1), hi = _mm_setzero_si128(), eq = _mm_setzero_si128();
++#if defined(__AVX2__)
++            const __m256i perm = _mm256_broadcastsi128_si256(swap);
++            const __m256i restart = _mm256_broadcastsi128_si256(rv);
++            __m256i mn = _mm256_set1_epi32(-1), mx = _mm256_setzero_si256(), hits = mx;
++            for (; i + 8u <= count; i += 8u) {
++                const __m256i v = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + (size_t)i * 4u)), perm);
++                mn = _mm256_min_epu32(mn, v);
++                mx = _mm256_max_epu32(mx, v);
++                hits = _mm256_or_si256(hits, _mm256_cmpeq_epi32(v, restart));
++                _mm256_storeu_si256((__m256i*)(raw + w + i), v);
++            }
++            lo = _mm_min_epu32(_mm256_castsi256_si128(mn), _mm256_extracti128_si256(mn, 1));
++            hi = _mm_max_epu32(_mm256_castsi256_si128(mx), _mm256_extracti128_si256(mx, 1));
++            eq = _mm_or_si128(_mm256_castsi256_si128(hits), _mm256_extracti128_si256(hits, 1));
++#endif
+             for (; i + 4u <= count; i += 4u) {
+                 const __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + (size_t)i * 4u)), swap);
+                 lo = _mm_min_epu32(lo, v); hi = _mm_max_epu32(hi, v);
+@@ -17371,6 +17453,22 @@
+             const __m128i swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+             const __m128i rv = _mm_set1_epi16((short)restart_value);
+             __m128i lo = _mm_set1_epi16(-1), hi = _mm_setzero_si128(), eq = _mm_setzero_si128();
++#if defined(__AVX2__)
++            const __m256i perm = _mm256_broadcastsi128_si256(swap);
++            const __m256i restart = _mm256_broadcastsi128_si256(rv);
++            __m256i mn = _mm256_set1_epi32(-1), mx = _mm256_setzero_si256(), hits = mx;
++            for (; i + 16u <= count; i += 16u) {
++                const __m256i v = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + (size_t)i * 2u)), perm);
++                mn = _mm256_min_epu16(mn, v);
++                mx = _mm256_max_epu16(mx, v);
++                hits = _mm256_or_si256(hits, _mm256_cmpeq_epi16(v, restart));
++                _mm256_storeu_si256((__m256i*)(raw + w + i), _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v)));
++                _mm256_storeu_si256((__m256i*)(raw + w + i + 8u), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v, 1)));
++            }
++            lo = _mm_min_epu16(_mm256_castsi256_si128(mn), _mm256_extracti128_si256(mn, 1));
++            hi = _mm_max_epu16(_mm256_castsi256_si128(mx), _mm256_extracti128_si256(mx, 1));
++            eq = _mm_or_si128(_mm256_castsi256_si128(hits), _mm256_extracti128_si256(hits, 1));
++#endif
+             for (; i + 8u <= count; i += 8u) {
+                 const __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + (size_t)i * 2u)), swap);
+                 lo = _mm_min_epu16(lo, v); hi = _mm_max_epu16(hi, v);
+@@ -17500,6 +17598,9 @@
+         if (grown) g_vss.grown++;
+         s->ww_gen = g_ww_gen;
+         s->epoch_ok = ep;
++    } else if (s->epoch_ok != ep && ld_vs_pending(s, vmin, vmax, frame)) {
++        g_vss.f_volatile++;
++        return LD_VS_DIRECT();
+     } else if (s->epoch_ok != ep && !ld_vs_validate(s, pl, layout, ep, frame)) {
+         ld_vs_give_up(s, frame);
+         return LD_VS_DIRECT();
+@@ -18503,6 +18604,9 @@
+                           u32 first, u32 vertices, const char* kind)
+ {
+     const u32 old_capacity = *capacity;
++    if (!dc.packet_error && !dc.inl && *count <= *capacity &&
++        (batches == &dc.idx ? !dc.n_arr : !dc.n_idx) &&
++        rsx_draw_batch_extend(*batches, *count, first, vertices)) return 1;
+     if (dc.packet_error || !rsx_draw_batch_push(batches, count, capacity, first, vertices)) {
+         static u32 failures;
+         dc.packet_error = 1;
+@@ -20566,6 +20670,7 @@
+     const u32 depth_unnorm_mask = g_ld_current_pso.depth_unnorm_mask;
+     const u32 shadow_unnorm_mask = g_ld_current_pso.shadow_unnorm_mask;
+     const u32 depth_uv_slots = (u32)__builtin_popcount(depth_unnorm_mask);
++    u32 gamma_views = 0;
+     float depth_uv_vals[16][2];
+     for (u32 q = 0; q < 16u; q++) { depth_uv_vals[q][0] = 1.0f; depth_uv_vals[q][1] = 1.0f; }
+     if (ld_sb_on()) g_ld_sb_draw++;
+@@ -21014,6 +21119,14 @@
+                 g_ld_bind_surf++;
+             } else {
+                 slots[u] = texture_srv_slot(&t);
++                /* Only shader-read uploads can use native conversion.
++                 * Surface snapshots and mixed raw reads retain shader gamma. */
++                const u32 index = slots[u] - SRV_TEXTURE_BASE;
++                if ((g_ld_current_pso.gamma_view_units & (1u << u)) &&
++                    index < MAX_TEXTURES && g_ld_srgb_view[index]) {
++                    slots[u] = SRV_GAMMA_BASE + index;
++                    gamma_views |= 1u << u;
++                }
+                 if (slots[u] == SRV_WHITE) g_ld_bind_white++; else g_ld_bind_real++;
+                 if (sb_path == ld_sb_guest && slots[u] == SRV_WHITE) sb_path = "guest-white";
+             }
+@@ -21155,6 +21268,11 @@
+         live_draw_csv_emit(prim, n_tri, "drop_ps_cbring");
+         g_ld_stats.group_drop_ring++;
+         return;
++    }
++    if (gamma_views) {
++        const float mask = (float)gamma_views;
++        const u32 count = g.fp_constants.count ? g.fp_constants.count : 1u;
++        memcpy(g.ps_cb_mapped + ps_cb_offset + count * 16u + 12u, &mask, sizeof(mask));
+     }
+ 
+     D3D12_RESOURCE_BARRIER bar = {0};
+diff --git a/libs/video/rsx_live_srgb.h b/libs/video/rsx_live_srgb.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_live_srgb.h
+@@ -0,0 +1,58 @@
++/* Hardware gamma for shader-readable guest images. The resource is shared
++ * by linear and sRGB views; the draw selects a view, never new image bytes. */
++#ifndef PS3RECOMP_RSX_LIVE_SRGB_H
++#define PS3RECOMP_RSX_LIVE_SRGB_H
++#include "ps3emu/ps3types.h"
++#include <dxgiformat.h>
++#include <string.h>
++
++static inline DXGI_FORMAT rsx_color_storage(DXGI_FORMAT fmt)
++{
++    switch (fmt) {
++    case DXGI_FORMAT_R8G8B8A8_UNORM: return DXGI_FORMAT_R8G8B8A8_TYPELESS;
++    case DXGI_FORMAT_BC1_UNORM: return DXGI_FORMAT_BC1_TYPELESS;
++    case DXGI_FORMAT_BC2_UNORM: return DXGI_FORMAT_BC2_TYPELESS;
++    case DXGI_FORMAT_BC3_UNORM: return DXGI_FORMAT_BC3_TYPELESS;
++    default: return fmt;
++    }
++}
++static inline DXGI_FORMAT rsx_color_linear(DXGI_FORMAT fmt)
++{
++    switch (fmt) {
++    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM;
++    case DXGI_FORMAT_BC1_TYPELESS: return DXGI_FORMAT_BC1_UNORM;
++    case DXGI_FORMAT_BC2_TYPELESS: return DXGI_FORMAT_BC2_UNORM;
++    case DXGI_FORMAT_BC3_TYPELESS: return DXGI_FORMAT_BC3_UNORM;
++    default: return fmt;
++    }
++}
++static inline DXGI_FORMAT rsx_color_srgb(DXGI_FORMAT fmt)
++{
++    switch (fmt) {
++    case DXGI_FORMAT_R8G8B8A8_TYPELESS: return DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
++    case DXGI_FORMAT_BC1_TYPELESS: return DXGI_FORMAT_BC1_UNORM_SRGB;
++    case DXGI_FORMAT_BC2_TYPELESS: return DXGI_FORMAT_BC2_UNORM_SRGB;
++    case DXGI_FORMAT_BC3_TYPELESS: return DXGI_FORMAT_BC3_UNORM_SRGB;
++    default: return DXGI_FORMAT_UNKNOWN;
++    }
++}
++
++/* RPCS3 texture_format_ex::hw_SRGB_possible and the BX2 exclusion in
++ * VKDraw. A swizzle involving alpha or a mixed raw read needs shader gamma. */
++static inline int rsx_native_gamma_candidate(u8 gamma, u32 remap, u32 filter, u32 bx2)
++{
++    return gamma == 7u && (!remap || remap == 0xAAE4u) && !(filter >> 28) && !bx2;
++}
++
++/* The typed decoder preserves guest ARGB byte order. SRGB views convert
++ * physical RGB before component selection, so keep alpha in byte three. */
++static inline void rsx_color_argb_to_rgba(u8* data, size_t pixels)
++{
++    for (size_t i = 0; i < pixels; ++i) {
++        u32 v;
++        memcpy(&v, data + i * 4, 4);
++        v = (v >> 8) | (v << 24);
++        memcpy(data + i * 4, &v, 4);
++    }
++}
++#endif
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -58,7 +58,7 @@
+         case RSX_VTX_TYPE_SNORM16: {
+             const s16 value = (s16)(
+                 (source[component * 2] << 8) | source[component * 2 + 1]);
+-            out[component] = value / 32767.0f;
++            out[component] = (value + 0.5f) / 32767.5f;
+             break;
+         }
+         case RSX_VTX_TYPE_SINT16: {
+@@ -77,9 +77,9 @@
+             if (x & 0x400) x -= 0x800;
+             if (y & 0x400) y -= 0x800;
+             if (z & 0x200) z -= 0x400;
+-            out[0] = (float)x / 1023.0f;
+-            out[1] = (float)y / 1023.0f;
+-            out[2] = (float)z / 511.0f;
++            out[0] = (float)(x * 32) / 32767.0f;
++            out[1] = (float)(y * 32) / 32767.0f;
++            out[2] = (float)(z * 64) / 32767.0f;
+             out[3] = 1.0f;
+             return 1;
+         }
+@@ -406,7 +406,7 @@
+     const __m128i w = rsx_v_bswap16(rsx_v_load(src, n * 2));
+     const __m128i s = _mm_srai_epi32(_mm_unpacklo_epi16(w, w), 16);   /* sign-extend */
+     __m128 f = _mm_cvtepi32_ps(s);
+-    if (norm) f = _mm_div_ps(f, _mm_set1_ps(32767.0f));
++    if (norm) f = _mm_div_ps(_mm_add_ps(f, _mm_set1_ps(0.5f)), _mm_set1_ps(32767.5f));
+     return rsx_v_defaults(f, n);
+ }
+ static inline __m128 rsx_v_cmp32(const u8* src) {
+@@ -415,8 +415,9 @@
+     if (x & 0x400) x -= 0x800;
+     if (y & 0x400) y -= 0x800;
+     if (z & 0x200) z -= 0x400;
+-    /* (x/1023, y/1023, z/511, 1/1 = 1.0) */
+-    return _mm_div_ps(_mm_cvtepi32_ps(_mm_set_epi32(1, z, y, x)), _mm_set_ps(1.0f, 511.0f, 1023.0f, 1023.0f));
++    /* RSX expands CMP to left-aligned signed shorts before normalization. */
++    const __m128i scaled = _mm_set_epi32(32767, z * 64, y * 32, x * 32);
++    return _mm_div_ps(_mm_cvtepi32_ps(scaled), _mm_set1_ps(32767.0f));
+ }
+ /* The source of the vertex eight places on is asked for while this one is converted [GT6 0036, block 5]: the
+  * vertices of a group are read in the order its indices first name them, which the processor's own prefetcher
+@@ -502,7 +503,7 @@
+             RSX_FETCH_LOOP(v[c] = (float)src[c])
+             break;
+         case RSX_VTX_TYPE_SNORM16:
+-            RSX_FETCH_LOOP(v[c] = (s16)((src[c * 2] << 8) | src[c * 2 + 1]) / 32767.0f)
++            RSX_FETCH_LOOP(v[c] = ((s16)((src[c * 2] << 8) | src[c * 2 + 1]) + 0.5f) / 32767.5f)
+             break;
+         case RSX_VTX_TYPE_SINT16:
+             RSX_FETCH_LOOP(v[c] = (float)(s16)((src[c * 2] << 8) | src[c * 2 + 1]))
+@@ -529,9 +530,9 @@
+                 if (x & 0x400) x -= 0x800;
+                 if (y & 0x400) y -= 0x800;
+                 if (z & 0x200) z -= 0x400;
+-                v[0] = (float)x / 1023.0f;
+-                v[1] = (float)y / 1023.0f;
+-                v[2] = (float)z / 511.0f;
++                v[0] = (float)(x * 32) / 32767.0f;
++                v[1] = (float)(y * 32) / 32767.0f;
++                v[2] = (float)(z * 64) / 32767.0f;
+                 v[3] = 1.0f;
+             }
+             break;
+diff --git a/libs/video/rsx_vertex_fetch.c b/libs/video/rsx_vertex_fetch.c
+--- a/libs/video/rsx_vertex_fetch.c
++++ b/libs/video/rsx_vertex_fetch.c
+@@ -90,7 +90,7 @@
+     case 1: /* S1: s16 normalized [-1,1] */
+         for (u32 k = 0; k < n; k++) {
+             s16 s = (s16)((p[k*2] << 8) | p[k*2+1]);
+-            out[k] = (float)s / 32767.0f;
++            out[k] = ((float)s + 0.5f) / 32767.5f;
+         }
+         break;
+     case 5: /* S32K: s16 integer */
+@@ -106,9 +106,9 @@
+             s32 x = (s32)(w & 0x7FF);          if (x & 0x400) x -= 0x800;
+             s32 y = (s32)((w >> 11) & 0x7FF); if (y & 0x400) y -= 0x800;
+             s32 z = (s32)((w >> 22) & 0x3FF); if (z & 0x200) z -= 0x400;
+-            out[0] = (float)x / 1023.0f;
+-            out[1] = (float)y / 1023.0f;
+-            out[2] = (float)z / 511.0f;
++            out[0] = (float)(x * 32) / 32767.0f;
++            out[1] = (float)(y * 32) / 32767.0f;
++            out[2] = (float)(z * 64) / 32767.0f;
+             out[3] = 1.0f;
+         }
+         break;
+diff --git a/libs/video/rsx_vertex_pull.h b/libs/video/rsx_vertex_pull.h
+--- a/libs/video/rsx_vertex_pull.h
++++ b/libs/video/rsx_vertex_pull.h
+@@ -120,16 +120,24 @@
+     " return ((x&255u)<<24u)|((x&65280u)<<8u)|((x>>8u)&65280u)|(x>>24u); }\n"
+     "float vp_half(uint h) { uint s=(h&32768u)<<16u, e=(h>>10u)&31u, m=h&1023u;"
+     " return asfloat(e==0u?s:(e==31u?(s|2139095040u|(m<<13u)):(s|((e+112u)<<23u)|(m<<13u)))); }\n"
++    /* For a denominator 2^k-1 the numerator repeats every k bits.
++     * Assemble 24 significant bits and a guard bit. A nonzero tail
++     * repeats, so half-way ties are impossible. This avoids the one-ulp
++     * differences from a shader reciprocal followed by a multiply. */
++    "float vp_norm(int v,uint k) { if(!v) return 0.0;"
++    " uint m=(uint)abs(v), e=(uint)firstbithigh(m);"
++    " uint a=m<<(23u-e); uint sig=(a|(a>>k))+((a>>(k-1u))&1u);"
++    " return asfloat(((uint)v&0x80000000u)|(((126u+e-k)<<23u)+sig)); }\n"
+     "float4 vp_pull(uint a, uint id) { uint4 d=rsx_vpull.Load4(a*32u);"
+     " if(d.z==0u) return asfloat(rsx_vpull.Load4(a*32u+16u));"
+     " uint p=d.x+id*d.y; float4 v=float4(0,0,0,1);"
+     " if(d.z==6u) { uint x=vp_be32(p); int sx=(int)(x<<21u)>>21, sy=(int)(x<<10u)>>21, sz=(int)x>>22;"
+-    " return float4((float)sx/1023.0,(float)sy/1023.0,(float)sz/511.0,1); }"
++    " return float4(vp_norm(sx*32,15u),vp_norm(sy*32,15u),vp_norm(sz*64,15u),1); }"
+     " [unroll] for(uint c=0;c<4u;c++) if(c<d.w) {"
+     " if(d.z==2u) v[c]=asfloat(vp_be32(p+c*4u));"
+     " else if(d.z==3u) v[c]=vp_half(vp_be16(p+c*2u));"
+     " else if(d.z==4u) v[c]=(float)vp_byte(p+c)/255.0;"
+     " else if(d.z==7u) v[c]=(float)vp_byte(p+c);"
+-    " else { int x=(int)(vp_be16(p+c*2u)<<16u)>>16; v[c]=d.z==1u?(float)x/32767.0:(float)x; }"
++    " else { int x=(int)(vp_be16(p+c*2u)<<16u)>>16; v[c]=d.z==1u?vp_norm(x*2+1,16u):(float)x; }"
+     " } return v; }\n";
+ #endif
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -1839,23 +1839,15 @@
+     const __m128i zero = _mm_or_si128(_mm_cmpeq_epi32(exp, _mm_setzero_si128()), _mm_cmpeq_epi32(e2, _mm_setzero_si128()));
+     return spu__xe_st(_mm_andnot_si128(zero, r));
+ }
+-/* tbl[idx] for idx < 8 * n, n eight-entry rows: one cross-lane permute per row, then a select
+- * on the row number (a gather is slow on several x86 cores for four lanes). */
+-SPU__XE_INLINE __m128i spu__xe_lut(const uint32_t* tbl, int n, __m128i idx) {
+-    const __m256i i8 = _mm256_castsi128_si256(idx);
+-    const __m128i row = _mm_srli_epi32(idx, 3);
+-    __m128i r = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i*)tbl), i8));
+-    for (int k = 1; k < n; k++) {
+-        const __m128i v = _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(_mm256_loadu_si256((const __m256i*)(tbl + 8 * k)), i8));
+-        r = _mm_blendv_epi8(r, v, _mm_cmpeq_epi32(row, _mm_set1_epi32(k)));
+-    }
+-    return r;
++/* Each masked index addresses a real element in the estimate table. */
++SPU__XE_INLINE __m128i spu__xe_lut(const uint32_t* tbl, __m128i idx) {
++    return _mm_i32gather_epi32((const int*)tbl, idx, sizeof(uint32_t));
+ }
+ SPU__XE_INLINE u128 spu_frest(u128 a) {
+     const __m128i x = spu__xe_ld(a);
+     const __m128i exp = _mm_and_si128(_mm_srli_epi32(x, 23), _mm_set1_epi32(0xFF));
+     const __m128i idx = _mm_and_si128(_mm_srli_epi32(x, 18), _mm_set1_epi32(0x1F));
+-    const __m128i frac = _mm_and_si128(spu__xe_lut(spu_frest_fraction_lut, 4, idx), _mm_set1_epi32(0x7FFFFF));
++    const __m128i frac = _mm_and_si128(spu__xe_lut(spu_frest_fraction_lut, idx), _mm_set1_epi32(0x7FFFFF));
+     __m128i rexp = _mm_sub_epi32(_mm_set1_epi32(253), exp);
+     rexp = _mm_andnot_si128(_mm_cmpgt_epi32(exp, _mm_set1_epi32(252)), rexp);          /* exp >= 253: 0 */
+     rexp = _mm_blendv_epi8(rexp, _mm_set1_epi32(255), _mm_cmpeq_epi32(exp, _mm_setzero_si128()));
+@@ -1866,7 +1858,7 @@
+     const __m128i x = spu__xe_ld(a);
+     const __m128i exp = _mm_and_si128(_mm_srli_epi32(x, 23), _mm_set1_epi32(0xFF));
+     const __m128i idx = _mm_and_si128(_mm_srli_epi32(x, 18), _mm_set1_epi32(0x3F));
+-    const __m128i frac = _mm_and_si128(spu__xe_lut(spu_frsqest_fraction_lut, 8, idx), _mm_set1_epi32(0x7FFFFF));
++    const __m128i frac = _mm_and_si128(spu__xe_lut(spu_frsqest_fraction_lut, idx), _mm_set1_epi32(0x7FFFFF));
+     __m128i rexp = _mm_sub_epi32(_mm_set1_epi32(190), _mm_srli_epi32(_mm_add_epi32(exp, _mm_set1_epi32(1)), 1));
+     rexp = _mm_blendv_epi8(rexp, _mm_set1_epi32(255), _mm_cmpeq_epi32(exp, _mm_setzero_si128()));
+     return spu__xe_st(_mm_or_si128(_mm_slli_epi32(rexp, 23), frac));
+@@ -1877,10 +1869,10 @@
+     const __m128i be = _mm_and_si128(_mm_srli_epi32(x, 23), _mm_set1_epi32(0xFF));
+     const __m128i m = _mm_or_si128(_mm_and_si128(x, _mm_set1_epi32(0x7FFFFF)), _mm_set1_epi32(0x800000));
+     const __m128i sh = _mm_add_epi32(be, _mm_set1_epi32(23 - (i8 & 0xFF)));     /* be - 150 + 173 - i8 */
+-    const __m128i lsh = _mm_max_epi32(sh, _mm_setzero_si128());
+-    const __m128i rsh = _mm_max_epi32(_mm_sub_epi32(_mm_setzero_si128(), sh), _mm_setzero_si128());
+-    __m128i v = _mm_blendv_epi8(_mm_srlv_epi32(m, rsh), _mm_sllv_epi32(m, lsh),
+-                                _mm_cmpgt_epi32(sh, _mm_set1_epi32(-1)));       /* counts >= 32 give 0 */
++    /* AVX2 treats a negative variable count as an unsigned count >= 32.
++     * Thus one direction contributes zero, or both give m at shift zero. */
++    const __m128i opposite = _mm_sub_epi32(_mm_setzero_si128(), sh);
++    __m128i v = _mm_or_si128(_mm_srlv_epi32(m, opposite), _mm_sllv_epi32(m, sh));
+     const __m128i neg = _mm_srai_epi32(x, 31), isz = _mm_cmpeq_epi32(be, _mm_setzero_si128());
+     if (is_unsigned) {
+         v = _mm_or_si128(v, _mm_cmpgt_epi32(sh, _mm_set1_epi32(8)));              /* >= 2^32: all ones */
+@@ -1897,6 +1889,16 @@
+  * the result exponent is top + i8 - 28 (= top + 127 - (155 - i8)), saturated / flushed. */
+ SPU__XE_INLINE __m128i spu__xe_cxflt(__m256d d, __m128i sign, __m128i nz, int i8) {
+     const __m256i u = _mm256_castpd_si256(d);
++    /* The exact double's low 23 fraction bits after shifting are already
++     * truncated. For top=0..31 these scales keep every nonzero exponent
++     * in 1..255. Rebias in place modulo 2^32, discarding the two high
++     * double exponent bits. Zero still needs the explicit lane mask. */
++    const uint32_t scale = (uint32_t)i8 & 255u;
++    if (scale - 29u <= 252u - 29u) {
++        const __m128i words = spu__xe_narrow(_mm256_srli_epi64(u, 29));
++        const __m128i bias = _mm_set1_epi32((int)((scale - (1023u + 28u)) << 23));
++        return _mm_or_si128(sign, _mm_and_si128(nz, _mm_add_epi32(words, bias)));
++    }
+     const __m128i top = _mm_sub_epi32(spu__xe_narrow(_mm256_and_si256(_mm256_srli_epi64(u, 52), _mm256_set1_epi64x(0x7FF))),
+                                       _mm_set1_epi32(1023));
+     const __m128i frac = _mm_and_si128(spu__xe_narrow(_mm256_srli_epi64(u, 29)), _mm_set1_epi32(0x7FFFFF));

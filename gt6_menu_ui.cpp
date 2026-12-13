@@ -839,6 +839,22 @@ void pageSettings(Settings& s)
                 ImGui::PopID();
             }
         }
+        // [GT6 0276] Car tessellation (SmoothMesh LOD): 0 = Auto (FPS priority), 1 = Showroom Full (default), 2 = Always Full, live
+        rowLabel(T_("차량 곡면 정밀도"), T_("차체 곡면(SmoothMesh) 분할 수준을 정합니다. '쇼룸 최고'는 쇼룸·차고에서만 최고 품질을 유지하고 레이스에서는 60 fps를 우선합니다. 바로 적용됩니다."));
+        {
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3.0f;
+            const char* names[] = {T_("자동 (프레임 우선)"), T_("쇼룸 최고"), T_("항상 최고")};
+            for (int i = 0; i < 3; i++) {
+                if (i)
+                    ImGui::SameLine();
+                ImGui::PushID(1015 + i);
+                if (button(names[i], s.smoothLod == i ? 1 : 2, std::floor(w))) {
+                    s.smoothLod = i;
+                    U.dirty = true;
+                }
+                ImGui::PopID();
+            }
+        }
         // [GT6 0101] Brightness (2026-11-24, a player's report: "image is very dim"): applied at the present, live
         if (rowSlider(T_("밝기"), T_("화면이 어둡거나 밝게 보일 때 조절합니다. 1.00이 게임이 그린 그대로이고, 올리면 중간 밝기가 "
                                    "밝아집니다(검정과 흰색은 그대로). 바로 적용됩니다."),

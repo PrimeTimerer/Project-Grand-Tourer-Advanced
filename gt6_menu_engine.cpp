@@ -46,6 +46,7 @@ void gt6_patch_caves_init(void);
 void gt6_patch_caves_sync(void);            /* after a switch changed: the data words written / put back, the present's shape */
 int gt6_patch_exposure_fix_get(void);       /* Auto Exposure Resolution Scale Fix (data words, written or put back live) */
 void gt6_patch_exposure_fix_set(int on);
+void gt6_smooth_lod_set_mode(int mode);     /* [GT6 0276] gt6_frame_timing.h: 0=Auto, 1=Showroom Full, 2=Always Full, live */
 int gt6_real_res(void);                     /* main.cpp [GT6 0102] */
 }
 
@@ -943,6 +944,7 @@ std::string settingsToJson(const Settings& s)
     w.kv("MenuFullHd", s.fullHd);
     w.kv("ScreenRealRes", s.realRes);
     w.kv("ScreenMirrorHalf", s.mirrorHalf);
+    w.kv("ScreenSmoothLod", s.smoothLod);
     w.kv("ScreenBright", s.screenBright);
     w.kv("CameraLooseChase", s.camLoose);
     w.kv("CameraChaseSpring", s.camSpring);
@@ -1021,6 +1023,8 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         I("ScreenRealRes", s.realRes);
         s.realRes = std::clamp(s.realRes, 0, 3);
         B("ScreenMirrorHalf", s.mirrorHalf);
+        I("ScreenSmoothLod", s.smoothLod);
+        s.smoothLod = std::clamp(s.smoothLod, 0, 2);
         D("ScreenBright", s.screenBright);
         B("CameraLooseChase", s.camLoose);
         D("CameraChaseSpring", s.camSpring);
@@ -1860,6 +1864,8 @@ struct Engine {
             }
             // [GT6 0101] Brightness (Settings -> Display), live: the presenter draws the picture as out = in^(1 / b)
             rsx_live_draw_present_gamma = (float)(1.0 / std::clamp(std::isfinite(s.screenBright) ? s.screenBright : 1.0, 0.5, 2.0));
+            // [GT6 0276] Car tessellation (SmoothMesh LOD, Settings -> Display), live
+            gt6_smooth_lod_set_mode(std::clamp(s.smoothLod, 0, 2));
             cameraTick(s);
             patchTick(s);
             control(now, s);

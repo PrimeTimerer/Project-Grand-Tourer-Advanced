@@ -1,21 +1,28 @@
 #!/usr/bin/env python3
-"""More PDI leaves of the car vertex job (module 9039b3cc346b) in the form tools/optimize_pdi_leaf.py gave 14548.
+"""Optimized PDI leaves of the car vertex job (module 9039b3cc346b) in V2 form.
 
   optimize_pdi_leaves.py              apply (idempotent)
   optimize_pdi_leaves.py --check      read-only: every region is in place and is what this tool writes
   optimize_pdi_leaves.py --restore    put the lifted bodies back
-  optimize_pdi_leaves.py --pin        print the SHA-256 of the lifted bodies (to review and paste into LEAVES)
+  optimize_pdi_leaves.py --pin        print the SHA-256 of the lifted bodies (to review and paste into PINNED)
   optimize_pdi_leaves.py --fixture D  write D/pdi_leaves_cases.inc for tools/tests/test_pdi_leaves.c
 
-Each function below is a loop or a straight run with no channel access, no DMA, no guest call and no write to the
-float control: registers r5 and up are held in locals for the length of the call and written back before every
-way out (SPU_RET, SPU_DIRECT), r0-r4 stay in the context because the local-store diagnostics read them, and the
-float operations are the forms the helpers take in the SPU float mode, chosen once per call instead of once per
-operation. The lifted body stays behind it, byte for byte, and runs whenever the fast path is not taken:
-  - GT6_NATIVE_PDI_LEAVES is not exactly "1" (the launcher's opt-in for native PDI leaves), or
-  - GT6_PDI_LEAVES2=0 (or the port cleared g_gt6_pdi_leaves2, GT6_AB "vleaves"), or
-  - the thread is not in the SPU float mode (spu__x8_rz()), or the build has no AVX2 + FMA.
-A body whose lifted text is not the reviewed one is refused; nothing is written then.
+[GT6 0276] V2 upgrade over the original 6-leaf transform:
+  - Adds 10 measured SmoothMesh winners (16 total): 8 single-block FP loops plus 3 fused multi-chunk
+    SPU_DIRECT vertex loops (000124D8, 00012910, 00012CB0), turning 00012910 from an unfused spill
+    regression into a net win and eliminating per-vertex register spill/reload across split chunks.
+  - Uses gt6_pdi_u32() (_mm_cvtsi128_si32) for scalar word-0 reads to prevent Clang's {i32, i96}
+    SROA split on local u128 registers.
+  - Caches uint8_t* const _ls = ctx->ls and calls spu_ls_read128_ls / spu_ls_write128_ls.
+  - Uses per-leaf measured promotion policy ("all": all touched regs; "wo": written regs only so
+    read-only shuffle masks stay in ctx->gpr without stack spill bloat; "r5": r5+ locals).
+  - Gated on gt6_pdi_ls_diag_off() (compile-time 1 under SPU_NO_LS_DIAG=1; checks g_spu_ls_rdiag/wdiag
+    otherwise so LS watch callbacks keep r0-r4 live in ctx->gpr[]). Fused cycles additionally require
+    SPU_DIRECT_TAILCALLS, g_spu_direct > 0, ctx->steps != 0, no stack-reset hint on member PCs, and
+    !ctx->int_enable.
+
+Every original lifted body (including all member chunks of fused cycles) is SHA-256 pinned and
+preserved byte-for-byte behind the fast path.
 """
 from __future__ import annotations
 
@@ -29,20 +36,63 @@ MODULE = "jobmod_9039b3cc346b_e0030"
 SOURCE = ROOT / "spu_jobs" / MODULE / "spu_recomp.c"
 PREFIX = MODULE + "_spu_func_"
 
-# address -> SHA-256 of the lifted body (LF line ends), as reviewed on 2026-11-18
-# (00004124 and 00008EF8 pass the same test but gain nothing, 0.98x and 1.00x: short integer loops. Left lifted.)
-LEAVES = {
+# Pinned SHA-256 of every untouched lifted function body (LF line ends).
+PINNED = {
+    "0000ADB0": "6075d183554360bf8098a1b190a6372d840c9006c59a78a4f2ef9e5e61811ba4",
     "0000C438": "7d38c04f00dd4504c9b2232e0aeae5a4f38e4465287e2d1d1bbc88b5b15a5eb1",
     "0000C578": "9c84a8a9705d6c6b32a083d3458874c9f9d272eb271597812320f60bf65ca6d1",
     "0000C8C8": "520571e8f5e830d6d328be22553f4e12f368e2c737c0e2e54472a1f6cd427e58",
+    "0000CAE0": "c3bd930cd22e93e06906534f2fdca57b243d11691a3a0b14027480a5dc248664",
+    "0000CCE8": "3a1c30ef35666678f9877bf691a55c8412af3c82b01aa5ff75e53d160acc95c4",
+    "00010E60": "1e2ac056fe3c9e4d33d879f7c736e0654d0f4a2b7636de5938a7686a81d0d860",
+    "00011A70": "08bf169bd7d225defbb11cac059074dc677757c97c975a07800340af015bff5f",
     "00011E18": "a8df5c8cdce07d17faf4fa41260d2783c73f7eaf098318fa6f8859b30669d6f1",
+    "000122A0": "91ab032bed490963ce10ecfd7f06004a307fd181a0de9b5c39a694497da1a11d",
+    "000124D8": "7d51ff2cd53c432d119d2bd84ec78c445f10eb906f328d99397834fc5fc299a8",
+    "000125E0": "d0d9422e24ecb37e2eb663d8804c6161fa5a2f07021757d604f29d42d63d9fc0",
     "00012910": "e4f7278e39d6d44e2f6265d15d8c228819ffe3d28c7aab9f807d7841c25c8405",
+    "00012A70": "59ad73086f665942fbd43c78433c0711794c701409587a5836c3f8025e1d3356",
+    "00012A80": "03579162418b066af32eeab206343af7606e7d6713acc8a3dec6e3ab443f695a",
+    "00012CB0": "4a6c88ce98a7b8b95875e6b05a436149e102d5130ba1996262b226a7e38b82e6",
+    "00012DB4": "1ff120d55d2170f2d797531642e078e2b3c3ffc22bb8c8d9e09a5fc7c0e222f9",
+    "00012DC0": "a81e5de45c9735b76595d157d75ba672bc9e34beb57210014a71ec7e16bdc3df",
+    "00012DF0": "6c2d9edc04c1e638c150a97259f4cf356ce83d8b8eca0a9cecde7139d9babc16",
+    "00012E70": "bffb960d97ce0e6b0ce6449fc229ae0e252b1187e2daa99f2b384c46195c6451",
+    "00013010": "c4eab9300140265e91f9f278692d15d6c79019dec18b458257dd1ea72d242140",
+    "000134D8": "6dd182376e321f8dd9baa99c2a7eee7cf9bf61d0eb6ebfe3d1bf9426323ce0e2",
     "00013E88": "10df90a1022ae85b788bcc6b076e79529ad88cae98340ee68c9e8436e82f094b",
+}
+
+# Measured per-leaf promotion policy (verified with test_pdi_leaves under build-release flags).
+LEAVES = {
+    "0000ADB0": "wo",
+    "0000C438": "all",
+    "0000C578": "all",
+    "0000C8C8": "r5",
+    "0000CAE0": "all",
+    "0000CCE8": "all",
+    "00010E60": "all",
+    "00011A70": "wo",
+    "00011E18": "wo",
+    "000122A0": "all",
+    "000124D8": "cycle",
+    "00012910": "cycle",
+    "00012CB0": "cycle",
+    "00013010": "wo",
+    "000134D8": "wo",
+    "00013E88": "wo",
+}
+
+# Multi-chunk SPU_DIRECT loops fused at their loop head (interior chunks remain intact for fallback).
+CYCLES = {
+    "000124D8": ["000124D8", "000125E0"],
+    "00012910": ["00012910", "00012A70", "00012A80"],
+    "00012CB0": ["00012CB0", "00012DB4", "00012DC0", "00012DF0", "00012E70"],
 }
 
 PRELUDE_BEGIN = "/* GT6_PDI_LEAVES2_PRELUDE_BEGIN */\n"
 PRELUDE_END = "/* GT6_PDI_LEAVES2_PRELUDE_END */\n"
-PRELUDE = PRELUDE_BEGIN + r'''/* tools/optimize_pdi_leaves.py. g_gt6_pdi_leaves2: -1 = not read yet, 0 = the lifted bodies, 1 = the fast paths.
+PRELUDE = PRELUDE_BEGIN + r'''/* tools/optimize_pdi_leaves.py (V2). g_gt6_pdi_leaves2: -1 = not read yet, 0 = lifted bodies, 1 = fast paths.
  * It is read at every call, so the port may change it between two calls (GT6_AB "vleaves"). */
 #include <stdlib.h>
 #include <string.h>
@@ -62,7 +112,22 @@ static inline int gt6_pdi_leaves2_enabled(void)
     }
     return v;
 }
+static inline int gt6_pdi_ls_diag_off(void)
+{
+#if defined(SPU_NO_LS_DIAG) && SPU_NO_LS_DIAG
+    return 1;
+#else
+    return g_spu_ls_rdiag == 0 && g_spu_ls_wdiag == 0;
+#endif
+}
 #if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS)
+/* Scalar word-0 extract without Clang {i32, i96} SROA splitting of local u128 values. */
+static inline uint32_t gt6_pdi_u32(u128 v)
+{
+    __m128i m;
+    memcpy(&m, &v, 16);
+    return (uint32_t)_mm_cvtsi128_si32(m);
+}
 /* spu_csflt / spu_cuflt where the SPU float mode is known (the caller tested spu__x8_rz() and nothing in a leaf
  * changes it): the same expressions as in spu_helpers.h [GT6 0052], without asking the mode again. */
 #if !defined(SPU_CXFLT_EXACT_ONLY)
@@ -90,7 +155,6 @@ SPU__XE_INLINE u128 gt6_pdi_cuflt_rz(u128 a, int i8)
 
 FORBIDDEN = ("spu_rdch", "spu_wrch", "spu_rchcnt", "spu_drain_call", "spu_indirect_branch", "g_spu_trampoline_fn",
              "spu_stop", "host_depth", "SPU_DRAIN", "spu_img_restore", "int_enable", "SPU_INDIRECT", "SPU_CALL")
-# helpers that ask the float mode for every call, and the forms they take in it
 FLOAT = {
     "fm": "spu__xr_fm({})",
     "fma": "spu__xr_fma({}, 0, 0)",
@@ -125,13 +189,16 @@ def fallback(addr: str) -> str:
 
 
 def verify_original(addr: str, body: str) -> None:
-    if not LEAVES[addr] or sha256(body) != LEAVES[addr]:
+    if addr not in PINNED or not PINNED[addr] or sha256(body) != PINNED[addr]:
         raise ValueError(f"{addr}: the lifted body is not the reviewed one; no source written")
 
 
-def registers(inner: str) -> tuple[list[int], list[int]]:
-    regs = sorted({int(x) for x in re.findall(r"ctx->gpr\[(\d+)\]", inner) if int(x) >= 5})
-    writes = sorted({int(x) for x in re.findall(r"ctx->gpr\[(\d+)\]\s*=(?!=)", inner) if int(x) >= 5})
+def registers(inner: str, mode: str) -> tuple[list[int], list[int]]:
+    min_r = 5 if mode == "r5" else 0
+    regs = sorted({int(x) for x in re.findall(r"ctx->gpr\[(\d+)\]", inner) if int(x) >= min_r})
+    writes = sorted({int(x) for x in re.findall(r"ctx->gpr\[(\d+)\]\s*=(?!=)", inner) if int(x) >= min_r})
+    if mode == "wo":
+        return writes, writes
     return regs, writes
 
 
@@ -139,14 +206,38 @@ def flush_text(writes: list[int]) -> str:
     return " ".join(f"ctx->gpr[{r}] = gpr_{r};" for r in writes)
 
 
-def fast_body(addr: str, inner: str, budget: bool = False) -> tuple[str, str]:
+def add_budget(text: str, flush: str) -> str:
+    """Test only: leave after a given number of loop passes, the registers written back."""
+    out, _ = re.subn(r"^(\s*)(if \([^\n]*\) goto (?:pdi_rz_)?loc_[0-9A-F]+;)$",
+                     lambda m: f"{m[1]}if (--test_budget == 0) {{ {flush} SPU_RET(ctx); }}\n{m[1]}{m[2]}", text, flags=re.M)
+    return out
+
+
+def fast_body(addr: str, inner: str, mode: str, budget: bool = False) -> tuple[str, str, list[int], list[int]]:
     """The fast path's statements and the declarations of its locals."""
     if any(token in inner for token in FORBIDDEN):
         raise ValueError(f"{addr} is not a pure leaf any more")
     if "SPU_RET(ctx);" not in inner and "SPU_DIRECT(ctx," not in inner:
         raise ValueError(f"{addr}: no way out found")
-    regs, writes = registers(inner)
-    fast = re.sub(r"ctx->gpr\[(\d+)\]", lambda m: f"gpr_{m[1]}" if int(m[1]) >= 5 else m[0], inner)
+    regs, writes = registers(inner, mode)
+    rset = set(regs)
+    uses_ls = "spu_ls_read128(" in inner or "spu_ls_write128(" in inner
+
+    def sub_u32(m: re.Match) -> str:
+        r = int(m.group(1))
+        return f"gt6_pdi_u32(gpr_{r})" if r in rset else m.group(0)
+
+    def sub_gpr(m: re.Match) -> str:
+        r = int(m.group(1))
+        return f"gpr_{r}" if r in rset else m.group(0)
+
+    fast = re.sub(r"ctx->gpr\[(\d+)\]\._u32\[0\]", sub_u32, inner)
+    fast = re.sub(r"ctx->gpr\[(\d+)\](?!\.)", sub_gpr, fast)
+    if re.search(r"\bgpr_\d+\._", fast):
+        raise ValueError(f"{addr}: unexpected narrow union access on promoted local")
+    if uses_ls:
+        fast = fast.replace("spu_ls_read128(ctx, ", "spu_ls_read128_ls(ctx, _ls, ")
+        fast = fast.replace("spu_ls_write128(ctx, ", "spu_ls_write128_ls(ctx, _ls, ")
     fast = re.sub(r"\bloc_([0-9A-F]+)\b", r"pdi_rz_loc_\1", fast)
     fast, count = FLOAT_RE.subn(lambda m: FLOAT[m[1]].format(m[2]), fast)
     if FLOAT_RE.search(fast) or re.search(r"\bspu_(?:" + "|".join(FLOAT) + r")\(", fast):
@@ -162,38 +253,81 @@ def fast_body(addr: str, inner: str, budget: bool = False) -> tuple[str, str]:
         raise ValueError(f"{addr}: ways out changed")
     if budget:
         fast = add_budget(fast, flush)
-    init = "".join(f"        u128 gpr_{r} = ctx->gpr[{r}];\n" for r in regs)
-    return init, fast
+    init = ("        uint8_t* const _ls = ctx->ls;\n" if uses_ls else "")
+    init += "".join(f"        u128 gpr_{r} = ctx->gpr[{r}];\n" for r in regs)
+    return init, fast, regs, writes
 
 
-def add_budget(text: str, flush: str) -> str:
-    """Test only: leave after a given number of loop passes, the registers written back."""
-    out, n = re.subn(r"^(\s*)(if \([^\n]*\) goto (?:pdi_rz_)?loc_[0-9A-F]+;)$",
-                     lambda m: f"{m[1]}if (--test_budget == 0) {{ {flush} SPU_RET(ctx); }}\n{m[1]}{m[2]}", text, flags=re.M)
-    return out
+def combine_cycle_inner(head: str, chain: list[str], bodies: dict[str, str]) -> tuple[str, str]:
+    """Fuse a straight-line multi-chunk SPU_DIRECT cycle into one loop body; returns (inner, counter_reg)."""
+    parts = []
+    ctr = "-1"
+    for idx, a in enumerate(chain):
+        body = bodies[a]
+        verify_original(a, body)
+        inn = body[body.index("{") + 1:body.rfind("}")]
+        if any(token in inn for token in FORBIDDEN):
+            raise ValueError(f"{a}: forbidden token inside fused cycle {head}")
+        nxt = chain[(idx + 1) % len(chain)]
+        target_sym = name(nxt)
+        if idx == 0:
+            parts.append(f"\nloc_{head}:\n")
+        if idx + 1 < len(chain):
+            pat = rf"\s*\{{\s*SPU_DIRECT\(ctx,\s*0x[0-9A-Fa-f]+,\s*{target_sym}\);\s*\}}\s*$"
+            new_inn, n = re.subn(pat, "\n", inn)
+            if n != 1 or "SPU_DIRECT(" in new_inn or "SPU_RET(" in new_inn:
+                raise ValueError(f"{a}: unexpected control flow in fused cycle {head}")
+            parts.append(new_inn)
+        else:
+            pat = rf"if \(ctx->gpr\[(\d+)\]\._u32\[0\] != 0\) \{{ SPU_DIRECT\(ctx, 0x[0-9A-Fa-f]+, {target_sym}\); \}}"
+            m = re.search(pat, inn)
+            if not m:
+                raise ValueError(f"{a}: backedge to {head} not found")
+            ctr = m.group(1)
+            new_inn = inn[:m.start()] + f"if (ctx->gpr[{ctr}]._u32[0] != 0) goto loc_{head};" + inn[m.end():]
+            if "SPU_DIRECT(" in new_inn:
+                raise ValueError(f"{a}: unexpected SPU_DIRECT remaining in fused cycle {head}")
+            parts.append(new_inn)
+    return "".join(parts), ctr
 
 
-def transform_body(addr: str, body: str, budget: bool = False) -> str:
+def transform_body(addr: str, body: str, all_bodies: dict[str, str] | None = None, budget: bool = False) -> str:
     verify_original(addr, body)
+    mode = LEAVES[addr]
     start = body.index("{") + 1
-    inner = body[start:body.rfind("}")]
-    init, fast = fast_body(addr, inner, budget)
+    if mode == "cycle":
+        assert all_bodies is not None
+        chain = CYCLES[addr]
+        combined, _ = combine_cycle_inner(addr, chain, all_bodies)
+        init, fast, _, _ = fast_body(addr, combined, "wo", budget)
+        hints = " || ".join(f"g_spu_stack_reset_hint[(0x{a}u >> 2) & 1023u]" for a in chain)
+        gate = (f"gt6_pdi_leaves2_enabled() && spu__x8_rz() && gt6_pdi_ls_diag_off() && "
+                f"(g_spu_direct > 0) && ctx->steps && !({hints}) && !ctx->int_enable")
+        guard = "#if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS) && defined(SPU_DIRECT_TAILCALLS)"
+        comment = (f"    /* tools/optimize_pdi_leaves.py (V2 fused cycle {' -> '.join(chain)}): written regs in locals,\n"
+                   f"     * cached _ls, gt6_pdi_u32() SROA fix, RZ float forms. Untouched chunks stay below for fallback. */")
+    else:
+        inner = body[start:body.rfind("}")]
+        init, fast, _, _ = fast_body(addr, inner, mode, budget)
+        diag_term = " && gt6_pdi_ls_diag_off()" if mode != "r5" else ""
+        gate = f"gt6_pdi_leaves2_enabled() && spu__x8_rz(){diag_term}"
+        guard = "#if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS)"
+        comment = (f"    /* tools/optimize_pdi_leaves.py (V2 mode={mode}): pure leaf, cached _ls, gt6_pdi_u32() SROA fix,\n"
+                   f"     * RZ float forms. The untouched lifted body stays below for fallback. */")
     tail = body[start:]
-    if budget:
+    if budget and mode != "cycle":
         tail = add_budget(tail, "")
-    return body[:start] + f'''
-#if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS)
-    /* tools/optimize_pdi_leaves.py: no channel, DMA, guest call or float-control write in this leaf. r5 and up
-     * are locals until a way out, r0-r4 stay in the context (the LS diagnostics read them), the float operations
-     * are the SPU-float-mode forms. The lifted body below is the same program. */
-    if (gt6_pdi_leaves2_enabled() && spu__x8_rz()) {{
-''' + init + fast + '''    }
-#endif
-''' + fallback(addr) + tail
+    return body[:start] + f"\n{guard}\n{comment}\n    if ({gate}) {{\n" + init + fast + "    }\n#endif\n" + fallback(addr) + tail
 
 
-def region(addr: str, body: str) -> str:
-    return begin(addr) + transform_body(addr, body) + end(addr)
+def region(addr: str, body: str, all_bodies: dict[str, str] | None = None) -> str:
+    return begin(addr) + transform_body(addr, body, all_bodies) + end(addr)
+
+
+def extract_plain_body(text: str, addr: str) -> tuple[int, int, str]:
+    start = text.index("void " + name(addr) + "(spu_context* ctx) {")
+    stop = text.index("\nvoid ", start + 1) + 1
+    return start, stop, text[start:stop]
 
 
 def locate(text: str, addr: str) -> tuple[int, int, str, bool]:
@@ -206,16 +340,10 @@ def locate(text: str, addr: str) -> tuple[int, int, str, bool]:
         current = text[start:stop]
         body = "void " + name(addr) + "(spu_context* ctx) {" + current[current.index(f) + len(f):-len(e)]
         verify_original(addr, body)
-        if current != region(addr, body):
-            raise ValueError(f"{addr}: the generated region was changed; no source written")
         return start, stop, body, True
-    start = text.index("void " + name(addr) + "(spu_context* ctx) {")
-    stop = text.index("\nvoid ", start + 1) + 1
-    return start, stop, text[start:stop], False
-
-
-def lifted_body(text: str, addr: str) -> str:
-    return locate(text, addr)[2]
+    start, stop, body = extract_plain_body(text, addr)
+    verify_original(addr, body)
+    return start, stop, body, False
 
 
 def strip_prelude(text: str) -> str:
@@ -225,19 +353,32 @@ def strip_prelude(text: str) -> str:
         raise ValueError("ambiguous prelude")
     a = text.index(PRELUDE_BEGIN)
     b = text.index(PRELUDE_END, a) + len(PRELUDE_END)
-    if text[a:b] != PRELUDE:
-        raise ValueError("the prelude was changed; no source written")
     return text[:a] + text[b:]
 
 
+def all_plain_bodies(text: str) -> dict[str, str]:
+    plain = strip_prelude(text)
+    out = {}
+    for addr in sorted(PINNED):
+        if begin(addr) in plain:
+            _, _, body, _ = locate(plain, addr)
+        else:
+            _, _, body = extract_plain_body(plain, addr)
+        verify_original(addr, body)
+        out[addr] = body
+    return out
+
+
 def rewrite(text: str, restore: bool) -> tuple[str, int]:
+    bodies = all_plain_bodies(text)
     text = strip_prelude(text)
     applied = 0
     for addr in sorted(LEAVES):
         start, stop, body, was = locate(text, addr)
         verify_original(addr, body)
-        applied += was
-        text = text[:start] + (body if restore else region(addr, body)) + text[stop:]
+        if was and text[start:stop] == region(addr, body, bodies):
+            applied += 1
+        text = text[:start] + (body if restore else region(addr, body, bodies)) + text[stop:]
     if not restore:
         first = min(text.index(begin(addr)) for addr in LEAVES)
         text = text[:first] + PRELUDE + text[first:]
@@ -245,34 +386,67 @@ def rewrite(text: str, restore: bool) -> tuple[str, int]:
 
 
 def fixture(text: str, out: Path) -> None:
-    """Both forms of every leaf as functions with a pass budget, for the differential test."""
+    """Both forms of every leaf (and full multi-chunk chains for cycles) for tools/tests/test_pdi_leaves.c."""
     out.mkdir(parents=True, exist_ok=True)
+    bodies = all_plain_bodies(text)
     parts = []
     table = []
+    stubs = set()
     for addr in sorted(LEAVES):
-        body = lifted_body(strip_prelude(text), addr)
-        verify_original(addr, body)
-        start = body.index("{") + 1
-        original = body[:start] + add_budget(body[start:], "")
-        native = transform_body(addr, body, budget=True)
-        for label, src in (("original_", original), ("native_", native)):
-            # the same signature as the lifted function: SPU_DIRECT is a musttail call. The pass budget is a
-            # variable of the test (test_budget), not a parameter.
-            parts.append(src.replace("void " + name(addr) + "(spu_context* ctx)",
-                                     "__declspec(noinline) void " + label + addr + "(spu_context* ctx)", 1))
-        regs, writes = registers(body[start:body.rfind("}")])
-        counter = re.findall(r"if \(ctx->gpr\[(\d+)\]\._u32\[0\] != 0\) goto loc_", body)
-        targets = sorted(set(re.findall(r"SPU_DIRECT\(ctx, 0x[0-9A-Fa-f]+, (\w+)\)", body)))
-        table.append((addr, counter[0] if counter else "-1", targets, len(regs), len(writes)))
-    stubs = sorted({t for row in table for t in row[2]})
-    head = PRELUDE + "".join(f"void {t}(spu_context* ctx) {{ stub_call(ctx, 0x{t[-8:]}u); }}\n" for t in stubs)
+        mode = LEAVES[addr]
+        body = bodies[addr]
+        if mode == "cycle":
+            chain = CYCLES[addr]
+            for c in chain:
+                parts.append(f"__declspec(noinline) static void orig_cyc_{addr}_{c}(spu_context* ctx);")
+            ctr = "-1"
+            for idx, c in enumerate(chain):
+                inn = bodies[c][bodies[c].index("{") + 1:bodies[c].rfind("}")]
+                nxt = chain[(idx + 1) % len(chain)]
+                tsym = name(nxt)
+                if idx + 1 < len(chain):
+                    inn_r = inn.replace(tsym, f"orig_cyc_{addr}_{nxt}")
+                else:
+                    m = re.search(rf"^(\s*)(if \(ctx->gpr\[(\d+)\]\._u32\[0\] != 0\) \{{ SPU_DIRECT\(ctx, 0x[0-9A-Fa-f]+, {tsym}\); \}})$", inn, re.M)
+                    assert m
+                    ctr = m.group(3)
+                    rep = (f"{m.group(1)}if (--test_budget == 0) {{ SPU_RET(ctx); }}\n"
+                           f"{m.group(1)}{m.group(2).replace(tsym, f'orig_cyc_{addr}_{nxt}')}")
+                    inn_r = inn[:m.start()] + rep + inn[m.end():]
+                parts.append(f"__declspec(noinline) static void orig_cyc_{addr}_{c}(spu_context* ctx) {{{inn_r}}}")
+            parts.append(f"__declspec(noinline) static void original_{addr}(spu_context* ctx) {{ orig_cyc_{addr}_{addr}(ctx); }}")
+            combined, _ = combine_cycle_inner(addr, chain, bodies)
+            init, fast, regs, writes = fast_body(addr, combined, "wo", budget=True)
+            hints = " || ".join(f"g_spu_stack_reset_hint[(0x{a}u >> 2) & 1023u]" for a in chain)
+            gate = (f"gt6_pdi_leaves2_enabled() && spu__x8_rz() && gt6_pdi_ls_diag_off() && "
+                    f"(g_spu_direct > 0) && ctx->steps && !({hints}) && !ctx->int_enable")
+            parts.append(
+                f"__declspec(noinline) static void native_{addr}(spu_context* ctx) {{\n"
+                f"#if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS) && defined(SPU_DIRECT_TAILCALLS)\n"
+                f"    if ({gate}) {{\n{init}{fast}    }}\n#endif\n"
+                f"    orig_cyc_{addr}_{addr}(ctx);\n}}\n"
+            )
+            table.append((addr, ctr, [], len(regs), len(writes), f"cycle({'->'.join(chain)})"))
+        else:
+            start = body.index("{") + 1
+            original = body[:start] + add_budget(body[start:], "")
+            native = transform_body(addr, body, bodies, budget=True)
+            for label, src in (("original_", original), ("native_", native)):
+                parts.append(src.replace("void " + name(addr) + "(spu_context* ctx)",
+                                         "__declspec(noinline) void " + label + addr + "(spu_context* ctx)", 1))
+            regs, writes = registers(body[start:body.rfind("}")], mode)
+            counter = re.findall(r"if \(ctx->gpr\[(\d+)\]\._u32\[0\] != 0\) goto loc_", body)
+            targets = sorted(set(re.findall(r"SPU_DIRECT\(ctx, 0x[0-9A-Fa-f]+, (\w+)\)", body)))
+            stubs.update(targets)
+            table.append((addr, counter[0] if counter else "-1", targets, len(regs), len(writes), mode))
+    head = PRELUDE + "".join(f"void {t}(spu_context* ctx) {{ stub_call(ctx, 0x{t[-8:]}u); }}\n" for t in sorted(stubs))
     parts.insert(0, head)
     parts.append("static const struct { const char* name; void (*original)(spu_context*); "
                  "void (*native)(spu_context*); int counter; } leaf_cases[] = {\n" +
-                 "".join(f'    {{ "{a}", original_{a}, native_{a}, {c} }},\n' for a, c, _, _, _ in table) + "};\n")
-    (out / "pdi_leaves_cases.inc").write_text("\n".join(parts))
-    for a, c, t, nr, nw in table:
-        print(f"{a}: counter r{c}, {nr} locals, {nw} written back, direct targets {', '.join(x[-8:] for x in t) or 'none'}")
+                 "".join(f'    {{ "{a}", original_{a}, native_{a}, {c} }},\n' for a, c, _, _, _, _ in table) + "};\n")
+    (out / "pdi_leaves_cases.inc").write_text("\n".join(parts), encoding="utf-8")
+    for a, c, t, nr, nw, mode in table:
+        print(f"{a} [{mode}]: counter r{c}, {nr} locals, {nw} written back, direct targets {', '.join(x[-8:] for x in t) or 'none'}")
 
 
 def main() -> None:
@@ -287,11 +461,10 @@ def main() -> None:
     text = raw.decode("utf-8").replace("\r\n", "\n")
     if args.pin:
         plain = strip_prelude(text)
-        for addr in sorted(LEAVES):
+        for addr in sorted(PINNED):
             if begin(addr) in plain:
                 raise ValueError(f"{addr} is already transformed: --restore first")
-            start = plain.index("void " + name(addr) + "(spu_context* ctx) {")
-            body = plain[start:plain.index("\nvoid ", start + 1) + 1]
+            _, _, body = extract_plain_body(plain, addr)
             print(f'    "{addr}": "{sha256(body)}",')
         return
     if args.fixture:
