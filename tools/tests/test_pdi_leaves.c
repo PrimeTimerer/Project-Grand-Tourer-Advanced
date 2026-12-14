@@ -60,8 +60,10 @@ static void seed(unsigned id, unsigned kind, unsigned count, int counter, const 
     initial_ctx.spu_id = 0x2000u + (id % 5);
     initial_ctx.host_depth = (id % 3) ? 1u + (id % 17) : 0;
     initial_ctx.steps = id % 4;
-    initial_ctx.event_status = random_word();
+    initial_ctx.event_status = (id & 1u) ? 0u : random_word();
     initial_ctx.event_mask = random_word();
+    initial_ctx.int_enable = (id & 1u) ? 1 : ((id & 2u) ? 1 : 0);
+    initial_ctx.irq_frame = 0;
     initial_ctx.mfc_lsa = random_word();
     initial_ctx.mfc_size = random_word();
     initial_ctx.resv_ea = random_word();

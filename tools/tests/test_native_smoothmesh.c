@@ -63,7 +63,8 @@ static void vec(uint32_t addr,unsigned kind)
 static void make(int q,uint32_t n,uint32_t s,unsigned kind)
 {
     state.pc=q?0x11698:0x11590;state.host_depth=trial&1;state.steps=1;
-    state.status=SPU_STATUS_RUNNING;state.int_enable=0;
+    state.status=SPU_STATUS_RUNNING;state.int_enable=(trial&2)?1:0;
+    state.event_status=0; state.event_mask=0xFFu; state.irq_frame=NULL;
     memset(state.resident_code_pages,0,sizeof state.resident_code_pages);
     for (unsigned r=0;r<128;++r) for(unsigned i=0;i<4;++i)state.gpr[r]._u32[i]=rnd();
     const uint32_t start=kind==5?0x3ff00u:0x1000+(kind==6?(rnd()&15):0);
@@ -84,7 +85,7 @@ static void make(int q,uint32_t n,uint32_t s,unsigned kind)
         const uint32_t p=(start+16)>>SPU_CODE_PAGE_SHIFT;
         state.resident_code_pages[p>>6]=UINT64_C(1)<<(p&63);
     }
-    if(kind==12)state.int_enable=1;
+    if(kind==12){state.int_enable=1;state.event_status=1;state.event_mask=1;}
     if(kind==13)state.host_depth=0;
 }
 static void original(spu_context* ctx,int q)
@@ -125,8 +126,8 @@ static void verify(int q,unsigned n,unsigned s,unsigned kind)
         fprintf(stderr,"pc=%x n=%u s=%u kind=%u r%u %08x/%08x\n",state.pc,n,s,kind,i,a.gpr[i]._u32[0],b.gpr[i]._u32[0]);
         VERIFY(0);
     }
-    VERIFY(a.pc==b.pc && b.pc==state.gpr[0]._u32[0]);
-    VERIFY(tr==SPU__TRAMP(&b) && tr==(b.host_depth?NULL:spu_indirect_branch));
+    VERIFY(a.pc==b.pc && (kind==12 || b.pc==state.gpr[0]._u32[0]));
+    VERIFY(tr==SPU__TRAMP(&b) && (kind==12 || tr==(b.host_depth?NULL:spu_indirect_branch)));
     VERIFY(csr==(_mm_getcsr()&~63u) && csr==(rz?SPU_MXCSR_RZFZ:0x1f80u));
     VERIFY(trace_hash==expected_hash && trace_calls==expected_calls);
     a.ls=b.ls=NULL;
@@ -151,6 +152,9 @@ static void guards(int q)
     }
     g_spu_direct=0; refuse(q); g_spu_direct=1;
     state.steps=0; refuse(q); state.steps=1;
+    state.int_enable=1; state.event_status=1; state.event_mask=1; refuse(q);
+    state.event_status=0; state.irq_frame=(void*)&state; refuse(q);
+    state.irq_frame=NULL; state.int_enable=0;
     g_spu_ls_rdiag=1; refuse(q); g_spu_ls_rdiag=0;
     g_spu_ls_wdiag=1; refuse(q); g_spu_ls_wdiag=0;
     _mm_setcsr(0x1f80u); refuse(q); configure(1,0);

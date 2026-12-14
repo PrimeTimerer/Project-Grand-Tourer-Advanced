@@ -64,7 +64,8 @@ static inline int sm_safe(const spu_context* ctx, int quad, uint32_t b, uint32_t
 {
     if (!spu__x8_rz() || (_mm_getcsr() & 0xffc0u) != SPU_MXCSR_RZFZ ||
         g_spu_ls_rdiag || g_spu_ls_wdiag || !ctx->ls || g_spu_direct <= 0 ||
-        !ctx->steps || ctx->int_enable) return 0;
+        !ctx->steps || (ctx->int_enable && (ctx->event_status & ctx->event_mask)) ||
+        ctx->irq_frame) return 0;
 #define SM_HINT(pc) g_spu_stack_reset_hint[((pc) >> 2) & 1023u]
     if (quad ? (SM_HINT(0x11698) || SM_HINT(0x116C0) || SM_HINT(0x11738) ||
                 SM_HINT(0x11750) || SM_HINT(0x117A8)) :
@@ -225,6 +226,10 @@ static inline __attribute__((always_inline)) int sm_run(spu_context* ctx, int qu
     const int ok = (mode & 1) && sm_safe(ctx,quad,b,n,s);
     if (mode & 2) sm_record(quad,ok,n,s);
     if (!ok) return 0;
+    { static volatile int told[2];
+      if (!__atomic_exchange_n(&told[quad], 1, __ATOMIC_RELAXED))
+          fprintf(stderr, "[smoothmesh-native] %s native: first call (N=%u S=%u interrupts %s)\n",
+                  quad ? "11698" : "11590", n, s, ctx->int_enable ? "enabled" : "disabled"); }
     uint8_t* const base = ctx->ls + (b & ~15u);
     const uint32_t* src = ctx->gpr[6]._u32;
     sm_attr v = {0};

@@ -302,7 +302,8 @@ def transform_body(addr: str, body: str, all_bodies: dict[str, str] | None = Non
         init, fast, _, _ = fast_body(addr, combined, "wo", budget)
         hints = " || ".join(f"g_spu_stack_reset_hint[(0x{a}u >> 2) & 1023u]" for a in chain)
         gate = (f"gt6_pdi_leaves2_enabled() && spu__x8_rz() && gt6_pdi_ls_diag_off() && "
-                f"(g_spu_direct > 0) && ctx->steps && !({hints}) && !ctx->int_enable")
+                f"(g_spu_direct > 0) && ctx->steps && !({hints}) && "
+                f"!(ctx->int_enable && (ctx->event_status & ctx->event_mask)) && !ctx->irq_frame")
         guard = "#if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS) && defined(SPU_DIRECT_TAILCALLS)"
         comment = (f"    /* tools/optimize_pdi_leaves.py (V2 fused cycle {' -> '.join(chain)}): written regs in locals,\n"
                    f"     * cached _ls, gt6_pdi_u32() SROA fix, RZ float forms. Untouched chunks stay below for fallback. */")
@@ -419,7 +420,8 @@ def fixture(text: str, out: Path) -> None:
             init, fast, regs, writes = fast_body(addr, combined, "wo", budget=True)
             hints = " || ".join(f"g_spu_stack_reset_hint[(0x{a}u >> 2) & 1023u]" for a in chain)
             gate = (f"gt6_pdi_leaves2_enabled() && spu__x8_rz() && gt6_pdi_ls_diag_off() && "
-                    f"(g_spu_direct > 0) && ctx->steps && !({hints}) && !ctx->int_enable")
+                    f"(g_spu_direct > 0) && ctx->steps && !({hints}) && "
+                    f"!(ctx->int_enable && (ctx->event_status & ctx->event_mask)) && !ctx->irq_frame")
             parts.append(
                 f"__declspec(noinline) static void native_{addr}(spu_context* ctx) {{\n"
                 f"#if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS) && defined(SPU_DIRECT_TAILCALLS)\n"
