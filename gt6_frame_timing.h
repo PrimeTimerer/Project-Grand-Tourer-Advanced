@@ -142,8 +142,9 @@ extern "C" int gt6_scene_interval_game(void) { return (int)g_gt6_scene_interval_
  *
  * [GT6 0276] Default is now mode 1 ("Showroom Full"):
  *   - mode 0 ("auto"):     dynamic LOD on both Showroom and Race (with I=2 fix)
- *   - mode 1 ("showroom"): Showroom/Garage (kind=0) clamped to y<=1.0; Races
- *                          (kind=1) use dynamic LOD to hold 60 fps (#81)
+ *   - mode 1 ("showroom"): Showroom/Garage (kind=0, !in_race) clamped to y<=1.0;
+ *                          Live Races (g_gt6_scene_interval_game == 1) leave
+ *                          both kind=0 and kind=1 unclamped to hold 60 fps (#81)
  *   - mode 2 ("full"):     both Showroom and Race clamped to y<=1.0
  * Live-switchable from F2 -> Display -> Car tessellation (ScreenSmoothLod).
  * Optional env override GT6_SMOOTH_LOD=auto|showroom|full|<float >= 1.0>.
@@ -213,16 +214,17 @@ extern "C" int gt6_smooth_lod_interval(int interval)
 extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
 {
     const Gt6SmoothLodEnv& env = gt6_smooth_lod_env();
+    const int in_race = (int)InterlockedCompareExchange(&g_gt6_scene_interval_game, 0, 0) == 1;
     float max_y = 0.0f;
     if (env.has_override) {
         if (env.custom_max_y >= 1.0f) {
             max_y = env.custom_max_y;
-        } else if (env.mode == 2 || (env.mode == 1 && kind == 0)) {
+        } else if (env.mode == 2 || (env.mode == 1 && kind == 0 && !in_race)) {
             max_y = 1.0f;
         }
     } else {
         const int mode = gt6_smooth_lod_get_mode();
-        if (mode == 2 || (mode == 1 && kind == 0))
+        if (mode == 2 || (mode == 1 && kind == 0 && !in_race))
             max_y = 1.0f;
     }
     if (max_y <= 0.0f || !peek_ok(ea, 4))

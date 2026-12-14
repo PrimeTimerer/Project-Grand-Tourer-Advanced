@@ -1,0 +1,1497 @@
+diff --git a/libs/video/rsx_async_pso_policy.h b/libs/video/rsx_async_pso_policy.h
+new file mode 100644
+index 0000000..c1988a0
+--- /dev/null
++++ b/libs/video/rsx_async_pso_policy.h
+@@ -0,0 +1,141 @@
++/* Recurring per-frame render-target tracking for asynchronous PSO admission.
++ *
++ * One-shot offscreen targets (car thumbnails, baked cubemaps, photo captures)
++ * must stay synchronous so a skipped draw never leaves a permanently blank
++ * image (#72/#17). Recurring per-frame targets (shadow maps, rear-view mirror,
++ * dynamic HDR/reflection buffers) redraw every frame; once a target has been
++ * drawn on RSX_AP_RECURRING_MIN_STREAK consecutive frames and has never been
++ * read back to guest memory, deferring cold PSO compilation to worker threads
++ * removes multi-second new-track draw-thread freezes without risking permanent
++ * missing content. LD_ASYNC_PSO_RECURRING=0 disables recurring deferral.
++ */
++#ifndef PS3RECOMP_RSX_ASYNC_PSO_POLICY_H
++#define PS3RECOMP_RSX_ASYNC_PSO_POLICY_H
++
++#include "ps3emu/ps3types.h"
++#include <stdlib.h>
++#include <string.h>
++
++#define RSX_AP_RECURRING_SLOTS 512u
++#define RSX_AP_RECURRING_DEPTH_SLOTS 64u
++#define RSX_AP_RECURRING_MIN_STREAK 4u
++
++typedef struct {
++    u32 location;
++    u32 offset;
++    u32 last_f1;
++    u8 streak;
++} rsx_ap_depth_entry;
++
++typedef struct {
++    u32 surf_last_f1[RSX_AP_RECURRING_SLOTS];
++    u8 surf_streak[RSX_AP_RECURRING_SLOTS];
++    u8 surf_downloaded[RSX_AP_RECURRING_SLOTS];
++    rsx_ap_depth_entry depth[RSX_AP_RECURRING_DEPTH_SLOTS];
++    u32 depth_count;
++    u32 depth_next;
++} rsx_ap_recurring_state;
++
++static inline int rsx_ap_recurring_enabled(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("LD_ASYNC_PSO_RECURRING");
++        on = !(e && *e == '0');
++    }
++    return on;
++}
++
++static inline void rsx_ap_recurring_reset(rsx_ap_recurring_state* st)
++{
++    if (st) memset(st, 0, sizeof(*st));
++}
++
++static inline void rsx_ap_note_surface_reset(rsx_ap_recurring_state* st, u32 slot)
++{
++    if (!st || slot >= RSX_AP_RECURRING_SLOTS) return;
++    st->surf_last_f1[slot] = 0u;
++    st->surf_streak[slot] = 0u;
++    st->surf_downloaded[slot] = 0u;
++}
++
++static inline void rsx_ap_note_color_draw(rsx_ap_recurring_state* st, u32 slot, u32 frame)
++{
++    if (!st || slot >= RSX_AP_RECURRING_SLOTS) return;
++    const u32 f1 = frame + 1u;
++    const u32 prev = st->surf_last_f1[slot];
++    if (prev == f1) return;
++    if (prev && prev + 1u == f1) {
++        if (st->surf_streak[slot] < 255u) st->surf_streak[slot]++;
++    } else {
++        st->surf_streak[slot] = 1u;
++    }
++    st->surf_last_f1[slot] = f1;
++}
++
++static inline void rsx_ap_note_color_download(rsx_ap_recurring_state* st, u32 slot)
++{
++    if (!st || slot >= RSX_AP_RECURRING_SLOTS) return;
++    st->surf_downloaded[slot] = 1u;
++}
++
++static inline int rsx_ap_color_recurring_ok(
++    const rsx_ap_recurring_state* st, u32 slot, u32 gw, u32 gh, u32 frame)
++{
++    if (!st || !rsx_ap_recurring_enabled() || slot >= RSX_AP_RECURRING_SLOTS) return 0;
++    if (st->surf_downloaded[slot]) return 0;
++    if (gw < 128u || gh < 64u) return 0;
++    if (st->surf_streak[slot] < RSX_AP_RECURRING_MIN_STREAK) return 0;
++    const u32 f1 = frame + 1u;
++    const u32 last = st->surf_last_f1[slot];
++    return last == f1 || (last != 0u && last + 1u == f1);
++}
++
++static inline void rsx_ap_note_depth_draw(
++    rsx_ap_recurring_state* st, u32 location, u32 offset, u32 frame)
++{
++    if (!st) return;
++    const u32 f1 = frame + 1u;
++    u32 idx = st->depth_count;
++    for (u32 i = 0; i < st->depth_count; ++i) {
++        if (st->depth[i].location == location && st->depth[i].offset == offset) {
++            idx = i;
++            break;
++        }
++    }
++    if (idx == st->depth_count) {
++        if (st->depth_count < RSX_AP_RECURRING_DEPTH_SLOTS) {
++            idx = st->depth_count++;
++        } else {
++            idx = st->depth_next++ % RSX_AP_RECURRING_DEPTH_SLOTS;
++        }
++        st->depth[idx].location = location;
++        st->depth[idx].offset = offset;
++        st->depth[idx].last_f1 = 0u;
++        st->depth[idx].streak = 0u;
++    }
++    rsx_ap_depth_entry* e = &st->depth[idx];
++    if (e->last_f1 == f1) return;
++    if (e->last_f1 && e->last_f1 + 1u == f1) {
++        if (e->streak < 255u) e->streak++;
++    } else {
++        e->streak = 1u;
++    }
++    e->last_f1 = f1;
++}
++
++static inline int rsx_ap_depth_recurring_ok(
++    const rsx_ap_recurring_state* st, u32 location, u32 offset, u32 frame)
++{
++    if (!st || !rsx_ap_recurring_enabled()) return 0;
++    const u32 f1 = frame + 1u;
++    for (u32 i = 0; i < st->depth_count; ++i) {
++        const rsx_ap_depth_entry* e = &st->depth[i];
++        if (e->location != location || e->offset != offset) continue;
++        if (e->streak < RSX_AP_RECURRING_MIN_STREAK) return 0;
++        return e->last_f1 == f1 || (e->last_f1 != 0u && e->last_f1 + 1u == f1);
++    }
++    return 0;
++}
++
++#endif
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index d140425..61829f3 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -158,6 +158,11 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include "rsx_nv3089_clip.h"
+ #include "rsx_depth_resolve_match.h"
+ #include "rsx_vertex_formats.h"
++#include "rsx_async_pso_policy.h"
++#include "rsx_shader_pack.h"
++
++static rsx_ap_recurring_state g_ld_ap_rec;
++static rsx_spk_cache g_ld_mc_pack;
+ #include "rsx_vertex_pull.h"
+ #include "rsx_fifo_prepare_scan.h"
+ #include "rsx_tex_decode_stat.h"   /* LD_TEX_DECODE_STAT=1: texture decode / content hash cost (Sprint 4A item 4-2A) */
+@@ -7135,6 +7140,7 @@ static u32 surface_get_bpp(u32 location, u32 offset, u32 want_w, u32 want_h,
+     for (u32 j = 0; j < LD_SWIN_PER; j++)   /* windows are sized and typed for the old resource */
+         if (s->swin[j].tex) { retire_texture(s->swin[j].tex); s->swin[j].tex = NULL; s->swin[j].cube = 0; }
+     ld_mirror_drop_surface(s);              /* pixels of the old resource that guest memory never got */
++    rsx_ap_note_surface_reset(&g_ld_ap_rec, slot);
+     s->tex = replacement;
+     s->location = location; s->offset = offset; s->w = res_w; s->h = res_h;
+     s->gw = want_w; s->gh = want_h; s->ux = up_x; s->uy = up_y;   /* [GT6 0102] */
+@@ -7764,6 +7770,8 @@ void rsx_live_draw_note_guest_write(u32 location, u32 offset, u32 size)     /* a
+ static int ld_surface_download(const surface_t* s, u32 sx, u32 sy, u32 w, u32 h, u8* dst, u32 dst_pitch)
+ {
+     if (!s || !s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !dst || sx + w > s->w || sy + h > s->h) return 0;
++    if (s >= g.surfaces && s < g.surfaces + g.n_surfaces)
++        rsx_ap_note_color_download(&g_ld_ap_rec, (u32)(s - g.surfaces));
+     g_ld_dl_calls++; g_ld_dl_px += (unsigned long long)w * h;
+     const u32 pitch = (w * 4u + 255u) & ~255u;
+     const UINT64 rb_size = (UINT64)pitch * h;
+@@ -8774,6 +8782,8 @@ static int ld_blit_download_async(const surface_t* s, u32 sx, u32 sy, u32 w, u32
+     if (w != 16u || h != 2u || !s || s->gw < 640u || s->gh < 360u ||
+         (u32)max_px < w * h || !ld_new_paths_on() || !s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !dst ||
+         sx + w > s->w || sy + h > s->h) return 0;
++    if (s >= g.surfaces && s < g.surfaces + g.n_surfaces)
++        rsx_ap_note_color_download(&g_ld_ap_rec, (u32)(s - g.surfaces));
+     { static u8* seen[16]; static u32 n_seen; u32 q = 0;       /* the first picture for a destination: at once */
+       for (; q < n_seen; q++) if (seen[q] == dst) break;
+       if (q == n_seen) { if (n_seen < 16u) seen[n_seen++] = dst; return 0; } }
+@@ -11325,32 +11335,28 @@ static int shader_disk_cache_prepare(void)
+ 
+     g_ld_shader_disk_ready = 1;
+     ld_pw_storage_init(g_ld_shader_disk_dir);
++    {
++        MEMORYSTATUSEX ms;
++        ms.dwLength = sizeof ms;
++        u64 budget = 1536ull << 20;
++        if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys / 8u > budget)
++            budget = ms.ullTotalPhys / 8u;
++        rsx_spk_init(&g_ld_mc_pack, g_ld_shader_disk_dir,
++                     SHADER_DISK_CACHE_MAGIC, SHADER_DISK_CACHE_VERSION, budget);
++    }
+     fprintf(stderr, "[shader-disk-cache] enabled dir='%s' version=%u\n",
+             g_ld_shader_disk_dir, SHADER_DISK_CACHE_VERSION);
+     return 1;
+ }
+ 
+-/* [GT6 0112] THE SHADER CACHE IN MEMORY (2026-11-24: shaders read in ahead, all of them, at the speed of a
+- * PC's SSD - a track loading like other PC games', not a PS3's). Test sh2 (a warm cache, 2560x1440): in the race's
+- * first frames about a thousand shaders were asked for, each read from its own file by a compile worker while its
+- * draw was left out - 3,274 draws left out over the race. Now, while the game boots, one thread reads every file of
+- * the disk cache into memory (an eighth of the PC's memory at most) and publishes the table once; from then on a
+- * shader whose file is there is taken from memory on the renderer at once (ld_ap_request) - its draw is made in the
+- * same frame. A shader that is not there goes to the workers as before. LD_SHADER_MEMORY=0 = off. */
+-typedef struct ld_mc_entry {
+-    struct ld_mc_entry* next;
+-    u64 hash;
+-    u32 length, blob_length, reserved;
+-    char stage;
+-    const u8* source;                  /* the file's source text, then its blob */
+-} ld_mc_entry;
+-#define LD_MC_BUCKETS 65536u
+-static ld_mc_entry* g_ld_mc_bucket[LD_MC_BUCKETS];
+-static volatile LONG g_ld_mc_ready;
++/* [GT6 0112 / Patch 0149] Sequential shader pack (shaders_v2.pack) + live lock-free RAM cache.
++ * Replaces the full loose-.bin startup scan that stalled 6+ minutes on NTFS and kept
++ * g_ld_mc_ready == 0 for the whole session. Entries are published lock-free immediately
++ * as shaders_v2.pack streams in, followed by a bounded (LD_SHADER_MEMORY_MAX_MS, default
++ * 10000 ms) migration pass over legacy loose .bin files. New compiles append straight into
++ * shaders_v2.pack so future boots load sequentially in a single stream. LD_SHADER_MEMORY=0 = off. */
+ static volatile LONG g_ld_mc_stop;
+ static HANDLE g_ld_mc_thread = NULL;
+-static u32 g_ld_mc_files, g_ld_mc_taken;
+-static u64 g_ld_mc_bytes;
+ static unsigned ld_mc_pace_ms(void)
+ {
+     const char* e = getenv("LD_MC_PACE_MS");
+@@ -11360,6 +11366,16 @@ static unsigned ld_mc_pace_ms(void)
+     }
+     return ld_pw_low_io_on() ? 4u : 0u;
+ }
++static u64 ld_mc_migrate_max_ms(void)
++{
++    const char* e = getenv("LD_SHADER_MEMORY_MAX_MS");
++    if (e && *e) {
++        const long long v = _atoi64(e);
++        if (v <= 0) return 0ull;
++        return (u64)(v > 600000ll ? 600000ll : v);
++    }
++    return 10000ull;
++}
+ static DWORD WINAPI ld_mc_thread(LPVOID unused)
+ {
+     (void)unused;
+@@ -11370,65 +11386,28 @@ static DWORD WINAPI ld_mc_thread(LPVOID unused)
+     if (!bg_mode)
+         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+     const ULONGLONG t0 = GetTickCount64();
+-    const unsigned pace_ms = ld_mc_pace_ms();
+-    MEMORYSTATUSEX ms; ms.dwLength = sizeof ms;
+-    u64 budget = 1536ull << 20;
+-    if (GlobalMemoryStatusEx(&ms) && ms.ullTotalPhys / 8u > budget) budget = ms.ullTotalPhys / 8u;
+-    char pattern[MAX_PATH];
+-    if (snprintf(pattern, sizeof pattern, "%s\\*.bin", g_ld_shader_disk_dir) >= (int)sizeof pattern) {
+-        if (bg_mode) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+-        return 0;
+-    }
+-    WIN32_FIND_DATAA fd;
+-    HANDLE find = FindFirstFileExA(pattern, FindExInfoBasic, &fd, FindExSearchNameMatch,
+-                                   NULL, FIND_FIRST_EX_LARGE_FETCH);
+-    u32 skipped = 0, seen = 0;
+-    int stopped = 0;
+-    if (find != INVALID_HANDLE_VALUE) {
+-        do {
+-            if (InterlockedCompareExchange(&g_ld_mc_stop, 0, 0)) { stopped = 1; break; }
+-            ++seen;
+-            if (!low_io && pace_ms > 0 && (seen & 31u) == 0u) Sleep(pace_ms);
+-            else if ((seen & 63u) == 0u) Sleep(0);
+-            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+-            const char st = fd.cFileName[0];
+-            unsigned long long hash = 0; unsigned len = 0;
+-            if ((st != 'P' && st != 'V') || sscanf(fd.cFileName + 1, "_%16llX_%8X.bin", &hash, &len) != 2) { skipped++; continue; }
+-            const u64 size = ((u64)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
+-            if (size < sizeof(shader_disk_cache_header) || size > (8u << 20) || g_ld_mc_bytes + size > budget) { skipped++; continue; }
+-            char path[MAX_PATH];
+-            if (snprintf(path, sizeof path, "%s\\%s", g_ld_shader_disk_dir, fd.cFileName) >= (int)sizeof path) continue;
+-            HANDLE h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+-            if (h == INVALID_HANDLE_VALUE) { skipped++; continue; }
+-            u8* data = (u8*)malloc((size_t)size + sizeof(ld_mc_entry));
+-            DWORD got = 0;
+-            const BOOL ok = data && ReadFile(h, data + sizeof(ld_mc_entry), (DWORD)size, &got, NULL) && got == (DWORD)size;
+-            CloseHandle(h);
+-            if (low_io && pace_ms > 0) Sleep(pace_ms);
+-            if (!ok) { free(data); skipped++; continue; }
+-            shader_disk_cache_header hd;
+-            memcpy(&hd, data + sizeof(ld_mc_entry), sizeof hd);
+-            if (hd.magic != SHADER_DISK_CACHE_MAGIC || hd.version != SHADER_DISK_CACHE_VERSION || hd.stage != (u32)st ||
+-                hd.source_hash != hash || hd.source_length != len || !hd.blob_length || hd.blob_length > SHADER_DISK_CACHE_MAX_BLOB ||
+-                sizeof hd + (u64)hd.source_length + hd.blob_length > size) { free(data); skipped++; continue; }
+-            ld_mc_entry* e = (ld_mc_entry*)data;
+-            e->hash = hash; e->length = len; e->blob_length = hd.blob_length; e->reserved = hd.reserved; e->stage = st;
+-            e->source = data + sizeof(ld_mc_entry) + sizeof hd;
+-            const u32 b = (u32)(hash ^ (hash >> 32) ^ (u32)st) & (LD_MC_BUCKETS - 1u);
+-            e->next = g_ld_mc_bucket[b]; g_ld_mc_bucket[b] = e;
+-            g_ld_mc_files++; g_ld_mc_bytes += size;
+-        } while (FindNextFileA(find, &fd));
+-        FindClose(find);
+-    }
++    const u32 from_pack = rsx_spk_load_pack(&g_ld_mc_pack, &g_ld_mc_stop);
++    const ULONGLONG t_pack = GetTickCount64() - t0;
++    u32 skipped = 0u;
++    int stopped = InterlockedCompareExchange(&g_ld_mc_stop, 0, 0) != 0;
++    int timed_out = 0;
++    const u64 max_ms = stopped ? 0ull : ld_mc_migrate_max_ms();
++    const u32 from_loose = max_ms
++        ? rsx_spk_migrate_loose(&g_ld_mc_pack, g_ld_shader_disk_dir, max_ms, low_io,
++                                ld_mc_pace_ms(), &g_ld_mc_stop, &skipped, &stopped, &timed_out)
++        : 0u;
+     if (bg_mode)
+         SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END);
+-    if (!stopped) {
+-        MemoryBarrier();
+-        InterlockedExchange(&g_ld_mc_ready, 1);
+-    }
+-    fprintf(stderr, "[shader-memory] %u shaders (%.0f MB) of the disk cache in memory in %llu ms (%u files left out); budget %.0f MB%s\n",
+-            g_ld_mc_files, (double)g_ld_mc_bytes / 1048576.0, (unsigned long long)(GetTickCount64() - t0), skipped,
+-            (double)budget / 1048576.0, stopped ? " (cancelled)" : "");
++    fprintf(stderr, "[shader-memory] %ld shaders (%.0f MB; pack=%u in %llu ms, loose=%u, dup-skip=%ld, left-out=%u) "
++                    "in %llu ms; budget %.0f MB%s%s\n",
++            (long)InterlockedCompareExchange(&g_ld_mc_pack.entries, 0, 0),
++            (double)InterlockedCompareExchange64(&g_ld_mc_pack.mem_bytes, 0, 0) / 1048576.0,
++            from_pack, (unsigned long long)t_pack, from_loose,
++            (long)InterlockedCompareExchange(&g_ld_mc_pack.loose_skipped_dup, 0, 0),
++            skipped, (unsigned long long)(GetTickCount64() - t0),
++            (double)g_ld_mc_pack.budget_bytes / 1048576.0,
++            stopped ? " (cancelled)" : "",
++            timed_out ? " (loose migration capped; continues next run)" : "");
+     return 0;
+ }
+ static void ld_mc_start(void)
+@@ -11449,22 +11428,17 @@ static void ld_mc_start(void)
+     InterlockedExchange(&g_ld_mc_stop, 0);
+     g_ld_mc_thread = CreateThread(NULL, 0, ld_mc_thread, NULL, 0, NULL);
+ }
+-/* a shader's blob from memory: its source must be the very text (the file's, as ld_scj_disk_load checks it) */
++/* Live lock-free shader blob lookup from RAM (available immediately without waiting for scan completion). */
+ static ID3DBlob* ld_mc_take(char stage, const char* source, u32 length, u64 hash, u32 vs_flags)
+ {
+-    if (!InterlockedCompareExchange(&g_ld_mc_ready, 0, 0)) return NULL;
+-    const u32 b = (u32)(hash ^ (hash >> 32) ^ (u32)stage) & (LD_MC_BUCKETS - 1u);
+-    for (const ld_mc_entry* e = g_ld_mc_bucket[b]; e; e = e->next) {
+-        if (e->stage != stage || e->hash != hash || e->length != length) continue;
+-        if (stage == 'V' && e->reserved && e->reserved != vs_flags) continue;
+-        if (memcmp(e->source, source, length)) continue;
+-        ID3DBlob* blob = NULL;
+-        if (FAILED(D3DCreateBlob(e->blob_length, &blob)) || !blob) return NULL;
+-        memcpy(blob->lpVtbl->GetBufferPointer(blob), e->source + e->length, e->blob_length);
+-        g_ld_mc_taken++;
+-        return blob;
+-    }
+-    return NULL;
++    if (!g_ld_mc_pack.lock_ready) return NULL;
++    const rsx_spk_entry* e = rsx_spk_find(&g_ld_mc_pack, stage, source, length, hash, vs_flags);
++    if (!e) return NULL;
++    ID3DBlob* blob = NULL;
++    if (FAILED(D3DCreateBlob(e->blob_length, &blob)) || !blob) return NULL;
++    memcpy(blob->lpVtbl->GetBufferPointer(blob), e->source + e->length, e->blob_length);
++    InterlockedIncrement(&g_ld_mc_pack.hits);
++    return blob;
+ }
+ 
+ static int shader_disk_cache_path(
+@@ -11493,6 +11467,14 @@ static ID3DBlob* shader_disk_cache_load_ex(
+     }
+     if (!shader_disk_cache_path(path, stage, hash, source_length))
+         return NULL;
++    {
++        ID3DBlob* packed = ld_mc_take((char)stage, source, source_length, hash,
++                                      stage == 'V' ? ld_sp_cache_flags(ld_vs_compile_flags()) : 0u);
++        if (packed) {
++            shader_disk_cache_progress(++g_ld_shader_disk_hits[stage_index]);
++            return packed;
++        }
++    }
+ 
+     FILE* file = fopen(path, "rb");
+     if (!file) {
+@@ -11537,6 +11519,10 @@ static ID3DBlob* shader_disk_cache_load_ex(
+         return NULL;
+     }
+ 
++    if (g_ld_mc_pack.lock_ready) {
++        rsx_spk_store(&g_ld_mc_pack, stage, source, source_length, hash, header.reserved,
++                      (const u8*)blob->lpVtbl->GetBufferPointer(blob), header.blob_length);
++    }
+     const u64 value = ++g_ld_shader_disk_hits[stage_index];
+     shader_disk_cache_progress(value);
+     return blob;
+@@ -11558,6 +11544,19 @@ static void shader_disk_cache_store(
+     if (!blob_length || blob_length > SHADER_DISK_CACHE_MAX_BLOB)
+         return;
+ 
++    if (!shader_disk_cache_prepare())
++        return;
++    if (g_ld_mc_pack.lock_ready) {
++        const u32 reserved = stage == 'V' ? ld_sp_cache_flags(ld_vs_compile_flags()) : 0u;
++        if (rsx_spk_store(&g_ld_mc_pack, stage, source, source_length, hash, reserved,
++                          (const u8*)blob->lpVtbl->GetBufferPointer(blob), (u32)blob_length)) {
++            const u32 stage_index = shader_disk_cache_stage_index(stage);
++            const u64 value = ++g_ld_shader_disk_writes[stage_index];
++            shader_disk_cache_progress(value);
++        }
++        return;
++    }
++
+     char path[MAX_PATH], temporary[MAX_PATH];
+     if (!shader_disk_cache_path(path, stage, hash, source_length))
+         return;
+@@ -11602,7 +11601,7 @@ static void shader_disk_cache_store(
+  * pipeline path is on): file work only, nothing of the renderer's. In the first frame of a race the renderer read
+  * the cached blobs of about five hundred pipelines itself, one file after the other - 0.72 s of a 1.31 s frame
+  * (b11_guard1, a track visited before). A file that does not check out is left for the renderer to judge; a
+- * compiled blob goes to the name the renderer would give it, through a temporary of the thread's own.
++ * compiled blob goes to shaders_v2.pack (or a loose file only if the pack is unavailable).
+  * LD_ASYNC_PSO_DISK=0 = the renderer reads and writes them, as before. */
+ static u32 g_ld_scj_vs_cache_flags;      /* ld_sp_cache_flags(ld_vs_compile_flags()), taken on the renderer owner */
+ static volatile LONG g_ld_scj_stored;
+@@ -11616,6 +11615,10 @@ static ID3DBlob* ld_scj_disk_load(unsigned stage, const char* source, uint32_t l
+ {
+     char path[MAX_PATH];
+     if (g_ld_shader_disk_ready <= 0 || length > 256u * 1024u) return NULL;
++    {
++        ID3DBlob* packed = ld_mc_take((char)stage, source, length, hash, g_ld_scj_vs_cache_flags);
++        if (packed) return packed;
++    }
+     const int n = snprintf(path, MAX_PATH, "%s\\%c_%016llX_%08X.bin", g_ld_shader_disk_dir, (char)stage,
+                            (unsigned long long)hash, length);
+     if (n <= 0 || n >= MAX_PATH) return NULL;
+@@ -11640,6 +11643,10 @@ static ID3DBlob* ld_scj_disk_load(unsigned stage, const char* source, uint32_t l
+     free(stored);
+     fclose(file);
+     if (!valid && blob) { blob->lpVtbl->Release(blob); blob = NULL; }
++    if (valid && blob && g_ld_mc_pack.lock_ready) {
++        rsx_spk_store(&g_ld_mc_pack, stage, source, length, hash, header.reserved,
++                      (const u8*)blob->lpVtbl->GetBufferPointer(blob), header.blob_length);
++    }
+     return blob;
+ }
+ static void ld_scj_disk_store(unsigned stage, const char* source, uint32_t length, uint64_t hash, ID3DBlob* blob)
+@@ -11647,6 +11654,13 @@ static void ld_scj_disk_store(unsigned stage, const char* source, uint32_t lengt
+     if (g_ld_shader_disk_ready <= 0 || !blob || length > 256u * 1024u) return;
+     const size_t blob_length = blob->lpVtbl->GetBufferSize(blob);
+     if (!blob_length || blob_length > SHADER_DISK_CACHE_MAX_BLOB) return;
++    if (g_ld_mc_pack.lock_ready) {
++        const u32 reserved = stage == 'V' ? g_ld_scj_vs_cache_flags : 0u;
++        if (rsx_spk_store(&g_ld_mc_pack, stage, source, length, hash, reserved,
++                          (const u8*)blob->lpVtbl->GetBufferPointer(blob), (u32)blob_length))
++            InterlockedIncrement(&g_ld_scj_stored);
++        return;
++    }
+     char path[MAX_PATH], temporary[MAX_PATH];
+     int n = snprintf(path, MAX_PATH, "%s\\%c_%016llX_%08X.bin", g_ld_shader_disk_dir, (char)stage,
+                      (unsigned long long)hash, length);
+@@ -12071,6 +12085,7 @@ static void ld_pso_library_atexit(void)
+         CloseHandle(g_ld_mc_thread);
+         g_ld_mc_thread = NULL;
+     }
++    rsx_spk_close_pack(&g_ld_mc_pack);
+     ld_pso_library_save(1);
+ }
+ 
+@@ -13090,23 +13105,34 @@ static int ld_ap_on(void)
+ static u32 current_surface(void);
+ static int ld_ap_target_can_defer(u32 cs)
+ {
+-    /* Depth-only passes may still resolve to an allocated dummy color slot. */
+-    if (cs >= g.n_surfaces || !rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET)) return 0;
++    /* Depth-only passes may still resolve to an allocated dummy color slot.
++     * One-shot depth passes stay synchronous (#72/#17); recurring per-frame
++     * shadow maps that have drawn on consecutive frames may defer. */
++    if (!rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET)) {
++        const u32 zloc = rsx_dsp_reg(&g.rsx, 0x0198u) == 0xFEED0001u
++            ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
++        const u32 zoff = rsx_dsp_reg(&g.rsx, 0x0214u);
++        return rsx_ap_depth_recurring_ok(&g_ld_ap_rec, zloc, zoff, g_ld_frames);
++    }
++    if (cs >= g.n_surfaces) return 0;
+     const surface_t* t = &g.surfaces[cs];
+-    if (!t->tex || t->gw < 640u || t->gh < 360u) return 0;
++    if (!t->tex) return 0;
+     /* An atlas or capture may be large, or even alias the display's base.
+      * Use guest dimensions so upscaling cannot make it a scene target. */
+-    for (u32 i = 0; i < 8u; ++i) {
+-        const display_buffer_t* d = &g.display_buffers[i];
+-        if (!d->valid || d->location != t->location || !d->width || !d->height) continue;
+-        if ((t->gw == d->width && t->gh == d->height) ||
+-            (t->offset == d->offset && t->gw >= d->width && t->gh >= d->height)) return 1;
++    if (t->gw >= 640u && t->gh >= 360u) {
++        for (u32 i = 0; i < 8u; ++i) {
++            const display_buffer_t* d = &g.display_buffers[i];
++            if (!d->valid || d->location != t->location || !d->width || !d->height) continue;
++            if ((t->gw == d->width && t->gh == d->height) ||
++                (t->offset == d->offset && t->gw >= d->width && t->gh >= d->height)) return 1;
++        }
+     }
+-    return 0;
++    return rsx_ap_color_recurring_ok(&g_ld_ap_rec, cs, t->gw, t->gh, g_ld_frames);
+ }
+ 
+ static int ld_ap_target_alive(u32 cs)
+ {
++    if (cs >= g.n_surfaces) return !rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET);
+     const surface_t* t = &g.surfaces[cs];
+     return t->ap_last == g_ld_frames ? t->ap_prev + 1u == g_ld_frames : t->ap_last + 1u == g_ld_frames;
+ }
+@@ -13200,6 +13226,20 @@ static ID3D12PipelineState* build_pso(
+                 &g.vs_blobs, vs_hlsl, vs_length, vs_hash, vs,
+                 'V', vs_hash_seen);
+         } else {
++            /* [Patch 0149] Overlap PS load/compile on an SCJ worker while the
++             * draw thread compiles a cold VS synchronously. */
++            if (g_ld_la_mode == 0 && g_ld_compile_jobs.state == LD_SCJ_RUNNING &&
++                !g_ld_movie_mode && !InterlockedCompareExchange(&g_ld_prepare_paused, 0, 0)) {
++                int ps_tmp_post = 0, ps_tmp_seen = 0;
++                ID3DBlob* ps_hit = shader_blob_cache_find(
++                    &g.ps_blobs, ps_hlsl, ps_length, ps_hash,
++                    &ps_tmp_post, &ps_tmp_seen);
++                if (ps_hit) {
++                    ps_hit->lpVtbl->Release(ps_hit);
++                } else if (!rsx_spk_find(&g_ld_mc_pack, 'P', ps_hlsl, ps_length, ps_hash, 0u)) {
++                    (void)ld_scj_request(&g_ld_compile_jobs, 'P', ps_hlsl, ps_length, ps_hash);
++                }
++            }
+ #if defined(YZ_PERF_PROFILE)
+             g_ld_profile.total.vs_compile_calls++;
+             const LONGLONG compile_begin = ld_profile_qpc();
+@@ -15201,7 +15241,7 @@ static void ld_ap_pump(void)
+                         "wrote %ld; taken from memory %u\n",
+                 g_ld_frames, g_ld_ap_count, g_ld_ap.started, g_ld_ap.finished, g_ld_ap.immediate, g_ld_ap.sync_final,
+                 g_ld_ap.refused, g_ld_ap.skipped_draws, g_ld_ap.max_frames, (long)g_ld_scj_loaded, (long)g_ld_scj_stored,
+-                g_ld_mc_taken);
++                (u32)InterlockedCompareExchange(&g_ld_mc_pack.hits, 0, 0));
+     }
+ }
+ 
+@@ -19929,6 +19969,7 @@ static void ld_mh_begin_skip(u32 slot, D3D12_RECT r, ld_mh_ent* e)
+     ld_mh_copy(s->tex, e->keep, r, 0);
+     e->dirty = 0;
+     if (s->ap_last != g_ld_frames) { s->ap_prev = s->ap_last; s->ap_last = g_ld_frames; }
++    rsx_ap_note_color_draw(&g_ld_ap_rec, slot, g_ld_frames);
+     ld_surface_note_write(slot, LD_SURFACE_WRITE_DRAW);
+     ld_surface_mirror_note_draw(slot, r);
+     g_mh.put_back++;
+@@ -20173,6 +20214,14 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                 if (!pull_pso && g_ld_ap_last_pending) {
+                     /* being made (LD_ASYNC_PSO): leave the draw out now, before the CPU path fetches its
+                      * vertices and asks for a second pipeline that would only be thrown away */
++                    if (!rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET)) {
++                        const u32 zloc = rsx_dsp_reg(&g.rsx, 0x0198u) == 0xFEED0001u
++                            ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
++                        rsx_ap_note_depth_draw(&g_ld_ap_rec, zloc, rsx_dsp_reg(&g.rsx, 0x0214u), g_ld_frames);
++                    } else {
++                        const u32 cs = current_surface();
++                        if (cs < g.n_surfaces) rsx_ap_note_color_draw(&g_ld_ap_rec, cs, g_ld_frames);
++                    }
+                     live_draw_csv_emit(prim, 0, "wait_pso");
+                     g_ld_ap.skipped_draws++;
+                     return;
+@@ -20367,6 +20416,14 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         ld_vertex_mask_signature() ? &used_layout : NULL,
+         ld_vertex_compact_payload(), 0);
+     if (!pso && g_ld_ap_last_pending) {
++        if (!rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET)) {
++            const u32 zloc = rsx_dsp_reg(&g.rsx, 0x0198u) == 0xFEED0001u
++                ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
++            rsx_ap_note_depth_draw(&g_ld_ap_rec, zloc, rsx_dsp_reg(&g.rsx, 0x0214u), g_ld_frames);
++        } else {
++            const u32 cs = current_surface();
++            if (cs < g.n_surfaces) rsx_ap_note_color_draw(&g_ld_ap_rec, cs, g_ld_frames);
++        }
+         live_draw_csv_emit(prim, n_tri, "wait_pso");
+         g_ld_ap.skipped_draws++;
+         return;   /* LD_ASYNC_PSO: its pipeline is being made; the next frames draw it */
+@@ -20423,6 +20480,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         g.surfaces[target].ap_prev = g.surfaces[target].ap_last;
+         g.surfaces[target].ap_last = g_ld_frames;
+     }
++    if (rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET))
++        rsx_ap_note_color_draw(&g_ld_ap_rec, target, g_ld_frames);
+     /* LD_SKIP_SAMPLING=<hex offset>: drop draws that sample a texture at that
+      * offset. Debug only -- removing a post-process pass shows whether the
+      * scene under it has any colour at all. */
+@@ -21686,6 +21745,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         const int depth_writes = visible_scissor && depth_state.depth_test && depth_state.depth_write;
+         const int sw_ops = visible_scissor && depth_state.stencil_write;
+         ld_zdepth_note_draw(z, depth_writes, sw_ops);
++        if (!rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET))
++            rsx_ap_note_depth_draw(&g_ld_ap_rec, z->location, z->offset, g_ld_frames);
+         /* [GT6 0102] what it holds is now in this target's pixels (see zdepth_t) */
+         const float zux = z->ux > 0.0f ? z->ux : 1.0f, zuy = z->uy > 0.0f ? z->uy : 1.0f;
+         if (sw_ops || depth_writes) {
+@@ -22856,10 +22917,12 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     sink.draw_index_array = sink_draw_index;
+     sink.flip = sink_flip;
+     rsx_dispatch_init(&g.rsx, &sink);
++    rsx_ap_recurring_reset(&g_ld_ap_rec);
+ 
+     g.ready = 1;
+     g.enabled = 1;
+     if (shader_disk_cache_prepare()) {
++        g_ld_scj_vs_cache_flags = ld_sp_cache_flags(ld_vs_compile_flags());
+         ld_pso_library_init();
+         ld_pw_start(g.dev, g_pso_lib, g.rootsig_x, g_ld_point_rootsig, g_ld_shader_disk_dir);
+         ld_mc_start();
+@@ -25133,6 +25196,7 @@ void rsx_live_draw_shutdown(void)
+         return;
+     }
+     ld_scj_shutdown(&g_ld_compile_jobs);
++    rsx_spk_close_pack(&g_ld_mc_pack);
+     ld_sp_stop();
+     ld_pw_stop();
+     rsx_live_draw_set_video_active(0);
+diff --git a/libs/video/rsx_shader_pack.h b/libs/video/rsx_shader_pack.h
+new file mode 100644
+index 0000000..e941c47
+--- /dev/null
++++ b/libs/video/rsx_shader_pack.h
+@@ -0,0 +1,412 @@
++/* Sequential shader blob pack (shaders_v2.pack) and lock-free live RAM table.
++ *
++ * Replaces the 50k+ loose .bin file startup scan that could take 6+ minutes on
++ * NTFS and kept g_ld_mc_ready == 0 for the entire session (zero RAM hits).
++ * Entries are published lock-free into bucket chains as soon as they are read
++ * or compiled, so async PSO, sync build_pso, and compile workers can hit RAM
++ * immediately without waiting for a full directory scan to finish.
++ */
++#ifndef PS3RECOMP_RSX_SHADER_PACK_H
++#define PS3RECOMP_RSX_SHADER_PACK_H
++
++#include "ps3emu/ps3types.h"
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define RSX_SPK_BUCKETS 65536u
++#define RSX_SPK_MAX_SOURCE (256u * 1024u)
++#define RSX_SPK_MAX_BLOB (4u * 1024u * 1024u)
++#define RSX_SPK_READ_CHUNK (4u * 1024u * 1024u)
++#define RSX_SPK_FILENAME "shaders_v2.pack"
++
++typedef struct {
++    u32 magic;
++    u32 version;
++    u32 stage;
++    u32 source_length;
++    u32 blob_length;
++    u32 reserved;
++    u64 source_hash;
++} rsx_spk_header;
++
++typedef struct rsx_spk_entry {
++    struct rsx_spk_entry* next;
++    u64 hash;
++    u32 length;
++    u32 blob_length;
++    u32 reserved;
++    char stage;
++    const u8* source; /* contiguous: source[length] followed by blob[blob_length] */
++} rsx_spk_entry;
++
++typedef struct {
++    rsx_spk_entry* volatile buckets[RSX_SPK_BUCKETS];
++    CRITICAL_SECTION pack_lock;
++    HANDLE pack_handle;
++    int lock_ready;
++    int closed;
++    u32 magic;
++    u32 version;
++    u64 budget_bytes;
++    volatile LONG64 mem_bytes;
++    volatile LONG entries;
++    volatile LONG pack_loaded;
++    volatile LONG pack_appended;
++    volatile LONG loose_loaded;
++    volatile LONG loose_skipped_dup;
++    volatile LONG hits;
++    char pack_path[MAX_PATH];
++} rsx_spk_cache;
++
++static inline u32 rsx_spk_bucket_index(char stage, u64 hash)
++{
++    return (u32)(hash ^ (hash >> 32) ^ (u32)(unsigned char)stage) & (RSX_SPK_BUCKETS - 1u);
++}
++
++static inline void rsx_spk_init(
++    rsx_spk_cache* c, const char* dir, u32 magic, u32 version, u64 budget_bytes)
++{
++    if (!c) return;
++    memset(c, 0, sizeof(*c));
++    InitializeCriticalSection(&c->pack_lock);
++    c->pack_handle = INVALID_HANDLE_VALUE;
++    c->lock_ready = 1;
++    c->closed = 0;
++    c->magic = magic;
++    c->version = version;
++    c->budget_bytes = budget_bytes;
++    if (dir && *dir)
++        snprintf(c->pack_path, sizeof(c->pack_path), "%s\\%s", dir, RSX_SPK_FILENAME);
++}
++
++static inline void rsx_spk_close_pack(rsx_spk_cache* c)
++{
++    if (!c || !c->lock_ready) return;
++    EnterCriticalSection(&c->pack_lock);
++    c->closed = 1;
++    if (c->pack_handle != INVALID_HANDLE_VALUE) {
++        CloseHandle(c->pack_handle);
++        c->pack_handle = INVALID_HANDLE_VALUE;
++    }
++    LeaveCriticalSection(&c->pack_lock);
++}
++
++static inline void rsx_spk_destroy_for_test(rsx_spk_cache* c)
++{
++    if (!c) return;
++    rsx_spk_close_pack(c);
++    for (u32 b = 0; b < RSX_SPK_BUCKETS; ++b) {
++        rsx_spk_entry* e = c->buckets[b];
++        while (e) {
++            rsx_spk_entry* next = e->next;
++            free(e);
++            e = next;
++        }
++        c->buckets[b] = NULL;
++    }
++    if (c->lock_ready) {
++        DeleteCriticalSection(&c->pack_lock);
++        c->lock_ready = 0;
++    }
++}
++
++static inline rsx_spk_entry* rsx_spk_bucket_head(const rsx_spk_cache* c, u32 b)
++{
++    return (rsx_spk_entry*)InterlockedCompareExchangePointer(
++        (PVOID volatile*)&((rsx_spk_cache*)c)->buckets[b], NULL, NULL);
++}
++
++static inline const rsx_spk_entry* rsx_spk_find(
++    const rsx_spk_cache* c, char stage, const char* source, u32 length, u64 hash, u32 vs_flags)
++{
++    if (!c || !source) return NULL;
++    const u32 b = rsx_spk_bucket_index(stage, hash);
++    for (const rsx_spk_entry* e = rsx_spk_bucket_head(c, b); e; e = e->next) {
++        if (e->stage != stage || e->hash != hash || e->length != length) continue;
++        if (stage == 'V' && e->reserved && vs_flags && e->reserved != vs_flags) continue;
++        if (length && memcmp(e->source, source, length) != 0) continue;
++        return e;
++    }
++    return NULL;
++}
++
++static inline int rsx_spk_has_key(const rsx_spk_cache* c, char stage, u64 hash, u32 length)
++{
++    if (!c) return 0;
++    const u32 b = rsx_spk_bucket_index(stage, hash);
++    for (const rsx_spk_entry* e = rsx_spk_bucket_head(c, b); e; e = e->next) {
++        if (e->stage == stage && e->hash == hash && e->length == length)
++            return 1;
++    }
++    return 0;
++}
++
++static inline int rsx_spk_insert_mem(
++    rsx_spk_cache* c, const rsx_spk_header* hd, const u8* source, const u8* blob)
++{
++    if (!c || !hd || !source || !blob) return 0;
++    if (hd->magic != c->magic || hd->version != c->version) return 0;
++    if (hd->stage != (u32)'V' && hd->stage != (u32)'P') return 0;
++    if (hd->source_length > RSX_SPK_MAX_SOURCE || !hd->blob_length || hd->blob_length > RSX_SPK_MAX_BLOB)
++        return 0;
++    const char st = (char)hd->stage;
++    if (rsx_spk_find(c, st, (const char*)source, hd->source_length, hd->source_hash, hd->reserved))
++        return 0;
++    const u64 payload = (u64)hd->source_length + (u64)hd->blob_length;
++    const u64 total = (u64)sizeof(rsx_spk_entry) + payload;
++    if (c->budget_bytes && (u64)InterlockedCompareExchange64(&c->mem_bytes, 0, 0) + total > c->budget_bytes)
++        return -1;
++    u8* mem = (u8*)malloc((size_t)total);
++    if (!mem) return 0;
++    rsx_spk_entry* e = (rsx_spk_entry*)mem;
++    e->next = NULL;
++    e->hash = hd->source_hash;
++    e->length = hd->source_length;
++    e->blob_length = hd->blob_length;
++    e->reserved = hd->reserved;
++    e->stage = st;
++    e->source = mem + sizeof(rsx_spk_entry);
++    if (hd->source_length) memcpy(mem + sizeof(rsx_spk_entry), source, hd->source_length);
++    memcpy(mem + sizeof(rsx_spk_entry) + hd->source_length, blob, hd->blob_length);
++
++    const u32 b = rsx_spk_bucket_index(st, hd->source_hash);
++    for (;;) {
++        rsx_spk_entry* old = rsx_spk_bucket_head(c, b);
++        e->next = old;
++        if (InterlockedCompareExchangePointer((PVOID volatile*)&c->buckets[b], e, old) == old)
++            break;
++    }
++    InterlockedExchangeAdd64(&c->mem_bytes, (LONG64)total);
++    InterlockedIncrement(&c->entries);
++    return 1;
++}
++
++static inline int rsx_spk_append_disk(
++    rsx_spk_cache* c, const rsx_spk_header* hd, const u8* source, const u8* blob)
++{
++    if (!c || !c->lock_ready || !c->pack_path[0] || !hd || !source || !blob) return 0;
++    if (hd->source_length > RSX_SPK_MAX_SOURCE || !hd->blob_length || hd->blob_length > RSX_SPK_MAX_BLOB)
++        return 0;
++    const size_t rec_size = sizeof(rsx_spk_header) + (size_t)hd->source_length + (size_t)hd->blob_length;
++    u8* rec = (u8*)malloc(rec_size);
++    if (!rec) return 0;
++    memcpy(rec, hd, sizeof(rsx_spk_header));
++    if (hd->source_length) memcpy(rec + sizeof(rsx_spk_header), source, hd->source_length);
++    memcpy(rec + sizeof(rsx_spk_header) + hd->source_length, blob, hd->blob_length);
++
++    int ok = 0;
++    EnterCriticalSection(&c->pack_lock);
++    if (!c->closed) {
++        if (c->pack_handle == INVALID_HANDLE_VALUE) {
++            c->pack_handle = CreateFileA(
++                c->pack_path, FILE_APPEND_DATA,
++                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++                NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
++        }
++        if (c->pack_handle != INVALID_HANDLE_VALUE) {
++            DWORD wrote = 0;
++            ok = WriteFile(c->pack_handle, rec, (DWORD)rec_size, &wrote, NULL) &&
++                wrote == (DWORD)rec_size;
++        }
++    }
++    LeaveCriticalSection(&c->pack_lock);
++    free(rec);
++    if (ok) InterlockedIncrement(&c->pack_appended);
++    return ok;
++}
++
++static inline int rsx_spk_store(
++    rsx_spk_cache* c, u32 stage, const char* source, u32 source_length,
++    u64 hash, u32 reserved, const u8* blob, u32 blob_length)
++{
++    if (!c || !source || !blob || source_length > RSX_SPK_MAX_SOURCE ||
++        !blob_length || blob_length > RSX_SPK_MAX_BLOB)
++        return 0;
++    const char st = (char)stage;
++    if (rsx_spk_find(c, st, source, source_length, hash, reserved))
++        return 1;
++    rsx_spk_header hd;
++    memset(&hd, 0, sizeof(hd));
++    hd.magic = c->magic;
++    hd.version = c->version;
++    hd.stage = stage;
++    hd.source_length = source_length;
++    hd.blob_length = blob_length;
++    hd.reserved = reserved;
++    hd.source_hash = hash;
++    const int inserted = rsx_spk_insert_mem(c, &hd, (const u8*)source, blob);
++    if (inserted != 0)
++        rsx_spk_append_disk(c, &hd, (const u8*)source, blob);
++    return inserted != 0;
++}
++
++static inline u32 rsx_spk_load_pack(rsx_spk_cache* c, volatile LONG* stop_flag)
++{
++    if (!c || !c->pack_path[0]) return 0u;
++    HANDLE h = CreateFileA(
++        c->pack_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
++        NULL, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
++    if (h == INVALID_HANDLE_VALUE) return 0u;
++
++    size_t cap = RSX_SPK_READ_CHUNK;
++    u8* buf = (u8*)malloc(cap);
++    if (!buf) {
++        CloseHandle(h);
++        return 0u;
++    }
++    size_t have = 0;
++    u32 loaded = 0;
++    int eof = 0;
++    for (;;) {
++        if (stop_flag && InterlockedCompareExchange(stop_flag, 0, 0)) break;
++        if (!eof && have < cap) {
++            DWORD got = 0;
++            if (!ReadFile(h, buf + have, (DWORD)(cap - have), &got, NULL) || got == 0) {
++                eof = 1;
++            } else {
++                have += (size_t)got;
++            }
++        }
++        size_t pos = 0;
++        int need_more = 0;
++        while (pos + sizeof(rsx_spk_header) <= have) {
++            if (stop_flag && InterlockedCompareExchange(stop_flag, 0, 0)) break;
++            rsx_spk_header hd;
++            memcpy(&hd, buf + pos, sizeof(hd));
++            if (hd.magic != c->magic || hd.version != c->version ||
++                (hd.stage != (u32)'V' && hd.stage != (u32)'P') ||
++                hd.source_length > RSX_SPK_MAX_SOURCE ||
++                !hd.blob_length || hd.blob_length > RSX_SPK_MAX_BLOB) {
++                /* Corrupt or truncated tail record: stop cleanly without failing valid prefix. */
++                eof = 1;
++                pos = have;
++                break;
++            }
++            const size_t rec = sizeof(hd) + (size_t)hd.source_length + (size_t)hd.blob_length;
++            if (rec > cap) {
++                u8* bigger = (u8*)realloc(buf, rec);
++                if (!bigger) { eof = 1; pos = have; break; }
++                buf = bigger;
++                cap = rec;
++                need_more = 1;
++                break;
++            }
++            if (pos + rec > have) {
++                need_more = 1;
++                break;
++            }
++            const u8* src = buf + pos + sizeof(hd);
++            const u8* blb = src + hd.source_length;
++            if (rsx_spk_insert_mem(c, &hd, src, blb) > 0) {
++                loaded++;
++                InterlockedIncrement(&c->pack_loaded);
++            }
++            pos += rec;
++        }
++        if (pos > 0) {
++            have -= pos;
++            if (have > 0) memmove(buf, buf + pos, have);
++        }
++        if (eof && (!need_more || have < sizeof(rsx_spk_header))) break;
++        if (eof && need_more) break; /* truncated final record ignored cleanly */
++    }
++    free(buf);
++    CloseHandle(h);
++    return loaded;
++}
++
++static inline u32 rsx_spk_migrate_loose(
++    rsx_spk_cache* c, const char* dir, u64 max_ms, int low_io, unsigned pace_ms,
++    volatile LONG* stop_flag, u32* out_skipped, int* out_stopped, int* out_timed_out)
++{
++    if (out_skipped) *out_skipped = 0u;
++    if (out_stopped) *out_stopped = 0;
++    if (out_timed_out) *out_timed_out = 0;
++    if (!c || !dir || !*dir || max_ms == 0ull) return 0u;
++
++    char pattern[MAX_PATH];
++    if (snprintf(pattern, sizeof(pattern), "%s\\*.bin", dir) >= (int)sizeof(pattern))
++        return 0u;
++
++    const ULONGLONG t0 = GetTickCount64();
++    WIN32_FIND_DATAA fd;
++    HANDLE find = FindFirstFileExA(
++        pattern, FindExInfoBasic, &fd, FindExSearchNameMatch, NULL, FIND_FIRST_EX_LARGE_FETCH);
++    if (find == INVALID_HANDLE_VALUE) return 0u;
++
++    u32 loaded = 0u, skipped = 0u, seen = 0u;
++    int stopped = 0, timed_out = 0;
++    do {
++        if (stop_flag && InterlockedCompareExchange(stop_flag, 0, 0)) { stopped = 1; break; }
++        ++seen;
++        if ((seen & 31u) == 0u) {
++            if (GetTickCount64() - t0 >= max_ms) { timed_out = 1; break; }
++            if (!low_io && pace_ms > 0) Sleep(pace_ms);
++        } else if ((seen & 63u) == 0u) {
++            Sleep(0);
++        }
++        if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
++        const char st = fd.cFileName[0];
++        unsigned long long hash = 0;
++        unsigned len = 0;
++        if ((st != 'P' && st != 'V') ||
++            sscanf(fd.cFileName + 1, "_%16llX_%8X.bin", &hash, &len) != 2) {
++            skipped++;
++            continue;
++        }
++        /* Fast-skip without opening the file if already loaded from shaders_v2.pack. */
++        if (rsx_spk_has_key(c, st, (u64)hash, (u32)len)) {
++            InterlockedIncrement(&c->loose_skipped_dup);
++            continue;
++        }
++        const u64 size = ((u64)fd.nFileSizeHigh << 32) | fd.nFileSizeLow;
++        if (size < sizeof(rsx_spk_header) || size > (8u << 20)) { skipped++; continue; }
++        if (c->budget_bytes &&
++            (u64)InterlockedCompareExchange64(&c->mem_bytes, 0, 0) + size > c->budget_bytes) {
++            skipped++;
++            break;
++        }
++        char path[MAX_PATH];
++        if (snprintf(path, sizeof(path), "%s\\%s", dir, fd.cFileName) >= (int)sizeof(path)) continue;
++        HANDLE h = CreateFileA(
++            path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL,
++            OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, NULL);
++        if (h == INVALID_HANDLE_VALUE) { skipped++; continue; }
++        u8* data = (u8*)malloc((size_t)size);
++        DWORD got = 0;
++        const BOOL ok = data && ReadFile(h, data, (DWORD)size, &got, NULL) && got == (DWORD)size;
++        CloseHandle(h);
++        if (low_io && pace_ms > 0) Sleep(pace_ms);
++        if (!ok) { free(data); skipped++; continue; }
++
++        rsx_spk_header hd;
++        memcpy(&hd, data, sizeof(hd));
++        if (hd.magic != c->magic || hd.version != c->version || hd.stage != (u32)st ||
++            hd.source_hash != (u64)hash || hd.source_length != (u32)len ||
++            !hd.blob_length || hd.blob_length > RSX_SPK_MAX_BLOB ||
++            sizeof(hd) + (u64)hd.source_length + hd.blob_length > size) {
++            free(data);
++            skipped++;
++            continue;
++        }
++        const u8* src = data + sizeof(hd);
++        const u8* blb = src + hd.source_length;
++        if (rsx_spk_insert_mem(c, &hd, src, blb) > 0) {
++            rsx_spk_append_disk(c, &hd, src, blb);
++            loaded++;
++            InterlockedIncrement(&c->loose_loaded);
++        }
++        free(data);
++    } while (FindNextFileA(find, &fd));
++    FindClose(find);
++
++    if (out_skipped) *out_skipped = skipped;
++    if (out_stopped) *out_stopped = stopped;
++    if (out_timed_out) *out_timed_out = timed_out;
++    return loaded;
++}
++
++#endif
+diff --git a/tests/generate_rsx_0143_fixture.py b/tests/generate_rsx_0143_fixture.py
+index 8893671..b809288 100644
+--- a/tests/generate_rsx_0143_fixture.py
++++ b/tests/generate_rsx_0143_fixture.py
+@@ -46,6 +46,8 @@ def main():
+              "{\n    struct { u32 sx, sy; } copied = {0};\n"
+              f"    return dst && ({wrapper[1]});\n}}",
+              function(source, "ld_ap_on")]
++    if '"rsx_async_pso_policy.h"' in source:
++        parts.insert(0, '#include "../libs/video/rsx_async_pso_policy.h"\nstatic rsx_ap_recurring_state g_ld_ap_rec;')
+     if target_gate:
+         parts.append(function(source, "ld_ap_target_can_defer"))
+     parts.extend(function(source, name) for name in ("ld_ap_target_alive", "ld_ap_eligible", "ld_pso_hash_slot"))
+diff --git a/tests/test_rsx_0149_fixes.c b/tests/test_rsx_0149_fixes.c
+new file mode 100644
+index 0000000..fc888f3
+--- /dev/null
++++ b/tests/test_rsx_0149_fixes.c
+@@ -0,0 +1,438 @@
++/* Patch 0149 unit and concurrency tests:
++ *  - rsx_shader_pack.h: sequential pack round-trip, truncated/corrupt tail
++ *    tolerance, lock-free multi-threaded concurrent read/write, legacy loose
++ *    .bin migration + duplicate fast-skip + budget persistence + clean close.
++ *  - rsx_async_pso_policy.h: recurring color/depth streak admission, gap reset,
++ *    guest-download veto + surface-reset clear, small-target guard, and
++ *    LD_ASYNC_PSO_RECURRING=0 kill switch.
++ */
++#define _CRT_SECURE_NO_WARNINGS
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "../libs/video/rsx_async_pso_policy.h"
++#include "../libs/video/rsx_shader_pack.h"
++
++#define TEST_MAGIC 0x43485352u
++#define TEST_VER   2u
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++static void check_true(const char* name, int cond)
++{
++    if (cond) {
++        ++g_pass;
++    } else {
++        ++g_fail;
++        fprintf(stderr, "[FAIL] %s\n", name);
++    }
++}
++
++static u64 test_hash(const void* data, size_t len)
++{
++    const u8* p = (const u8*)data;
++    u64 h = 1469598103934665603ull;
++    for (size_t i = 0; i < len; ++i) {
++        h ^= (u64)p[i];
++        h *= 1099511628211ull;
++    }
++    return h;
++}
++
++static void make_temp_dir(char out[MAX_PATH], const char* tag)
++{
++    char base[MAX_PATH];
++    DWORD n = GetTempPathA(MAX_PATH, base);
++    if (!n || n >= MAX_PATH - 64) strcpy(base, ".\\");
++    snprintf(out, MAX_PATH, "%srsx0149_%s_%lu_%llu",
++             base, tag, (unsigned long)GetCurrentProcessId(), (unsigned long long)GetTickCount64());
++    CreateDirectoryA(out, NULL);
++}
++
++static void cleanup_dir_flat(const char* dir)
++{
++    char pat[MAX_PATH];
++    snprintf(pat, sizeof(pat), "%s\\*", dir);
++    WIN32_FIND_DATAA fd;
++    HANDLE h = FindFirstFileA(pat, &fd);
++    if (h != INVALID_HANDLE_VALUE) {
++        do {
++            if (strcmp(fd.cFileName, ".") == 0 || strcmp(fd.cFileName, "..") == 0) continue;
++            if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
++            char p[MAX_PATH];
++            snprintf(p, sizeof(p), "%s\\%s", dir, fd.cFileName);
++            DeleteFileA(p);
++        } while (FindNextFileA(h, &fd));
++        FindClose(h);
++    }
++    RemoveDirectoryA(dir);
++}
++
++static void write_loose_bin(
++    const char* dir, char stage, const char* src, u32 src_len,
++    const u8* blob, u32 blob_len, u32 reserved, int corrupt_magic)
++{
++    const u64 h = test_hash(src, src_len);
++    char path[MAX_PATH];
++    snprintf(path, sizeof(path), "%s\\%c_%016llX_%08X.bin",
++             dir, stage, (unsigned long long)h, src_len);
++    rsx_spk_header hd;
++    memset(&hd, 0, sizeof(hd));
++    hd.magic = corrupt_magic ? 0xDEADBEEFu : TEST_MAGIC;
++    hd.version = TEST_VER;
++    hd.stage = (u32)(unsigned char)stage;
++    hd.source_length = src_len;
++    hd.blob_length = blob_len;
++    hd.reserved = reserved;
++    hd.source_hash = h;
++    FILE* f = fopen(path, "wb");
++    if (!f) return;
++    fwrite(&hd, sizeof(hd), 1, f);
++    fwrite(src, 1, src_len, f);
++    fwrite(blob, 1, blob_len, f);
++    fclose(f);
++}
++
++typedef struct {
++    rsx_spk_cache* cache;
++    int id;
++    int count;
++    volatile LONG* done_writers;
++    int errors;
++} mt_ctx;
++
++static DWORD WINAPI mt_writer_thread(LPVOID arg)
++{
++    mt_ctx* ctx = (mt_ctx*)arg;
++    for (int i = 0; i < ctx->count; ++i) {
++        char src[96];
++        u8 blob[64];
++        const char stage = (i & 1) ? 'V' : 'P';
++        const u32 n = (u32)snprintf(src, sizeof(src), "float4 main_%d_%d() { return %d.0; }", ctx->id, i, i);
++        for (u32 k = 0; k < sizeof(blob); ++k) blob[k] = (u8)((ctx->id * 37 + i * 13 + (int)k) & 0xFF);
++        const u64 h = test_hash(src, n);
++        const u32 res = (stage == 'V') ? 0x101u : 0u;
++        if (!rsx_spk_store(ctx->cache, (u32)stage, src, n, h, res, blob, (u32)sizeof(blob)))
++            ctx->errors++;
++    }
++    InterlockedIncrement(ctx->done_writers);
++    return 0;
++}
++
++static DWORD WINAPI mt_reader_thread(LPVOID arg)
++{
++    mt_ctx* ctx = (mt_ctx*)arg;
++    for (int round = 0; round < 200; ++round) {
++        for (int w = 0; w < 2; ++w) {
++            for (int i = 0; i < ctx->count; ++i) {
++                char src[96];
++                const char stage = (i & 1) ? 'V' : 'P';
++                const u32 n = (u32)snprintf(src, sizeof(src), "float4 main_%d_%d() { return %d.0; }", w, i, i);
++                const u64 h = test_hash(src, n);
++                const u32 res = (stage == 'V') ? 0x101u : 0u;
++                const rsx_spk_entry* e = rsx_spk_find(ctx->cache, stage, src, n, h, res);
++                if (e) {
++                    if (e->blob_length != 64u) { ctx->errors++; continue; }
++                    const u8* b = e->source + e->length;
++                    for (u32 k = 0; k < 64u; ++k) {
++                        if (b[k] != (u8)((w * 37 + i * 13 + (int)k) & 0xFF)) {
++                            ctx->errors++;
++                            break;
++                        }
++                    }
++                }
++            }
++        }
++        if (InterlockedCompareExchange(ctx->done_writers, 0, 0) >= 2 && round >= 2) break;
++    }
++    return 0;
++}
++
++static void test_shader_pack(void)
++{
++    char dir[MAX_PATH];
++    make_temp_dir(dir, "pack");
++
++    static rsx_spk_cache c1;
++    rsx_spk_init(&c1, dir, TEST_MAGIC, TEST_VER, 64ull << 20);
++
++    /* 1. Store 200 VS + PS shaders and verify immediate lock-free RAM visibility. */
++    int stored_ok = 1;
++    for (int i = 0; i < 200; ++i) {
++        char src[128];
++        u8 blob[128];
++        const char st = (i & 1) ? 'V' : 'P';
++        const u32 n = (u32)snprintf(src, sizeof(src), "// shader %d\nfloat4 main() : SV_Target { return %d; }\n", i, i);
++        for (u32 k = 0; k < sizeof(blob); ++k) blob[k] = (u8)((i * 7 + (int)k) & 0xFF);
++        const u64 h = test_hash(src, n);
++        const u32 flags = (st == 'V') ? 0x00000042u : 0u;
++        if (!rsx_spk_store(&c1, (u32)st, src, n, h, flags, blob, (u32)sizeof(blob)))
++            stored_ok = 0;
++    }
++    check_true("pack store 200 shaders succeeds", stored_ok && c1.entries == 200 && c1.pack_appended == 200);
++
++    /* Verify vs_flags mismatch rejection on VS entry #1. */
++    {
++        char src[128];
++        const u32 n = (u32)snprintf(src, sizeof(src), "// shader %d\nfloat4 main() : SV_Target { return %d; }\n", 1, 1);
++        const u64 h = test_hash(src, n);
++        check_true("VS lookup matches exact vs_flags", rsx_spk_find(&c1, 'V', src, n, h, 0x42u) != NULL);
++        check_true("VS lookup rejects mismatched vs_flags", rsx_spk_find(&c1, 'V', src, n, h, 0x99u) == NULL);
++        check_true("VS lookup allows wildcard vs_flags=0", rsx_spk_find(&c1, 'V', src, n, h, 0u) != NULL);
++    }
++
++    rsx_spk_close_pack(&c1);
++    /* Verify close blocks subsequent disk appends. */
++    {
++        const char* late = "late_after_close";
++        const u8 b[8] = {1, 2, 3, 4, 5, 6, 7, 8};
++        const LONG before_app = c1.pack_appended;
++        rsx_spk_store(&c1, 'P', late, (u32)strlen(late), test_hash(late, strlen(late)), 0u, b, 8u);
++        check_true("closed pack does not append to disk", c1.pack_appended == before_app);
++    }
++    rsx_spk_destroy_for_test(&c1);
++
++    /* 2. Append a truncated tail record to simulate mid-write crash, then reload. */
++    {
++        char ppath[MAX_PATH];
++        snprintf(ppath, sizeof(ppath), "%s\\%s", dir, RSX_SPK_FILENAME);
++        FILE* f = fopen(ppath, "ab");
++        check_true("pack file exists on disk", f != NULL);
++        if (f) {
++            rsx_spk_header trunc_hd;
++            memset(&trunc_hd, 0, sizeof(trunc_hd));
++            trunc_hd.magic = TEST_MAGIC;
++            trunc_hd.version = TEST_VER;
++            trunc_hd.stage = 'P';
++            trunc_hd.source_length = 400;
++            trunc_hd.blob_length = 400;
++            trunc_hd.source_hash = 0x123456789ABCDEF0ull;
++            fwrite(&trunc_hd, sizeof(trunc_hd), 1, f);
++            const char partial[16] = "truncated_tail!";
++            fwrite(partial, 1, sizeof(partial), f);
++            fclose(f);
++        }
++    }
++
++    static rsx_spk_cache c2;
++    rsx_spk_init(&c2, dir, TEST_MAGIC, TEST_VER, 64ull << 20);
++    volatile LONG stop = 0;
++    const u32 loaded = rsx_spk_load_pack(&c2, &stop);
++    check_true("pack reload recovers all 200 valid shaders despite truncated tail", loaded == 200u);
++    int bytes_ok = 1;
++    for (int i = 0; i < 200; ++i) {
++        char src[128];
++        const char st = (i & 1) ? 'V' : 'P';
++        const u32 n = (u32)snprintf(src, sizeof(src), "// shader %d\nfloat4 main() : SV_Target { return %d; }\n", i, i);
++        const u64 h = test_hash(src, n);
++        const u32 flags = (st == 'V') ? 0x00000042u : 0u;
++        const rsx_spk_entry* e = rsx_spk_find(&c2, st, src, n, h, flags);
++        if (!e || e->blob_length != 128u) { bytes_ok = 0; break; }
++        const u8* b = e->source + e->length;
++        for (u32 k = 0; k < 128u; ++k) {
++            if (b[k] != (u8)((i * 7 + (int)k) & 0xFF)) { bytes_ok = 0; break; }
++        }
++    }
++    check_true("reloaded shader blobs match byte-for-byte", bytes_ok);
++    rsx_spk_destroy_for_test(&c2);
++    cleanup_dir_flat(dir);
++
++    /* 3. Legacy loose .bin migration + duplicate skip + corrupt skip + reload without loose files. */
++    char mdir[MAX_PATH];
++    make_temp_dir(mdir, "mig");
++    static rsx_spk_cache cm;
++    rsx_spk_init(&cm, mdir, TEST_MAGIC, TEST_VER, 64ull << 20);
++
++    /* Pre-populate 10 shaders in pack, then create 10 duplicate + 15 new + 2 corrupt loose .bin files. */
++    for (int i = 0; i < 25; ++i) {
++        char src[96];
++        u8 blob[48];
++        const char st = (i & 1) ? 'V' : 'P';
++        const u32 n = (u32)snprintf(src, sizeof(src), "loose_shader_%d_body", i);
++        for (u32 k = 0; k < sizeof(blob); ++k) blob[k] = (u8)((i * 19 + (int)k) & 0xFF);
++        const u64 h = test_hash(src, n);
++        const u32 res = (st == 'V') ? 0x7u : 0u;
++        if (i < 10)
++            rsx_spk_store(&cm, (u32)st, src, n, h, res, blob, (u32)sizeof(blob));
++        write_loose_bin(mdir, st, src, n, blob, (u32)sizeof(blob), res, 0);
++    }
++    write_loose_bin(mdir, 'P', "corrupt_one", 11u, (const u8*)"abcd", 4u, 0u, 1);
++    write_loose_bin(mdir, 'V', "corrupt_two", 11u, (const u8*)"efgh", 4u, 0u, 1);
++
++    u32 skipped = 0;
++    int stopped = 0, timed_out = 0;
++    const u32 mig = rsx_spk_migrate_loose(&cm, mdir, 5000ull, 0, 0u, &stop, &skipped, &stopped, &timed_out);
++    check_true("loose migration imports 15 new shaders", mig == 15u);
++    check_true("loose migration fast-skips 10 already-packed duplicates", cm.loose_skipped_dup == 10);
++    check_true("loose migration skips 2 corrupt loose files", skipped == 2u && !stopped && !timed_out);
++    rsx_spk_destroy_for_test(&cm);
++
++    /* Delete all loose .bin files and verify pack alone holds all 25 shaders. */
++    {
++        char pat[MAX_PATH];
++        snprintf(pat, sizeof(pat), "%s\\*.bin", mdir);
++        WIN32_FIND_DATAA fd;
++        HANDLE fh = FindFirstFileA(pat, &fd);
++        if (fh != INVALID_HANDLE_VALUE) {
++            do {
++                char p[MAX_PATH];
++                snprintf(p, sizeof(p), "%s\\%s", mdir, fd.cFileName);
++                DeleteFileA(p);
++            } while (FindNextFileA(fh, &fd));
++            FindClose(fh);
++        }
++    }
++    static rsx_spk_cache cm2;
++    rsx_spk_init(&cm2, mdir, TEST_MAGIC, TEST_VER, 64ull << 20);
++    const u32 reloaded_mig = rsx_spk_load_pack(&cm2, &stop);
++    check_true("pack holds all 25 shaders after deleting loose .bin files", reloaded_mig == 25u);
++    rsx_spk_destroy_for_test(&cm2);
++    cleanup_dir_flat(mdir);
++
++    /* 4. Over-RAM-budget store still persists to shaders_v2.pack. */
++    char bdir[MAX_PATH];
++    make_temp_dir(bdir, "budget");
++    static rsx_spk_cache cb;
++    rsx_spk_init(&cb, bdir, TEST_MAGIC, TEST_VER, 128ull); /* tiny RAM budget */
++    {
++        const char* src = "over_budget_shader_text_0123456789";
++        u8 blob[256];
++        memset(blob, 0x5A, sizeof(blob));
++        const int ok = rsx_spk_store(&cb, 'P', src, (u32)strlen(src),
++                                     test_hash(src, strlen(src)), 0u, blob, (u32)sizeof(blob));
++        check_true("over-budget store returns true and appends to pack", ok && cb.entries == 0 && cb.pack_appended == 1);
++    }
++    rsx_spk_destroy_for_test(&cb);
++    static rsx_spk_cache cb2;
++    rsx_spk_init(&cb2, bdir, TEST_MAGIC, TEST_VER, 64ull << 20);
++    check_true("over-budget shader reloads from pack on next session", rsx_spk_load_pack(&cb2, &stop) == 1u);
++    rsx_spk_destroy_for_test(&cb2);
++    cleanup_dir_flat(bdir);
++
++    /* 5. 4-thread lock-free concurrent read/write stress test. */
++    char mtdir[MAX_PATH];
++    make_temp_dir(mtdir, "mt");
++    static rsx_spk_cache cmt;
++    rsx_spk_init(&cmt, mtdir, TEST_MAGIC, TEST_VER, 64ull << 20);
++    volatile LONG done_writers = 0;
++    mt_ctx w0 = { &cmt, 0, 100, &done_writers, 0 };
++    mt_ctx w1 = { &cmt, 1, 100, &done_writers, 0 };
++    mt_ctx r0 = { &cmt, 0, 100, &done_writers, 0 };
++    mt_ctx r1 = { &cmt, 1, 100, &done_writers, 0 };
++    HANDLE th[4];
++    th[0] = CreateThread(NULL, 0, mt_writer_thread, &w0, 0, NULL);
++    th[1] = CreateThread(NULL, 0, mt_writer_thread, &w1, 0, NULL);
++    th[2] = CreateThread(NULL, 0, mt_reader_thread, &r0, 0, NULL);
++    th[3] = CreateThread(NULL, 0, mt_reader_thread, &r1, 0, NULL);
++    WaitForMultipleObjects(4, th, TRUE, 30000);
++    for (int i = 0; i < 4; ++i) CloseHandle(th[i]);
++    check_true("4-thread lock-free stress has 0 errors and all 200 shaders visible",
++               w0.errors == 0 && w1.errors == 0 && r0.errors == 0 && r1.errors == 0 &&
++               cmt.entries == 200 && cmt.pack_appended == 200);
++    rsx_spk_destroy_for_test(&cmt);
++    cleanup_dir_flat(mtdir);
++}
++
++static void test_recurring_policy(void)
++{
++    static rsx_ap_recurring_state st;
++    rsx_ap_recurring_reset(&st);
++
++    /* One-shot offscreen color targets must stay synchronous. */
++    rsx_ap_note_color_draw(&st, 3u, 10u);
++    check_true("frame 1 offscreen color stays sync", !rsx_ap_color_recurring_ok(&st, 3u, 512u, 128u, 10u));
++    rsx_ap_note_color_draw(&st, 3u, 11u);
++    rsx_ap_note_color_draw(&st, 3u, 12u);
++    check_true("frame 3 offscreen color still stays sync (<4 streak)", !rsx_ap_color_recurring_ok(&st, 3u, 512u, 128u, 12u));
++    rsx_ap_note_color_draw(&st, 3u, 13u);
++    check_true("frame 4 recurring mirror (512x128) defers", rsx_ap_color_recurring_ok(&st, 3u, 512u, 128u, 13u));
++    check_true("next consecutive frame (14) also defers before draw finishes", rsx_ap_color_recurring_ok(&st, 3u, 512u, 128u, 14u));
++    check_true("small thumbnail (64x64) never defers even with streak>=4", !rsx_ap_color_recurring_ok(&st, 3u, 64u, 64u, 13u));
++    check_true("short strip (256x32) never defers even with streak>=4", !rsx_ap_color_recurring_ok(&st, 3u, 256u, 32u, 13u));
++    check_true("frame gap (frame 16) blocks deferral", !rsx_ap_color_recurring_ok(&st, 3u, 512u, 128u, 16u));
++
++    /* Guest download permanently vetoes deferral until surface slot resets. */
++    rsx_ap_note_color_download(&st, 3u);
++    check_true("downloaded target vetoed immediately", !rsx_ap_color_recurring_ok(&st, 3u, 512u, 128u, 13u));
++    rsx_ap_note_color_draw(&st, 3u, 14u);
++    check_true("downloaded target stays vetoed on later frames", !rsx_ap_color_recurring_ok(&st, 3u, 512u, 128u, 14u));
++    rsx_ap_note_surface_reset(&st, 3u);
++    for (u32 f = 20u; f < 24u; ++f) rsx_ap_note_color_draw(&st, 3u, f);
++    check_true("reallocated surface slot can earn recurring status again", rsx_ap_color_recurring_ok(&st, 3u, 512u, 128u, 23u));
++
++    /* Gap resets streak back to 1. */
++    rsx_ap_note_color_draw(&st, 3u, 30u);
++    check_true("gap resets color streak to 1", !rsx_ap_color_recurring_ok(&st, 3u, 512u, 128u, 30u));
++
++    /* Depth-only shadow map recurring policy (including location=0, offset=0). */
++    check_true("unseen depth target stays sync", !rsx_ap_depth_recurring_ok(&st, 0u, 0x100000u, 50u));
++    for (u32 f = 50u; f < 53u; ++f) rsx_ap_note_depth_draw(&st, 0u, 0x100000u, f);
++    check_true("depth streak 3 stays sync", !rsx_ap_depth_recurring_ok(&st, 0u, 0x100000u, 52u));
++    rsx_ap_note_depth_draw(&st, 0u, 0x100000u, 53u);
++    check_true("depth streak 4 recurring shadow map defers", rsx_ap_depth_recurring_ok(&st, 0u, 0x100000u, 53u));
++    check_true("depth streak 4 defers at start of next frame (54)", rsx_ap_depth_recurring_ok(&st, 0u, 0x100000u, 54u));
++    check_true("depth gap (frame 56) blocks deferral", !rsx_ap_depth_recurring_ok(&st, 0u, 0x100000u, 56u));
++
++    /* Local offset 0 works cleanly when actually drawn 4 consecutive frames. */
++    for (u32 f = 60u; f < 64u; ++f) rsx_ap_note_depth_draw(&st, 0u, 0u, f);
++    check_true("depth at (0,0) works cleanly when recurring", rsx_ap_depth_recurring_ok(&st, 0u, 0u, 63u));
++
++    /* Overflow > 64 depth entries wraps without corrupting state. */
++    for (u32 i = 1u; i <= 80u; ++i)
++        rsx_ap_note_depth_draw(&st, 0u, i * 0x10000u, 100u);
++    check_true("depth table bounded at RSX_AP_RECURRING_DEPTH_SLOTS", st.depth_count == RSX_AP_RECURRING_DEPTH_SLOTS);
++}
++
++int main(int argc, char** argv)
++{
++    if (argc >= 2 && strcmp(argv[1], "--check-disabled") == 0) {
++        static rsx_ap_recurring_state st;
++        rsx_ap_recurring_reset(&st);
++        for (u32 f = 1u; f <= 6u; ++f) {
++            rsx_ap_note_color_draw(&st, 1u, f);
++            rsx_ap_note_depth_draw(&st, 0u, 0x200000u, f);
++        }
++        const int ok = !rsx_ap_recurring_enabled() &&
++                       !rsx_ap_color_recurring_ok(&st, 1u, 512u, 128u, 6u) &&
++                       !rsx_ap_depth_recurring_ok(&st, 0u, 0x200000u, 6u);
++        return ok ? 0 : 1;
++    }
++
++    test_shader_pack();
++    test_recurring_policy();
++
++    /* Verify LD_ASYNC_PSO_RECURRING=0 kill switch in a fresh subprocess. */
++    {
++        char exe[MAX_PATH];
++        char cmd[MAX_PATH + 32];
++        GetModuleFileNameA(NULL, exe, MAX_PATH);
++        snprintf(cmd, sizeof(cmd), "\"%s\" --check-disabled", exe);
++        SetEnvironmentVariableA("LD_ASYNC_PSO_RECURRING", "0");
++        STARTUPINFOA si;
++        PROCESS_INFORMATION pi;
++        memset(&si, 0, sizeof(si));
++        si.cb = sizeof(si);
++        memset(&pi, 0, sizeof(pi));
++        int child_ok = 0;
++        if (CreateProcessA(NULL, cmd, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) {
++            WaitForSingleObject(pi.hProcess, 10000);
++            DWORD code = 1;
++            GetExitCodeProcess(pi.hProcess, &code);
++            child_ok = (code == 0);
++            CloseHandle(pi.hThread);
++            CloseHandle(pi.hProcess);
++        }
++        SetEnvironmentVariableA("LD_ASYNC_PSO_RECURRING", NULL);
++        check_true("LD_ASYNC_PSO_RECURRING=0 disables both color and depth deferral", child_ok);
++    }
++
++    printf("test_rsx_0149_fixes: %d passed, %d failed\n", g_pass, g_fail);
++    return g_fail ? 1 : 0;
++}
