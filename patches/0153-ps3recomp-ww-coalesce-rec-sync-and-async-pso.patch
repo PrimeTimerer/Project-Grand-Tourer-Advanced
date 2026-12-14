@@ -1,0 +1,990 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -822,7 +822,12 @@
+ }
+ static void ldr_special(u32 op, const void* body);
+ #include "rsx_live_rec.inc"
+-enum { LDR_DRAW_PACKET = LDR_OPS };
++enum { LDR_DRAW_PACKET = LDR_OPS, LDR_EXEC_OVERLAY };
++typedef struct {
++    ID3D12GraphicsCommandList* list;
++    u64 ticket;
++} ldr_overlay_rec;
++static u64 g_overlay_issued, g_overlay_submitted;
+ enum {
+     LDR_DP_PSO = 1u, LDR_DP_BIAS = 2u, LDR_DP_RS = 4u, LDR_DP_CBV0 = 8u,
+     LDR_DP_CBV4 = 16u, LDR_DP_TBL1 = 32u, LDR_DP_TBL2 = 64u, LDR_DP_TBL3 = 128u,
+@@ -978,6 +983,11 @@
+ {
+     if (op == LDR_DRAW_PACKET) {
+         ld_exec_draw_packet((const ldr_draw_packet*)body);
++    } else if (op == LDR_EXEC_OVERLAY) {
++        const ldr_overlay_rec* a = (const ldr_overlay_rec*)body;
++        ID3D12CommandList* lists[] = {(ID3D12CommandList*)g.list, (ID3D12CommandList*)a->list};
++        g.queue->lpVtbl->ExecuteCommandLists(g.queue, 2, lists);
++        __atomic_store_n(&g_overlay_submitted, a->ticket, __ATOMIC_RELEASE);
+     } else if (op == LDR_PRESENT) {
+         const ldr_present_rec* a = (const ldr_present_rec*)body;
+         const HRESULT hr = g.swap->lpVtbl->Present(g.swap, a->sync, a->flags);
+@@ -1014,12 +1024,91 @@
+     return 0;
+ }
+ /* every record made so far has been made into a call (records off: nothing to wait for) */
++static void ldr_wait_until(const volatile u64* value, u64 target)
++{
++    for (unsigned spin = 0; __atomic_load_n(value, __ATOMIC_ACQUIRE) != target; ) {
++        if (spin < 128u) { YieldProcessor(); ++spin; }
++        else SwitchToThread();
++    }
++}
+ static void ld_rec_sync(void)
+ {
+     if (!g_ld_rec_on) return;
+     ldr_publish();
+     g_ldr_n_syncs++;
+-    while (__atomic_load_n(&g_ldr_rpos, __ATOMIC_ACQUIRE) != g_ldr_wlocal) SwitchToThread();
++    ldr_wait_until(&g_ldr_rpos, g_ldr_wlocal);
++}
++/* The callback owns input, UI state and descriptors on the drawing thread.
++ * Reuse the same slot and completion fence as the main allocator. */
++static struct {
++    ID3D12CommandAllocator* alloc;
++    ID3D12GraphicsCommandList* list;
++} g_overlay[LD_FRAME_CTX];
++static ID3D12GraphicsCommandList* g_overlay_pending;
++static void ld_overlay_release(void)
++{
++    for (u32 i = 0; i < LD_FRAME_CTX; ++i) {
++        if (g_overlay[i].list) g_overlay[i].list->lpVtbl->Release(g_overlay[i].list);
++        if (g_overlay[i].alloc) g_overlay[i].alloc->lpVtbl->Release(g_overlay[i].alloc);
++    }
++    memset(g_overlay, 0, sizeof g_overlay);
++}
++static HRESULT ld_overlay_begin(u32 slot)
++{
++    ID3D12CommandAllocator* alloc = g_overlay[slot].alloc;
++    ID3D12GraphicsCommandList* list = g_overlay[slot].list;
++    if (!alloc) {
++        HRESULT hr = g.dev->lpVtbl->CreateCommandAllocator(g.dev, D3D12_COMMAND_LIST_TYPE_DIRECT,
++            &IID_ID3D12CommandAllocator, (void**)&g_overlay[slot].alloc);
++        if (FAILED(hr)) return hr;
++        return g.dev->lpVtbl->CreateCommandList(g.dev, 0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_overlay[slot].alloc,
++            NULL, &IID_ID3D12GraphicsCommandList, (void**)&g_overlay[slot].list);
++    }
++    HRESULT hr = alloc->lpVtbl->Reset(alloc);
++    return FAILED(hr) ? hr : list->lpVtbl->Reset(list, alloc, NULL);
++}
++/* Return one if the secondary list owns the final RT -> PRESENT transition. */
++static int ld_overlay_draw(ID3D12Resource* bb, size_t rtv, u32 width, u32 height)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("LD_REC_OVERLAY_ASYNC");
++        const char* shot = getenv("GT6_MENU_SHOT");
++        const char* dump = getenv("LD_PRESENT_DUMP");
++        enabled = !(e && *e == '0') && !(shot && *shot) && !(dump && *dump);
++    }
++    if (g_ld_rec_on && enabled) {
++        const u32 slot = g_fctx_cur;
++        HRESULT hr = ld_overlay_begin(slot);
++        if (SUCCEEDED(hr)) {
++            ID3D12GraphicsCommandList* list = g_overlay[slot].list;
++            /* ImGui can submit atlas uploads on this queue. Order them after
++             * the prior UI submission, without draining this frame or waiting
++             * for Present. Its upload buffers outnumber the frame slots. */
++            ldr_wait_until(&g_overlay_submitted, g_overlay_issued);
++            rsx_live_draw_overlay_draw(g.dev, g.queue, list, bb, rtv, width, height);
++            D3D12_RESOURCE_BARRIER b = {0};
++            b.Transition.pResource = bb;
++            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++            b.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++            b.Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
++            list->lpVtbl->ResourceBarrier(list, 1, &b);
++            hr = list->lpVtbl->Close(list);
++            if (SUCCEEDED(hr)) {
++                g_overlay_pending = list;
++                return 1;
++            }
++            /* Do not consume the input twice or execute an invalid list. */
++            enabled = 0;
++            fprintf(stderr, "[ld-rec] overlay Close failed 0x%08lX, disabling secondary list\n", (unsigned long)hr);
++            return 0;
++        }
++        enabled = 0;
++        fprintf(stderr, "[ld-rec] overlay setup failed 0x%08lX, using main list\n", (unsigned long)hr);
++    }
++    ld_rec_sync();
++    rsx_live_draw_overlay_draw(g.dev, g.queue, g.list, bb, rtv, width, height);
++    return 0;
+ }
+ /* the back buffer the present draws into */
+ static u32 ld_bbi(void) { return g_ld_rec_on ? g_ldr_bbi : g.swap->lpVtbl->GetCurrentBackBufferIndex(g.swap); }
+@@ -3427,8 +3516,16 @@
+         g.ready = 0;
+         return;
+     }
+-    ID3D12CommandList* lists[] = {(ID3D12CommandList*)g.list};
+-    LDQ_ExecuteCommandLists(1, lists);
++    if (reason == LD_FLUSH_PRESENT && g_overlay_pending) {
++        ldr_overlay_rec* a = (ldr_overlay_rec*)ldr_begin(LDR_EXEC_OVERLAY, sizeof(*a));
++        a->list = g_overlay_pending;
++        a->ticket = ++g_overlay_issued;
++        g_overlay_pending = NULL;
++        ldr_end(0);
++    } else {
++        ID3D12CommandList* lists[] = {(ID3D12CommandList*)g.list};
++        LDQ_ExecuteCommandLists(1, lists);
++    }
+     const u64 v = ++g.fence_value;
+     const HRESULT signal_hr =
+         LDQ_Signal(g.fence, v);
+@@ -4810,6 +4907,20 @@
+ static int ld_ww_sub_static(u32 sb, u32 fr)
+ {
+     return fr && g_ww_sub_clean_frame[sb] == fr && g_ww_sub_clean_run[sb] >= LD_WW_STATIC_FRAMES;
++}
++/* About 700 pages per extra syscall. Trim both ends unconditionally,
++ * split the interior only when the saved scan pays for the extra call.
++ * Zero keeps interiors intact, one restores per-sub-block filtering. */
++static u32 ld_ww_sub_split_min(void)
++{
++    static int count = -1;
++    if (count < 0) {
++        const char* e = getenv("LD_WW_SUB_SPLIT_MIN");
++        char* end = NULL;
++        long n = e ? strtol(e, &end, 10) : -1;
++        count = n >= 0 && end != e && !*end ? (int)(n > 256 ? 256 : n) : 12;
++    }
++    return (u32)count;
+ }
+ /* LD_WW_BLOCK_SCHED=<s>:<pages>[,<s>:<pages>...] [GT6 0036]: from <s> seconds after the process started the block is
+  * <pages> pages (times ascending) - one run then measures several sizes over the same drive ([ww] line). */
+@@ -5161,8 +5272,8 @@
+                                       for (u32 k = (u32)last + 1u; k < i; k++) want[k] = 1;
+                                   last = (int)i;
+                               } }
+-                        /* Filter after gap coalescing so a gap cannot add the
+-                         * excluded static neighbors straight back in. */
++                        /* A 2 marks a skippable member of this run only.
++                         * Never bridge separate runs or skip an explicit request. */
+                         if (g_ww_sub_mature && ld_ww_sub_static_on()) {
+                             for (u32 k = 0; k < nsub; ++k) {
+                                 const u32 sub = c0 * 16u + k;
+@@ -5171,7 +5282,15 @@
+                                 u32 q = sub * LD_WW_SUB_PAGES, end_sub = q + LD_WW_SUB_PAGES;
+                                 if (end_sub > LD_WW_PAGES) continue;
+                                 while (q < end_sub && !g_ww_self_dirty[q] && g_ww_page_epoch[q]) ++q;
+-                                if (q == end_sub) want[k] = 0;
++                                if (q == end_sub) want[k] = 2;
++                            }
++                            const u32 split = ld_ww_sub_split_min();
++                            for (u32 k = 0; k < nsub; ) {
++                                if (want[k] != 2) { ++k; continue; }
++                                const u32 start = k;
++                                while (k < nsub && want[k] == 2) ++k;
++                                const int edge = !start || !want[start - 1u] || k == nsub || !want[k];
++                                memset(want + start, edge || (split && k - start >= split) ? 0 : 1, k - start);
+                             }
+                         }
+                         ok = 1;
+@@ -12954,8 +13073,8 @@
+  * into the entry g.psos already holds for the key. Only depth-tested draws into a target that is drawn every
+  * frame qualify: geometry that the next frame draws again. Screen-space passes (post-processing, the HUD, the
+  * targets of the 2D widgets) and the first frame of a target keep the synchronous path, because a pass left
+- * out there is a wrong frame or a picture that is never drawn again. A job older than LD_AP_LIMIT_FRAMES is
+- * built synchronously, so the final answer for every key is the one the synchronous path gives. */
++ * out there is a wrong frame or a picture that is never drawn again. The
++ * deadline includes a bounded grace period for a newly accepted pipeline. */
+ typedef struct {
+     char *vs, *ps;
+     render_state_t state;
+@@ -12965,6 +13084,7 @@
+     int have_layout, packed, point, pull;
+     int vs_ok, ps_ok;         /* the blob is in the memory or disk cache, or its compile job is ready */
+     int submitted;            /* the pipeline workers have its descriptor */
++    u32 submitted_frame;
+     const ld_scj_job *vs_job, *ps_job;   /* the compile queue's jobs for the two sources (valid while scj_gen is) */
+     u64 scj_gen;
+ } ld_ap_job;
+@@ -13548,10 +13668,13 @@
+ static u32 current_surface(void);
+ static int ld_ap_target_can_defer(u32 cs)
+ {
+-    /* Depth-only passes may still resolve to an allocated dummy color slot.
+-     * One-shot depth passes stay synchronous (#72/#17); recurring per-frame
+-     * shadow maps that have drawn on consecutive frames may defer. */
++    /* A repeated capture is still an offscreen consumer. Keep recurring
++     * non-display and depth-only passes synchronous unless explicitly
++     * restoring the old admission policy. This gate also covers cache hits. */
++    static int harden = -1;
++    if (harden < 0) { const char* e = getenv("LD_ASYNC_PSO_HARDEN"); harden = !(e && *e == '0'); }
+     if (!rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET)) {
++        if (harden) return 0;
+         const u32 zloc = rsx_dsp_reg(&g.rsx, 0x0198u) == 0xFEED0001u
+             ? RSX_LOCATION_MAIN : RSX_LOCATION_LOCAL;
+         const u32 zoff = rsx_dsp_reg(&g.rsx, 0x0214u);
+@@ -13560,6 +13683,7 @@
+     if (cs >= g.n_surfaces) return 0;
+     const surface_t* t = &g.surfaces[cs];
+     if (!t->tex) return 0;
++    if (harden && cs < RSX_AP_RECURRING_SLOTS && g_ld_ap_rec.surf_downloaded[cs]) return 0;
+     /* An atlas or capture may be large, or even alias the display's base.
+      * Use guest dimensions so upscaling cannot make it a scene target. */
+     if (t->gw >= 640u && t->gh >= 360u) {
+@@ -13570,7 +13694,7 @@
+                 (t->offset == d->offset && t->gw >= d->width && t->gh >= d->height)) return 1;
+         }
+     }
+-    return rsx_ap_color_recurring_ok(&g_ld_ap_rec, cs, t->gw, t->gh, g_ld_frames);
++    return !harden && rsx_ap_color_recurring_ok(&g_ld_ap_rec, cs, t->gw, t->gh, g_ld_frames);
+ }
+ 
+ static int ld_ap_target_alive(u32 cs)
+@@ -15801,11 +15925,25 @@
+     return pso;
+ }
+ 
+-/* One asynchronous step for a job: take the pipeline if everything is ready (mode -1 never waits and never
+- * compiles), else hand the workers what can be handed over now (mode 2: the descriptor, once both blobs are
+- * there). g_ld_pw_front puts that descriptor before the start-up recipes. */
+-/* What a source is to the workers: 2 = its blob is there (memory or disk cache), 1 = a compile worker has it,
+- * 0 = the compile queue is full or stopped. */
++/* A full pending queue is transient. Keep the source in the bounded AP
++ * job until a worker can accept it. Invalid sizes, exhausted lifetime
++ * limits and stopped workers still need the synchronous recovery path. */
++static int ld_ap_harden(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_ASYNC_PSO_HARDEN"); on = !(e && *e == '0'); }
++    return on;
++}
++static int ld_ap_may_retry(u32 size)
++{
++    if (!ld_ap_harden() || !size || size > LD_SCJ_MAX_SOURCE) return 0;
++    ld_scj_stats s;
++    ld_scj_snapshot(&g_ld_compile_jobs, &s);
++    return s.state == LD_SCJ_RUNNING && s.jobs < LD_SCJ_MAX_JOBS && s.rejected &&
++           s.ready < LD_SCJ_MAX_READY && s.blob_bytes < LD_SCJ_MAX_BLOB_BYTES &&
++           (size_t)size + 1u <= LD_SCJ_MAX_SOURCE_BYTES - s.source_bytes;
++}
++/* 2 ready, 1 accepted, -1 pending admission, 0 permanent refusal. */
+ static int ld_ap_request(char stage, const char* source, u32 size, u64 hash, const ld_scj_job** token)
+ {
+     shader_blob_cache_t* cache = stage == 'V' ? &g.vs_blobs : &g.ps_blobs;
+@@ -15823,7 +15961,7 @@
+     }
+     if (blob) { blob->lpVtbl->Release(blob); return 2; }
+     *token = ld_scj_request(&g_ld_compile_jobs, stage, source, size, hash);
+-    return *token != NULL ? 1 : 0;
++    return *token ? 1 : ld_ap_may_retry(size) ? -1 : 0;
+ }
+ /* What a source's job says: 2 = its blob is ready, 1 = queued or with a worker, 0 = failed or cancelled, -1 = no
+  * such job. With the job at hand it is one read (a job lives until the queue stops, and the queue is stopped by
+@@ -15835,6 +15973,19 @@
+         return st == LD_SCJ_READY ? 2 : (st == LD_SCJ_QUEUED || st == LD_SCJ_WORKING) ? 1 : 0;
+     }
+     return ld_scj_status(&g_ld_compile_jobs, stage, source, size, hash);
++}
++/* A missing token in the same generation is an admission retry. Both
++ * sources are private copies. Never repeat disk reads on the draw thread. */
++static int ld_ap_poll_source(int same, const ld_scj_job** token, char stage, const char* src,
++                             u32 len, u64 hash, u32* retries)
++{
++    if (same && !*token) {
++        if (!*retries) return 1;
++        --*retries;
++        *token = ld_scj_request(&g_ld_compile_jobs, stage, src, len, hash);
++        if (!*token) return ld_ap_may_retry(len);
++    }
++    return ld_ap_source_state(same ? *token : NULL, stage, src, len, hash);
+ }
+ /* One step for a job whose two blobs are there: take the pipeline if it is ready (mode -1 never waits and never
+  * compiles); else, once, hand the descriptor to the pipeline workers (mode 2), before the start-up recipes
+@@ -15860,7 +16011,10 @@
+         g_ld_la_mode = 2; g_ld_pw_front = 1;
+         build_pso(job->vs, job->ps, &job->state, layout, job->packed, job->key, job->point, job->pull);
+         g_ld_pw_front = 0;
+-        if (g_ld_la_queued != queued) job->submitted = 1;
++        if (g_ld_la_queued != queued) {
++            job->submitted = 1;
++            job->submitted_frame = g_ld_frames;
++        }
+     }
+     ++g_ld_pso_epoch;
+     g_ld_la_mode = 0;
+@@ -15952,6 +16106,7 @@
+     const LONGLONG sync_cap_ticks = freq * 12000 / 1000000;
+     LONGLONG step_ticks = 0;
+     u32 sync_builds = 0u;
++    u32 retries = 16u; /* bound resubmission work even at the pending limit */
+     const u32 ap_limit = ld_ap_limit_frames();
+     const u32 n = g_ld_ap_count;
+     const int queue_same = g_ld_compile_jobs.state == LD_SCJ_RUNNING;
+@@ -15966,11 +16121,11 @@
+         int done = 0, failed = 0;
+         const int tokens = queue_same && job->scj_gen == g_ld_compile_jobs.generation;
+         if (!job->vs_ok) {
+-            const int st = ld_ap_source_state(tokens ? job->vs_job : NULL, 'V', job->vs, job->vs_len, job->vs_hash);
++            const int st = ld_ap_poll_source(tokens, &job->vs_job, 'V', job->vs, job->vs_len, job->vs_hash, &retries);
+             if (st == 2) job->vs_ok = 1; else if (st != 1) failed = 1;
+         }
+         if (!failed && !job->ps_ok) {
+-            const int st = ld_ap_source_state(tokens ? job->ps_job : NULL, 'P', job->ps, job->ps_len, job->ps_hash);
++            const int st = ld_ap_poll_source(tokens, &job->ps_job, 'P', job->ps, job->ps_len, job->ps_hash, &retries);
+             if (st == 2) job->ps_ok = 1; else if (st != 1) failed = 1;
+         }
+         const int sync_due = (age > ap_limit || g_ld_compile_jobs.state != LD_SCJ_RUNNING || !g_ld_pw.active);
+@@ -15987,7 +16142,14 @@
+                 else if (g_ld_ap_refused) failed = 1;
+             } else if (resume < 0) resume = (int)g_ld_ap_cursor;
+         }
+-        if (!done && (failed || sync_due)) {
++        /* Backpressure may have cleared on this very step. Do not take
++         * back a freshly accepted recipe in the synchronous path. Allow
++         * up to eight more frames, once, with the original recovery bound
++         * for stalled, stopped or failed work. */
++        const int grace = !done && !failed && sync_due && job->submitted && queue_same &&
++            g_ld_pw.active && age > ap_limit && age - ap_limit <= 8u &&
++            g_ld_frames - job->submitted_frame < 8u && ld_ap_harden();
++        if (!done && (failed || (sync_due && !grace))) {
+             QueryPerformanceCounter(&q);
+             if (sync_builds < 2u && (q.QuadPart - q0.QuadPart) < sync_cap_ticks) {
+                 /* a compile that failed, a full recipe table, a stopped worker, or too long: bounded sync fallback */
+@@ -25117,10 +25279,8 @@
+         sb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+         LDL_ResourceBarrier(1, &sb[0]);
+         /* (the back buffer is a render target now: the overlay draws into it as it is) */
+-        if (rsx_live_draw_overlay_on && rsx_live_draw_overlay_draw && rsx_live_draw_overlay_on()) {
+-            ld_rec_sync();              /* [GT6 0183] the overlay records into the list itself */
+-            rsx_live_draw_overlay_draw(g.dev, g.queue, g.list, bb, (size_t)rtv_handle(bbi).ptr, bb_w, bb_h);
+-        }
++        const int separate = rsx_live_draw_overlay_on && rsx_live_draw_overlay_draw && rsx_live_draw_overlay_on() &&
++            ld_overlay_draw(bb, (size_t)rtv_handle(bbi).ptr, bb_w, bb_h);
+         /* [GT6 0101] LD_PRESENT_DUMP=<dir>: the window's picture as it goes out (brightness, stretch, overlay) at the
+          * frames LD_FRAME_DUMP dumps - this drawn present only; the plain copy is the display buffer itself */
+         { static const char* pd = (const char*)-1;
+@@ -25134,7 +25294,7 @@
+           } }
+         sb[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+         sb[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+-        LDL_ResourceBarrier(1, &sb[1]);
++        if (!separate) LDL_ResourceBarrier(1, &sb[1]);
+     } else {
+     /* A smaller scanout must not leave pixels from the previous backbuffer.
+      * GT6's usual 1440x1080 allocation contains a full 1280x720 scanout, so
+@@ -25177,9 +25337,7 @@
+     bar[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+     bar[1].Transition.StateAfter = overlay ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_PRESENT;
+     LDL_ResourceBarrier(2, bar);
+-    if (overlay) {
+-        ld_rec_sync();                  /* [GT6 0183] the overlay records into the list itself */
+-        rsx_live_draw_overlay_draw(g.dev, g.queue, g.list, bb, (size_t)rtv_handle(bbi).ptr, bb_w, bb_h);
++    if (overlay && !ld_overlay_draw(bb, (size_t)rtv_handle(bbi).ptr, bb_w, bb_h)) {
+         bar[1].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+         bar[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PRESENT;
+         LDL_ResourceBarrier(1, &bar[1]);
+@@ -26133,6 +26291,7 @@
+     /* let the GPU drain, then release. (Best-effort; process teardown also
+      * reclaims.) */
+     ld_flush(LD_FLUSH_SHUTDOWN);
++    ld_overlay_release();
+ #if defined(YZ_PERF_PROFILE)
+     fprintf(stderr,
+             "[rsx-perf-summary] frames=%u "
+diff --git a/tests/test_rsx_0153_async_compile.c b/tests/test_rsx_0153_async_compile.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0153_async_compile.c
+@@ -0,0 +1,269 @@
++/* Standalone WARP. Hold the real queue at its pending limit until
++ * the eligible request returns. Only unrelated filler jobs hit the cache. */
++static void wait_for_gate(void);
++#define LD_SCJ_BEFORE_COMPILE_HOOK(s,j) wait_for_gate()
++#define main old_packet153
++#include "test_rsx_0151_draw_packet.c"
++#undef main
++
++enum { SIDE = 8 };
++static HANDLE gate;
++static ID3DBlob* filler;
++static ID3DBlob* load153(unsigned stage, const char* src, u32 len, u64 hash)
++{
++    (void)hash;
++    if (stage != 'P' || len < 8 || memcmp(src, "/*fill*/", 8)) return NULL;
++    filler->lpVtbl->AddRef(filler);
++    return filler;
++}
++static ID3D12DescriptorHeap *color_heap, *depth_heap;
++static ID3D12Resource *color, *download;
++static void wait_for_gate(void)
++{
++    CHECK151(WaitForSingleObject(gate, 10000) == WAIT_OBJECT_0);
++}
++static const char vs_code[] =
++    "float4 main(uint i:SV_VertexID):SV_Position{"
++    "return float4(i==2?3:-1,i==1?-3:1,0.25,1);}";
++static const char ps_code[] = "float4 main():SV_Target{return float4(1,0,1,1);}";
++static ID3D12Resource* texture153(int z)
++{
++    D3D12_RESOURCE_DESC d = {0};
++    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    d.Width = d.Height = SIDE;
++    d.DepthOrArraySize = d.MipLevels = 1;
++    d.Format = z ? DXGI_FORMAT_D32_FLOAT_S8X24_UINT : DXGI_FORMAT_R8G8B8A8_UNORM;
++    d.SampleDesc.Count = 1;
++    d.Flags = z ? D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL : D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    D3D12_HEAP_PROPERTIES hp = {0};
++    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++    ID3D12Resource* r = NULL;
++    D3D12_CLEAR_VALUE cv = {0};
++    cv.Format = d.Format;
++    if (z) cv.DepthStencil.Depth = 1.f;
++    OK151(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &d,
++        z ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET, &cv,
++        &IID_ID3D12Resource, (void**)&r));
++    return r;
++}
++static void target153(u32 w, u32 h, int depth)
++{
++    g.rsx.regs[0x0200 >> 2] = w << 16;
++    g.rsx.regs[0x0204 >> 2] = h << 16;
++    g.rsx.regs[0x0208 >> 2] = 8;
++    g.rsx.regs[0x020c >> 2] = w * 4;
++    g.rsx.regs[0x0210 >> 2] = 4096;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = !depth;
++    g.n_surfaces = 1;
++    g.surfaces[0] = (surface_t){.gw=w, .gh=h, .w=SIDE, .h=SIDE, .tex=color,
++        .guest_bpp=4, .fmt=DXGI_FORMAT_R8G8B8A8_UNORM, .offset=4096, .location=RSX_LOCATION_LOCAL};
++    CHECK151(current_surface() == 0);
++}
++static u64 render153(ID3D12PipelineState* pipe, int depth)
++{
++    CHECK151(pipe);
++    const D3D12_CPU_DESCRIPTOR_HANDLE r = cpu151(color_heap), d = cpu151(depth_heap);
++    const D3D12_VIEWPORT vp = {0,0,SIDE,SIDE,0,1};
++    const D3D12_RECT sc = {0,0,SIDE,SIDE};
++    const float black[4] = {0};
++    LDL_ClearRenderTargetView(r, black, 0, NULL);
++    LDL_ClearDepthStencilView(d, D3D12_CLEAR_FLAG_DEPTH, 1.f, 0, 0, NULL);
++    LDL_OMSetRenderTargets(1, &r, FALSE, &d);
++    LDL_RSSetViewports(1, &vp);
++    LDL_RSSetScissorRects(1, &sc);
++    LDL_SetPipelineState(pipe);
++    LDL_SetGraphicsRootSignature(g.rootsig_x);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_DrawInstanced(3, 1, 0, 0);
++    ID3D12Resource* source = depth ? g.depth : color;
++    const D3D12_RESOURCE_STATES state = depth ? D3D12_RESOURCE_STATE_DEPTH_WRITE : D3D12_RESOURCE_STATE_RENDER_TARGET;
++    D3D12_RESOURCE_DESC desc;
++    source->lpVtbl->GetDesc(source, &desc);
++    D3D12_TEXTURE_COPY_LOCATION src = {0}, dst = {0};
++    src.pResource = source;
++    src.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    dst.pResource = download;
++    dst.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    UINT64 bytes = 0, row = 0;
++    g.dev->lpVtbl->GetCopyableFootprints(g.dev, &desc, 0, 1, 0, &dst.PlacedFootprint, NULL, &row, &bytes);
++    CHECK151(bytes <= SIDE * 1024 && row >= 4 * SIDE);
++    barrier151(source, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    LDL_CopyTextureRegion(&dst, 0, 0, 0, &src, NULL);
++    barrier151(source, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
++    ld_flush(LD_FLUSH_READBACK);
++    CHECK151(g.ready);
++    u8* memory = NULL;
++    OK151(download->lpVtbl->Map(download, 0, NULL, (void**)&memory));
++    u32 pixels[SIDE * SIDE];
++    for (u32 y = 0; y < SIDE; ++y)
++        for (u32 x = 0; x < SIDE; ++x) {
++            const u8* p = memory + y * dst.PlacedFootprint.Footprint.RowPitch + x * (row / SIDE);
++            memcpy(pixels + y * SIDE + x, p, 4);
++            CHECK151(pixels[y * SIDE + x] == (depth ? 0x3e800000u : 0xffff00ffu));
++        }
++    download->lpVtbl->Unmap(download, 0, NULL);
++    return fnv1a(pixels, sizeof pixels, 1469598103934665603ull);
++}
++static ID3D12PipelineState* screen153(const char* vs, const char* ps, const render_state_t* rs, u64 key)
++{
++    CHECK151(ld_ap_eligible(rs) && !g_ld_ap_count);
++    int pending = 0;
++    ID3D12PipelineState* pso = ld_ap_begin(vs, ps, rs, NULL, 0, key, 0, 1, &pending);
++    if (!pending) { CHECK151(pso); return pso; }
++    CHECK151(!pso && g_ld_ap_count == 1);
++    g.n_psos = 1;
++    g.psos[0] = (psocache_t){.key=key};
++    g_ld_ap_pending[0] = 1;
++    g_ld_ap_jobs[0].pso_index = 0;
++    CHECK151(!ld_pso_cached(0) && g_ld_ap_last_pending);
++    return NULL;
++}
++static ID3D12PipelineState* ready153(void)
++{
++    for (u32 i = 0; i < LD_AP_LIMIT_FRAMES && g_ld_ap_count; ++i) {
++        Sleep(1);
++        ++g_ld_frames;
++        ld_ap_pump();
++    }
++    CHECK151(!g_ld_ap_count && !g_ld_ap_pending[0] && !g_ld_ap.sync_final);
++    ID3D12PipelineState* pso = ld_pso_cached(0);
++    CHECK151(pso && !g_ld_ap_last_pending);
++    g.psos[0].pso = NULL;
++    return pso;
++}
++int main(void)
++{
++    CHECK151(!_putenv_s("LD_ASYNC_PSO", "1") && !_putenv_s("LD_SHADER_PREPARE", "1"));
++    CHECK151(!_putenv_s("LD_PSO_DISK_CACHE", "0") && !_putenv_s("LD_NO_PSO_LIBRARY", "1"));
++    CHECK151(!_putenv_s("RSX_NO_SHADER_DISK_CACHE", "1") && !_putenv_s("LD_PSO_PREWARM_THREADS", "1"));
++    char dir[96];
++    snprintf(dir, sizeof dir, "cold-%lu-%llu", GetCurrentProcessId(), GetTickCount64());
++    CHECK151(CreateDirectoryA(dir, NULL));
++    init151(SIDE, SIDE);
++    color_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, 1, 0);
++    depth_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, 1, 0);
++    color = texture153(0);
++    g.depth = texture153(1);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev, color, NULL, cpu151(color_heap));
++    g.dev->lpVtbl->CreateDepthStencilView(g.dev, g.depth, NULL, cpu151(depth_heap));
++    download = res151(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, SIDE * 1024, 0, 1, 0);
++    g.rootsig_x = root151(NULL, 0);
++    ld_pw_start(g.dev, NULL, g.rootsig_x, NULL, dir);
++    gate = CreateEventW(NULL, TRUE, FALSE, NULL);
++    filler = shader151("float4 main():SV_Target{return 0;}", "ps_5_0");
++    g_ld_scj_load = load153;
++    CHECK151(gate && g_ld_pw.active && ld_scj_begin(&g_ld_compile_jobs, 1, 1, ld_vs_compile_flags()));
++    g.display_buffers[0] = (display_buffer_t){.valid=1, .location=RSX_LOCATION_LOCAL, .width=1280, .height=720};
++    target153(1280, 720, 0);
++    render_state_t rs = {.depth_test=1, .depth_write=1, .depth_clip=1, .depth_func=0x207, .color_mask=UINT_MAX};
++    for (u32 i = 0; i < LD_SCJ_MAX_PENDING; ++i) {
++        char block[96];
++        u32 len = (u32)snprintf(block, sizeof block, "/*fill*/float4 main():SV_Target{return 0;} //%u", i);
++        CHECK151(ld_scj_request(&g_ld_compile_jobs, 'P', block, len, fnv1a(block, len, 1469598103934665603ull)));
++    }
++    const double start = time151();
++    ID3D12PipelineState* pso = screen153(vs_code, ps_code, &rs, 31);
++    const double submit_ms = time151() - start;
++    CHECK151(SetEvent(gate));
++    if (!pso) pso = ready153();
++    const double ready_ms = time151() - start;
++    const u32 vs = g_ld_setup_count[1], ps = g_ld_setup_count[2], create = g_ld_setup_count[3];
++    const int sync = (vs || ps || create);
++    ld_scj_stats stats;
++    ld_scj_snapshot(&g_ld_compile_jobs, &stats);
++    CHECK151(stats.rejected && !stats.failed_jobs);
++    if (!sync) CHECK151(stats.compiled_jobs == LD_SCJ_MAX_PENDING + 2 && stats.compile_attempts == 2 &&
++                        g_ld_pw.runtime_submitted == 1 && g_ld_pw.hits == 1);
++    const u64 hash = render153(pso, 0);
++    DROP151(pso);
++    /* A normal eligible miss must also finish with workers. */
++    u32 calls = g_ld_setup_count[3];
++    rs.depth_func = 0x201;
++    CHECK151(!screen153(vs_code, ps_code, &rs, 32));
++    pso = ready153();
++    CHECK151(calls == g_ld_setup_count[3] && hash == render153(pso, 0));
++    DROP151(pso);
++    /* Force transient PW byte pressure until just after the deadline.
++     * Accepting the descriptor must not immediately steal it back. */
++    const u64 cap = g_ld_pw_max_queued_used;
++    g_ld_pw_max_queued_used = 0;
++    rs.depth_func = 0x203;
++    CHECK151(!screen153(vs_code, ps_code, &rs, 33));
++    CHECK151(!g_ld_ap_jobs[0].submitted);
++    g_ld_pw_max_queued_used = cap;
++    g_ld_frames += ld_ap_limit_frames() + 1;
++    ld_ap_pump();
++    u32 expired = g_ld_ap.sync_final;
++    CHECK151(expired <= 1 && g_ld_setup_count[3] == calls + expired);
++    if (expired) {
++        CHECK151(!g_ld_ap_count);
++        pso = ld_pso_cached(0);
++        g.psos[0].pso = NULL;
++    } else pso = ready153();
++    CHECK151(hash == render153(pso, 0));
++    DROP151(pso);
++    calls += expired;
++    const u32 targets[][3] = {{2048,2176,0}, {256,256,0}, {64,64,0}, {1280,720,1}};
++    for (u32 i = 0; i < ARRAYSIZE(targets); ++i) {
++        const int z = targets[i][2];
++        target153(targets[i][0], targets[i][1], z);
++        CHECK151(!ld_ap_eligible(&rs));
++        rs.color_mask = z ? 0 : UINT_MAX;
++        char v[256], p[256];
++        snprintf(v, sizeof v, "%s //protected%u", vs_code, i);
++        snprintf(p, sizeof p, "%s //protected%u", ps_code, i);
++        pso = build_pso(v, p, &rs, NULL, 0, 50 + i, 0, 1);
++        CHECK151(pso && !g_ld_ap_count && g_ld_setup_count[3] == ++calls);
++        const u64 result = render153(pso, z);
++        CHECK151(z || hash == result);
++        DROP151(pso);
++    }
++    /* Real lookahead pre-submission with lead time outside the draw.
++     * A protected first use still has to obtain a pipeline. */
++    const char* warm[] = {"float4 main(uint i:SV_VertexID):SV_Position{"
++        "return float4(i==2?3:-1,i==1?-3:1,0.25,1);} //early",
++        "float4 main():SV_Target{return float4(1,0,1,1);} //early"};
++    ld_la_request_shader('V', warm[0]);
++    ld_la_request_shader('P', warm[1]);
++    for (u32 i = 0; i < 2; ++i) {
++        const u32 n = (u32)strlen(warm[i]);
++        ID3DBlob* blob = ld_scj_acquire(&g_ld_compile_jobs, i ? 'P' : 'V', warm[i], n,
++                                       fnv1a(warm[i], n, 1469598103934665603ull), 1);
++        CHECK151(blob);
++        DROP151(blob);
++    }
++    const u32 v0 = g_ld_setup_count[1], p0 = g_ld_setup_count[2];
++    target153(256, 256, 0);
++    rs.depth_write = 0;
++    rs.color_mask = UINT_MAX;
++    CHECK151(!ld_ap_eligible(&rs));
++    pso = build_pso(warm[0], warm[1], &rs, NULL, 0, 71, 0, 1);
++    CHECK151(pso && hash == render153(pso, 0));
++    CHECK151(v0 == g_ld_setup_count[1] && p0 == g_ld_setup_count[2] && calls + 1 == g_ld_setup_count[3]);
++    DROP151(pso);
++    /* A recurring cube and depth image are still protected. */
++    for (u32 i = 0; i < RSX_AP_RECURRING_MIN_STREAK; ++i) {
++        ++g_ld_frames;
++        rsx_ap_note_color_draw(&g_ld_ap_rec, 0, g_ld_frames);
++        rsx_ap_note_depth_draw(&g_ld_ap_rec, RSX_LOCATION_LOCAL, 0, g_ld_frames);
++    }
++    int recurring = ld_ap_eligible(&rs);
++    target153(1280, 720, 1);
++    recurring += ld_ap_eligible(&rs);
++    CHECK151(recurring == (sync ? 2 : 0));
++    ld_scj_shutdown(&g_ld_compile_jobs);
++    CloseHandle(gate);
++    DROP151(filler);
++    ld_pw_stop();
++    shader_blob_cache_release(&g.vs_blobs);
++    shader_blob_cache_release(&g.ps_blobs);
++    DROP151(g.rootsig_x); DROP151(color_heap); DROP151(depth_heap);
++    DROP151(color); DROP151(g.depth); DROP151(download);
++    printf("ASYNC sync=%d vs=%u ps=%u pso=%u expired=%u recurring=%d protected=4 depth=1 early_compiles=0 "
++           "hash=%016llx submit_ms=%.6f ready_ms=%.6f\n",
++           sync, vs, ps, create, expired, recurring, hash, submit_ms, ready_ms);
++    finish151();
++    const char* harden = getenv("LD_ASYNC_PSO_HARDEN");
++    const int control = harden && *harden == '0';
++    return sync != control || expired != (u32)control;
++}
+diff --git a/tests/test_rsx_0153_overlay_async.c b/tests/test_rsx_0153_overlay_async.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0153_overlay_async.c
+@@ -0,0 +1,149 @@
++/* clang-cl /std:c11 /O2 /W4 /WX. Use the bounded recorder from 0151. */
++#define main prior_packet153
++#include "test_rsx_0151_draw_packet.c"
++#undef main
++
++enum { W = 16, H = 16, CONTINUOUS = 120, TOTAL = 240, STRIDE = W * H * 16 };
++static ID3D12RootSignature* root;
++static ID3D12PipelineState *scene, *quad;
++static DWORD owner;
++static u32 callbacks, secondary;
++static int overlay153(u32 i) { return i < CONTINUOUS || (i & 1); }
++static void mock153(void* dev, void* queue, void* list, void* bb, size_t handle, unsigned w, unsigned h)
++{
++    CHECK151(GetCurrentThreadId() == owner && dev == g.dev && queue == g.queue);
++    CHECK151(w == W && h == H && bb == target151 && handle == cpu151(rtv151).ptr);
++    ID3D12GraphicsCommandList* cl = list;
++    ++callbacks;
++    secondary += cl != g.list;
++    const D3D12_CPU_DESCRIPTOR_HANDLE dst = { handle };
++    const D3D12_VIEWPORT vp = {4,4,8,8,0,1};
++    const D3D12_RECT sc = {4,4,12,12};
++    cl->lpVtbl->OMSetRenderTargets(cl, 1, &dst, FALSE, NULL);
++    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
++    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
++    cl->lpVtbl->SetGraphicsRootSignature(cl, root);
++    cl->lpVtbl->SetPipelineState(cl, quad);
++    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
++    cl->lpVtbl->DrawInstanced(cl, 4, 1, 0, 0);
++}
++static void transition153(ID3D12Resource* r, D3D12_RESOURCE_STATES a, D3D12_RESOURCE_STATES b)
++{
++    D3D12_RESOURCE_BARRIER bar = {0};
++    bar.Transition.pResource = r;
++    bar.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    bar.Transition.StateBefore = a;
++    bar.Transition.StateAfter = b;
++    LDL_ResourceBarrier(1, &bar);
++}
++static void paint153(void)
++{
++    attach151();
++    LDL_SetPipelineState(scene);
++    LDL_SetGraphicsRootSignature(root);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
++    LDL_DrawInstanced(4, 1, 0, 0);
++}
++int main(void)
++{
++    const char* vs = "float4 main(uint i:SV_VertexID):SV_Position{"
++        "return float4(float(i&1)*2-1,float(i>>1)*2-1,0,1);}";
++    init151(W, H);
++    owner = GetCurrentThreadId();
++    rsx_live_draw_overlay_draw = mock153;
++    root = root151(NULL, 0);
++    scene = pipeline151(root, vs, "float4 main():SV_Target{return float4(0,0,1,1);}",
++                        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    quad = pipeline151(root, vs, "float4 main():SV_Target{return float4(1,0,0,1);}",
++                       D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    ID3D12Resource* src = res151(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COPY_DEST, 0, W, H, 0);
++    ID3D12Resource* data = res151(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, TOTAL * STRIDE, 0, 1, 0);
++    paint153();
++    transition153(target151, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    LDL_CopyResource(src, target151);
++    transition153(src, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    transition153(target151, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
++    ld_fctx_save(0);
++    OK151(g.dev->lpVtbl->CreateCommandAllocator(g.dev, 0, &IID_ID3D12CommandAllocator, (void**)&g_fctx[1].alloc));
++    g_ld_pipeline = 1;
++    g_ldr_ring = malloc(LDR_RING_BYTES);
++    CHECK151(g_ldr_ring);
++    HANDLE worker = CreateThread(NULL, 0, consume151, NULL, 0, NULL);
++    CHECK151(worker);
++    g_ld_rec_on = 1;
++    u64 syncs = 0;
++    double record_ms = 0, start = time151();
++    for (u32 i = 0; i < TOTAL; ++i) {
++        const int on = overlay153(i);
++        const int stretch = (i & 2) != 0;
++        if (stretch) {
++            transition153(target151, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
++            paint153();
++        } else {
++            transition153(target151, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
++            LDL_CopyResource(target151, src);
++            transition153(target151, D3D12_RESOURCE_STATE_COPY_DEST,
++                          on ? D3D12_RESOURCE_STATE_RENDER_TARGET : D3D12_RESOURCE_STATE_PRESENT);
++        }
++        int separate = 0;
++        if (on) {
++            const double begin = time151();
++#ifdef BEFORE153
++            ld_rec_sync();
++            rsx_live_draw_overlay_draw(g.dev, g.queue, g.list, target151, cpu151(rtv151).ptr, W, H);
++#else
++            separate = ld_overlay_draw(target151, cpu151(rtv151).ptr, W, H);
++#endif
++            record_ms += time151() - begin;
++        }
++        if (!separate && (on || stretch))
++            transition153(target151, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
++        ld_flush(LD_FLUSH_PRESENT);
++        CHECK151(g.ready && !g_ldr_failures);
++        if (i + 1 == CONTINUOUS) syncs = g_ldr_n_syncs;
++        /* Save each frame on the following main list. Never drain for a sample. */
++        transition153(target151, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
++        D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
++        from.pResource = target151;
++        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        to.pResource = data;
++        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++        to.PlacedFootprint.Offset = (UINT64)i * STRIDE;
++        to.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){FORMAT151,W,H,1,W*16};
++        LDL_CopyTextureRegion(&to, 0, 0, 0, &from, NULL);
++        transition153(target151, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PRESENT);
++    }
++    const u64 all = g_ldr_n_syncs;
++    ld_flush(LD_FLUSH_READBACK);
++    const double elapsed = time151() - start;
++    ld_rec_sync();
++    InterlockedExchange(&stopping151, 1);
++    CHECK151(WaitForSingleObject(worker, 30000) == WAIT_OBJECT_0);
++    CloseHandle(worker);
++    g_ld_rec_on = 0;
++    free(g_ldr_ring);
++    CHECK151(!g_ldr_failures && callbacks == 180 && g_fctx_cur == 0);
++    CHECK151((all == 180 && !secondary) || (!all && secondary == 180));
++    u8* mapped = NULL;
++    OK151(data->lpVtbl->Map(data, 0, NULL, (void**)&mapped));
++    for (u32 i = 0; i < TOTAL; ++i)
++        for (u32 y = 0; y < H; ++y)
++            for (u32 x = 0; x < W; ++x) {
++                int red = overlay153(i) && x >= 4 && x < 12 && y >= 4 && y < 12;
++                float expected[4] = {red ? 1.f : 0.f, 0.f, red ? 0.f : 1.f, 1.f};
++                CHECK151(!memcmp(mapped + i * STRIDE + 16 * (y * W + x), expected, 16));
++            }
++    printf("OVERLAY frames=%d syncs=%llu total_syncs=%llu secondary=%u pixels=%d hash=%016llx "
++           "record_ms=%.6f wall_ms=%.6f\n", TOTAL, syncs, all, secondary, W*H*TOTAL,
++           fnv1a(mapped, TOTAL * STRIDE, 1469598103934665603ull), record_ms, elapsed);
++    data->lpVtbl->Unmap(data, 0, NULL);
++    DROP151(data); DROP151(src); DROP151(quad); DROP151(scene); DROP151(root);
++    DROP151(g_fctx[1].alloc);
++#ifndef BEFORE153
++    ld_overlay_release();
++#endif
++    finish151();
++    const char* mode = getenv("LD_REC_OVERLAY_ASYNC");
++    const int control = (mode && *mode == '0') || getenv("GT6_MENU_SHOT") || getenv("LD_PRESENT_DUMP");
++    return syncs != (control ? CONTINUOUS : 0);
++}
+diff --git a/tests/test_rsx_0153_ww_coalesce.c b/tests/test_rsx_0153_ww_coalesce.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0153_ww_coalesce.c
+@@ -0,0 +1,163 @@
++/* Standalone Win32. Compile against either source directory with /I.
++ * Measure only the kernel calls separately from the complete harvest. */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++static LONGLONG api_ticks;
++static UINT timed_watch(DWORD flags, void* p, SIZE_T size, PVOID* a, ULONG_PTR* n, DWORD* gran)
++{
++    LARGE_INTEGER start, stop;
++    QueryPerformanceCounter(&start);
++    UINT rc = GetWriteWatch(flags, p, size, a, n, gran);
++    QueryPerformanceCounter(&stop);
++    api_ticks += stop.QuadPart - start.QuadPart;
++    return rc;
++}
++#define GetWriteWatch timed_watch
++#include "rsx_live_draw.c"
++#include "rsx_0151_host.h"
++#undef GetWriteWatch
++
++enum { BLOCKS = 16, SUBS = BLOCKS * 16, FIRST = 6, N = 500, RACES = 512 };
++static u8 active[SUBS];
++static u32 last, missed, writes;
++static HANDLE start_write, written;
++static u8* sub(u32 k) { return vm_base + (k << 18); }
++static u32 gen(u32 k) { return g_ww_page_gen[k * LD_WW_SUB_PAGES]; }
++static void check_write(u32 k, u32 old)
++{
++    ++writes;
++    missed += gen(k) == old;
++}
++static DWORD WINAPI writer(void* unused)
++{
++    (void)unused;
++    for (u32 i = 0; i < RACES; ++i) {
++        CHECK151(WaitForSingleObject(start_write, 5000) == WAIT_OBJECT_0);
++        *sub(FIRST) += 1;
++        *sub(1) += 1;
++        rsx_ww_note_write(1u << 18, 1);
++        CHECK151(SetEvent(written));
++    }
++    return 0;
++}
++static void stress(void)
++{
++    /* Late write in a mature edge: a raw CPU write is due by next frame.
++     * An explicitly published write must be visible in the same epoch. */
++    ++g_gcm_ww_epoch;
++    u64 calls = g_ww_sys;
++    CHECK151(ld_ww_harvest(sub(2), 1));
++    if (g_ld_wwsub_ab && ld_ww_sub_static_on()) CHECK151(calls == g_ww_sys);
++    u32 old = gen(2);
++    ++*sub(2);
++    ++g_ld_frames;
++    ++g_gcm_ww_epoch;
++    CHECK151(ld_ww_harvest(sub(2), 1));
++    check_write(2, old);
++    for (u32 k = 3; k <= 17; k += 14) {
++        old = gen(k);
++        ++*sub(k);
++        rsx_ww_note_write(k << 18, 1);
++        check_write(k, old);
++        CHECK151(!ld_ww_clean_since(sub(k), 1, old));
++    }
++    ++g_gcm_ww_epoch;
++    CHECK151(ld_ww_harvest(sub(3), 15u << 18));
++    CHECK151(!g_ww_self_dirty[3 * 64] && !g_ww_self_dirty[17 * 64]);
++    start_write = CreateEventW(NULL, FALSE, FALSE, NULL);
++    written = CreateEventW(NULL, FALSE, FALSE, NULL);
++    HANDLE worker = CreateThread(NULL, 0, writer, NULL, 0, NULL);
++    CHECK151(start_write && written && worker);
++    for (u32 i = 0; i < RACES; ++i) {
++        u32 a = gen(FIRST), b = gen(1);
++        ++g_gcm_ww_epoch;
++        CHECK151(SetEvent(start_write));
++        CHECK151(ld_ww_harvest(sub(FIRST), 1));
++        CHECK151(WaitForSingleObject(written, 5000) == WAIT_OBJECT_0);
++        check_write(1, b);
++        ++g_gcm_ww_epoch;
++        CHECK151(ld_ww_harvest(sub(FIRST), 1) && ld_ww_harvest(sub(1), 1));
++        check_write(FIRST, a);
++        /* The reset can precede publication. Consume any pending host
++         * stamp through the actual ownership boundary in that case. */
++        u32 pending = g_ww_self_dirty[64], self = 0;
++        CHECK151(ld_ww_guard_harvest(sub(1), 1, &self));
++        CHECK151(self == pending && !g_ww_self_dirty[64]);
++    }
++    CHECK151(WaitForSingleObject(worker, 5000) == WAIT_OBJECT_0);
++    CloseHandle(worker);
++    CloseHandle(written);
++    CloseHandle(start_write);
++}
++int main(void)
++{
++    static const u32 holes[] = {1,2,1,4,1,8,1,2,1,4,12,16};
++    vm_base = VirtualAlloc(NULL, BLOCKS << 22, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    u32 islands = 0;
++    for (u32 k = FIRST; k < SUBS - 6; ) {
++        active[k] = 1;
++        last = k;
++        k += 1 + holes[islands++ % (sizeof holes / sizeof *holes)];
++    }
++    LARGE_INTEGER hz;
++    QueryPerformanceFrequency(&hz);
++    u64 calls = 0, runs = 0, pages = 0;
++    LONGLONG ticks = 0;
++    double ms = 0;
++    u32 split = 12;
++    if (getenv("LD_WW_SUB_SPLIT_MIN")) split = (u32)atoi(getenv("LD_WW_SUB_SPLIT_MIN"));
++#ifdef BEFORE153
++    split = 1;
++#endif
++    for (u32 frame = 0; frame < LD_WW_STATIC_FRAMES + N; ++frame) {
++        g_ld_frames = frame;
++        ++g_gcm_ww_epoch;
++        for (u32 b = 0; b < BLOCKS; ++b) CHECK151(ld_ww_harvest(sub(b * 16), 4u << 20));
++        u32 old[SUBS] = {0};
++        for (u32 k = FIRST; k <= last; ++k) if (active[k]) {
++            old[k] = gen(k);
++            ++*sub(k);
++        }
++        ++g_gcm_ww_epoch;
++        const u64 c = g_ww_sys, r = g_ww_sub_runs, p = g_ww_pages_asked;
++        const LONGLONG t = api_ticks;
++        const double t0 = time151();
++        CHECK151(ld_ww_harvest(sub(FIRST), 1));
++        if (!g_ld_wwsub_ab)
++            for (u32 b = 1; b < BLOCKS; ++b) CHECK151(ld_ww_harvest(sub(b * 16), 1));
++        const double cost = time151() - t0;
++        for (u32 k = FIRST; k <= last; ++k) if (active[k]) check_write(k, old[k]);
++        if (frame < LD_WW_STATIC_FRAMES) continue;
++        calls += g_ww_sys - c;
++        runs += g_ww_sub_runs - r;
++        pages += g_ww_pages_asked - p;
++        ticks += api_ticks - t;
++        ms += cost;
++        if (g_ld_wwsub_ab && ld_ww_sub_static_on()) {
++            for (u32 k = 0; k < SUBS; ) {
++                u32 end = k + 1;
++                while (end < SUBS && active[end] == active[k]) ++end;
++                int scan = active[k] || (k && end < SUBS && (!split || end - k < split));
++                for (; k < end; ++k) {
++                    CHECK151((g_ww_sub_epoch[k] == g_gcm_ww_epoch + 1) == scan);
++                    CHECK151(g_ww_sub_seen_frame[k] == frame + 1);
++                    for (u32 q = 64 * k; q < 64 * (k + 1); ++q)
++                        CHECK151((g_ww_page_epoch[q] == g_gcm_ww_epoch + 1) == scan);
++                }
++            }
++        }
++    }
++    stress();
++    CHECK151(!missed && !g_ww_fails);
++    printf("WW frames=%d islands=%u calls=%llu runs=%llu pages=%llu api_ms=%.6f wall_ms=%.6f "
++           "writes=%u races=%d missed_writes=%u\n", N, islands, calls, runs, pages,
++           ticks * 1000.0 / hz.QuadPart, ms, writes, RACES, missed);
++    free(g_ww_page_epoch);
++    free(g_ww_page_gen);
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    if (!g_ld_wwsub_ab) return pages != (u64)N * SUBS * 64;
++    if (!ld_ww_sub_static_on()) return calls != N || pages != (u64)N * SUBS * 64;
++    if (getenv("LD_WW_SUB_SPLIT_MIN")) return split == 1 ? calls != (u64)N * islands : 0;
++    return calls * 3 > (u64)N * islands || pages >= (u64)N * SUBS * 64;
++}
