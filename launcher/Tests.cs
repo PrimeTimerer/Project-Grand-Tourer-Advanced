@@ -33,6 +33,7 @@ namespace GT6Launcher
                 TestMergeFailureTailAndEventViewer(root);
                 TestAudioBufferFloorInBatSamples(root);
                 TestAudioBufferFloorInPackageBat();
+                TestSmoothLodMenuSettings(root);
                 return 0;
             }
             finally
@@ -433,6 +434,28 @@ namespace GT6Launcher
             string v;
             b.Env.TryGetValue("PS3_AUDIO_BUF_MS", out v);
             Check(!AudioBufferBelowFloor(b), "the package PLAY_GT6.bat must not set PS3_AUDIO_BUF_MS below 60 (is " + v + ")");
+        }
+        static void TestSmoothLodMenuSettings(string root)
+        {
+            string dir = Path.Combine(root, "smooth_lod");
+            Directory.CreateDirectory(dir);
+            File.WriteAllBytes(Path.Combine(dir, "GT6Recomp.exe"), Encoding.ASCII.GetBytes("stub ScreenSmoothLod ScreenRealRes binary"));
+            File.WriteAllText(Path.Combine(dir, "PLAY_GT6.bat"),
+                "@echo off\r\n\"%~dp0GT6Recomp.exe\" >\"logs\\play_out.txt\" 2>\"logs\\play_err.txt\"\r\n",
+                new UTF8Encoding(false));
+            GameBuild b = GameBuild.Read(new Launcher(dir), "release");
+            Check(b.SmoothLod, "exe with ScreenSmoothLod must set SmoothLod capability");
+            string settings = Path.Combine(dir, "GT6Menu.settings.json");
+            Check(MenuSettings.SmoothLod(settings) == 1, "missing settings file must default SmoothLod to 1 (Showroom Full)");
+            MenuSettings.SetSmoothLod(settings, 3);
+            Check(MenuSettings.SmoothLod(settings) == 3, "SetSmoothLod(3) must persist Max FPS (Coarse) mode");
+            MenuSettings.SetResolution(settings, true, 1);
+            Check(MenuSettings.SmoothLod(settings) == 3 && MenuSettings.RealRes(settings) == 1,
+                "SetResolution must preserve ScreenSmoothLod");
+            MenuSettings.SetSmoothLod(settings, 99);
+            Check(MenuSettings.SmoothLod(settings) == 3, "out-of-range SmoothLod must clamp to 3");
+            MenuSettings.SetSmoothLod(settings, 0);
+            Check(MenuSettings.SmoothLod(settings) == 0, "SetSmoothLod(0) must persist Auto mode");
         }
     }
 }

@@ -374,7 +374,7 @@ namespace GT6Launcher
         public readonly Dictionary<string, string> Env = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         public readonly List<string> Unset = new List<string>();
         public readonly List<KeyValuePair<string, string>> Copies = new List<KeyValuePair<string, string>>();   // the bat's log rotation
-        public bool FullHd, Overlay, Aa, FullScreen, RealRes, Monitor, NativeWheel;   // what this exe knows (looked for in the exe itself)
+        public bool FullHd, Overlay, Aa, FullScreen, RealRes, Monitor, NativeWheel, SmoothLod;   // what this exe knows (looked for in the exe itself)
 
         public bool Available { get { return Problem == null && Exe != null && File.Exists(Exe); } }
         public string ExeName { get { return Exe == null ? "" : Path.GetFileName(Exe); } }
@@ -458,12 +458,12 @@ namespace GT6Launcher
             try
             {
                 var file = new FileInfo(b.Exe);
-                string stamp = "5:" + file.Length + ":" + file.LastWriteTimeUtc.Ticks;   // (5: the list of names grew; an older record is looked up again)
+                string stamp = "6:" + file.Length + ":" + file.LastWriteTimeUtc.Ticks;   // (6: the list of names grew; an older record is looked up again)
                 string[] known = launcher.Value("Exe", b.ExeName, "").Split('|');
                 if (known.Length != 2 || known[0] != stamp)
                 {
-                    bool[] found = Scan(b.Exe, "MenuFullHd", "PS3_USRDIR_OVERLAY", "GT6_AA", "GT6_FULLSCREEN", "ScreenRealRes", "GT6_MONITOR", "GT6_NATIVE_WHEEL");
-                    known = new[] { stamp, (found[0] ? "F" : "") + (found[1] ? "O" : "") + (found[2] ? "A" : "") + (found[3] ? "S" : "") + (found[4] ? "R" : "") + (found[5] ? "M" : "") + (found[6] ? "W" : "") };
+                    bool[] found = Scan(b.Exe, "MenuFullHd", "PS3_USRDIR_OVERLAY", "GT6_AA", "GT6_FULLSCREEN", "ScreenRealRes", "GT6_MONITOR", "GT6_NATIVE_WHEEL", "ScreenSmoothLod");
+                    known = new[] { stamp, (found[0] ? "F" : "") + (found[1] ? "O" : "") + (found[2] ? "A" : "") + (found[3] ? "S" : "") + (found[4] ? "R" : "") + (found[5] ? "M" : "") + (found[6] ? "W" : "") + (found[7] ? "L" : "") };
                     launcher.Set("Exe", b.ExeName, known[0] + "|" + known[1]);
                 }
                 b.FullHd = known[1].Contains("F");
@@ -473,6 +473,7 @@ namespace GT6Launcher
                 b.RealRes = known[1].Contains("R");   // [GT6 0102] the F2 menu's real resolution ("ScreenRealRes")
                 b.Monitor = known[1].Contains("M");
                 b.NativeWheel = known[1].Contains("W");
+                b.SmoothLod = known[1].Contains("L"); // [GT6 0277] Car tessellation / SmoothMesh LOD ("ScreenSmoothLod")
             }
             catch (Exception)
             {
@@ -613,6 +614,40 @@ namespace GT6Launcher
                 return;
             string text = File.Exists(path) ? File.ReadAllText(path) : "";
             string next = Put(text, LangKey, "GameLang", "\"" + code + "\"");
+            if (next == text)
+                return;
+            if (File.Exists(path))
+                File.Copy(path, path + ".launcher.bak", true);
+            string temp = path + ".launcher.tmp";
+            File.WriteAllText(temp, next, new UTF8Encoding(false));
+            if (File.Exists(path))
+                File.Delete(path);
+            File.Move(temp, path);
+        }
+
+        // [GT6 0277] Car tessellation (SmoothMesh LOD): 3 = Max FPS (Coarse / pre-#73 fast),
+        // 0 = Auto (FPS), 1 = Showroom Full (default), 2 = Always Full. Synced with F2 -> Display.
+        static readonly Regex SmoothLodKey = new Regex("\"ScreenSmoothLod\"\\s*:\\s*(-?\\d+)");
+
+        public static int SmoothLod(string path)
+        {
+            try
+            {
+                Match m = SmoothLodKey.Match(File.ReadAllText(path));
+                int value;
+                return m.Success && int.TryParse(m.Groups[1].Value, out value) ? Math.Max(0, Math.Min(3, value)) : 1;
+            }
+            catch (Exception)
+            {
+                return 1;
+            }
+        }
+
+        public static void SetSmoothLod(string path, int mode)
+        {
+            int clamped = Math.Max(0, Math.Min(3, mode));
+            string text = File.Exists(path) ? File.ReadAllText(path) : "";
+            string next = Put(text, SmoothLodKey, "ScreenSmoothLod", clamped.ToString());
             if (next == text)
                 return;
             if (File.Exists(path))

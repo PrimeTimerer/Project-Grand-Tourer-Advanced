@@ -839,17 +839,18 @@ void pageSettings(Settings& s)
                 ImGui::PopID();
             }
         }
-        // [GT6 0276] Car tessellation (SmoothMesh LOD): 0 = Auto (FPS priority), 1 = Showroom Full (default), 2 = Always Full, live
-        rowLabel(T_("차량 곡면 정밀도"), T_("차체 곡면(SmoothMesh) 분할 수준을 정합니다. '쇼룸 최고'는 쇼룸·차고에서만 최고 품질을 유지하고 레이스에서는 60 fps를 우선합니다. 바로 적용됩니다."));
+        // [GT6 0277] Car tessellation (SmoothMesh LOD): 3 = Max FPS (Coarse / pre-#73), 0 = Auto (FPS), 1 = Showroom Full (default), 2 = Always Full, live
+        rowLabel(T_("차량 곡면 정밀도"), T_("차체 곡면(SmoothMesh) 분할 수준을 정합니다. '최대 프레임 (각진 차체)'는 휠 아치·차체 곡면이 다소 각져 보일 수 있는 대신 이슈 #73 이전 고속 설정으로 SmoothMesh(SPU/드로우) 부하를 크게 줄여 혼잡 구간 프레임을 최우선으로 확보합니다. '쇼룸 최고'는 쇼룸·차고에서만 최고 품질을 유지합니다. 바로 적용됩니다."));
         {
-            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 2) / 3.0f;
-            const char* names[] = {T_("자동 (프레임 우선)"), T_("쇼룸 최고"), T_("항상 최고")};
-            for (int i = 0; i < 3; i++) {
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 3) / 4.0f;
+            const int modes[4] = {3, 0, 1, 2};
+            const char* names[4] = {T_("최대 프레임 (각진 차체)"), T_("자동 (프레임 우선)"), T_("쇼룸 최고"), T_("항상 최고")};
+            for (int i = 0; i < 4; i++) {
                 if (i)
                     ImGui::SameLine();
                 ImGui::PushID(1015 + i);
-                if (button(names[i], s.smoothLod == i ? 1 : 2, std::floor(w))) {
-                    s.smoothLod = i;
+                if (button(names[i], s.smoothLod == modes[i] ? 1 : 2, std::floor(w))) {
+                    s.smoothLod = modes[i];
                     U.dirty = true;
                 }
                 ImGui::PopID();

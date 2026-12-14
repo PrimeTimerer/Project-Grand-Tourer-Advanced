@@ -129,7 +129,7 @@ extern "C" int gt6_scene_interval(int game)
 }
 extern "C" int gt6_scene_interval_game(void) { return (int)g_gt6_scene_interval_game; }
 
-/* [GT6 0275 / 0276] Issues #73 & #81: SmoothMesh LOD budget & live F2 control.
+/* [GT6 0275 / 0276 / 0277] Issues #73 & #81: SmoothMesh LOD budget & live F2/Launcher control.
  *
  * GT6 updates two dynamic SmoothMesh LOD divisors y (1/y scales G0 at 0x0171080C):
  *   - func_001FB828 -> 0x016D1340 (kind=0: global / Showroom / Dealership, [1, 25])
@@ -140,21 +140,24 @@ extern "C" int gt6_scene_interval_game(void) { return (int)g_gt6_scene_interval_
  * fixing #73's Evoque showroom wheel arch completely, but locking kind=1 in
  * races caused #81 (London race dropping from 60 to 48-55 fps behind traffic).
  *
- * [GT6 0276] Default is now mode 1 ("Showroom Full"):
- *   - mode 0 ("auto"):     dynamic LOD on both Showroom and Race (with I=2 fix)
- *   - mode 1 ("showroom"): Showroom/Garage (kind=0, !in_race) clamped to y<=1.0;
- *                          Live Races (g_gt6_scene_interval_game == 1) leave
- *                          both kind=0 and kind=1 unclamped to hold 60 fps (#81)
- *   - mode 2 ("full"):     both Showroom and Race clamped to y<=1.0
- * Live-switchable from F2 -> Display -> Car tessellation (ScreenSmoothLod).
- * Optional env override GT6_SMOOTH_LOD=auto|showroom|full|<float >= 1.0>.
+ * [GT6 0277] 4-way selector (live in F2 -> Display and synced with Launcher -> Display):
+ *   - mode 3 ("coarse"/"perf"): Pre-#73 Max FPS mode. Keeps raw interval (17.56 ms
+ *                          budget) and enforces a minimum divisor floor y>=10.0
+ *                          (native [1,10] race ceiling, m=0.1) so SmoothMesh SPU
+ *                          subdivision stays coarse (wheel arches may look angular)
+ *                          for maximum FPS in 16-car traffic.
+ *   - mode 0 ("auto"):     Pre-#73 dynamic LOD (raw 17.56 ms budget, unclamped y).
+ *   - mode 1 ("showroom"): Default. Showroom/Garage (kind=0, !in_race) clamped to
+ *                          y<=1.0 with I=2 budget (#73); live races unclamped (#81).
+ *   - mode 2 ("full"):     Both Showroom and Race clamped to y<=1.0 (heaviest).
+ * Optional env override GT6_SMOOTH_LOD=coarse|perf|fast|auto|showroom|full|<float >= 1.0>.
  */
 static volatile LONG g_gt6_smooth_lod_mode = 1;
 
 namespace {
 struct Gt6SmoothLodEnv {
     bool has_override;
-    int mode;            /* 0=auto, 1=showroom, 2=full (when custom_max_y == 0) */
+    int mode;            /* 0=auto, 1=showroom, 2=full, 3=coarse/perf (when custom_max_y == 0) */
     float custom_max_y;  /* >= 1.0f when a numeric ceiling was given */
     Gt6SmoothLodEnv() : has_override(false), mode(1), custom_max_y(0.0f) {
         const char* v = getenv("GT6_SMOOTH_LOD");
@@ -165,14 +168,23 @@ struct Gt6SmoothLodEnv {
             mode = 0;
             return;
         }
-        if (_stricmp(v, "showroom") == 0 || _stricmp(v, "balanced") == 0) {
+        if (_stricmp(v, "showroom") == 0 || _stricmp(v, "balanced") == 0 ||
+            (v[0] == '1' && v[1] == '\0')) {
             has_override = true;
             mode = 1;
             return;
         }
-        if (_stricmp(v, "full") == 0 || _stricmp(v, "all") == 0) {
+        if (_stricmp(v, "full") == 0 || _stricmp(v, "all") == 0 ||
+            (v[0] == '2' && v[1] == '\0')) {
             has_override = true;
             mode = 2;
+            return;
+        }
+        if (_stricmp(v, "coarse") == 0 || _stricmp(v, "perf") == 0 ||
+            _stricmp(v, "fast") == 0 || _stricmp(v, "fps") == 0 ||
+            (v[0] == '3' && v[1] == '\0')) {
+            has_override = true;
+            mode = 3;
             return;
         }
         char* end = nullptr;
@@ -194,7 +206,7 @@ const Gt6SmoothLodEnv& gt6_smooth_lod_env()
 extern "C" void gt6_smooth_lod_set_mode(int mode)
 {
     if (mode < 0) mode = 0;
-    else if (mode > 2) mode = 2;
+    else if (mode > 3) mode = 3;
     InterlockedExchange(&g_gt6_smooth_lod_mode, (LONG)mode);
 }
 
@@ -205,6 +217,10 @@ extern "C" int gt6_smooth_lod_get_mode(void)
 
 extern "C" int gt6_smooth_lod_interval(int interval)
 {
+    const Gt6SmoothLodEnv& env = gt6_smooth_lod_env();
+    const int eff_mode = env.has_override ? (env.custom_max_y >= 1.0f ? 2 : env.mode) : gt6_smooth_lod_get_mode();
+    if (eff_mode == 0 || eff_mode == 3)
+        return interval;
     const int game = (int)g_gt6_scene_interval_game;
     if (interval == 1 && game == 2 && gt6_frame_timing_config().own)
         return 2;
@@ -216,33 +232,53 @@ extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
     const Gt6SmoothLodEnv& env = gt6_smooth_lod_env();
     const int in_race = (int)InterlockedCompareExchange(&g_gt6_scene_interval_game, 0, 0) == 1;
     float max_y = 0.0f;
+    float min_y = 0.0f;
     if (env.has_override) {
         if (env.custom_max_y >= 1.0f) {
             max_y = env.custom_max_y;
+        } else if (env.mode == 3) {
+            min_y = 10.0f;
         } else if (env.mode == 2 || (env.mode == 1 && kind == 0 && !in_race)) {
             max_y = 1.0f;
         }
     } else {
         const int mode = gt6_smooth_lod_get_mode();
-        if (mode == 2 || (mode == 1 && kind == 0 && !in_race))
+        if (mode == 3)
+            min_y = 10.0f;
+        else if (mode == 2 || (mode == 1 && kind == 0 && !in_race))
             max_y = 1.0f;
     }
-    if (max_y <= 0.0f || !peek_ok(ea, 4))
+    if ((max_y <= 0.0f && min_y <= 0.0f) || !peek_ok(ea, 4))
         return;
     const uint32_t raw = vm_read32(ea);
     float y = 1.0f;
     memcpy(&y, &raw, 4);
-    if (!std::isfinite(y) || y > max_y) {
-        const float out_f = (!std::isfinite(y) || max_y < 1.0f) ? 1.0f : max_y;
+    float out_f = y;
+    bool changed = false;
+    if (min_y > 0.0f) {
+        if (!std::isfinite(y) || y < min_y) {
+            out_f = min_y;
+            changed = true;
+        }
+    } else if (max_y > 0.0f) {
+        if (!std::isfinite(y) || y > max_y) {
+            out_f = (!std::isfinite(y) || max_y < 1.0f) ? 1.0f : max_y;
+            changed = true;
+        }
+    }
+    if (changed) {
         uint32_t out_raw = 0;
         memcpy(&out_raw, &out_f, 4);
         vm_write32(ea, out_raw);
-        static volatile LONG reported_mask = 0;
-        const LONG bit = (kind == 0) ? 1L : 2L;
-        if ((InterlockedOr(&reported_mask, bit) & bit) == 0) {
-            fprintf(stderr, "[gt6-smooth-lod] clamped %s dynamic SmoothMesh LOD divisor y=%.2f -> %.2f "
-                    "(F2 -> Display -> Car tessellation or GT6_SMOOTH_LOD=auto|showroom|full)\n",
-                    kind == 0 ? "global/showroom" : "scene/race", y, out_f);
+        if (!std::isfinite(y) || fabsf(y - out_f) > 1e-4f) {
+            static volatile LONG reported_mask = 0;
+            const LONG bit = (kind == 0 ? 1L : 2L) << (min_y > 0.0f ? 2 : 0);
+            if ((InterlockedOr(&reported_mask, bit) & bit) == 0) {
+                fprintf(stderr, "[gt6-smooth-lod] %s %s dynamic SmoothMesh LOD divisor y=%.2f -> %.2f "
+                        "(F2 -> Display -> Car tessellation or GT6_SMOOTH_LOD=coarse|auto|showroom|full)\n",
+                        min_y > 0.0f ? "floored" : "clamped",
+                        kind == 0 ? "global/showroom" : "scene/race", y, out_f);
+            }
         }
     }
 }

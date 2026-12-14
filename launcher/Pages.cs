@@ -433,6 +433,36 @@ namespace GT6Launcher
                 aa.Margin = new Thickness(0, 14, 0, 14);
                 screen.Children.Add(aa);
             }
+            if (build.SmoothLod)
+            {
+                string smoothNow = MenuSettings.SmoothLod(build.SettingsFile).ToString();
+                var smoothPicker = Ui.Choices(smoothNow, delegate(string v)
+                {
+                    int pick;
+                    if (!int.TryParse(v, out pick))
+                        return;
+                    try
+                    {
+                        MenuSettings.SetSmoothLod(build.SettingsFile, pick);
+                    }
+                    catch (Exception error)
+                    {
+                        Window.Error(L.T("설정 파일을 쓰지 못했습니다"), error);
+                    }
+                },
+                    "3", L.T("최대 프레임 (각진 차체)"),
+                    "0", L.T("자동 (프레임 우선)"),
+                    "1", L.T("쇼룸 최고 (기본)"),
+                    "2", L.T("항상 최고 (무거움)"));
+                smoothPicker.IsEnabled = !running;
+                FrameworkElement smoothSetting = Ui.Setting(L.T("차량 곡면 정밀도 (SmoothMesh)"),
+                    running
+                        ? L.T("게임이 켜져 있는 동안에는 게임 안 메뉴(F2 → 설정 → 화면)에서 바로 바꿀 수 있습니다.")
+                        : L.T("'최대 프레임 (각진 차체)'는 휠 아치·차체 곡면이 다소 각져 보일 수 있는 대신 이슈 #73 이전 고속 설정으로 SmoothMesh(SPU/드로우) 부하를 크게 줄여 혼잡 구간 프레임을 최우선으로 확보합니다. 게임 안 F2 → 설정 → 화면과 같은 값입니다."),
+                    smoothPicker);
+                smoothSetting.Margin = new Thickness(0, 0, 0, 14);
+                screen.Children.Add(smoothSetting);
+            }
             if (build.FullScreen)
                 screen.Children.Add(Toggle("Fullscreen", L.T("전체 화면으로 시작"),
                     L.T("게임 창을 테두리 없는 전체 화면으로 엽니다. 게임 중에는 Alt+Enter로 바꿉니다. 화면이 16:9가 아니면 비율을 지키고 남는 곳은 검게 둡니다.")));
