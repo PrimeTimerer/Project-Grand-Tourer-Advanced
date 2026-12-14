@@ -161,6 +161,7 @@ if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
         # function calls it first (tools/native_cull_hook.py puts that call in). On by default; GT6_NATIVE_CULL=0 off,
         # GT6_AB=cull for an in-run A/B.
         list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_cull.c")
+        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_smoothmesh.c")
         # [GT6 0171] the job CRT's local-store fill (0x4124 of every module) as one memset; tools/native_fill_hook.py
         # puts the call in. GT6_NATIVE_FILL=1 / GT6_AB=fill.
         list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_fill.c")

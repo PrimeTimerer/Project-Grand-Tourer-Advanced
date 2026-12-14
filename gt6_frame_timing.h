@@ -147,8 +147,9 @@ extern "C" int gt6_scene_interval_game(void) { return (int)g_gt6_scene_interval_
  *                          subdivision stays coarse (wheel arches may look angular)
  *                          for maximum FPS in 16-car traffic.
  *   - mode 0 ("auto"):     Pre-#73 dynamic LOD (raw 17.56 ms budget, unclamped y).
- *   - mode 1 ("showroom"): Default. Showroom/Garage (kind=0, !in_race) clamped to
- *                          y<=1.0 with I=2 budget (#73); live races unclamped (#81).
+ *   - mode 1 ("showroom"): Default. Showroom/Garage/non-race (!in_race, both kind=0
+ *                          and kind=1) clamped to y<=1.0 with I=2 budget (#73);
+ *                          live races (in_race) unclamped (#81).
  *   - mode 2 ("full"):     Both Showroom and Race clamped to y<=1.0 (heaviest).
  * Optional env override GT6_SMOOTH_LOD=coarse|perf|fast|auto|showroom|full|<float >= 1.0>.
  */
@@ -238,14 +239,14 @@ extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
             max_y = env.custom_max_y;
         } else if (env.mode == 3) {
             min_y = 10.0f;
-        } else if (env.mode == 2 || (env.mode == 1 && kind == 0 && !in_race)) {
+        } else if (env.mode == 2 || (env.mode == 1 && !in_race)) {
             max_y = 1.0f;
         }
     } else {
         const int mode = gt6_smooth_lod_get_mode();
         if (mode == 3)
             min_y = 10.0f;
-        else if (mode == 2 || (mode == 1 && kind == 0 && !in_race))
+        else if (mode == 2 || (mode == 1 && !in_race))
             max_y = 1.0f;
     }
     if ((max_y <= 0.0f && min_y <= 0.0f) || !peek_ok(ea, 4))
