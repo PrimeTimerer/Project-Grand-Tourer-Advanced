@@ -1422,14 +1422,44 @@ void feedInput(unsigned w, unsigned h)
             p |= a.load(std::memory_order_relaxed);
     // The port's keyboard pad (cellPad.c: arrows = d-pad, Z = X, X = O, Q = L1, W = R1) is part of those buttons.
     // In the menu a key is a key: an arrow moves once, and typing x into a box does not close the menu.
+    // Track key press/release timestamps from WM_KEY* in addition to GetAsyncKeyState: on a key release,
+    // GetAsyncKeyState drops to 0 immediately while g_padPorts[0] still holds cellPad's cached keyboard bits
+    // for up to PAD_POLL_INTERVAL_MS, which otherwise caused a phantom GamepadDpad rising edge (double-step).
     static const struct {
         int vk;
         unsigned btn;
     } kb[] = {{VK_UP, 0x10u}, {VK_RIGHT, 0x20u}, {VK_DOWN, 0x40u}, {VK_LEFT, 0x80u}, {'Z', 0x4000u}, {'X', 0x2000u}, {'Q', 0x400u}, {'W', 0x800u}};
+    static bool kbHeld[sizeof kb / sizeof kb[0]] = {};
+    static ULONGLONG kbSuppressUntil[sizeof kb / sizeof kb[0]] = {};
+    const ULONGLONG nowMs = GetTickCount64();
+    if (!g_open) {
+        for (size_t i = 0; i < sizeof kb / sizeof kb[0]; ++i) kbHeld[i] = false;
+    } else {
+        for (const Msg& m : msgs) {
+            if (m.msg == WM_KEYDOWN || m.msg == WM_SYSKEYDOWN || m.msg == WM_KEYUP || m.msg == WM_SYSKEYUP) {
+                const bool down = m.msg == WM_KEYDOWN || m.msg == WM_SYSKEYDOWN;
+                for (size_t i = 0; i < sizeof kb / sizeof kb[0]; ++i) {
+                    if ((int)m.wp == kb[i].vk) {
+                        kbHeld[i] = down;
+                        kbSuppressUntil[i] = nowMs + 80;
+                    }
+                }
+            }
+        }
+        for (size_t i = 0; i < sizeof kb / sizeof kb[0]; ++i) {
+            const bool asyncDown = (GetAsyncKeyState(kb[i].vk) & 0x8000) != 0;
+            if (asyncDown) {
+                kbSuppressUntil[i] = nowMs + 80;
+            } else if (kbHeld[i]) {
+                kbHeld[i] = false;
+                kbSuppressUntil[i] = nowMs + 80;
+            }
+        }
+    }
     if (p)
-        for (const auto& k : kb)
-            if ((p & k.btn) && (GetAsyncKeyState(k.vk) & 0x8000))
-                p &= ~k.btn;
+        for (size_t i = 0; i < sizeof kb / sizeof kb[0]; ++i)
+            if ((p & kb[i].btn) && (kbHeld[i] || nowMs < kbSuppressUntil[i]))
+                p &= ~kb[i].btn;
     io.AddKeyEvent(ImGuiKey_GamepadDpadUp, (p & 0x10u) != 0);
     io.AddKeyEvent(ImGuiKey_GamepadDpadRight, (p & 0x20u) != 0);
     io.AddKeyEvent(ImGuiKey_GamepadDpadDown, (p & 0x40u) != 0);

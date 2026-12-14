@@ -170,6 +170,216 @@ static void guards(int q)
         state.gpr[4]._u32[0]=invalid[i]; refuse(q);
     }
 }
+
+/* Set up the unchanged prologues. For normal inputs use cyclic swizzles
+ * and packed output, then vary every selector and matrix bit in stress runs. */
+static void stream_make(int affine, unsigned n, unsigned s, unsigned kind)
+{
+    state.pc=affine?0x114c0:0x11010;
+    state.host_depth=trial&1; state.steps=1; state.status=SPU_STATUS_RUNNING;
+    state.int_enable=(trial&2)!=0; state.event_mask=1; state.event_status=2;
+    state.irq_frame=NULL;
+    memset(state.resident_code_pages,0,sizeof state.resident_code_pages);
+    u128* r=state.gpr;
+    for (unsigned j=0;j<128;++j) for(int k=0;k<4;++k) r[j]._u32[k]=rnd();
+    const unsigned base=0x2000, table=0x20000;
+    r[0]._u32[0]=affine?(trial&1?0xf938:0x10a38):0x109f4;
+    r[3]._u32[0]=base;
+    r[4]._u32[0]=affine?base+n*s:table;
+    r[5]._u32[0]=affine?rnd()%s:s;
+    if(affine) {
+        r[7]._u32[0]=table; r[8]._u32[0]=s;
+        if(!kind)for(unsigned k=0;k<4;k++)r[6]._u32[k]=0x10111213u+0x04040404u*k;
+    } else r[6]._u32[0]=n;
+    for(unsigned j=0;j<n+3;++j)vec(base+j*s,kind);
+    for(unsigned j=0;j<20;++j)vec(table+j*16,kind);
+    const unsigned ls[]={0x164f0,0x162d0,0x164c0,0x164e0,0x164b0,0x16380,0x16360};
+    const unsigned sels[][4]={
+        {0,0,16,16},{0,16,0,16},{4,8,0,12},{8,0,4,12},{0,22,12,2},{0x3ff00000,0xffc00,0x3ff,0},{16,4,8,12}};
+    for(unsigned j=0;j<7;++j) {
+        if(kind==3 || kind==1) {vec(ls[j],3);continue;}
+        for(unsigned k=0;k<4;k++) {
+            unsigned x=sels[j][k];
+            if(j!=4 && j!=5)x=x*0x01010101u+0x00010203u;
+            x=SPU_BSWAP32(x);
+            memcpy(state.ls+ls[j]+4*k,&x,4);
+        }
+    }
+}
+static unsigned stream_native[2],stream_fallback[2],armed[2],pending[2];
+static void stream_original(spu_context* c,int q)
+{
+    if(q) jobmod_9039b3cc346b_e0030_spu_func_000114C0(c);
+    else jobmod_9039b3cc346b_e0030_spu_func_00011010(c);
+}
+static void stream_installed(spu_context* c,int q)
+{
+    if(q) installed_114C0(c);
+    else installed_11010(c);
+}
+static int stream_try(spu_context* c,int q)
+{
+    return q?gt6_native_smoothmesh_11548(c):gt6_native_smoothmesh_11298(c);
+}
+static void stream_run(int q,unsigned n,unsigned s,unsigned kind,unsigned guard)
+{
+    const unsigned pc=q?0x11548:0x11298, slot=(pc>>2)&1023;
+    configure(1,0);
+    stream_make(q,n,s,kind);
+    trace_ctx=&state;
+    g_spu_stack_reset_hint[slot]=1;
+    SPU__TRAMP(&state)=NULL;
+    stream_original(&state,q);
+    g_spu_stack_reset_hint[slot]=0;
+    VERIFY(state.pc==pc && SPU__TRAMP(&state));
+    SPU__TRAMP(&state)=NULL;
+    u128* r=state.gpr;
+    switch(guard) {
+    case 1: state.int_enable=1; state.event_status=1; break;
+    case 2: state.irq_frame=(void*)&state; break;
+    case 3: state.steps=0; break;
+    case 4: r[q?25:44]._u32[0]+=16; break;
+    case 5: r[q?25:7]._u32[0]++; break;
+    case 6: r[q?19:44]._u32[0]=0xfffffff0u; break;
+    case 7: {
+        unsigned p=0x2000>>SPU_CODE_PAGE_SHIFT;
+        state.resident_code_pages[p>>6]=UINT64_C(1)<<(p&63);break;
+    }
+    case 8: g_spu_stack_reset_hint[slot]=1; break;
+    case 9: r[q?19:44]._u32[0]+=2*s; break;
+    }
+    copy_state(&a);copy_state(&b);
+    for(int which=0;which<2;++which) {
+        spu_context* c=which?&b:&a;
+        configure(guard!=10,guard==11);
+        if(guard==12)g_spu_direct=0;
+        trace_ctx=c; SPU__TRAMP(c)=NULL;
+        int used=which && stream_try(c,q);
+        if(which) {
+            const int eligible=!guard && !disabled && (!q||n>=2);
+            if(used!=eligible)fprintf(stderr,"pc=%x n=%u s=%u guard=%u used=%d\n",pc,n,s,guard,used);
+            VERIFY(used==eligible);
+            if(used) {++stream_native[q];armed[q]+=c->int_enable!=0;}
+            else {
+                ++stream_fallback[q];pending[q]+=guard==1;
+                c->ls=state.ls; VERIFY(!memcmp(c,&state,sizeof state));c->ls=c->ls_store;
+            }
+        }
+        if(used)returned(c);
+        else if(q)jobmod_9039b3cc346b_e0030_spu_func_00011548(c);
+        else jobmod_9039b3cc346b_e0030_spu_func_00011298(c);
+        VERIFY(c->pc==state.gpr[0]._u32[0]);
+        VERIFY(SPU__TRAMP(c)==(state.host_depth?NULL:spu_indirect_branch));
+        VERIFY((_mm_getcsr()&~63u)==(guard==10?0x1f80u:SPU_MXCSR_RZFZ));
+    }
+    g_spu_stack_reset_hint[slot]=0;
+    if(inject)b.ls[0]^=1;
+    VERIFY(!memcmp(a.ls,b.ls,SPU_LS_SIZE));
+    for(unsigned j=0;j<128;++j)if(memcmp(a.gpr+j,b.gpr+j,16)){
+        fprintf(stderr,"pc=%x n=%u s=%u kind=%u r%u\n",pc,n,s,kind,j);VERIFY(0);
+    }
+    a.ls=b.ls=NULL;
+    VERIFY(!memcmp(&a,&b,sizeof a));
+}
+static void stream_guards(int q)
+{
+    const unsigned slot=((q?0x11548:0x11298)>>2)&1023;
+    stream_make(q,16,64,0);
+    configure(1,0);trace_ctx=&state;
+    g_spu_stack_reset_hint[slot]=1;
+    stream_original(&state,q);
+    g_spu_stack_reset_hint[slot]=0;SPU__TRAMP(&state)=NULL;
+    const unsigned count=q?18:6, stride=q?8:5;
+    for(int k=0;k<9;++k) {
+        copy_state(&b); u128* r=b.gpr;
+        switch(k) {
+        case 0:r[count]._u32[0]=0;break;
+        case 1:r[count]._u32[0]=0xfffffff0u;break;
+        case 2:r[stride]._u32[0]=0;break;
+        case 3:r[stride]._u32[0]=17;break;
+        case 4:r[stride]._u32[0]=4112;break;
+        case 5:r[q?25:7]._u32[0]=0x3fff0;break;
+        case 6:r[q?27:44]._u32[0]^=2;break;
+        case 7:r[q?16:44]._u32[0]^=1;break;
+        case 8:r[q?4:7]._u32[0]^=1;break;
+        }
+        memcpy(&a,&b,sizeof a);
+        unsigned csr=_mm_getcsr();
+        VERIFY(!stream_try(&b,q) && !memcmp(&a,&b,sizeof b) && _mm_getcsr()==csr);
+    }
+}
+/* Compare the installed call sites, including a real deferred SPU_DIRECT
+ * for a pending interrupt. These have different function addresses. */
+static void stream_pair(int q,unsigned mode)
+{
+    stream_make(q,3+rnd()%128,16*(1+rnd()%7),trial%4);
+    state.int_enable=1;state.event_status=mode==1?1:2;
+    if(mode==2)state.irq_frame=(void*)&state;
+    copy_state(&a);copy_state(&b);
+    configure(1,0);trace_ctx=&a;SPU__TRAMP(&a)=NULL;
+    stream_original(&a,q);
+    void (*tra)(spu_context*)=SPU__TRAMP(&a);
+    const unsigned csr=_mm_getcsr()&~63u;
+    configure(1,0);trace_ctx=&b;SPU__TRAMP(&b)=NULL;
+    stream_installed(&b,q);
+    VERIFY(csr==(_mm_getcsr()&~63u));
+    if(mode==1) {
+        VERIFY(a.pc==(q?0x11548u:0x11298u));
+        VERIFY(tra==(q?jobmod_9039b3cc346b_e0030_spu_func_00011548:jobmod_9039b3cc346b_e0030_spu_func_00011298));
+        VERIFY(SPU__TRAMP(&b)==(q?installed_11548:installed_11298));
+    } else VERIFY(tra==SPU__TRAMP(&b) && a.pc==state.gpr[0]._u32[0]);
+    SPU__TRAMP(&a)=NULL;SPU__TRAMP(&b)=NULL;
+    a.ls=b.ls=NULL;
+    VERIFY(!memcmp(&a,&b,sizeof a));
+}
+static void stream_cases(int q,int full)
+{
+    stream_guards(q);
+    for(trial=0;trial<384;trial++) stream_pair(q,trial%3);
+    const unsigned count=full?53248:832;
+    for(trial=0;trial<count;trial++) {
+        const unsigned s=16*(1+rnd()%8);
+        stream_run(q,2+rnd()%64,s,trial%5,0);
+        if(!(trial%16))stream_run(q,2+rnd()%32,s,0,1+trial/16%12);
+    }
+    stream_run(q,1,32,1,0);
+    stream_run(q,2,4096,0,0);
+    stream_run(q,256,96,0,0);
+    VERIFY(pending[q] && (disabled?!stream_native[q]:(armed[q] && stream_native[q]>=count)));
+    printf("pc=%x cases=%u accepted=%u fallback=%u armed=%u pending=%u mismatches=0\n",
+        q?0x11548:0x11298,stream_native[q]+stream_fallback[q],stream_native[q],stream_fallback[q],armed[q],pending[q]);
+}
+static void stream_bench(int use)
+{
+    LARGE_INTEGER hz,t0,t1;
+    QueryPerformanceFrequency(&hz);
+    const unsigned sizes[]={48,64,96};
+    trial=3;
+    for (int q=0;q<2;++q) for(unsigned n=16;n<=256;n*=4) for (unsigned z=0;z<3;++z) {
+        const unsigned s=sizes[z], iters=(q?4194304:262144)/n;
+        configure(1,0); trace_ctx=&state; stream_make(q,n,s,0);
+        /* Restore input registers and headers before each in-place call. */
+        u128 inputs[9];memcpy(inputs,state.gpr,sizeof inputs);
+        static unsigned char headers[256][16];
+        for(unsigned j=0;j<n;++j)memcpy(headers[j],state.ls+0x2000+j*s,16);
+        if(q)inputs[5]._u32[0]=0;
+        for (unsigned rep=0;rep<iters+16;++rep) {
+            if(rep==16)QueryPerformanceCounter(&t0);
+            memcpy(state.gpr,inputs,sizeof inputs);
+            for(unsigned j=0;j<n;++j)memcpy(state.ls+0x2000+j*s,headers[j],16);
+            state.pc=q?0x114c0:0x11010;
+            if(use)stream_installed(&state,q);
+            else stream_original(&state,q);
+            VERIFY(state.pc==state.gpr[0]._u32[0]);
+        }
+        QueryPerformanceCounter(&t1);
+        unsigned hash=0;
+        for(unsigned j=0;j<n*s;++j)hash=hash*31+state.ls[0x2000+j];
+        double ms=(t1.QuadPart-t0.QuadPart)*1000.0/hz.QuadPart;
+        printf("pc=%x n=%u s=%u ms=%.6f ns=%.6f hash=%08x\n",q?0x11548:0x11298,n,s,ms,ms*1.e6/(iters*n),hash);
+    }
+}
+
 static void bench(int use)
 {
     LARGE_INTEGER hz,t0,t1;
@@ -204,12 +414,16 @@ int main(int argc,char** argv)
     for (unsigned i=0;i<SPU_LS_SIZE;++i)state.ls[i]=(unsigned char)rnd();
     if(argc==3 && !strcmp(argv[1],"--bench")) {
         VERIFY(!strcmp(argv[2],"native")||!strcmp(argv[2],"lifted"));
-        bench(!strcmp(argv[2],"native")); _mm_setcsr(init); return 0;
+        stream_bench(!strcmp(argv[2],"native")); bench(!strcmp(argv[2],"native")); _mm_setcsr(init); return 0;
     }
     disabled=argc==2 && !strcmp(argv[1],"--off");
     inject=argc==2 && !strcmp(argv[1],"--fault");
     const unsigned count=argc==1?50176:1568;
-    if(inject){verify(0,16,64,0);return 2;}
+    if(inject){stream_run(0,16,64,0,0);return 2;}
+    if(argc==2 && !strcmp(argv[1],"--require")){
+        stream_run(0,16,64,0,0);stream_run(1,16,64,0,0);return 0;
+    }
+    for(int q=0;q<2;++q)stream_cases(q,argc==1);
     for(int q=0;q<2;++q) {
         guards(q);
         for(trial=0;trial<count;++trial)verify(q,ns[trial%14],ss[(trial/14)%7],(trial/98)%16);
