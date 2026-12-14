@@ -28,6 +28,7 @@ extern "C" void gt6_menu_install(void);
 #include "win32_compat.h"
 #include "ps3recomp/include/ps3emu/ps3_ftrace.h"
 #include "ps3recomp/include/ps3emu/ps3_ab.h"   /* [GT6 0164] the in-run A/B */
+#include "ps3recomp/libs/video/cellGcmSys.h"   /* [GT6 0154] cellGcm_kick_stats_take */
 
 #include <stdint.h>
 #include <stdio.h>
@@ -214,12 +215,9 @@ extern "C" unsigned ppu_boot_frames_presented(void)
 
 static unsigned           g_present_n = 0;
 static unsigned long long g_present_sum_us = 0, g_present_max_us = 0;
-static unsigned long long g_kick_wait_us = 0;
-/* [perf] sema=: of the waiting between FIFO passes, the part spent while the FIFO stood at a semaphore acquire - the
- * title's label 0x53, which its SPU post-process releases - as opposed to having no commands (kick=).
- * busy=: time inside the FIFO passes themselves (drawing, texture work, and the GPU waits listed as gpu=). */
-static unsigned long long g_sema_wait_us = 0, g_fifo_busy_us = 0;
-extern "C" int cellGcm_last_pass_blocked(void);
+/* [perf] sema=/kick=(i,h,o) come from cellGcm_kick_stats_take (0154): exact per-class wait microsecond split inside
+ * cellGcm_fifo_kick_wait. busy=: time inside the FIFO passes themselves (drawing, texture work, GPU waits). */
+static unsigned long long g_fifo_busy_us = 0;
 extern "C" void cellfs_add_path_mapping(const char* ps3_prefix, const char* host_path);   /* libs/filesystem/cellFs.c */
 extern "C" void cellVideoOut_set_resolution(unsigned char resolutionId);                  /* libs/video/cellVideoOut.c */
 /* GT6_RES=1080 (2026-11-20: a higher resolution, up to Full HD): the video output is reported as 1080p, so the game
@@ -746,11 +744,7 @@ static DWORD WINAPI frame_clock(LPVOID)
     SetThreadDescription(GetCurrentThread(), L"gt6-draw");
     int video_active = -1;
     for (;;) {
-        { const unsigned long long kw0 = ps3_qpc_us();
-          const int blocked = cellGcm_last_pass_blocked();   /* 1: the FIFO stands at a label the title has to release */
-          cellGcm_fifo_kick_wait(1);
-          const unsigned long long dt = ps3_qpc_us() - kw0;
-          if (blocked == 1) g_sema_wait_us += dt; else g_kick_wait_us += dt; }
+        cellGcm_fifo_kick_wait(1);
         if (s_rsx_live) {
             const int movie_open = ps3_vdec_has_open_decoder();
             if (movie_open != video_active) {
@@ -811,29 +805,44 @@ static DWORD WINAPI frame_clock(LPVOID)
           static int perf_on = -1;
           if (perf_on < 0) { const char* e = getenv("GT6_PERF_LOG"); perf_on = !(e && *e == '0'); }
           if (perf_on) {
-              if (!perf_next) { perf_next = now + qpf.QuadPart; perf_last = now; perf_f0 = cellGcm_flip_request_count(); }
+              if (!perf_next) {
+                  cellGcm_kick_stats_t k0; cellGcm_kick_stats_take(&k0);
+                  perf_next = now + qpf.QuadPart; perf_last = now; perf_f0 = cellGcm_flip_request_count();
+              }
               else if (now >= perf_next) {
                   const unsigned f = cellGcm_flip_request_count();
+                  const unsigned window_flips = f - perf_f0;
                   static unsigned long long fw0 = 0; static unsigned fn0 = 0;
                   unsigned fn = 0; const unsigned long long fw = s_rsx_live ? rsx_live_draw_fence_wait_us(&fn) : 0;
                   static LONG vbt_t0 = 0;
                   const LONG vbt_n = s_vbt_ticks, vbt_gap = InterlockedExchange(&s_vbt_maxgap_us, 0);
+                  cellGcm_kick_stats_t ks{};
+                  cellGcm_kick_stats_take(&ks);
                   const double perf_t = ps3_qpc_us() / 1e6;
-                  const double perf_fps = (double)(f - perf_f0) * qpf.QuadPart / (now - perf_last);
+                  const double perf_fps = (double)window_flips * qpf.QuadPart / (now - perf_last);
                   const unsigned perf_draws = last_draws();
                   const double perf_gpu_ms = (fw - fw0) / 1000.0;
-                  const double perf_kick_ms = g_kick_wait_us / 1000.0;
-                  const double perf_sema_ms = g_sema_wait_us / 1000.0;
+                  const double perf_idle_ms = ks.idle_us / 1000.0;
+                  const double perf_halt_ms = ks.halt_us / 1000.0;
+                  const double perf_other_ms = ks.other_us / 1000.0;
+                  const double perf_kick_ms = (ks.idle_us + ks.halt_us + ks.other_us) / 1000.0;
+                  const double perf_sema_ms = ks.sema_us / 1000.0;
                   const double perf_busy_ms = g_fifo_busy_us / 1000.0;
-                  fprintf(stderr, "[perf] t=%.1f fps=%.2f draws=%u present=%.1f/%.1fms wait: gpu=%.0fms/%u kick=%.0fms vbl=%ld/%.1fms sema=%.0fms busy=%.0fms\n",
+                  fprintf(stderr, "[perf] t=%.1f fps=%.2f draws=%u present=%.1f/%.1fms wait: gpu=%.0fms/%u kick=%.0fms(i=%.0f,h=%.0f/%llu:%llu,o=%.0f) vbl=%ld/%.1fms sema=%.0fms busy=%.0fms\n",
                           perf_t, perf_fps, perf_draws,
                           g_present_n ? g_present_sum_us / 1000.0 / g_present_n : 0.0, g_present_max_us / 1000.0,
                           perf_gpu_ms, fn - fn0, perf_kick_ms,
+                          perf_idle_ms, perf_halt_ms,
+                          (unsigned long long)ks.halt_spin_hits, (unsigned long long)ks.halt_timeouts,
+                          perf_other_ms,
                           (long)(vbt_n - vbt_t0), vbt_gap / 1000.0,
                           perf_sema_ms, perf_busy_ms);
-                  gt6_perf_ctx_on_perf(perf_t, perf_fps, perf_draws,
-                                       perf_busy_ms, perf_kick_ms, perf_gpu_ms, perf_sema_ms);
-                  g_sema_wait_us = 0; g_fifo_busy_us = 0;
+                  gt6_perf_ctx_on_perf_ex(perf_t, perf_fps, perf_draws, window_flips,
+                                          perf_busy_ms, perf_kick_ms, perf_idle_ms, perf_halt_ms, perf_other_ms,
+                                          perf_gpu_ms, perf_sema_ms,
+                                          (unsigned long long)ks.halt_spin_hits,
+                                          (unsigned long long)ks.halt_timeouts);
+                  g_fifo_busy_us = 0;
                   /* Diagnostic A/B scheduling retains report-count semantics.
                    * Production channel blocking uses elapsed time above. */
                   { static int secs = 0;
@@ -906,7 +915,7 @@ static DWORD WINAPI frame_clock(LPVOID)
                       } } }
                   vbt_t0 = vbt_n;
                   g_present_n = 0; g_present_sum_us = 0; g_present_max_us = 0;
-                  fw0 = fw; fn0 = fn; g_kick_wait_us = 0;
+                  fw0 = fw; fn0 = fn;
                   perf_f0 = f; perf_last = now; perf_next += qpf.QuadPart;
                   if (now >= perf_next) perf_next = now + qpf.QuadPart;
               }

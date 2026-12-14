@@ -1,0 +1,1446 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2743,6 +2743,43 @@
+ static LONGLONG s_wait_busy_ticks, s_wait_flip_qpc;             /* the passes since the last flip; when that flip was */
+ static u32 s_wait_flip_seen;
+ static int s_wait_spin_frames;                                  /* frames the spin stays armed for */
++/* The walker and its wait share a single present-thread owner. Publish
++ * the final reason only after GET has settled. A second wait without
++ * another pass must not inherit the previous semaphore or park. */
++static _Atomic int s_kick_reason = CELL_GCM_WAIT_OTHER;
++static _Atomic int s_kick_last = CELL_GCM_WAIT_OTHER;
++static SRWLOCK s_kick_lock = SRWLOCK_INIT;
++static cellGcm_kick_stats_t s_kick_stats;
++int cellGcm_last_wait_class(void)
++{
++    return atomic_load_explicit(&s_kick_last, memory_order_acquire);
++}
++void cellGcm_kick_stats_take(cellGcm_kick_stats_t* out)
++{
++    if (!out) return;
++    AcquireSRWLockExclusive(&s_kick_lock);
++    *out = s_kick_stats;
++    memset(&s_kick_stats, 0, sizeof s_kick_stats);
++    ReleaseSRWLockExclusive(&s_kick_lock);
++}
++static void gcm_wait_publish(u32 put)
++{
++    const int kind = s_wait_kind == 1 ? CELL_GCM_WAIT_SEMA :
++                     s_wait_kind == 2 ? CELL_GCM_WAIT_HALT :
++                     (s_fifo_getoff == put && !s_flip_pending) ? CELL_GCM_WAIT_IDLE : CELL_GCM_WAIT_OTHER;
++    atomic_store_explicit(&s_kick_reason, kind, memory_order_release);
++}
++static int gcm_halt_spin_us(void)
++{
++    static int value = -1;
++    if (value < 0) {
++        const char* e = getenv("GCM_HALT_SPIN_US");
++        char* end = NULL;
++        const long n = e ? strtol(e, &end, 10) : 80;
++        value = !e || end == e || *end ? 80 : n < 0 ? 0 : n > 2000 ? 2000 : (int)n;
++    }
++    return value;
++}
+ static void gcm_wait_note_pass(LONGLONG q0, LONGLONG q1)
+ {
+     static LARGE_INTEGER freq;
+@@ -2784,28 +2821,59 @@
+         const int v = e ? atoi(e) : 0;          /* off unless asked for: measured, it shortens the waits and no frame */
+         g_gcm_wait_spin_us = v < 0 ? 0 : v > 20000 ? 20000 : v;
+     }
+-    if (g_gcm_wait_spin_us > 0 && s_ref_qhead == s_ref_qtail && s_wait_seq != s_wait_seq_early) {
+-        if (gcm_walker_has_work()) { s_wait_seq_early = s_wait_seq; return; }
+-        if (!s_wait_spun && s_wait_spin_frames > 0) {
+-            static LARGE_INTEGER freq;
+-            if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
+-            LARGE_INTEGER t0, t;
+-            QueryPerformanceCounter(&t0);
+-            const LONGLONG lim = freq.QuadPart * (LONGLONG)g_gcm_wait_spin_us / 1000000;
+-            for (;;) {
+-                for (int i = 0; i < 32; i++) YieldProcessor();
+-                if (gcm_walker_has_work()) { s_wait_seq_early = s_wait_seq; return; }
+-                QueryPerformanceCounter(&t);
+-                if (t.QuadPart - t0.QuadPart >= lim) break;
++    static LARGE_INTEGER freq;
++    if (!freq.QuadPart) QueryPerformanceFrequency(&freq);
++    const int kind = atomic_exchange_explicit(&s_kick_reason, CELL_GCM_WAIT_OTHER, memory_order_acq_rel);
++    const int halt = kind == CELL_GCM_WAIT_HALT;
++    const int general = g_gcm_wait_spin_us > 0;
++    const int targeted = !general && halt && s_wait_kind == 2u && s_wait_ea != 0;
++    const int spin_us = general ? g_gcm_wait_spin_us : targeted ? gcm_halt_spin_us() : 0;
++    LARGE_INTEGER start, end;
++    int early = 0, hit = 0;
++    DWORD result = WAIT_TIMEOUT;
++    QueryPerformanceCounter(&start);
++    if (spin_us && s_ref_qhead == s_ref_qtail && s_wait_seq != s_wait_seq_early) {
++        if (gcm_walker_has_work()) {
++            early = 1;
++        } else if (ms && !s_wait_spun && (targeted || s_wait_spin_frames > 0)) {
++            const LONGLONG lim = freq.QuadPart * spin_us / 1000000;
++            s_wait_spun = 1;
++            for (unsigned batch = 1; ; ++batch) {
++                for (unsigned i = 0; i < (targeted ? 16u : 32u); ++i) YieldProcessor();
++                if (gcm_walker_has_work()) { hit = 1; break; }
++                if (!targeted || !(batch & 3u)) {
++                    LARGE_INTEGER t;
++                    QueryPerformanceCounter(&t);
++                    if (t.QuadPart - start.QuadPart >= lim) break;
++                }
+             }
+-            s_wait_spun = 1;                    /* nothing came: the timed wait from here on, until a pass moves */
+         }
+     }
+-    HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
+-    DWORD result = WAIT_TIMEOUT;
+-    if (ev) result = WaitForSingleObject(ev, ms);
+-    else    Sleep(ms);
+-    gcm_blocked_write_log(result);
++    if (early || hit) {
++        s_wait_seq_early = s_wait_seq;
++    } else {
++        HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
++        if (ev) result = WaitForSingleObject(ev, ms);
++        else Sleep(ms);
++    }
++    QueryPerformanceCounter(&end);
++    const uint64_t us = (uint64_t)(end.QuadPart - start.QuadPart) * 1000000u / (uint64_t)freq.QuadPart;
++    AcquireSRWLockExclusive(&s_kick_lock);
++    cellGcm_kick_stats_t* st = &s_kick_stats;
++    if (kind == CELL_GCM_WAIT_IDLE) st->idle_us += us;
++    else if (kind == CELL_GCM_WAIT_SEMA) st->sema_us += us;
++    else if (halt) st->halt_us += us;
++    else st->other_us += us;
++    ++st->calls;
++    if (halt) ++st->halt_calls;
++    if (early) ++st->early_returns;
++    else if (hit) { ++st->spin_hits; if (halt) ++st->halt_spin_hits; }
++    else if (result == WAIT_OBJECT_0) ++st->event_wakes;
++    else if (result == WAIT_TIMEOUT) { ++st->timeouts; if (halt) ++st->halt_timeouts; }
++    else ++st->early_returns; /* wait failed, neither signalled nor timed out */
++    atomic_store_explicit(&s_kick_last, kind, memory_order_release);
++    ReleaseSRWLockExclusive(&s_kick_lock);
++    if (!early && !hit) gcm_blocked_write_log(result);
+ }
+ 
+ 
+@@ -3237,6 +3305,10 @@
+     static int s_burst_diag = -1;      /* switches that look at every header: no burst with them [GT6 0055] */
+     if (s_burst_diag < 0) s_burst_diag = (getenv("GCM_RING_DBG") || getenv("TCONST_FIFO")) ? 1 : 0;
+     gcm_blocked_write_clear(); /* invalidate the previous pass before any early exit */
++    atomic_store_explicit(&s_kick_reason, CELL_GCM_WAIT_OTHER, memory_order_release);
++    g_gcm_last_pass_blocked = 0;
++    s_wait_kind = s_wait_ea = s_wait_word = 0;
++    s_wait_seq_early = s_wait_seq;
+     { static unsigned _n = 0; static unsigned long long _t0 = 0;
+       extern unsigned long long ps3_ms_now(void);
+       _n++;
+@@ -4259,6 +4331,7 @@
+     AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
+     gcm_ref_publish_one();
+     ReleaseSRWLockExclusive(&s_ref_pub_lock);
++    gcm_wait_publish(put);
+ }
+ 
+ /* FIFO command-buffer-full callback body. The title's inline gcmReserve calls
+diff --git a/libs/video/cellGcmSys.h b/libs/video/cellGcmSys.h
+--- a/libs/video/cellGcmSys.h
++++ b/libs/video/cellGcmSys.h
+@@ -443,6 +443,21 @@
+ 
+ /* User command */
+ void cellGcmSetUserCommand(u32 cmd);
++/* A wait consumes the most recent completed pass once. The last class is
++ * that of the last completed wait. Take snapshots and clears all counters
++ * together. A null destination is a no-op. Times are integer microseconds. */
++enum {
++    CELL_GCM_WAIT_IDLE = 0, CELL_GCM_WAIT_SEMA = 1,
++    CELL_GCM_WAIT_HALT = 2, CELL_GCM_WAIT_OTHER = 3
++};
++typedef struct cellGcm_kick_stats {
++    uint64_t idle_us, sema_us, halt_us, other_us;
++    uint64_t calls, early_returns, spin_hits, event_wakes, timeouts;
++    uint64_t halt_calls, halt_spin_hits, halt_timeouts;
++} cellGcm_kick_stats_t;
++void cellGcm_kick_stats_take(cellGcm_kick_stats_t* out);
++int cellGcm_last_wait_class(void);
++void cellGcm_fifo_kick_wait(unsigned ms);
+ /* Host FIFO consumer: defer the retired command to ppu_gcm_pump. */
+ void cellGcmQueueUserCommand(u32 cmd);
+ 
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -490,6 +490,7 @@
+     ID3D12Resource* tex;
+     u64 content_hash;
+     u32 last_hash_frame;
++    u32 last_fifo;             /* guest publication observed by this upload */
+     u32 last_2d_gen;
+     u64 last_use_serial;
+     u32 ww_gen;               /* write-watch generation of the last hash, 0 = unknown (ld_ww_*) */
+@@ -2860,17 +2861,64 @@
+     h.ptr += (size_t)slot * g.srv_step;
+     return h;
+ }
++/* Keep the two-entry MRU for consecutive draws. Behind it, a direct
++ * mapped table finds materials interleaved with other draws. Only the
++ * producer touches these records. Hash collisions can only cause misses. */
++typedef struct {
++    u32 slots[SRV_TABLE_SIZE];
++    u32 table1;
++    u64 stamp;
++} ld_srv_record;
++static struct {
++    ID3D12DescriptorHeap *gpu, *cpu;
++    u32 frame, step;
++    u64 stamp, floor, written[1024];
++    ld_srv_record entries[128];
++} g_ld_srv_tables;
++static u32 g_ld_bind_srv_gen;
++static void ld_srv_forget_tables(void)
++{
++    rsx_srv_memo_reset(&g.srv_memo);
++    g_ld_srv_tables.floor = ++g_ld_srv_tables.stamp;
++    g_ld_srv_tables.gpu = g.srv_heap;
++    g_ld_srv_tables.cpu = g.srv_cpu_heap;
++    g_ld_srv_tables.frame = g_ld_frames;
++    g_ld_srv_tables.step = g.srv_step;
++}
++static ld_srv_record* ld_srv_candidate(const u32* slots)
++{
++    u32 h = 0;
++    for (u32 i = 0; i < SRV_TABLE_SIZE; i++) h = h * 31u + slots[i];
++    return &g_ld_srv_tables.entries[(h * 2654435761u) >> 25];
++}
++static u32 ld_srv_cached(ld_srv_record* e, const u32* slots)
++{
++    if (e->stamp < g_ld_srv_tables.floor || !e->table1 || e->table1 > g.srv_ring_used ||
++        memcmp(e->slots, slots, sizeof e->slots))
++        return UINT32_MAX;
++    /* An unrelated vertex pull descriptor changes almost every draw.
++     * A shared stamp bucket can evict extra tables, never hide a write. */
++    if (e->stamp != g_ld_srv_tables.stamp) {
++        for (u32 i = 0; i < SRV_TABLE_SIZE; ++i)
++            if (g_ld_srv_tables.written[slots[i] & 1023u] > e->stamp) return UINT32_MAX;
++        e->stamp = g_ld_srv_tables.stamp;
++    }
++    return e->table1 - 1u;
++}
+ /* Invalidate on the producer before enqueueing a CPU descriptor mutation.
+  * The recording thread preserves the order of writes and table copies. */
+ static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_write(u32 slot)
+ {
+     rsx_srv_memo_invalidate(&g.srv_memo, slot);
++    g_ld_srv_tables.written[slot & 1023u] = ++g_ld_srv_tables.stamp;
++    if (slot - SRV_TEXTURE_BASE < MAX_TEXTURES || slot - SRV_GAMMA_BASE < MAX_TEXTURES)
++        ++g_ld_bind_srv_gen;
+     return srv_cpu(slot);
+ }
+ static void ld_srv_ring_reset(void)
+ {
+     g.srv_ring_used = 0;
+-    rsx_srv_memo_reset(&g.srv_memo);
++    ld_srv_forget_tables();
+ }
+ static void srv_write(u32 slot, ID3D12Resource* tex)
+ {
+@@ -2976,10 +3024,19 @@
+     static int memo_on = -1;
+     if (memo_on < 0) {
+         const char* e = getenv("LD_SRV_TABLE_MEMO");
+-        memo_on = !(e && e[0] == '0' && !e[1]);
+-    }
++        const char* cache = getenv("LD_SRV_TABLE_CACHE");
++        memo_on = !(e && e[0] == '0' && !e[1]) && !(cache && *cache == '0');
++    }
++    ld_srv_record* rec = NULL;
+     if (memo_on) {
+-        const u32 table = rsx_srv_memo_find(&g.srv_memo, slots);
++        if (g_ld_srv_tables.gpu != g.srv_heap || g_ld_srv_tables.cpu != g.srv_cpu_heap ||
++            g_ld_srv_tables.frame != g_ld_frames || g_ld_srv_tables.step != g.srv_step)
++            ld_srv_forget_tables();
++        u32 table = rsx_srv_memo_find(&g.srv_memo, slots);
++        if (table == UINT32_MAX) {
++            rec = ld_srv_candidate(slots);
++            table = ld_srv_cached(rec, slots);
++        }
+         if (table != UINT32_MAX) {
+             D3D12_GPU_DESCRIPTOR_HANDLE h = rsx_live_heap_start(&g.srv_gpu_base, g.srv_heap, 1)->gpu;
+             h.ptr += (u64)table * SRV_TABLE_SIZE * g.srv_step;
+@@ -3003,7 +3060,12 @@
+         src[i].ptr = src_base.ptr + (size_t)slots[i] * g.srv_step;
+     LDD_CopyDescriptors(1, &dst, &dst_size, SRV_TABLE_SIZE, src, NULL,
+         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-    if (memo_on) rsx_srv_memo_store(&g.srv_memo, slots, table);
++    if (rec) {
++        rsx_srv_memo_store(&g.srv_memo, slots, table);
++        memcpy(rec->slots, slots, sizeof rec->slots);
++        rec->table1 = table + 1u;
++        rec->stamp = g_ld_srv_tables.stamp;
++    }
+     D3D12_GPU_DESCRIPTOR_HANDLE h = heap->gpu;
+     h.ptr += (u64)base * g.srv_step;
+     return h;
+@@ -3781,6 +3843,7 @@
+ static void retire_texture(ID3D12Resource* tex)
+ {
+     if (!tex) return;
++    ld_srv_forget_tables();
+     srv_forget_unit_view(tex);
+     if (g.n_retired_textures >= MAX_RETIRED_TEXTURES)
+         ld_flush(LD_FLUSH_RETIRE_QUEUE);
+@@ -6953,11 +7016,39 @@
+     return g.tex_lru_heap[0];
+ }
+ 
++u32 cellGcm_iomap_generation(void);
++static int ld_bind_memo_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_TEX_BIND_MEMO"); on = !(e && *e == '0'); }
++    return on && ld_draw_dirty_on();
++}
++/* Multiple crossbar views can ask about the exact same guest span.
++ * Reuse only the harvest, never the per-view hash or the clean decision. */
++typedef struct {
++    const u8* src;
++    u32 bytes, fifo, frame, gen, mapping;
++} ld_bind_watch;
++static ld_bind_watch g_ld_bind_watch[32];
++static u32 ld_texture_harvest(const u8* src, u32 bytes, u32 fifo, int line)
++{
++    if (!ld_bind_memo_on()) return ld_ww_harvest_at(src, bytes, line);
++    const u32 mapping = cellGcm_iomap_generation();
++    ld_bind_watch* w = &g_ld_bind_watch[((uintptr_t)src >> 12) & 31u];
++    if (w->src == src && w->bytes == bytes && w->fifo == fifo && w->frame == g_ld_frames &&
++        w->mapping == mapping && w->gen && w->gen == g_ww_gen && !(__atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE) & 1u))
++        return w->gen;
++    const u32 gen = ld_ww_harvest_at(src, bytes, line);
++    if (gen && fifo == __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE))
++        *w = (ld_bind_watch){src, bytes, fifo, g_ld_frames, gen, mapping};
++    return gen;
++}
+ /* Decode a guest texture descriptor into a cached SRV slot.  Unlike the old
+  * descriptor-only cache, re-hash the source once per frame and refresh the
+  * D3D resource when the game rewrites the same guest address. */
+ static u32 texture_srv_slot(const rsx_dsp_texture* t)
+ {
++    const u32 fifo = __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE);
+     const u32 remap = t->remap; /* high word controls the 16-bit component crossbar */
+     static int refresh_enabled = -1;
+     if (refresh_enabled < 0)
+@@ -6996,7 +7087,7 @@
+                 entry->last_2d_gen = cur_2d_gen;
+         }
+         if (refresh_enabled && entry->tex &&
+-            (entry->last_hash_frame != g_ld_frames || same_frame_2d)) {
++            (entry->last_hash_frame != g_ld_frames || same_frame_2d || entry->last_fifo != fifo)) {
+             const int same_frame = entry->last_hash_frame == g_ld_frames;
+             /* Write watch (ld_ww_*): skip the hash when none of the
+              * texture's pages were written since its last hash. */
+@@ -7012,7 +7103,7 @@
+             if (ww_enabled && !direct_hash) {
+                 const u32 span = texture_source_span(t);
+                 const u8* src = span ? guest_ptr(t->location, t->offset, span) : NULL;
+-                if (src && (ww_now = ld_ww_harvest(src, span)) != 0)
++                if (src && (ww_now = ld_texture_harvest(src, span, fifo, __LINE__)) != 0)
+                     ww_clean = entry->ww_gen && ld_ww_clean_since(src, span, entry->ww_gen);
+                 g_ww_checks++;
+                 ld_ww_stats();
+@@ -7022,6 +7113,7 @@
+                 if (!same_frame) entry->ww_skips++;
+                 g_ww_skips++;
+                 entry->last_hash_frame = g_ld_frames;
++                entry->last_fifo = fifo;
+                 entry->last_2d_gen = cur_2d_gen;
+                 entry->last_use_serial = ++g_ld_texture_use_serial;
+                 return SRV_TEXTURE_BASE + i;
+@@ -7076,6 +7168,7 @@
+                               t->pitch);
+               } }
+             entry->last_hash_frame = g_ld_frames;
++            entry->last_fifo = fifo;
+             entry->last_2d_gen = cur_2d_gen;
+             if (ww_now) entry->ww_gen = ww_now;
+             if (readable && hash != entry->content_hash && ww_clean) {
+@@ -7173,6 +7266,7 @@
+     replacement.bordered = bordered;
+     replacement.volume = volume;
+     replacement.last_hash_frame = g_ld_frames;
++    replacement.last_fifo = fifo;
+     replacement.last_2d_gen = g_ld_2d_write_gen;
+     replacement.last_use_serial = ++g_ld_texture_use_serial;
+     {
+@@ -7181,7 +7275,7 @@
+         if (ld_ww_enabled()) {
+             const u32 span = texture_source_span(t);
+             const u8* src = span ? guest_ptr(t->location, t->offset, span) : NULL;
+-            if (src) replacement.ww_gen = ld_ww_harvest(src, span);
++            if (src) replacement.ww_gen = ld_texture_harvest(src, span, fifo, __LINE__);
+         }
+         int readable = 0;
+         replacement.content_hash = texture_content_hash(t, &readable);
+@@ -13085,6 +13179,7 @@
+     int vs_ok, ps_ok;         /* the blob is in the memory or disk cache, or its compile job is ready */
+     int submitted;            /* the pipeline workers have its descriptor */
+     u32 submitted_frame;
++    u32 origin_draw, origin_w, origin_h, origin_fmt, origin_color, origin_disp;
+     const ld_scj_job *vs_job, *ps_job;   /* the compile queue's jobs for the two sources (valid while scj_gen is) */
+     u64 scj_gen;
+ } ld_ap_job;
+@@ -13721,6 +13816,98 @@
+     return ld_ap_target_can_defer(cs) && (!alive_only || ld_ap_target_alive(cs));
+ }
+ 
++/* Diagnostic context lives only on a cold build or pending job. In
++ * particular, do not call current_surface() here: it can allocate or grow
++ * a target and would describe the wrong draw during deadline recovery. */
++static u32 ld_miss_draw(void);
++typedef struct {
++    u32 draw, w, h, fmt, color, disp, slot;
++} ld_pso_origin;
++static ld_pso_origin ld_miss_origin(void)
++{
++    rsx_dsp_surface sf;
++    rsx_dsp_get_surface(&g.rsx, &sf);
++    ld_pso_origin a = {ld_miss_draw(), sf.clip_w, sf.clip_h, sf.color_format,
++                       sf.color_target, 0, LD_INVALID_SURFACE};
++    if (!a.color) return a;
++    const u32 index = rsx_primary_color_target(a.color);
++    if (index >= 4) return a;
++    const u32 loc = sf.color_location[index], off = sf.color_offset[index];
++    for (u32 i = 0; i < g.n_surfaces; ++i) {
++        const surface_t* s = &g.surfaces[i];
++        if (!s->tex || s->location != loc || s->offset != off) continue;
++        if (s->gw == a.w && s->gh == a.h) { a.slot = i; break; }
++        if (a.slot == LD_INVALID_SURFACE && s->gw >= a.w && s->gh >= a.h && s->pitch == sf.color_pitch[index])
++            a.slot = i;
++    }
++    if (a.slot < g.n_surfaces) {
++        a.w = g.surfaces[a.slot].gw;
++        a.h = g.surfaces[a.slot].gh;
++    }
++    if (a.w >= 640u && a.h >= 360u) for (u32 i = 0; i < 8u; ++i) {
++        const display_buffer_t* d = &g.display_buffers[i];
++        if (!d->valid || !d->width || !d->height || d->location != loc) continue;
++        if (d->width == a.w && d->height == a.h) { a.disp = 1; break; }
++        if (d->offset == off && a.w >= d->width && a.h >= d->height) a.disp = 2;
++    }
++    return a;
++}
++static const char* ld_miss_reason(const ld_pso_origin* a, const render_state_t* rs, int primitive)
++{
++    if (!ld_ap_on()) return "async_off";
++    if (!a->color) return "depth_only";
++    if (a->slot < RSX_AP_RECURRING_SLOTS && g_ld_ap_rec.surf_downloaded[a->slot] &&
++        !ld_ap_target_can_defer(a->slot)) return "target_downloaded";
++    if (!a->disp && !ld_ap_target_can_defer(a->slot)) return "offscreen_protected";
++    if (!rs->depth_test) return "non_depth_tested";
++    if (rs->stencil_enable) return "stencil_protected";
++    if (primitive || (rs->polygon_stipple && !ld_fp_constants_buffered())) return "shader_variant";
++    if (!g_ld_pw.active || g_ld_compile_jobs.state != LD_SCJ_RUNNING || g_ld_movie_mode ||
++        InterlockedCompareExchange(&g_ld_prepare_paused, 0, 0)) return "worker_stopped";
++    if (g_ld_ap_count >= LD_AP_JOBS) return "pending_full";
++    const char* alive = getenv("LD_ASYNC_PSO_ALIVE");
++    if (alive && *alive == '1' && !ld_ap_target_alive(a->slot)) return "surface_not_alive";
++    return "lib_miss";
++}
++typedef struct {
++    LONGLONG lib, vs, ps, create;
++    int ran;
++} ld_miss_times;
++typedef struct {
++    const char* why;
++    const ld_ap_job* origin;
++} ld_miss_scope;
++/* Set only for synchronous recoveries. Never read on a cache hit. */
++static _Thread_local const ld_miss_scope* g_ld_miss_scope;
++static void ld_miss_emit(u64 key, const render_state_t* rs, int primitive, const ld_miss_times* t)
++{
++    if (!t->ran) return;
++    static int mode = -1;
++    static u32 lines;
++    static LARGE_INTEGER freq;
++    if (mode < 0) {
++        const char* e = getenv("LD_PSO_MISS_LOG");
++        mode = e && *e == '2' ? 2 : e && *e == '1' ? 1 : 0;
++        QueryPerformanceFrequency(&freq);
++    }
++    if (mode != 2 && lines >= 64) return;
++    const double ms = 1000.0 / (double)freq.QuadPart;
++    if (!mode && (t->lib + t->vs + t->ps + t->create) * ms < 10.0) return;
++    const char* why = g_ld_miss_scope ? g_ld_miss_scope->why : NULL;
++    const ld_ap_job* origin = g_ld_miss_scope ? g_ld_miss_scope->origin : NULL;
++    const ld_pso_origin a = origin ?
++        (ld_pso_origin){origin->origin_draw, origin->origin_w, origin->origin_h, origin->origin_fmt,
++                        origin->origin_color, origin->origin_disp, LD_INVALID_SURFACE} : ld_miss_origin();
++    if (!why) why = ld_miss_reason(&a, rs, primitive);
++    ld_scj_stats queue;
++    ld_scj_snapshot(&g_ld_compile_jobs, &queue);
++    ++lines;
++    fprintf(stderr, "[pso-miss] frame=%u draw=%u key=%016llX target=%ux%u disp=%d fmt=%u col=%u z=%u s=%u "
++        "why=%s scj_pend=%u pw_ref=%u lib=%.1fms vs=%.1fms ps=%.1fms create=%.1fms\n",
++        g_ld_frames, a.draw, (unsigned long long)key, a.w, a.h, (int)a.disp, a.fmt, a.color,
++        (u32)rs->depth_test, (u32)rs->stencil_enable, why, queue.pending, (unsigned)!strcmp(why, "pw_refused"),
++        t->lib * ms, t->vs * ms, t->ps * ms, t->create * ms);
++}
+ static ID3D12PipelineState* build_pso(
+     const char* vs_hlsl, const char* ps_hlsl, const render_state_t* rs,
+     const rsx_vertex_layout_plan* masked_layout, int packed_offsets, u64 pso_key,
+@@ -13730,6 +13917,7 @@
+         ld_la_capture(vs_hlsl,ps_hlsl,rs,masked_layout,packed_offsets,pso_key,point_draw,vertex_pull);
+         return NULL;
+     }
++    ld_miss_times timing = {0};
+     ID3DBlob *vs = NULL, *ps = NULL, *err = NULL;
+     static u32 compile_fail_logs = 0;
+     static u32 create_fail_logs = 0;
+@@ -13821,6 +14009,8 @@
+             vs_hr = D3DCompile(
+                 vs_hlsl, vs_length, "xvs", NULL, NULL, "main",
+                 "vs_5_0", vs_flags, 0, &vs, &err);
++            timing.vs = ld_slow_qpc() - slow_vs;
++            timing.ran = 1;
+             ld_slow_note("vs compile", slow_vs, (u32)vs_length, 0);
+ #if defined(YZ_PERF_PROFILE)
+             g_ld_profile.total.vs_compile_qpc +=
+@@ -13841,6 +14031,7 @@
+                                   : "no compiler diagnostic";
+             fprintf(stderr, "[pso-fail] vertex compile: %.768s\n", msg);
+         }
++        ld_miss_emit(pso_key, rs, point_draw, &timing);
+         if (err) err->lpVtbl->Release(err); return NULL;
+     }
+     if (err) {
+@@ -13937,9 +14128,12 @@
+                     }
+                 }
+             }
++            LONGLONG ps_start = ld_slow_qpc();
+             ps_hr = D3DCompile(
+                 compile_source, compile_length, "xps", NULL, NULL, "main",
+                 "ps_5_0", 0, 0, &ps, &err);
++            timing.ps = ld_slow_qpc() - ps_start;
++            timing.ran = 1;
+             free(compile_copy);
+             if (FAILED(ps_hr) && used_scalar) {
+                 /* An unexpected compiler rejection must retain the known
+@@ -13963,9 +14157,11 @@
+ #if defined(YZ_PERF_PROFILE)
+                 g_ld_profile.total.ps_compile_calls++;
+ #endif
++                ps_start = ld_slow_qpc();
+                 ps_hr = D3DCompile(
+                     compile_source, compile_length, "xps", NULL, NULL, "main",
+                     "ps_5_0", 0, 0, &ps, &err);
++                timing.ps += ld_slow_qpc() - ps_start;
+                 free(compile_copy);
+             }
+             ld_slow_note("ps compile", slow_ps, (u32)ps_length, 0);
+@@ -14000,6 +14196,7 @@
+               } }
+         }
+         if (err) err->lpVtbl->Release(err);
++        ld_miss_emit(pso_key, rs, point_draw, &timing);
+         vs->lpVtbl->Release(vs); return NULL;
+     }
+     if (err) {
+@@ -14029,6 +14226,7 @@
+         ID3DBlob* gs = (point_draw == 2)
+             ? (g_ld_la_mode ? g_ld_line_gs : ld_line_geometry_shader())
+             : (g_ld_la_mode ? g_ld_point_gs : ld_point_geometry_shader());
++        if (!gs && timing.ran) ld_miss_emit(pso_key, rs, point_draw, &timing);
+         if (!gs) { vs->lpVtbl->Release(vs); ps->lpVtbl->Release(ps); return NULL; }
+         pd.GS.pShaderBytecode = gs->lpVtbl->GetBufferPointer(gs);
+         pd.GS.BytecodeLength = gs->lpVtbl->GetBufferSize(gs);
+@@ -14079,14 +14277,19 @@
+     HRESULT hr = pso ? S_OK : E_FAIL;
+     int lib_busy = 0; /* [GT6 0271, Phase 6B-0] a serialise held the library lock: no wait, no store of this state */
+     if (!pso && g_pso_lib) {
++        const LONGLONG start = ld_slow_qpc();
+         hr = ld_pw_library_load(g_pso_lib, lib_name, &pd, &pso);
++        timing.lib = ld_slow_qpc() - start;
+         lib_busy = hr == LD_PW_E_BUSY; /* hr is overwritten by CreateGraphicsPipelineState below */
+         if (SUCCEEDED(hr)) g_pso_lib_loaded++;
+         else pso = NULL;
+     }
+     if (!pso) {
++        const LONGLONG start = ld_slow_qpc();
+         hr = g.dev->lpVtbl->CreateGraphicsPipelineState(
+             g.dev, &pd, &IID_ID3D12PipelineState, (void**)&pso);
++        timing.create = ld_slow_qpc() - start;
++        timing.ran = 1;
+         if (SUCCEEDED(hr) && g_pso_lib && lib_name[0]) {
+             g_pso_lib_built++;
+             /* [GT6 0269, Phase 6A-2] with the disk cache on the store goes through the shared library lock (off: raw call) */
+@@ -14109,6 +14312,7 @@
+     g_ld_profile.total.create_pso_qpc +=
+         (u64)(ld_profile_qpc() - create_begin);
+ #endif
++    if (timing.ran) ld_miss_emit(pso_key, rs, point_draw, &timing);
+     if (FAILED(hr)) {
+         const HRESULT removed = g.dev->lpVtbl->GetDeviceRemovedReason(g.dev);
+         if (PS3_LOG_FIRST(create_fail_logs, 32))
+@@ -14124,6 +14328,18 @@
+     }
+     vs->lpVtbl->Release(vs); ps->lpVtbl->Release(ps);
+     return SUCCEEDED(hr) ? pso : NULL;
++}
++
++static ID3D12PipelineState* ld_build_pso_reason(
++    const char* vs, const char* ps, const render_state_t* rs, const rsx_vertex_layout_plan* layout,
++    int packed, u64 key, int point, int pull, const char* why, const ld_ap_job* origin)
++{
++    const ld_miss_scope* previous = g_ld_miss_scope;
++    const ld_miss_scope scope = {why, origin};
++    g_ld_miss_scope = &scope;
++    ID3D12PipelineState* pso = build_pso(vs, ps, rs, layout, packed, key, point, pull);
++    g_ld_miss_scope = previous;
++    return pso;
+ }
+ 
+ /* Per-draw program facts, memoised. Every draw scanned the vertex program for
+@@ -14782,7 +14998,6 @@
+ /* A hit requires equality of all dependencies. Guest shader memory can
+  * change without a method write (including within an epoch). Compare the
+  * bytes, including inline constants, even when generations still match. */
+-u32 cellGcm_iomap_generation(void);
+ typedef struct {
+     u32 upload, cfg, fp, render, surface, vtex, epoch, ww, fifo, writes, mapping;
+     u32 layout, stride, mode, prim, up, coarse_bias;
+@@ -16035,7 +16250,8 @@
+     if (!v || !p) {
+         /* no worker will make it: this draw builds its own, as before */
+         free(v); free(p); g_ld_ap.refused++;
+-        return build_pso(vs, ps, state, layout, packed, key, point, pull);
++        return ld_build_pso_reason(vs, ps, state, layout, packed, key, point, pull,
++            (!rv || !rp) ? "scj_rejected" : "allocation_failed", NULL);
+     }
+     memcpy(v, vs, (size_t)nv + 1u); memcpy(p, ps, (size_t)np + 1u);
+     ld_ap_job* job = &g_ld_ap_jobs[g_ld_ap_count];
+@@ -16051,9 +16267,13 @@
+         if (pso || g_ld_ap_refused) {
+             if (pso) g_ld_ap.immediate++; else g_ld_ap.refused++;
+             free(v); free(p); memset(job, 0, sizeof(*job));
+-            return pso ? pso : build_pso(vs, ps, state, layout, packed, key, point, pull);
+-        }
+-    }
++            return pso ? pso : ld_build_pso_reason(vs, ps, state, layout, packed, key, point, pull,
++                "pw_refused", NULL);
++        }
++    }
++    const ld_pso_origin a = ld_miss_origin();
++    job->origin_draw = a.draw; job->origin_w = a.w; job->origin_h = a.h;
++    job->origin_fmt = a.fmt; job->origin_color = a.color; job->origin_disp = a.disp;
+     g_ld_ap_count++;
+     g_ld_ap.started++;
+     *pending = 1;
+@@ -16160,8 +16380,10 @@
+                               job->vs_ok ? "there" : "not there", job->ps_ok ? "there" : "not there",
+                               job->submitted ? "handed over" : "not handed over", g_ld_pw_last_state, g_ld_ap_refused,
+                               job->point, job->pull, g_ld_frames); }
+-                pso = build_pso(job->vs, job->ps, &job->state, job->have_layout ? &job->layout : NULL, job->packed, job->key,
+-                                job->point, job->pull);
++                const char* reason = (!queue_same || !g_ld_pw.active) ? "worker_stopped" :
++                    g_ld_ap_refused ? "pw_refused" : failed ? "scj_rejected" : "deadline_expired";
++                pso = ld_build_pso_reason(job->vs, job->ps, &job->state, job->have_layout ? &job->layout : NULL,
++                    job->packed, job->key, job->point, job->pull, reason, job);
+                 done = 1; g_ld_ap.sync_final++;
+                 sync_builds++;
+             } else if (resume < 0) {
+@@ -18845,6 +19067,7 @@
+ } ld_stats;
+ 
+ static ld_stats g_ld_stats;
++static u32 ld_miss_draw(void) { return (u32)g_ld_stats.groups_seen; }
+ 
+ void rsx_live_draw_a010_probe_begin(void)
+ {
+@@ -21144,6 +21367,7 @@
+ } ld_unit_smp;
+ typedef struct {
+     u32 gen, fifo, writes, surfaces, textures, target, mrt, zslot, gamma, mapping, frame, ww;
++    u32 rt_state, samplers, views;
+ } ld_unit_key;
+ typedef struct {
+     ld_unit_key key;
+@@ -21151,13 +21375,21 @@
+     int valid;
+ } ld_unit_tex;
+ static ld_unit_smp g_ld_unit_smp[16];
+-static ld_unit_tex g_ld_unit_tex[16];
++typedef struct {
++    ld_unit_tex value;
++    u32 words[8];
++} ld_bind_entry;
++static struct {
++    ld_bind_entry way[4];
++    u32 recent, next;
++} g_ld_binds[16];
+ static ld_unit_key ld_unit_key_for(u32 u, u32 target, u32 mrt, u32 zslot)
+ {
+     ld_unit_key k = {
+         g.rsx.dirty_gen[RSX_DG_TEX0 + u], __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE),
+         g_ld_2d_write_gen, g_ld_surface_table_gen, g_ld_tex_cache_gen, target, mrt, zslot,
+-        (g_ld_current_pso.gamma_view_units >> u) & 1u, cellGcm_iomap_generation(), g_ld_frames, g_ww_gen
++        (g_ld_current_pso.gamma_view_units >> u) & 1u, cellGcm_iomap_generation(), g_ld_frames, g_ww_gen,
++        g.rsx.dirty_gen[RSX_DG_SURFACE], g_ld_smp_cache_gen, g_ld_bind_srv_gen
+     };
+     return k;
+ }
+@@ -21166,8 +21398,83 @@
+     return t->valid && !depth && !g_ld_mirror_pending && t->smp < SMP_TRANSIENT_BASE &&
+         t->index < g.n_textures && g.textures[t->index].tex && !memcmp(&t->key, k, sizeof(*k));
+ }
++/* Reject any upload sharing a 64 KiB region with a possible host
++ * target, including subrects, secondary MRTs and depth aliases. The
++ * coverage follows the surface/depth layout, not the draw count. */
++static struct {
++    u64 bits[2][1024];
++    u32 generation, colors, depths;
++} g_ld_bind_alias;
++static void ld_bind_mark(u32 loc, u32 offset, u64 size)
++{
++    if (loc > 1u) return;
++    const u32 start = offset >> 16;
++    u64 end = ((u64)offset + (size ? size : 1u) - 1u) >> 16;
++    if (end > 65535u) end = 65535u;
++    for (u32 i = start; i <= end; ++i) g_ld_bind_alias.bits[loc][i >> 6] |= 1ull << (i & 63);
++}
++static int ld_bind_clear_span(const rsx_dsp_texture* t)
++{
++    if (g_ld_bind_alias.generation != g_ld_surface_table_gen ||
++        g_ld_bind_alias.colors != g.n_surfaces || g_ld_bind_alias.depths != g.n_zdepths) {
++        memset(g_ld_bind_alias.bits, 0, sizeof g_ld_bind_alias.bits);
++        for (u32 i = 0; i < g.n_surfaces; ++i) {
++            const surface_t* s = &g.surfaces[i];
++            const u64 row = (u64)s->gw * ld_surface_bpp(s);
++            ld_bind_mark(s->location, s->offset, (s->pitch > row ? s->pitch : row) * s->gh);
++        }
++        for (u32 i = 0; i < g.n_zdepths; ++i) {
++            const zdepth_t* z = &g.zdepths[i];
++            const u64 row = (u64)z->gw * (z->gbpp ? z->gbpp : 4u);
++            ld_bind_mark(z->location, z->offset, (z->gpitch > row ? z->gpitch : row) * z->gh);
++        }
++        g_ld_bind_alias.generation = g_ld_surface_table_gen;
++        g_ld_bind_alias.colors = g.n_surfaces;
++        g_ld_bind_alias.depths = g.n_zdepths;
++    }
++    const u32 bytes = texture_source_span(t);
++    if (!bytes || t->location > 1u || bytes - 1u > UINT32_MAX - t->offset) return 0;
++    const u32 last = (t->offset + bytes - 1u) >> 16;
++    for (u32 i = t->offset >> 16; i <= last; ++i)
++        if (g_ld_bind_alias.bits[t->location][i >> 6] & (1ull << (i & 63))) return 0;
++    return 1;
++}
++static const ld_unit_tex* ld_bind_find(u32 u, const ld_unit_key* k, u32 dynamic_uv)
++{
++    if (!ld_bind_memo_on() || dynamic_uv || g_ld_mirror_pending) return NULL;
++    const u32* regs = &g.rsx.regs[0x1a00/4 + 8u*u];
++    ld_unit_key exact = *k;
++    /* A generation can change when the exact material comes back. Compare
++     * all eight inline words plus the discontiguous CONTROL3 instead. */
++    exact.gen = g.rsx.regs[0x1840/4 + u];
++    for (u32 n = 0; n < 4; ++n) {
++        const u32 i = (g_ld_binds[u].recent - n) & 3u;
++        const ld_bind_entry* e = &g_ld_binds[u].way[i];
++        if (e->words[0] != regs[0] || !ld_unit_matches(&e->value, &exact, dynamic_uv) ||
++            memcmp(e->words, regs, sizeof e->words)) continue;
++        if (k->ww != g_ww_gen || k->fifo != __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE) ||
++            (__atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE) & 1u)) return NULL;
++        g_ld_binds[u].recent = i;
++        return &e->value;
++    }
++    return NULL;
++}
++static void ld_bind_store(u32 u, const rsx_dsp_texture* t, const ld_unit_tex* value)
++{
++    if (!ld_bind_memo_on() || t->cubemap || t->dimension != 2u || t->width < 2u || t->height < 2u ||
++        ld_tex_reads_depth(t->format) || g_ld_mirror_pending || g.surface_key_index_failed ||
++        value->smp >= SMP_TRANSIENT_BASE || value->index >= g.n_textures ||
++        !g.textures[value->index].tex || !ld_bind_clear_span(t)) return;
++    const u32 i = g_ld_binds[u].next++ & 3u;
++    ld_bind_entry* e = &g_ld_binds[u].way[i];
++    e->value = *value;
++    e->value.key.gen = g.rsx.regs[0x1840/4 + u];
++    memcpy(e->words, &g.rsx.regs[0x1a00/4 + 8u*u], sizeof e->words);
++    g_ld_binds[u].recent = i;
++}
+ static void ld_reset_draw_memos(void)
+ {
++    ld_srv_forget_tables();
+     ++g_ld_pso_epoch;
+     ++g_ld_tex_cache_gen;
+     ++g_ld_smp_cache_gen;
+@@ -21175,7 +21482,9 @@
+     memset(g_ld_draw_memo, 0, sizeof g_ld_draw_memo);
+     memset(g_vc_recent, 0, sizeof g_vc_recent);
+     memset(g_ld_unit_smp, 0, sizeof g_ld_unit_smp);
+-    memset(g_ld_unit_tex, 0, sizeof g_ld_unit_tex);
++    memset(g_ld_binds, 0, sizeof g_ld_binds);
++    memset(g_ld_bind_watch, 0, sizeof g_ld_bind_watch);
++    memset(&g_ld_bind_alias, 0, sizeof g_ld_bind_alias);
+     memset(g_ld_layout_value, 0, sizeof g_ld_layout_value);
+     memset(g_ld_val_next, 0, sizeof g_ld_val_next);
+     for (u32 set = 0; set < 64; ++set) for (u32 way = 0; way < 4; ++way)
+@@ -21819,13 +22128,13 @@
+         if (!((g_ld_fp_units >> u) & 1u) && !ld_bind_all_units()) continue;
+         const u32 unit_gen = g.rsx.dirty_gen[RSX_DG_TEX0 + u];
+         ld_unit_smp* sm = &g_ld_unit_smp[u];
+-        ld_unit_tex* tm = &g_ld_unit_tex[u];
+         const int sm_hit = unit_cache && sm->cache == g_ld_smp_cache_gen && sm->gen == unit_gen;
+         const u32 dynamic_uv = (depth_unnorm_mask | shadow_unnorm_mask) & (1u << u);
+         ld_unit_key uk = {0};
+-        if (unit_cache) {
++        if (unit_cache && ld_bind_memo_on()) {
+             uk = ld_unit_key_for(u, target, n_mrt, current_zslot);
+-            if (sm_hit && ld_unit_matches(tm, &uk, dynamic_uv)) {
++            const ld_unit_tex* tm = ld_bind_find(u, &uk, dynamic_uv);
++            if (tm) {
+                 slots[u] = tm->srv;
+                 smp_slots[u] = tm->smp;
+                 texture_mask |= 1u << u;
+@@ -21834,7 +22143,6 @@
+                 ++g_ld_bind_real;
+                 continue;
+             }
+-            tm->valid = 0;
+         }
+         rsx_dsp_texture t;
+         if (sm_hit) t = sm->desc;
+@@ -22290,19 +22598,11 @@
+                     slots[u] = SRV_GAMMA_BASE + index;
+                     gamma_views |= 1u << u;
+                 }
+-                /* Never promote a rejected alias, a missing view or a
+-                 * potentially overlapping target into an address-only hit. */
+-                if (unit_cache && !dynamic_uv && sampled < 0 && sampled_depth < 0 &&
+-                    sb_path == ld_sb_guest && !t.cubemap && t.width > 1u && t.height > 1u &&
+-                    !ld_tex_reads_depth(t.format) && index < g.n_textures && g.textures[index].tex &&
+-                    smp_slots[u] < SMP_TRANSIENT_BASE && !g_ld_mirror_pending &&
+-                    !g.surface_key_index_failed && rsx_surface_key_first(&g.surface_keys, t.location, t.offset) >= g.n_surfaces &&
+-                    (t.location != g.surfaces[target].location || t.offset < g.surfaces[target].offset ||
+-                     (u64)t.offset >= (u64)g.surfaces[target].offset +
+-                         (u64)g.surfaces[target].pitch * g.surfaces[target].gh)) {
+-                    /* Retain the pre-resolution key: writes during resolution
+-                     * force another full lookup before any entry is reused. */
+-                    *tm = (ld_unit_tex){uk, slots[u], smp_slots[u], index, gamma_views & (1u << u), 1};
++                /* Preserve the key from before resolution, so a publication
++                 * or resource change in the meantime forces a miss. */
++                if (unit_cache && !dynamic_uv && sampled < 0 && sampled_depth < 0 && sb_path == ld_sb_guest) {
++                    const ld_unit_tex val = {uk, slots[u], smp_slots[u], index, gamma_views & (1u << u), 1};
++                    ld_bind_store(u, &t, &val);
+                 }
+                 if (slots[u] == SRV_WHITE) g_ld_bind_white++; else g_ld_bind_real++;
+                 if (sb_path == ld_sb_guest && slots[u] == SRV_WHITE) sb_path = "guest-white";
+diff --git a/tests/test_gcm_0154_kick_split.c b/tests/test_gcm_0154_kick_split.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_gcm_0154_kick_split.c
+@@ -0,0 +1,171 @@
++/* Real walker, disposable VM and a producer that never signals the kick. */
++#include <windows.h>
++#include <timeapi.h>
++static int sampling;
++static unsigned samples;
++static LONGLONG first_tick, last_tick;
++static BOOL WINAPI timer154(LARGE_INTEGER* t)
++{
++    BOOL result = QueryPerformanceCounter(t);
++    if (sampling) {
++        if (!samples++) first_tick = t->QuadPart;
++        last_tick = t->QuadPart;
++    }
++    return result;
++}
++#define QueryPerformanceCounter timer154
++#define main previous_kick_suite
++#include "tests/test_gcm_blocked_write_kick.c"
++#undef main
++#undef QueryPerformanceCounter
++
++volatile unsigned g_ps3_ab_mask, g_ps3_ab_on_bits, g_ps3_ab_gen;
++volatile int g_ps3_ab_phase;
++#define VERIFY(x) do { if (!(x)) {fprintf(stderr,"FAIL line %d %s\n",__LINE__,#x);exit(2);} } while (0)
++enum { N154=96 };
++static volatile LONG request, ack;
++static LONGLONG hz, us[N154], patch_us[N154];
++static DWORD WINAPI writer154(void* ptr)
++{
++    volatile LONG* p = (volatile LONG*)ptr;
++    for (LONG i=1; i<=N154; ++i) {
++        InterlockedExchange(&ack,i);
++        while (InterlockedCompareExchange(&request,0,0)!=i) YieldProcessor();
++        LARGE_INTEGER a,b;
++        QueryPerformanceCounter(&a);
++        const LONGLONG delay=hz*(20+i%11)/1000000;
++        do { YieldProcessor(); QueryPerformanceCounter(&b); } while (b.QuadPart-a.QuadPart<delay);
++        InterlockedExchange(p,(LONG)_byteswap_ulong(0x20000000u|SEG_B));
++        patch_us[i-1]=(b.QuadPart-a.QuadPart)*1000000/hz;
++        InterlockedExchange(&ack,-i);
++        while (InterlockedCompareExchange(&request,0,0)!=-i) YieldProcessor();
++    }
++    return 0;
++}
++static int compare154(const void* a,const void* b)
++{
++    const LONGLONG x=*(const LONGLONG*)a,y=*(const LONGLONG*)b;
++    return (x>y)-(x<y);
++}
++#ifndef BEFORE154
++static u64 measured[4];
++static void wait154(int kind,unsigned ms)
++{
++    samples=0; sampling=1;
++    cellGcm_fifo_kick_wait(ms);
++    sampling=0;
++    VERIFY(cellGcm_last_wait_class()==kind && samples>=2 && last_tick>=first_tick);
++    measured[kind]+=(u64)((last_tick-first_tick)*1000000/hz);
++}
++static void totals154(cellGcm_kick_stats_t* z)
++{
++    cellGcm_kick_stats_take(z);
++    VERIFY(z->idle_us==measured[0] && z->sema_us==measured[1] &&
++           z->halt_us==measured[2] && z->other_us==measured[3]);
++    VERIFY(z->calls==z->early_returns+z->spin_hits+z->event_wakes+z->timeouts);
++    memset(measured,0,sizeof measured);
++    cellGcm_kick_stats_t zero={0}, again;
++    cellGcm_kick_stats_take(&again);
++    VERIFY(!memcmp(&zero,&again,sizeof again));
++}
++#endif
++int main(void)
++{
++    LARGE_INTEGER f;
++    VERIFY(QueryPerformanceFrequency(&f));
++    hz=f.QuadPart;
++    VERIFY(!_putenv_s("GCM_BLOCKED_WRITE_KICK","0") && !_putenv_s("GCM_WAIT_SPIN_US","0"));
++    VERIFY(!_putenv_s("GCM_SEMA_ACQUIRE","1") && !_putenv_s("GCM_SEMA_ACQUIRE_MS","0"));
++    VERIFY(!_putenv_s("GCM_PARK_GRACE_MS","600000") && !_putenv_s("GCM_LABEL_BANK","-1"));
++    ppu_vm_size=ppu_hle_inject_base+0x10000u;
++    vm_base=(u8*)calloc(1,ppu_vm_size);
++    VERIFY(vm_base);
++    (void)cellGcmSetupContext(host_alloc(4,4),CMD_SIZE,IO_SIZE,IO_ADDR,host_alloc,host_w32);
++    const u32 ctrl=(u32)(uintptr_t)cellGcmGetControlRegister();
++    const u32 park=put_probe(0,0),put=put_probe(SEG_B,1);
++    HANDLE ev=(HANDLE)cellGcm_fifo_kick_event();
++    VERIFY(ev && timeBeginPeriod(1)==TIMERR_NOERROR);
++    drain_event(ev);
++    const char* value=getenv("GCM_HALT_SPIN_US");
++    const int disabled=value && atoi(value)<=0;
++#ifndef BEFORE154
++    VERIFY(CELL_GCM_WAIT_IDLE==0 && CELL_GCM_WAIT_SEMA==1 &&
++           CELL_GCM_WAIT_HALT==2 && CELL_GCM_WAIT_OTHER==3);
++    cellGcm_kick_stats_t stats;
++    cellGcm_kick_stats_take(NULL);
++    vm_write32(ctrl,put); s_fifo_getoff=put;
++    cellGcm_rsx_process_fifo(); drain_event(ev);
++    wait154(CELL_GCM_WAIT_IDLE,1);
++    VERIFY(samples==2);
++    VERIFY(SetEvent(ev));
++    wait154(CELL_GCM_WAIT_OTHER,1);
++    const u32 sem=0x9000,label=GCM_LABEL_GUEST_BASE+0x530;
++    gw32(IO_ADDR+sem,(2u<<18)|0x64u);gw32(IO_ADDR+sem+4,0x530);gw32(IO_ADDR+sem+8,0x77);
++    vm_write32(label,0);vm_write32(ctrl,put_probe(sem+12,2));s_fifo_getoff=sem;
++    cellGcm_rsx_process_fifo(); drain_event(ev);
++    VERIFY(cellGcm_last_pass_blocked()==1);
++    wait154(CELL_GCM_WAIT_SEMA,1);
++    cellGcm_rsx_process_fifo();
++    u32 save=s_gcm_context_ea;
++    s_gcm_context_ea=0;cellGcm_rsx_process_fifo();s_gcm_context_ea=save;
++    VERIFY(!cellGcm_last_pass_blocked());
++    wait154(CELL_GCM_WAIT_OTHER,1);
++    vm_write32(label,0x77);cellGcm_rsx_process_fifo();
++    gw32(IO_ADDR+park,0x20000000u|park);vm_write32(ctrl,put);s_fifo_getoff=0;
++    cellGcm_rsx_process_fifo();drain_event(ev);
++    wait154(CELL_GCM_WAIT_HALT,1);
++    if (!disabled) VERIFY(samples>2 && s_wait_spun);
++    cellGcm_rsx_process_fifo();
++    wait154(CELL_GCM_WAIT_HALT,1);
++    VERIFY(samples==2);
++    cellGcm_rsx_process_fifo();
++    gw32(IO_ADDR+park,0x20000000u|SEG_B);
++    g_gcm_wait_spin_us=20;
++    wait154(CELL_GCM_WAIT_HALT,1);
++    g_gcm_wait_spin_us=0;
++    totals154(&stats);
++    VERIFY(stats.calls==7 && stats.early_returns==1 && stats.halt_calls==3 &&
++           stats.timeouts==5 && stats.halt_timeouts==2 && !stats.halt_spin_hits && stats.event_wakes==1);
++    VERIFY(stats.idle_us && stats.sema_us && stats.halt_us && stats.other_us);
++    printf("CLASSES idle=%llu sema=%llu halt=%llu other=%llu nonsema=%llu conserved=1 stale=0 idle_spin=0\n",
++        stats.idle_us,stats.sema_us,stats.halt_us,stats.other_us,stats.idle_us+stats.halt_us+stats.other_us);
++#endif
++    HANDLE writer=CreateThread(NULL,0,writer154,vm_base+IO_ADDR+park,0,NULL);
++    VERIFY(writer);
++    for (LONG i=1;i<=N154;++i) {
++        gw32(IO_ADDR+park,0x20000000u|park);vm_write32(ctrl,put);s_fifo_getoff=0;
++        cellGcm_rsx_process_fifo();
++        VERIFY(s_fifo_getoff==park && s_wait_kind==2 && !s_wait_spun);
++        drain_event(ev);
++        while (InterlockedCompareExchange(&ack,0,0)!=i) YieldProcessor();
++        LARGE_INTEGER a,b;
++        QueryPerformanceCounter(&a);InterlockedExchange(&request,i);
++#ifdef BEFORE154
++        cellGcm_fifo_kick_wait(1);
++#else
++        wait154(CELL_GCM_WAIT_HALT,1);
++#endif
++        QueryPerformanceCounter(&b);
++        us[i-1]=(b.QuadPart-a.QuadPart)*1000000/hz;
++        while (InterlockedCompareExchange(&ack,0,0)!=-i) YieldProcessor();
++        InterlockedExchange(&request,-i);
++        cellGcm_rsx_process_fifo();
++        VERIFY(s_fifo_getoff==put);
++    }
++    VERIFY(WaitForSingleObject(writer,5000)==WAIT_OBJECT_0);CloseHandle(writer);
++    VERIFY(timeEndPeriod(1)==TIMERR_NOERROR);
++    qsort(us,N154,sizeof *us,compare154); qsort(patch_us,N154,sizeof *patch_us,compare154);
++    const double med=(us[47]+us[48])*0.5;
++    u64 spin=0, timeout=N154, early=0;
++#ifndef BEFORE154
++    totals154(&stats);
++    VERIFY(stats.calls==N154 && stats.halt_calls==N154 && stats.spin_hits==stats.halt_spin_hits &&
++           stats.timeouts==stats.halt_timeouts && !stats.event_wakes);
++    spin=stats.halt_spin_hits; timeout=stats.halt_timeouts; early=stats.early_returns;
++    if (disabled) VERIFY(!spin && timeout==N154);
++#endif
++    printf("KICK trials=%d median_us=%.1f p95_us=%lld patch_us=%.1f halt_spin_hits=%llu halt_timeouts=%llu early=%llu\n",
++        N154,med,us[91],(patch_us[47]+patch_us[48])*0.5,spin,timeout,early);
++    CloseHandle(ev);free(vm_base);
++    return disabled ? (med<100) : (spin<=N154/2 || med>=100);
++}
+diff --git a/tests/test_rsx_0154_bind_fastpath.c b/tests/test_rsx_0154_bind_fastpath.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0154_bind_fastpath.c
+@@ -0,0 +1,246 @@
++/* Dense material changes, real guest uploads, GPU feedback and table recycling.
++ * Build the same file with BEFORE154 and the older video include path first. */
++#include "rsx_0151_warp.h"
++enum { FRAMES = 50, DRAWS = 300, UNITS = 6, AREA = 8 << 20 };
++static float pixels[FRAMES * DRAWS][UNITS][4];
++static u8 expected[FRAMES * DRAWS][UNITS];
++static u32 lookups, copies, hit_count, evictions;
++static const u8* resolve154(void* data, u32 where, u32 offset, u32 size)
++{
++    (void)data;
++    return !where && offset < AREA && size <= AREA - offset ? vm_base + offset : NULL;
++}
++static void put154(u32 page, u8 value, int note)
++{
++    memset(vm_base + (page << 12), value, 4096);
++    if (note) rsx_ww_note_write(page << 12, 4096);
++}
++static void registers154(u32 u, u32 page, u32 variant)
++{
++    const u32 desc[] = {page << 12, (1u << 16) | ((TEX_FMT_A8R8G8B8 | TEX_FMT_LINEAR) << 8) |
++        0x29u | (u == 4 ? 4u : 0u), 0x30303, 0x80000000u, variant ? 0xaa1b : 0xaae4, 0, 0x40004, 0};
++    u32* r = &g.rsx.regs[0x1a00/4 + u*8];
++    if (memcmp(r, desc, sizeof desc)) {
++        memcpy(r, desc, sizeof desc);
++        g.rsx.regs[0x1840/4 + u] = (1u << 20) | 16;
++        ++g.rsx.dirty_gen[RSX_DG_TEX0 + u];
++    }
++}
++static u32 bind154(u32 u)
++{
++    const ld_unit_key k = ld_unit_key_for(u, 0, 1, 0);
++#ifdef BEFORE154
++    ld_unit_tex* hit = &g_ld_unit_tex[u];
++    if (!ld_unit_matches(hit, &k, 0)) hit = NULL;
++#else
++    const ld_unit_tex* hit = ld_bind_find(u, &k, 0);
++#endif
++    if (hit) {
++        CHECK151(u < 4);
++        ++hit_count;
++        g.textures[hit->index].last_use_serial = ++g_ld_texture_use_serial;
++        return hit->srv;
++    }
++    rsx_dsp_texture t;
++    rsx_dsp_get_texture(&g.rsx, u, &t);
++    if (t.offset == g.surfaces[0].offset) return surface_feedback_srv(0, 0);
++    ++lookups;
++    const u32 slot = texture_srv_slot(&t), idx = slot - SRV_TEXTURE_BASE;
++    CHECK151(idx < g.n_textures && g.textures[idx].tex);
++    const ld_unit_tex val = {k,slot,0,idx,0,1};
++#ifdef BEFORE154
++    if (!t.cubemap) g_ld_unit_tex[u] = val;
++#else
++    ld_bind_store(u, &t, &val);
++#endif
++    return slot;
++}
++static void probes154(void)
++{
++#ifndef BEFORE154
++    if (!ld_bind_memo_on()) return;
++    registers154(0, 1, 0);
++    (void)bind154(0);
++    (void)bind154(0);
++    ld_unit_key k = ld_unit_key_for(0,0,1,0);
++    const ld_unit_tex* e = ld_bind_find(0,&k,0);
++    CHECK151(e && !ld_bind_find(0,&k,1));
++    for (u32 i=0; i<9; ++i) {
++        u32* r = &g.rsx.regs[i==8 ? 0x1840/4 : 0x1a00/4+i];
++        *r ^= 1;
++        CHECK151(!ld_bind_find(0,&k,0));
++        *r ^= 1;
++    }
++    ld_unit_key alt = ld_unit_key_for(0,1,1,0);
++    CHECK151(!ld_bind_find(0,&alt,0));
++#define MISS154(item) do { ++(item); k=ld_unit_key_for(0,0,1,0); \
++    CHECK151(!ld_bind_find(0,&k,0)); (void)bind154(0); } while (0)
++    MISS154(g_gcm_ww_epoch);
++    MISS154(g_ld_surface_table_gen);
++    MISS154(g_ld_smp_cache_gen);
++    MISS154(g.rsx.dirty_gen[RSX_DG_SURFACE]);
++    MISS154(g_ld_tex_cache_gen);
++#undef MISS154
++    const u32 restore = g.surfaces[0].offset;
++    g.surfaces[0].offset = 4096-8;
++    ++g_ld_surface_table_gen;
++    (void)bind154(0);
++    k = ld_unit_key_for(0,0,1,0);
++    CHECK151(!ld_bind_find(0,&k,0));
++    g.surfaces[0].offset = restore;
++    ++g_ld_surface_table_gen;
++    (void)bind154(0);
++    rsx_ww_note_write(4096,64);
++    k = ld_unit_key_for(0,0,1,0);
++    CHECK151(!ld_bind_find(0,&k,0));
++    const u32 slot=bind154(0);
++    const u64 old_hash=g.textures[slot-SRV_TEXTURE_BASE].content_hash;
++    put154(1,(u8)~vm_base[4096],0);
++    ++g_gcm_ww_epoch;
++    CHECK151(bind154(0)==slot && g.textures[slot-SRV_TEXTURE_BASE].content_hash!=old_hash);
++    /* Rewrite a CPU view in place without changing the handle or ring. */
++    u32 slots[16];
++    for (u32 i=0;i<16;++i) slots[i]=SRV_WHITE;
++    srv_write(SRV_WHITE,g.textures[slot-SRV_TEXTURE_BASE].tex);
++    const UINT64 first=srv_table(slots).ptr;
++    srv_write(SRV_WHITE,target151);
++    CHECK151(first && srv_table(slots).ptr!=first);
++#endif
++}
++int main(void)
++{
++    CHECK151(!_putenv_s("LD_TEX_POOL","0") && !_putenv_s("LD_TEX_PLACED","0"));
++    CHECK151(!_putenv_s("LD_TEX_WW_ADAPTIVE","0"));
++    vm_base = VirtualAlloc(NULL,AREA,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    init151(UNITS,FRAMES*DRAWS);
++    g.guest_ptr = resolve154;
++    g_ld_upload_bytes = 4u<<20;
++    g.upload = upload151(g_ld_upload_bytes,&g.upload_mapped);
++    g.srv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    g.srv_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,SRV_CPU_HEAP_SLOTS,0);
++    ID3D12DescriptorHeap* views[2];
++    for (u32 i=0; i<2; ++i) views[i]=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,SRV_RING_TABLES*16,1);
++    ID3D12DescriptorHeap* sh=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,1,1);
++    D3D12_SAMPLER_DESC sampler={0};
++    sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    sampler.MaxAnisotropy=1; sampler.ComparisonFunc=D3D12_COMPARISON_FUNC_NEVER;
++    g.dev->lpVtbl->CreateSampler(g.dev,&sampler,cpu151(sh));
++    const D3D12_DESCRIPTOR_RANGE range[]={{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,16,0,0,0},
++        {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,1,0,0,0}};
++    D3D12_ROOT_PARAMETER param[2]={0};
++    for (u32 i=0;i<2;++i) {
++        param[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++        param[i].DescriptorTable.NumDescriptorRanges=1;
++        param[i].DescriptorTable.pDescriptorRanges=range+i;
++    }
++    ID3D12RootSignature* sig=root151(param,2);
++    const char* vs="float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?-3:1,0,1);}";
++    ID3D12PipelineState* pso=pipeline151(sig,vs,
++        "Texture2D<float4> a[4]:register(t0);TextureCube<float4> b:register(t4);"
++        "Texture2D<float4> c:register(t5);SamplerState s:register(s0);"
++        "float4 main(float4 p:SV_Position):SV_Target{uint x=(uint)p.x;"
++        "if(x==4)return b.SampleLevel(s,float3(1,0,0),0);if(x==5)return c.Load(int3(0,0,0));"
++        "int3 q=0;if(x==0)return a[0].Load(q);if(x==1)return a[1].Load(q);"
++        "if(x==2)return a[2].Load(q);return a[3].Load(q);}",D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    ID3D12RootSignature* plain=root151(NULL,0);
++    ID3D12PipelineState* solid=pipeline151(plain,vs,"float4 main():SV_Target{return 1;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    ID3D12DescriptorHeap* rt=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,0);
++    surface_t* z=&g.surfaces[0];
++    z->offset=0x300000; z->pitch=64; z->gw=z->w=z->gh=z->h=4; z->fmt=FORMAT151; z->guest_bpp=16;
++    z->tex=res151(D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET,0,4,4,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
++    const D3D12_CPU_DESCRIPTOR_HANDLE rt_cpu=cpu151(rt);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev,z->tex,NULL,rt_cpu);
++    g.n_surfaces=1;
++    for (u32 i=1;i<=44;++i) put154(i,(i&1)?255:0,0);
++    u32 wraps=0;
++    double bind_ms=0, wall=time151();
++    for (u32 f=0; f<FRAMES; ++f) {
++        ++g_ld_frames; ++g_gcm_ww_epoch;
++        /* Raw external writes are published at the next FIFO/frame boundary. */
++        put154(2,(f&1)?255:0,0);
++        g.srv_heap=views[f&1]; ld_srv_ring_reset();
++        if (f==5) { g.srv_ring_used=SRV_RING_TABLES-2; ++wraps; }
++        ID3D12DescriptorHeap* active[]={g.srv_heap,sh};
++        LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        const float zeros[4]={0};
++        LDL_ClearRenderTargetView(rt_cpu,zeros,0,NULL);
++        if (f&1) {
++            const D3D12_VIEWPORT vp={0,0,4,4,0,1};const D3D12_RECT sc={0,0,4,4};
++            LDL_RSSetViewports(1,&vp); LDL_RSSetScissorRects(1,&sc);
++            LDL_OMSetRenderTargets(1,&rt_cpu,FALSE,NULL);
++            LDL_SetGraphicsRootSignature(plain); LDL_SetPipelineState(solid);
++            LDL_DrawInstanced(3,1,0,0);
++        }
++        ++z->swin_wgen;
++        int setup=1;
++        for (u32 j=0; j<DRAWS; ++j) {
++            const u32 row=f*DRAWS+j;
++            if (j==91 || j==208) put154(3,(u8)~vm_base[3<<12],1);
++            if (j==128) put154(4,(u8)~vm_base[4<<12],1);
++            if (j==169) {
++                u32 i=0;
++                for (;i<g.n_textures;++i) if (g.textures[i].offset==4096) break;
++                CHECK151(i<g.n_textures);
++                ld_vram_evict_slot(i); ++evictions;
++                put154(1,(u8)~vm_base[4096],1);
++            }
++            if (g.srv_ring_used>=SRV_RING_TABLES) {
++                ld_flush(LD_FLUSH_DESCRIPTOR_RING); CHECK151(g.ready);
++                ld_srv_ring_reset(); setup=1;
++            }
++            if (setup) {
++                attach151();
++                LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++                LDL_SetDescriptorHeaps(2,active); LDL_SetGraphicsRootSignature(sig);
++                LDL_SetGraphicsRootDescriptorTable(1,gpu151(sh)); LDL_SetPipelineState(pso);
++                setup=0;
++            }
++            const u32 page[]={5+4*(j/30)+(j%4),1,2,3,4,z->offset>>12};
++            u32 slots[16]={0};
++            for (u32 u=0;u<UNITS;++u) {
++                registers154(u,page[u],u==1 && (j&1));
++                expected[row][u]=u==5?(u8)(f&1):(u8)(vm_base[page[u]<<12]!=0);
++            }
++            const double begin=time151();
++            for (u32 u=0;u<UNITS;++u) slots[u]=bind154(u);
++            for (u32 u=6;u<16;++u) slots[u]=slots[0];
++            const u32 used=g.srv_ring_used;
++            const D3D12_GPU_DESCRIPTOR_HANDLE h=srv_table(slots);
++            copies+=g.srv_ring_used-used;
++            bind_ms+=time151()-begin;
++            CHECK151(h.ptr);
++            const D3D12_RECT sc={0,(LONG)row,UNITS,(LONG)row+1};
++            LDL_RSSetScissorRects(1,&sc);
++            LDL_SetGraphicsRootDescriptorTable(0,h);
++            LDL_DrawInstanced(3,1,0,0);
++        }
++        ld_flush(LD_FLUSH_READBACK); CHECK151(g.ready);
++    }
++    const double wall_ms=time151()-wall;
++    const u64 ww=g_ww_calls+g_ww_fast_calls;
++    const u32 count=lookups, hits=hit_count;
++    pixels151(pixels);
++    for (u32 i=0;i<FRAMES*DRAWS;++i) for (u32 j=0;j<UNITS;++j)
++        for (u32 c=0;c<4;++c) {
++            const float want=(float)expected[i][j];
++            if (pixels[i][j][c]!=want) fprintf(stderr,"row %u unit %u chan %u got %f expected %f\n",i,j,c,pixels[i][j][c],want);
++            CHECK151(pixels[i][j][c]==want);
++        }
++    CHECK151(wraps && evictions==FRAMES && !g_ww_misses && !g_ww_fails);
++    printf("BIND draws=15000 pixels=90000 mismatch=0 lookups=%u hits=%u harvests=%llu copies=%u simple=0 "
++           "slots=%u evictions=%u bind_ms=%.6f wall_ms=%.6f\n",count,hits,ww,copies,copies*16,evictions,bind_ms,wall_ms);
++    probes154();
++    ld_flush(LD_FLUSH_READBACK);
++    for (u32 i=0;i<g.n_textures;++i) if (g.textures[i].tex) DROP151(g.textures[i].tex);
++    DROP151(z->fb_tex); DROP151(z->tex); DROP151(rt);
++    DROP151(pso); DROP151(sig); DROP151(solid); DROP151(plain);
++    DROP151(views[0]); DROP151(views[1]); DROP151(sh); DROP151(g.srv_cpu_heap);
++    g.upload->lpVtbl->Unmap(g.upload,0,NULL); DROP151(g.upload);
++    free(g_ww_page_epoch);free(g_ww_page_gen);
++    CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    finish151();
++    const char* a=getenv("LD_TEX_BIND_MEMO"), *b=getenv("LD_SRV_TABLE_CACHE");
++    return ((!a || *a!='0') && count>=40000) || ((!b || *b!='0') && copies>=7500);
++}
+diff --git a/tests/test_rsx_0154_miss_attrib.c b/tests/test_rsx_0154_miss_attrib.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0154_miss_attrib.c
+@@ -0,0 +1,178 @@
++/* Standalone WARP: actual compile/create, an empty pipeline library test
++ * double, protected draws, a delayed PW submission and resident cache hits. */
++#include <stdio.h>
++#include <stdarg.h>
++#include <string.h>
++static unsigned nlines;
++static char records[96][400];
++static int log154(FILE* fp, const char* format, ...)
++{
++    va_list ap;
++    va_start(ap,format);
++    int n;
++    if (!strncmp(format,"[pso-miss]",10) && nlines<96) {
++        n=vsnprintf(records[nlines],sizeof records[0],format,ap);
++        fputs(records[nlines++],fp);
++    } else n=vfprintf(fp,format,ap);
++    va_end(ap);
++    return n;
++}
++#define fprintf log154
++#include "rsx_0151_warp.h"
++#undef fprintf
++
++static HRESULT STDMETHODCALLTYPE missing154(ID3D12PipelineLibrary* self,LPCWSTR key,
++    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* desc,REFIID id,void** out)
++{
++    (void)self;(void)key;(void)desc;(void)id;*out=NULL;
++    Sleep(12);
++    return E_INVALIDARG;
++}
++static HRESULT STDMETHODCALLTYPE store154(ID3D12PipelineLibrary* self,LPCWSTR key,ID3D12PipelineState* pso)
++{
++    (void)self;(void)key;(void)pso;return S_OK;
++}
++static const char vs154[]="float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?-3:1,0,1);}";
++static const char ps154[]="float4 main():SV_Target{return float4(0,1,0,1);}";
++static void surface154(u32 w,u32 h,int depth)
++{
++    g.rsx.regs[0x0200>>2]=w<<16;
++    g.rsx.regs[0x0204>>2]=h<<16;
++    g.rsx.regs[0x0208>>2]=8;
++    g.rsx.regs[0x020c>>2]=w*4;
++    g.rsx.regs[0x0210>>2]=4096;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET>>2]=!depth;
++    g.n_surfaces=1;
++    g.surfaces[0]=(surface_t){.gw=w,.gh=h,.w=8,.h=8,.tex=target151,
++        .guest_bpp=4,.fmt=DXGI_FORMAT_R8G8B8A8_UNORM,.offset=4096,.location=RSX_LOCATION_LOCAL};
++}
++static ID3D12PipelineState* create154(render_state_t* r,u64 key)
++{
++    ID3D12PipelineState* p=build_pso(vs154,ps154,r,NULL,0,key,0,1);
++    CHECK151(p);return p;
++}
++static int reason154(u64 key,const char* why)
++{
++    char text[48],want[48];
++    snprintf(text,sizeof text," key=%016llX ",key);
++    snprintf(want,sizeof want," why=%s ",why);
++    for (unsigned i=0;i<nlines;++i)
++        if (strstr(records[i],text)) return strstr(records[i],want)!=NULL;
++    return 0;
++}
++int main(void)
++{
++    if (!getenv("LD_PSO_MISS_LOG")) CHECK151(!_putenv_s("LD_PSO_MISS_LOG","1"));
++    if (!getenv("LD_ASYNC_PSO")) CHECK151(!_putenv_s("LD_ASYNC_PSO","1"));
++    const int mode=atoi(getenv("LD_PSO_MISS_LOG"));
++    const int ap=atoi(getenv("LD_ASYNC_PSO"));
++    CHECK151(!_putenv_s("LD_NO_PSO_LIBRARY","1") && !_putenv_s("LD_PSO_DISK_CACHE","0"));
++    CHECK151(!_putenv_s("RSX_NO_SHADER_DISK_CACHE","1") && !_putenv_s("LD_PSO_PREWARM_THREADS","1"));
++    init151(8,8);
++    g.rootsig_x=root151(NULL,0);
++    ID3D12PipelineState* reference=pipeline151(g.rootsig_x,vs154,ps154,D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    LDL_SetGraphicsRootSignature(g.rootsig_x);LDL_SetPipelineState(reference);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_DrawInstanced(3,1,0,0);
++    float rgba[64][4];
++    pixels151(rgba);
++    for (u32 i=0;i<64;++i)
++        CHECK151(rgba[i][0]==0 && rgba[i][1]==1 && rgba[i][2]==0 && rgba[i][3]==1);
++    DROP151(reference);
++    g.display_buffers[0]=(display_buffer_t){.valid=1,.location=RSX_LOCATION_LOCAL,.width=1280,.height=720};
++    g_ld_frames=40; g_ld_stats.groups_seen=123;
++    render_state_t rs={.depth_test=1,.depth_write=1,.depth_clip=1,.depth_func=0x207,.color_mask=UINT_MAX};
++    surface154(256,256,0);
++    const double start=time151();
++    ID3D12PipelineState* pso=create154(&rs,0xA01);
++    const double cold=time151()-start;
++    g.n_psos=1;
++    g.psos[0]=(psocache_t){.key=0xA01,.pso=pso};
++    const unsigned prior=nlines;
++    for (int k=0;k<10000;++k) CHECK151(ld_pso_cached(0)==pso);
++    CHECK151(prior==nlines);
++    g.psos[0].pso=NULL;
++    DROP151(pso);
++    surface154(1280,720,1);
++    pso=create154(&rs,0xA02); DROP151(pso);
++    surface154(1280,720,0);
++    g_ld_ap_rec.surf_downloaded[0]=1;
++    pso=create154(&rs,0xA03); DROP151(pso);
++    g_ld_ap_rec.surf_downloaded[0]=0;
++    rs.depth_test=0;
++    pso=create154(&rs,0xA04); DROP151(pso);
++    rs.depth_test=1;
++    pso=create154(&rs,0xA05); DROP151(pso);
++    char dir[96];snprintf(dir,sizeof dir,"miss-%lu-%llu",GetCurrentProcessId(),GetTickCount64());
++    CHECK151(CreateDirectoryA(dir,NULL));
++    ld_pw_start(g.dev,NULL,g.rootsig_x,NULL,dir);
++    CHECK151(g_ld_pw.active && ld_scj_begin(&g_ld_compile_jobs,1,1,ld_vs_compile_flags()));
++    ID3D12PipelineLibraryVtbl vt={0};
++    vt.LoadGraphicsPipeline=missing154;vt.StorePipeline=store154;
++    ID3D12PipelineLibrary lib={&vt};
++    g_pso_lib=&lib;
++    const double t=time151();
++    pso=create154(&rs,0xA06); DROP151(pso);
++    const double lib_ms=time151()-t;
++    g_pso_lib=NULL;
++    const u64 cap=g_ld_pw_max_queued_used;
++    g_ld_pw_max_queued_used=0;
++    int pending=0;
++    rs.depth_func=0x203;
++    pso=ld_ap_begin(vs154,ps154,&rs,NULL,0,0xA07,0,1,&pending);
++    CHECK151(!pso && pending && g_ld_ap_count==1);
++    g.psos[0]=(psocache_t){.key=0xA07};g_ld_ap_pending[0]=1;
++    g_ld_ap_jobs[0].pso_index=0;
++    g_ld_frames+=ld_ap_limit_frames()+1;
++    g_ld_stats.groups_seen=888;
++    surface154(64,64,0);
++    const double deadline=time151();
++    ld_ap_pump();
++    const double deadline_ms=time151()-deadline;
++    CHECK151(!g_ld_ap_count && g_ld_ap.sync_final==1 && g.psos[0].pso);
++    DROP151(g.psos[0].pso);
++    g_ld_pw_max_queued_used=cap;
++#ifndef BEFORE154
++    if (mode==2 && ap) {
++        surface154(1280,720,0);
++        CHECK151(!_putenv_s("LD_ASYNC_PSO_ALIVE","1"));
++        pso=create154(&rs,0xA08); DROP151(pso);
++        CHECK151(reason154(0xA08,"surface_not_alive"));
++    }
++#endif
++    ld_scj_shutdown(&g_ld_compile_jobs);
++    ld_pw_stop();
++#ifndef BEFORE154
++    if (mode==2 && ap) {
++        /* A stopped recipe worker refuses a resident pair. A new shader
++         * on the stopped source queue must be recovered synchronously. */
++        pso=ld_ap_begin(vs154,ps154,&rs,NULL,0,0xA09,0,1,&pending);
++        CHECK151(pso && !pending && reason154(0xA09,"pw_refused") && strstr(records[8]," pw_ref=1 "));
++        DROP151(pso);
++        pso=ld_ap_begin(vs154,"float4 main():SV_Target{return 1;}",&rs,NULL,0,0xA0A,0,1,&pending);
++        CHECK151(pso && !pending && reason154(0xA0A,"scj_rejected"));
++        DROP151(pso);
++    }
++#endif
++    const unsigned events=nlines;
++    if (mode) for (u32 i=0;i<62;++i) { pso=create154(&rs,0xB00+i); DROP151(pso); }
++    shader_blob_cache_release(&g.vs_blobs); shader_blob_cache_release(&g.ps_blobs);
++    DROP151(g.rootsig_x);
++    finish151();
++    printf("MISS events=%u capped=%u hits=10000 hit_lines=0 cold_ms=%.6f library_ms=%.6f deadline_ms=%.6f\n",
++           events,nlines,cold,lib_ms,deadline_ms);
++    if (!events) return 1;
++    if (!mode) return !reason154(0xA06,ap?"lib_miss":"async_off");
++    CHECK151(events==(mode==2 && ap ? 10u:7u) && nlines==(mode==2?events+62u:64u));
++    const char* reasons[]={"offscreen_protected","depth_only","target_downloaded","non_depth_tested",
++                           "worker_stopped","lib_miss","deadline_expired"};
++    for (u32 i=0;i<7;++i)
++        CHECK151(reason154(0xA01+i,ap || i==6 ? reasons[i] : "async_off"));
++    CHECK151(strstr(records[0],"frame=40 draw=123 ") && strstr(records[0]," target=256x256 disp=0 "));
++    CHECK151(strstr(records[6],"draw=123 ") && strstr(records[6]," target=1280x720 disp=1 "));
++    double l=0,v=0,p=0,c=0;
++    const char* at=strstr(records[5]," lib=");
++    CHECK151(at && sscanf(at," lib=%lfms vs=%lfms ps=%lfms create=%lfms",&l,&v,&p,&c)==4);
++    CHECK151(l>=10.0 && l<=lib_ms+0.2 && v==0.0 && p==0.0 && c>=0.0 && c<lib_ms);
++    return 0;
++}

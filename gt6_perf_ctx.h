@@ -38,6 +38,10 @@ void gt6_perf_ctx_note_phys_car(uint32_t state_addr, float x, float y, float vx,
                                 float dt, int is_player);
 void gt6_perf_ctx_on_perf(double t_sec, double fps, unsigned draws,
                           double busy_ms, double kick_ms, double gpu_ms, double sema_ms);
+void gt6_perf_ctx_on_perf_ex(double t_sec, double fps, unsigned draws, unsigned window_flips,
+                             double busy_ms, double kick_ms, double idle_ms, double halt_ms,
+                             double other_ms, double gpu_ms, double sema_ms,
+                             uint64_t halt_spin_hits, uint64_t halt_timeouts);
 void gt6_perf_ctx_dump_summary(void);
 
 #ifdef __cplusplus
@@ -150,7 +154,7 @@ static const char* guess_course_from_length(float len_m) {
         { 6213.0f, "~MountPanorama" },
         { 7004.0f, "~Spa" },
         { 7070.0f, "~CapeRing" },
-        { 7139.0f, "~Spa/7139m" },
+        { 7139.0f, "Spa-Francorchamps" },
         { 13629.0f, "~Sarthe" },
         { 20832.0f, "~Nordschleife" },
         { 23240.0f, "~SSR7" },
@@ -203,6 +207,8 @@ enum CamCat {
     CAM_COCKPIT,
     CAM_HOOD,
     CAM_CHASE,
+    CAM_PRE_GRID,
+    CAM_ROLLING_CINE,
     CAM_REPLAY_TV,
     CAM_OTHER,
     CAM_COUNT
@@ -210,13 +216,15 @@ enum CamCat {
 
 static const char* cam_cat_name(int c) {
     switch (c) {
-    case CAM_BUMPER:    return "bumper";
-    case CAM_COCKPIT:   return "cockpit";
-    case CAM_HOOD:      return "hood";
-    case CAM_CHASE:     return "chase";
-    case CAM_REPLAY_TV: return "replay_tv";
-    case CAM_OTHER:     return "other";
-    default:            return "unknown";
+    case CAM_BUMPER:       return "bumper";
+    case CAM_COCKPIT:      return "cockpit";
+    case CAM_HOOD:         return "hood";
+    case CAM_CHASE:        return "chase";
+    case CAM_PRE_GRID:     return "pre_grid";
+    case CAM_ROLLING_CINE: return "rolling_cine";
+    case CAM_REPLAY_TV:    return "replay_tv";
+    case CAM_OTHER:        return "other";
+    default:               return "unknown";
     }
 }
 
@@ -238,6 +246,8 @@ static int classify_camera(uint32_t kind, int idx, int cnt) {
         }
         return CAM_OTHER;
     }
+    if (kind == 4u) return CAM_PRE_GRID;
+    if (kind == 5u) return CAM_ROLLING_CINE;
     if (kind == 13u) return CAM_REPLAY_TV;
     return CAM_OTHER;
 }
@@ -300,19 +310,31 @@ struct Agg {
     double   sum_draws;
     double   sum_busy_f;
     double   sum_kick_f;
+    double   sum_idle_f;
+    double   sum_halt_f;
+    double   sum_other_f;
     double   sum_gpu_f;
+    uint64_t sum_halt_spins;
+    uint64_t sum_halt_to;
 };
 
-static void agg_add(Agg& a, double fps, unsigned draws, double busy_f, double kick_f, double gpu_f) {
+static void agg_add(Agg& a, double fps, unsigned draws, double busy_f, double kick_f,
+                    double idle_f, double halt_f, double other_f, double gpu_f,
+                    uint64_t halt_spins, uint64_t halt_to) {
     if (a.n == 0 || fps < a.min_fps) a.min_fps = fps;
     ++a.n;
     if (fps < 58.0) ++a.drops58;
     if (fps < 50.0) ++a.drops50;
-    a.sum_fps    += fps;
-    a.sum_draws  += (double)draws;
-    a.sum_busy_f += busy_f;
-    a.sum_kick_f += kick_f;
-    a.sum_gpu_f  += gpu_f;
+    a.sum_fps        += fps;
+    a.sum_draws      += (double)draws;
+    a.sum_busy_f     += busy_f;
+    a.sum_kick_f     += kick_f;
+    a.sum_idle_f     += idle_f;
+    a.sum_halt_f     += halt_f;
+    a.sum_other_f    += other_f;
+    a.sum_gpu_f      += gpu_f;
+    a.sum_halt_spins += halt_spins;
+    a.sum_halt_to    += halt_to;
 }
 
 struct CourseAgg {
@@ -324,7 +346,7 @@ struct WorstDrop {
     double   t_sec;
     double   fps;
     unsigned draws;
-    double   busy_f, kick_f, gpu_f;
+    double   busy_f, kick_f, idle_f, halt_f, gpu_f;
     char     course[48];
     int      cam_cat;
     int      look_back;
@@ -349,10 +371,11 @@ static int       g_worst_n = 0;
 static uint32_t  g_active_secs = 0;
 
 static void record_course_agg(const char* label, double fps, unsigned draws,
-                              double busy_f, double kick_f, double gpu_f) {
+                              double busy_f, double kick_f, double idle_f, double halt_f,
+                              double other_f, double gpu_f, uint64_t halt_spins, uint64_t halt_to) {
     for (int i = 0; i < g_course_agg_n; ++i) {
         if (strcmp(g_course_aggs[i].label, label) == 0) {
-            agg_add(g_course_aggs[i].agg, fps, draws, busy_f, kick_f, gpu_f);
+            agg_add(g_course_aggs[i].agg, fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spins, halt_to);
             return;
         }
     }
@@ -360,7 +383,7 @@ static void record_course_agg(const char* label, double fps, unsigned draws,
         CourseAgg& c = g_course_aggs[g_course_agg_n++];
         snprintf(c.label, sizeof(c.label), "%s", label);
         c.agg = {};
-        agg_add(c.agg, fps, draws, busy_f, kick_f, gpu_f);
+        agg_add(c.agg, fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spins, halt_to);
     }
 }
 
@@ -503,12 +526,16 @@ static LiveSnapshot compute_live_cars_locked(ULONGLONG now, int look_back) {
 static void print_agg_row(const char* tag, const char* label, const Agg& a) {
     if (a.n == 0) return;
     fprintf(stderr,
-            "[perf-ctx-summary] %-8s %-20s sec=%3u drop<58=%3u (<50=%2u) | avg=%5.2f min=%5.2f fps | draws=%5.0f busy=%4.1f kick=%4.1f gpu=%3.1f ms/f\n",
+            "[perf-ctx-summary] %-8s %-24s sec=%3u drop<58=%3u (<50=%2u) | avg=%5.2f min=%5.2f fps | "
+            "draws=%5.0f busy=%4.1f kick=%4.1f(i=%4.1f,h=%3.1f,o=%3.1f) gpu=%3.1f ms/f\n",
             tag, label, a.n, a.drops58, a.drops50,
             a.sum_fps / (double)a.n, a.min_fps,
             a.sum_draws / (double)a.n,
             a.sum_busy_f / (double)a.n,
             a.sum_kick_f / (double)a.n,
+            a.sum_idle_f / (double)a.n,
+            a.sum_halt_f / (double)a.n,
+            a.sum_other_f / (double)a.n,
             a.sum_gpu_f / (double)a.n);
 }
 
@@ -738,8 +765,10 @@ extern "C" void gt6_perf_ctx_note_phys_car(uint32_t state_addr, float x, float y
     ReleaseSRWLockExclusive(&g_lock);
 }
 
-extern "C" void gt6_perf_ctx_on_perf(double t_sec, double fps, unsigned draws,
-                                     double busy_ms, double kick_ms, double gpu_ms, double sema_ms) {
+extern "C" void gt6_perf_ctx_on_perf_ex(double t_sec, double fps, unsigned draws, unsigned window_flips,
+                                        double busy_ms, double kick_ms, double idle_ms, double halt_ms,
+                                        double other_ms, double gpu_ms, double sema_ms,
+                                        uint64_t halt_spin_hits, uint64_t halt_timeouts) {
     using namespace gt6_perf_ctx_detail;
     const int m = mode_get();
     if (!m) return;
@@ -750,9 +779,13 @@ extern "C" void gt6_perf_ctx_on_perf(double t_sec, double fps, unsigned draws,
     if (draws < 100u || fps <= 0.5) return;
 
     const ULONGLONG now = GetTickCount64();
-    const double busy_f = busy_ms / fps;
-    const double kick_f = kick_ms / fps;
-    const double gpu_f  = gpu_ms  / fps;
+    const double denom = (window_flips > 0u) ? (double)window_flips : fps;
+    const double busy_f  = busy_ms  / denom;
+    const double kick_f  = kick_ms  / denom;
+    const double idle_f  = idle_ms  / denom;
+    const double halt_f  = halt_ms  / denom;
+    const double other_f = other_ms / denom;
+    const double gpu_f   = gpu_ms   / denom;
 
     AcquireSRWLockExclusive(&g_lock);
     const int cam_fresh = g_cam_ms && (now - g_cam_ms) <= 1500;
@@ -774,26 +807,26 @@ extern "C" void gt6_perf_ctx_on_perf(double t_sec, double fps, unsigned draws,
     const float len_m = g_track_len_m;
 
     ++g_active_secs;
-    agg_add(g_total_agg, fps, draws, busy_f, kick_f, gpu_f);
-    record_course_agg(course_lbl, fps, draws, busy_f, kick_f, gpu_f);
-    agg_add(g_cam_aggs[cam_cat], fps, draws, busy_f, kick_f, gpu_f);
-    if (look_back) agg_add(g_lookback_agg, fps, draws, busy_f, kick_f, gpu_f);
+    agg_add(g_total_agg, fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spin_hits, halt_timeouts);
+    record_course_agg(course_lbl, fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spin_hits, halt_timeouts);
+    agg_add(g_cam_aggs[cam_cat], fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spin_hits, halt_timeouts);
+    if (look_back) agg_add(g_lookback_agg, fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spin_hits, halt_timeouts);
 
     if (ls.have_cars) {
-        agg_add(g_corner_aggs[corner_cat], fps, draws, busy_f, kick_f, gpu_f);
-        agg_add(g_ahead_aggs[car_bucket4(ls.ahead_150)], fps, draws, busy_f, kick_f, gpu_f);
-        agg_add(g_behind_aggs[car_bucket4(ls.behind_150)], fps, draws, busy_f, kick_f, gpu_f);
-        agg_add(g_view_aggs[car_bucket4(ls.in_view)], fps, draws, busy_f, kick_f, gpu_f);
+        agg_add(g_corner_aggs[corner_cat], fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spin_hits, halt_timeouts);
+        agg_add(g_ahead_aggs[car_bucket4(ls.ahead_150)], fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spin_hits, halt_timeouts);
+        agg_add(g_behind_aggs[car_bucket4(ls.behind_150)], fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spin_hits, halt_timeouts);
+        agg_add(g_view_aggs[car_bucket4(ls.in_view)], fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spin_hits, halt_timeouts);
         const int is_corner = (corner_cat >= CORNER_MILD) ? 1 : 0;
         const int ab3 = car_bucket3(ls.ahead_150);
         const int bb3 = car_bucket3(ls.behind_150);
-        agg_add(g_cross_aggs[cam_cat][is_corner][ab3][bb3], fps, draws, busy_f, kick_f, gpu_f);
+        agg_add(g_cross_aggs[cam_cat][is_corner][ab3][bb3], fps, draws, busy_f, kick_f, idle_f, halt_f, other_f, gpu_f, halt_spin_hits, halt_timeouts);
     }
 
     if (fps < 58.0) {
         WorstDrop w = {};
         w.t_sec = t_sec; w.fps = fps; w.draws = draws;
-        w.busy_f = busy_f; w.kick_f = kick_f; w.gpu_f = gpu_f;
+        w.busy_f = busy_f; w.kick_f = kick_f; w.idle_f = idle_f; w.halt_f = halt_f; w.gpu_f = gpu_f;
         snprintf(w.course, sizeof(w.course), "%s", course_lbl);
         w.cam_cat = cam_cat; w.look_back = look_back;
         w.corner_cat = corner_cat;
@@ -822,21 +855,30 @@ extern "C" void gt6_perf_ctx_on_perf(double t_sec, double fps, unsigned draws,
         fprintf(stderr,
                 "[perf-ctx] t=%.1f course=%s%s | cam=%s(%u:%d/%d,%s) | spd=%.0fkmh %s(%s%.2fg) | "
                 "cars=%d ahead=%d(50m:%d,150m:%d) behind=%d(50m:%d,150m:%d) view=%d | "
-                "fps=%.2f draws=%u busy=%.1f kick=%.1f gpu=%.1f sema=%.0fms\n",
+                "fps=%.2f draws=%u busy=%.1f kick=%.1f(i=%.1f,h=%.1f/%llu:%llu,o=%.1f) gpu=%.1f sema=%.0fms\n",
                 t_sec, course_lbl, pos_buf,
                 cam_cat_name(cam_cat), ckind == 0xFFFFFFFFu ? 99u : ckind, cidx, ccnt, look_s,
                 ls.spd_kmh, corner_cat_name(corner_cat), rad_buf, ls.lat_g,
                 ls.total, ls.ahead_all, ls.ahead_50, ls.ahead_150,
                 ls.behind_all, ls.behind_50, ls.behind_150, ls.in_view,
-                fps, draws, busy_f, kick_f, gpu_f, sema_ms);
+                fps, draws, busy_f, kick_f, idle_f, halt_f,
+                (unsigned long long)halt_spin_hits, (unsigned long long)halt_timeouts,
+                other_f, gpu_f, sema_ms);
     } else {
         fprintf(stderr,
                 "[perf-ctx] t=%.1f course=%s%s | cam=%s(%u:%d/%d,%s) | cars=n/a | "
-                "fps=%.2f draws=%u busy=%.1f kick=%.1f gpu=%.1f sema=%.0fms\n",
+                "fps=%.2f draws=%u busy=%.1f kick=%.1f(i=%.1f,h=%.1f/%llu:%llu,o=%.1f) gpu=%.1f sema=%.0fms\n",
                 t_sec, course_lbl, pos_buf,
                 cam_cat_name(cam_cat), ckind == 0xFFFFFFFFu ? 99u : ckind, cidx, ccnt, look_s,
-                fps, draws, busy_f, kick_f, gpu_f, sema_ms);
+                fps, draws, busy_f, kick_f, idle_f, halt_f,
+                (unsigned long long)halt_spin_hits, (unsigned long long)halt_timeouts,
+                other_f, gpu_f, sema_ms);
     }
+}
+
+extern "C" void gt6_perf_ctx_on_perf(double t_sec, double fps, unsigned draws,
+                                     double busy_ms, double kick_ms, double gpu_ms, double sema_ms) {
+    gt6_perf_ctx_on_perf_ex(t_sec, fps, draws, 0u, busy_ms, kick_ms, kick_ms, 0.0, 0.0, gpu_ms, sema_ms, 0u, 0u);
 }
 
 extern "C" void gt6_perf_ctx_dump_summary(void) {
@@ -902,14 +944,19 @@ extern "C" void gt6_perf_ctx_dump_summary(void) {
         for (int i = 0; i < g_worst_n; ++i) {
             const WorstDrop& w = g_worst[i];
             fprintf(stderr,
-                    "[perf-ctx-worst] #%d t=%.1f fps=%5.2f draws=%5u busy=%4.1f kick=%4.1f gpu=%3.1f ms/f | "
+                    "[perf-ctx-worst] #%d t=%.1f fps=%5.2f draws=%5u busy=%4.1f kick=%4.1f(i=%4.1f,h=%3.1f) gpu=%3.1f ms/f | "
                     "course=%s cam=%s%s %s(%.0fkmh,R=%.0fm,%.1fg) cars=%d A150=%d B150=%d view=%d\n",
-                    i + 1, w.t_sec, w.fps, w.draws, w.busy_f, w.kick_f, w.gpu_f,
+                    i + 1, w.t_sec, w.fps, w.draws, w.busy_f, w.kick_f, w.idle_f, w.halt_f, w.gpu_f,
                     w.course, cam_cat_name(w.cam_cat), w.look_back ? "+back" : "",
                     corner_cat_name(w.corner_cat), w.spd_kmh,
                     w.radius_m < 999.0f ? w.radius_m : 999.0f, w.lat_g,
                     w.cars_total, w.ahead_150, w.behind_150, w.in_view);
         }
+    }
+    if (g_total_agg.sum_halt_spins || g_total_agg.sum_halt_to) {
+        fprintf(stderr, "[perf-ctx-summary] HALT_WAKE total_spin_hits=%llu total_timeouts=%llu\n",
+                (unsigned long long)g_total_agg.sum_halt_spins,
+                (unsigned long long)g_total_agg.sum_halt_to);
     }
     fprintf(stderr, "=== [perf-ctx-summary] end ===\n");
     fflush(stderr);
