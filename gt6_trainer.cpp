@@ -4,6 +4,7 @@
 #include "recompiled/ppu_recomp.h"
 #include "gt6_trainer.h"
 #include "gt6_headlight_ctrl.h"
+#include "gt6_perf_ctx.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <algorithm>
@@ -413,19 +414,44 @@ static void cam0_capture(ppu_context* c) {
     const uint32_t cam = r32(mgr + 0x18);
     if (!range((uint64_t)cam + 0x10, 4)) return;
     const uint32_t d = r32(cam + 0x10);
-    if (range((uint64_t)d + 0x7380, 0x20) && range((uint64_t)d + 0x73A0, 0x48)) g_cam0_data = d;
+    if (range((uint64_t)d + 0x7380, 0x20) && range((uint64_t)d + 0x73A0, 0x48)) {
+        g_cam0_data = d;
+        int cidx = -1, ccnt = 0;
+        if (range((uint64_t)cam + 0x20, 0x14)) {
+            const int i = (int)r32(cam + 0x20 + 0xC), n = (int)r32(cam + 0x20 + 4);
+            if (n >= 1 && n <= 32 && i >= 0 && i <= 64) { cidx = i; ccnt = n; }
+        }
+        gt6_perf_ctx_note_camera(r32(d + 0x738C), cidx, ccnt, r32(d + 0x73A0 + 0x38));
+    }
 }
 /* Site 0x008D1278 (PassAddLight::render, the list just rebuilt, before its sort): r3 = the list, + 4 / + 8 = the begin / end
  * of {light, float priority} pairs. */
 static void addlight_pick(ppu_context* c) {
     static const int mode = [] { const char* e = getenv("GT6_LOOKBACK_LIGHTS"); return e && *e ? atoi(e) : 1; }();
     static const uint32_t lookBits = [] { const char* e = getenv("GT6_LOOKBACK_BITS"); return e && *e ? (uint32_t)strtoul(e, nullptr, 0) : 6u; }();
-    if (mode == 0 || !g_cam0_data) return;
     const uint32_t list = (uint32_t)c->gpr[3];
     if (!range((uint64_t)list + 4, 8)) return;
     const uint32_t b = r32(list + 4), e = r32(list + 8);
     if (!b || e < b || e - b > 8u * 64u || !range((uint64_t)b, e - b + 4, true)) return;
     const int n = (int)((e - b) / 8);
+    {
+        gt6_perf_ctx_car_t pcars[32];
+        int pcnt = 0;
+        for (int j = 0; j < n && pcnt < 32; ++j) {
+            const uint32_t L = r32(b + 8 * j);
+            if (!range((uint64_t)L, 8) || r32(L) != 0x01594378u) continue;
+            const uint32_t im = r32(L + 4);
+            if (!range((uint64_t)im + 0xCD0, 0x10) || !range((uint64_t)im + 0x1900, 4)) continue;
+            pcars[pcnt].x = rf32(im + 0xCD0);
+            pcars[pcnt].y = -rf32(im + 0xCD8);
+            pcars[pcnt].vx = 0.0f;
+            pcars[pcnt].vy = 0.0f;
+            pcars[pcnt].is_player = (r32(im + 0x1900) >> 24) != 0 ? 1 : 0;
+            ++pcnt;
+        }
+        if (pcnt > 0) gt6_perf_ctx_note_render_cars(pcars, pcnt);
+    }
+    if (mode == 0 || !g_cam0_data) return;
     /* my car: the entry whose Impl + 0x1900 is set (the camera target); its way of travel from its place over ~0.2 s */
     float px = 0, pz = 0; bool have = false;
     for (int j = 0; j < n; ++j) {
@@ -638,6 +664,26 @@ extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
             }
         }
         return;
+    }
+    if (site == 0x00C063D4) {
+        const uint32_t input = (uint32_t)c->gpr[4];
+        const int32_t input_len = (int32_t)c->gpr[5];
+        char sq[256];
+        size_t slen = 0;
+        if (input_len > 0 && (uint32_t)input_len < SQL_CAP && range(input, (uint32_t)input_len)) {
+            const char* p = (const char*)vm_base + input;
+            const size_t cap = (uint32_t)input_len < sizeof(sq) - 1 ? (size_t)input_len : sizeof(sq) - 1;
+            const char* nul = (const char*)memchr(p, 0, cap);
+            slen = nul ? (size_t)(nul - p) : cap;
+            memcpy(sq, p, slen); sq[slen] = '\0';
+        } else if (input_len < 0) {
+            std::string tmp;
+            if (read_cstr(input, sizeof(sq) - 1, tmp)) {
+                slen = tmp.size();
+                memcpy(sq, tmp.data(), slen); sq[slen] = '\0';
+            }
+        }
+        if (slen >= 10) gt6_perf_ctx_note_sql(sq);
     }
     if (!active()) return;
     switch (site) {

@@ -21,6 +21,8 @@
 #include <exception>
 #include "ppu_recomp.h"
 #include "gt6_trainer.h"
+#define GT6_PERF_CTX_IMPLEMENTATION
+#include "gt6_perf_ctx.h"
 extern "C" void gt6_menu_install(void);
 
 #include "win32_compat.h"
@@ -53,6 +55,10 @@ void     ppu_report_guest_lrs(void);          /* every guest thread's lr/r3/sp *
 void     ps3_fiber_contexts_report(void);     /* cellFiber.c: active fiber stacks */
 extern void (*g_ppu_fs_open_hook)(const char* guest_path);
 void     cellfs_check_baked_pdipfs_mod(const char* guest_path);
+static void gt6_fs_open_combined_hook(const char* guest_path) {
+    cellfs_check_baked_pdipfs_mod(guest_path);
+    gt6_perf_ctx_note_fs_path(guest_path);
+}
 extern "C++" void ps3_sampler_start(void);    /* PS3_SAMPLE profiler; C++ linkage in ppu_loader.cpp */
 int      ppu_run(uint32_t entry_opd, uint32_t stack_top);
 
@@ -812,12 +818,21 @@ static DWORD WINAPI frame_clock(LPVOID)
                   unsigned fn = 0; const unsigned long long fw = s_rsx_live ? rsx_live_draw_fence_wait_us(&fn) : 0;
                   static LONG vbt_t0 = 0;
                   const LONG vbt_n = s_vbt_ticks, vbt_gap = InterlockedExchange(&s_vbt_maxgap_us, 0);
+                  const double perf_t = ps3_qpc_us() / 1e6;
+                  const double perf_fps = (double)(f - perf_f0) * qpf.QuadPart / (now - perf_last);
+                  const unsigned perf_draws = last_draws();
+                  const double perf_gpu_ms = (fw - fw0) / 1000.0;
+                  const double perf_kick_ms = g_kick_wait_us / 1000.0;
+                  const double perf_sema_ms = g_sema_wait_us / 1000.0;
+                  const double perf_busy_ms = g_fifo_busy_us / 1000.0;
                   fprintf(stderr, "[perf] t=%.1f fps=%.2f draws=%u present=%.1f/%.1fms wait: gpu=%.0fms/%u kick=%.0fms vbl=%ld/%.1fms sema=%.0fms busy=%.0fms\n",
-                          ps3_qpc_us() / 1e6, (double)(f - perf_f0) * qpf.QuadPart / (now - perf_last), last_draws(),
+                          perf_t, perf_fps, perf_draws,
                           g_present_n ? g_present_sum_us / 1000.0 / g_present_n : 0.0, g_present_max_us / 1000.0,
-                          (fw - fw0) / 1000.0, fn - fn0, g_kick_wait_us / 1000.0,
+                          perf_gpu_ms, fn - fn0, perf_kick_ms,
                           (long)(vbt_n - vbt_t0), vbt_gap / 1000.0,
-                          g_sema_wait_us / 1000.0, g_fifo_busy_us / 1000.0);
+                          perf_sema_ms, perf_busy_ms);
+                  gt6_perf_ctx_on_perf(perf_t, perf_fps, perf_draws,
+                                       perf_busy_ms, perf_kick_ms, perf_gpu_ms, perf_sema_ms);
                   g_sema_wait_us = 0; g_fifo_busy_us = 0;
                   /* Diagnostic A/B scheduling retains report-count semantics.
                    * Production channel blocking uses elapsed time above. */
@@ -947,6 +962,7 @@ static DWORD WINAPI frame_clock(LPVOID)
               } }
             if (pump_rc != 0) {
                 rsx_ok = 0;
+                gt6_perf_ctx_dump_summary();
                 ps3_host_quit("window closed");
                 continue;
             }
@@ -1525,7 +1541,7 @@ int main(int argc, char** argv)
     ppu_hle_init();          /* firmware import NID -> HLE handlers */
     ppu_sysprx_register();   /* boot-critical CRT */
     ppu_fs_register();       /* cellFs over the game directory */
-    if (!g_ppu_fs_open_hook) g_ppu_fs_open_hook = cellfs_check_baked_pdipfs_mod;
+    if (!g_ppu_fs_open_hook) g_ppu_fs_open_hook = gt6_fs_open_combined_hook;
     lv2_init_syscalls();     /* the lv2 syscall table */
     gt6_install();           /* GT6: syscalls and hooks on top of the tables above */
     gt6_trainer_init();      /* Optional trainer bridge; incompatible images fail closed. */
@@ -1565,6 +1581,7 @@ int main(int argc, char** argv)
     g_ppu_main_stack_size = STACK_SIZE;
 
     int rc = ppu_run(entry, STACK_TOP);
+    gt6_perf_ctx_dump_summary();
     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
     return g_sys_process_exit_called ? (int)g_sys_process_exit_code : 0;
 }
