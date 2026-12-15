@@ -224,7 +224,12 @@ namespace GT6Launcher
                     string target = Path.Combine(active, file.Substring(mod.Root.Length + 1));
                     Directory.CreateDirectory(Path.GetDirectoryName(target));
                     if (File.Exists(target))
+                    {
+                        FileAttributes attrs = File.GetAttributes(target);
+                        if ((attrs & FileAttributes.ReadOnly) != 0)
+                            File.SetAttributes(target, attrs & ~FileAttributes.ReadOnly);
                         File.Delete(target);
+                    }
                     if (!CreateHardLink(target, file, IntPtr.Zero))
                         File.Copy(file, target);
                 }

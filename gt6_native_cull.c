@@ -35,6 +35,7 @@
  * Switch: on by default, GT6_NATIVE_CULL=0 off; GT6_AB name "cull" (bit 0x80, main.cpp). Measured 2026-11-28 in two
  * in-run A/Bs (16-car race, 240 s, 8 s phases): -0.88 ms a frame +- 0.46 (-4.5 %) and -0.92 +- 0.51 (-4.8 %).
  */
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,9 +90,16 @@ static inline int span_overlap(uint32_t alo, uint32_t ahi, uint32_t blo, uint32_
 static uint8_t s_pack[16][32];
 static __m128i s_pa[16][2], s_pb[16][2], s_rot[16];
 static __m128i s_dc0[NC_WMAX + 1][8][3], s_dc1[NC_WMAX + 1][8][3], s_dsh[NC_WMAX + 1][8][3];
-static volatile int s_tables;
+static atomic_int s_tables = 0; /* 0 = uninit, 1 = building, 2 = ready */
 static void make_tables(void)
 {
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&s_tables, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        while (atomic_load_explicit(&s_tables, memory_order_acquire) != 2)
+            _mm_pause();
+        return;
+    }
     for (unsigned m = 0; m < 16; ++m) {
         const unsigned n = (unsigned)__builtin_popcount(m);
         unsigned at = 32u - 6u * n;
@@ -137,7 +145,7 @@ static void make_tables(void)
                 memcpy(&s_dc1[w][b0][k], c1, 16);
                 memcpy(&s_dsh[w][b0][k], sh, 16);
             }
-    s_tables = 1;
+    atomic_store_explicit(&s_tables, 2, memory_order_release);
 }
 
 static inline __m128 xr_pos0(__m128 s)
@@ -182,7 +190,7 @@ int gt6_native_cull_13d20(spu_context* ctx)
     if (groups == 0 || groups > 65536u)
         return nc_refused(5);
     uint8_t* const ls = ctx->ls;
-    if (!s_tables)
+    if (atomic_load_explicit(&s_tables, memory_order_acquire) != 2)
         make_tables();
     if (memcmp(ls + 0x162E0, k_162E0, 16) || memcmp(ls + 0x165A0, k_165A0, 32) || memcmp(ls + 0x169E0, k_169E0, 48))
         return nc_refused(6);

@@ -1,0 +1,1462 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -2423,8 +2423,23 @@
+     if (!enabled) return;
+     ds3_sixaxis_pressure sample;
+ #if PAD_BACKEND_SDL2
++    static SDL_JoystickID instance[PAD_MAX_HOST_PORTS];
++    static u8 attached[PAD_MAX_HOST_PORTS];
+     int controllers = 0;
+-    for (int k=0; k<PAD_MAX_HOST_PORTS; ++k) controllers += s_sdl_ds3[k];
++    for (int k=0; k<PAD_MAX_HOST_PORTS; ++k) {
++        /* SDL and HID have independent lifetimes. A newly arrived pad
++         * must not inherit the previous device's handle or probe delay. */
++        const u8 ds3 = s_sdl_ds3[k];
++        if (attached[k] != ds3 || (ds3 && instance[k] != s_sdl_ids[k])) {
++            ds3_hid_reader* r = &s_ds3_reader[k];
++            if (r->handle) CloseHandle(r->handle);
++            r->handle = NULL;
++            r->next_probe = ds3 ? 0 : now + 350;
++            attached[k] = ds3;
++            instance[k] = s_sdl_ids[k];
++        }
++        controllers += ds3;
++    }
+     if (controllers) {
+         for (int k=0; k<PAD_MAX_HOST_PORTS; ++k) {
+             SDL_GameController* gc = s_sdl_controllers[k];
+diff --git a/libs/input/ds3_sixaxis_hid.h b/libs/input/ds3_sixaxis_hid.h
+--- a/libs/input/ds3_sixaxis_hid.h
++++ b/libs/input/ds3_sixaxis_hid.h
+@@ -15,9 +15,13 @@
+ 
+ /* Relative to the first button byte. Reject shifted frames before changing
+  * any caller state. Pair pressure and digital bits from the same sample. */
++static inline int ds3_sixaxis_layout_valid(const uint8_t* b)
++{
++    return !b[3] && !b[8] && !b[9] && !b[10] && !b[11];
++}
+ static inline int ds3_sixaxis_buttons(const uint8_t* b, ds3_sixaxis_pressure* out)
+ {
+-    if (!out || b[3] || b[8] || b[9] || b[10] || b[11]) return 0;
++    if (!out || !ds3_sixaxis_layout_valid(b)) return 0;
+     const uint16_t buttons = (uint16_t)(b[0] | ((unsigned)b[1] << 8));
+     const uint8_t* p = b + 12;
+ #define DS3_VALUE(j) ((buttons & (1u << ((j) + 4))) ? p[j] : 0)
+@@ -48,6 +52,11 @@
+ {
+     if (!buf || len < 49 || buf[0] != id || (id != 0xf2 && id != 0 && id != 1)) return 0;
+     if (len >= 50 && buf[1] == 1 && buf[2] == 0) return 15;
++    /* Report ID 1 followed by the complete 49-byte SXS payload. A
++     * padded raw frame can also have 0x3f buttons: try the ordinary
++     * layout if the shifted reserved bytes do not validate. */
++    if (len >= 50 && id == 1 && !buf[1] && buf[2] == 0x3f &&
++        ds3_sixaxis_layout_valid(buf + 3)) return 15;
+     if ((id == 1 && buf[1] == 0) || (id == 0 && buf[1] == 0x3f)) return 14;
+     return 0;
+ }
+@@ -206,11 +215,13 @@
+         if ((!path || !_stricmp(path, r->path)) && ds3_sixaxis_read(r, r->selector, out, 0)) return 1;
+         CloseHandle(r->handle);
+         r->handle = NULL;
+-        r->next_probe = now + 2000;
++        r->next_probe = now + 350;
+         return 0;
+     }
+     if (now < r->next_probe) return 0;
+-    r->next_probe = now + 2000;
++    /* Native-only readers get no SDL arrival event. Bound their retry
++     * delay without enumerating HID interfaces on every pad poll. */
++    r->next_probe = now + (path ? 2000 : 350);
+     return ds3_sixaxis_probe(r, path, out);
+ }
+ #endif
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1368,7 +1368,7 @@
+             !getenv("LD_ALIAS_PICK") && !getenv("LD_UVDBG") && !getenv("LD_SHOWROOM_BINDS") &&
+             !getenv("LD_SHOWROOM_STEPS") && !getenv("LD_PS1_BUF0") && !getenv("LD_ZETA_TEX_LOG") &&
+             !getenv("LD_PSO_LINEAR") && !getenv("LD_PSO_RAW_STATE") && !getenv("LD_BIAS_EXACT") &&
+-            !getenv("RSX_FP_CTRL_AUTO") && !getenv("LD_FRAMEBUFFER_SRGB") && !getenv("LD_USER_CLIP") &&
++            !getenv("RSX_FP_CTRL_AUTO") && !getenv("LD_USER_CLIP") &&
+             !getenv("LD_DEPTH_UNNORM_DYNAMIC") && !getenv("LD_VTEX_TRACE");
+     }
+     return on;
+@@ -7090,10 +7090,11 @@
+ 
+     /* Lazy mirror: a texture about to be read from guest memory that a render target has not been copied into yet
+      * gets that copy first (ld_mirror_sync_range). Two compares when nothing of the kind is near the texture. */
+-    if (g_ld_mirror_pending && t->location < 2u && t->offset < g_ld_mirror_hi[t->location] &&
+-        (u64)t->offset + (64u << 20) > g_ld_mirror_lo[t->location]) {
++    if (g_ld_mirror_pending && t->location < 2u && t->offset < g_ld_mirror_hi[t->location]) {
+         const u32 sp = texture_source_span(t);
+-        if (sp) ld_mirror_sync_range(t->location, t->offset, t->offset + sp);
++        const u64 end = (u64)t->offset + sp;
++        if (sp && end > g_ld_mirror_lo[t->location])
++            ld_mirror_sync_range(t->location, t->offset, end > UINT32_MAX ? UINT32_MAX : (u32)end);
+     }
+     /* A 3D texture is another object than a 2D one with the same first slice. */
+     const u32 volume = (t->dimension == 3 && !t->cubemap) ? (t->depth ? t->depth : 1u) : 0u;
+@@ -8841,6 +8842,29 @@
+     if (dst) ld_surface_download(s, gx0, gy0, w, h, dst, s->pitch);
+     g_ld_mirror_syncs++;
+ }
++/* Use the same half-open row test for both a memo probe and its slow path.
++ * A request wholly within row padding does not consume dirty pixels. */
++static int ld_mirror_intersects(const surface_t* s, u32 location, u32 lo, u64 hi)
++{
++    if (s->gx1 <= s->gx0 || s->gy1 <= s->gy0 || s->location != location || !s->pitch) return 0;
++    const u32 bpp = ld_surface_bpp(s);
++    const u64 a = s->offset + (u64)s->gy0 * s->pitch + (u64)s->gx0 * bpp;
++    const u64 b = s->offset + (u64)(s->gy1 - 1u) * s->pitch + (u64)s->gx1 * bpp;
++    if (a >= hi || b <= lo) return 0;
++    if (lo <= a) return 1;
++    const u32 in_row = (u32)((lo - a) % s->pitch);
++    return in_row < (s->gx1 - s->gx0) * bpp || hi - lo > s->pitch - in_row;
++}
++static int ld_mirror_overlap(u32 loc, u32 lo, u32 size)
++{
++    if (!g_ld_mirror_pending) return 0;
++    if (!size || loc > 1u) return 1;
++    const u64 hi = (u64)lo + size;
++    if (lo >= g_ld_mirror_hi[loc] || hi <= g_ld_mirror_lo[loc]) return 0;
++    for (u32 i = 0; i < g.n_surfaces; ++i)
++        if (ld_mirror_intersects(&g.surfaces[i], loc, lo, hi)) return 1;
++    return 0;
++}
+ /* Guest bytes [lo, hi) of a location are about to be read as they are. */
+ static void ld_mirror_sync_range(u32 location, u32 lo, u32 hi)
+ {
+@@ -8848,17 +8872,7 @@
+     int any = 0;
+     for (u32 i = 0; i < g.n_surfaces; i++) {
+         surface_t* s = &g.surfaces[i];
+-        if (s->gx1 <= s->gx0 || s->gy1 <= s->gy0 || s->location != location || !s->pitch) continue;
+-        const u32 bpp = ld_surface_bpp(s);
+-        const u32 a = s->offset + s->gy0 * s->pitch + s->gx0 * bpp;
+-        const u32 b = s->offset + (s->gy1 - 1u) * s->pitch + s->gx1 * bpp;
+-        if (a >= hi || b <= lo) continue;
+-        /* The span from first to last pixel includes the gaps between rows. */
+-        if (lo > a) {
+-            const u32 in_row = (lo - a) % s->pitch;
+-            if (in_row >= (s->gx1 - s->gx0) * bpp && hi - lo <= s->pitch - in_row)
+-                continue;
+-        }
++        if (!ld_mirror_intersects(s, location, lo, hi)) continue;
+         static u32 said;
+         if (said < 24u) {
+             said++;
+@@ -21439,6 +21453,7 @@
+ typedef struct {
+     ld_unit_tex value;
+     u32 words[8];
++    u32 span; /* validated source length, including mip levels */
+ } ld_bind_entry;
+ /* Keep four ways for alternate views of a page. Partition by the
+  * guest address so a short cycle of distinct cars cannot evict every
+@@ -21466,7 +21481,7 @@
+ }
+ static int ld_unit_matches(const ld_unit_tex* t, const ld_unit_key* k, u32 depth)
+ {
+-    return t->valid && !depth && !g_ld_mirror_pending && t->smp < SMP_TRANSIENT_BASE &&
++    return t->valid && !depth && t->smp < SMP_TRANSIENT_BASE &&
+         t->index < g.n_textures && g.textures[t->index].tex && !memcmp(&t->key, k, sizeof(*k));
+ }
+ /* Reject any upload sharing a 64 KiB region with a possible host
+@@ -21484,7 +21499,7 @@
+     if (end > 65535u) end = 65535u;
+     for (u32 i = start; i <= end; ++i) g_ld_bind_alias.bits[loc][i >> 6] |= 1ull << (i & 63);
+ }
+-static int ld_bind_clear_span(const rsx_dsp_texture* t)
++static u32 ld_bind_clear_span(const rsx_dsp_texture* t)
+ {
+     if (g_ld_bind_alias.generation != g_ld_surface_table_gen ||
+         g_ld_bind_alias.colors != g.n_surfaces || g_ld_bind_alias.depths != g.n_zdepths) {
+@@ -21508,11 +21523,11 @@
+     const u32 last = (t->offset + bytes - 1u) >> 16;
+     for (u32 i = t->offset >> 16; i <= last; ++i)
+         if (g_ld_bind_alias.bits[t->location][i >> 6] & (1ull << (i & 63))) return 0;
+-    return 1;
++    return bytes;
+ }
+ static const ld_unit_tex* ld_bind_find(u32 u, const ld_unit_key* k, u32 dynamic_uv)
+ {
+-    if (!ld_bind_memo_on() || dynamic_uv || g_ld_mirror_pending) return NULL;
++    if (!ld_bind_memo_on() || dynamic_uv) return NULL;
+     const u32* regs = &g.rsx.regs[0x1a00/4 + 8u*u];
+     /* Compare the actual CONTROL3 snapshot in k, not a dirty counter.
+      * A stale caller key must miss even if all eight inline words match. */
+@@ -21526,6 +21541,10 @@
+         const ld_bind_entry* e = &set->way[i];
+         if (!ld_unit_matches(&e->value, k, dynamic_uv) ||
+             memcmp(e->words, regs, sizeof e->words)) continue;
++        if (g_ld_mirror_pending) {
++            const texcache_t* tex = &g.textures[e->value.index];
++            if (ld_mirror_overlap(tex->location, tex->offset, e->span)) return NULL;
++        }
+         if (k->ww != g_ww_gen || k->fifo != __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE) ||
+             (__atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE) & 1u)) return NULL;
+         if (n) set->recent = i;
+@@ -21536,15 +21555,18 @@
+ static void ld_bind_store(u32 u, const rsx_dsp_texture* t, const ld_unit_tex* value)
+ {
+     if (!ld_bind_memo_on() || t->cubemap || t->dimension != 2u || t->width < 2u || t->height < 2u ||
+-        ld_tex_reads_depth(t->format) || g_ld_mirror_pending || g.surface_key_index_failed ||
++        ld_tex_reads_depth(t->format) || g.surface_key_index_failed ||
+         value->smp >= SMP_TRANSIENT_BASE || value->index >= g.n_textures ||
+         !g.textures[value->index].tex || value->key.views != g_ld_bind_srv_gen ||
+-        value->key.textures != g_ld_tex_cache_gen || !ld_bind_clear_span(t)) return;
++        value->key.textures != g_ld_tex_cache_gen) return;
++    const u32 span = ld_bind_clear_span(t);
++    if (!span || ld_mirror_overlap(t->location, t->offset, span)) return;
+     const u32* regs = &g.rsx.regs[0x1a00/4 + 8u*u];
+     ld_bind_set* set = ld_bind_bucket(u, regs[0]);
+     const u32 i = set->next++ & 3u;
+     ld_bind_entry* e = &set->way[i];
+     e->value = *value;
++    e->span = span;
+ 
+     memcpy(e->words, regs, sizeof e->words);
+     set->tag[i] = regs[0] ^ regs[4];
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -867,10 +867,30 @@
+                       int v = e ? atoi(e) : 0; s_at = e ? (v > 1 ? v : 40) : 0; }
+       if (s_at) { static int _a=0; if (PS3_LOG_FIRST(_a, s_at))
+         fprintf(stderr, "[atom] cmd=0x%02X ea=0x%08X (img=%d)\n", cmd, ea, ctx->image_id); } }
++    mfc_ea_guard guard;
++
++    /* Guard atomic line ops against an uncommitted/garbage EA (e.g. a SPURS
++     * policy computing a lock-line address from an incomplete instance context).
++     * Same rationale as the DMA EA guard: a bad guest atomic must not segfault
++     * the host. GETLLAR returns a zeroed line (no reservation); PUTLLC fails. */
++    if (!mfc_ea_pin(ea, MFC_ATOMIC_LINE, &guard)) {
++        static int s_w = 0;
++        if (PS3_LOG_FIRST(s_w, 16))
++            fprintf(stderr, "[spu-atomic] cmd=0x%X ea=0x%08X pc=0x%05X img=%d uncommitted -- skipped\n",
++                    cmd, ea, (uint32_t)ctx->pc & SPU_LS_MASK, ctx->image_id);
++        if (cmd == MFC_GETLLAR_CMD) {
++            memset(ls, 0, MFC_ATOMIC_LINE);
++            spu_ls_code_store_check(ctx, (uint32_t)(ls - ctx->ls), MFC_ATOMIC_LINE);
++            ctx->resv_ea = ea; ctx->resv_valid = 0; ctx->atomic_stat = 4;
++        } else {
++            ctx->atomic_stat = 1;   /* PUTLLC failure (line "moved") */
++        }
++        return 1;
++    }
+     /* cri task (img22) atomic on the taskset: dump the loaded bitset line so we can
+      * see if the task reads MY taskset (0x4005E000) with my READY bit, or elsewhere. */
+     { static int s_ct=-1; if(s_ct<0) s_ct=getenv("SPU_ATOMTRACE")?1:0;
+-      if(s_ct && ctx->image_id==22 && cmd==0xD0 && mfc_ea_range_committed(ea,16)) {
++      if(s_ct && ctx->image_id==22 && cmd==0xD0) {
+         static int _c=0; if(PS3_LOG_FIRST(_c, 24)){
+           uint8_t* m=vm_base+ea;
+           #define BW(o) (((uint32_t)m[o]<<24)|((uint32_t)m[o+1]<<16)|((uint32_t)m[o+2]<<8)|m[o+3])
+@@ -893,25 +913,6 @@
+             #undef TW
+         }
+       } }
+-
+-    /* Guard atomic line ops against an uncommitted/garbage EA (e.g. a SPURS
+-     * policy computing a lock-line address from an incomplete instance context).
+-     * Same rationale as the DMA EA guard: a bad guest atomic must not segfault
+-     * the host. GETLLAR returns a zeroed line (no reservation); PUTLLC fails. */
+-    if (!mfc_ea_range_committed(ea, MFC_ATOMIC_LINE)) {
+-        static int s_w = 0;
+-        if (PS3_LOG_FIRST(s_w, 16))
+-            fprintf(stderr, "[spu-atomic] cmd=0x%X ea=0x%08X pc=0x%05X img=%d uncommitted -- skipped\n",
+-                    cmd, ea, (uint32_t)ctx->pc & SPU_LS_MASK, ctx->image_id);
+-        if (cmd == MFC_GETLLAR_CMD) {
+-            memset(ls, 0, MFC_ATOMIC_LINE);
+-            spu_ls_code_store_check(ctx, (uint32_t)(ls - ctx->ls), MFC_ATOMIC_LINE);
+-            ctx->resv_ea = ea; ctx->resv_valid = 0; ctx->atomic_stat = 4;
+-        } else {
+-            ctx->atomic_stat = 1;   /* PUTLLC failure (line "moved") */
+-        }
+-        return 1;
+-    }
+ 
+     spu_atom_rec* const ring_rec = spu_atom_ring_add(ctx, cmd, ea, mem, ls);   /* SPU_ATOM_RING */
+ 
+@@ -1106,6 +1107,7 @@
+                   fflush(stderr);
+               }
+           } }
++        mfc_ea_release(&guard);
+         return 1;
+ 
+     case MFC_PUTLLC_CMD:
+@@ -1209,6 +1211,7 @@
+         __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE); /* reservation consumed */
+         spu_coh_live_end(ctx);                         /* [GT6 0166] its live-holder count ends here */
+         if (!d1_nores) spu_lockline_unlock();
++        mfc_ea_release(&guard);
+         if (ctx->atomic_stat == 0) {
+             spu_taskset_line_committed(ea & ~127u);
+             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
+@@ -1230,11 +1233,13 @@
+         __atomic_store_n(&ctx->resv_valid, 0, __ATOMIC_RELEASE); ctx->atomic_stat = 2; /* PUTLLUC complete */
+         spu_coh_live_end(ctx);                         /* [GT6 0166] its live-holder count ends here */
+         spu_lockline_unlock();
++        mfc_ea_release(&guard);
+         spu_taskset_line_committed(ea & ~127u);
+         if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
+         return 1;
+ 
+     default:
++        mfc_ea_release(&guard);
+         return 0;
+     }
+ }
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -64,60 +64,138 @@
+     return spu_coh_lines_reserved(bits, lo, hi);
+ }
+ 
+-/* Guard against a guest DMA whose effective address lands in reserved-but-
+- * uncommitted guest memory (the 4 GB VM is MEM_RESERVE; only main mem / RSX /
+- * SPU / lv2-heap / stack pages are committed). A garbage EA must be treated
+- * as a failed DMA, NOT crash the host emulator with an access violation.
+- * Queries the page state and demand-commits on first touch; the whole
+- * [ea, ea+size) range must be committed and accessible.
+- * Returns 1 if the range is safe to memcpy. */
++#include "spu_mmapper_dma.h"
++
++/* A reader pins every page in the possible pager window, including
++ * ordinary pages before notification is enabled. The writer closes
++ * admission and drains these pins before changing any backing bytes.
++ * Outside the mapper window keep the ordinary bitmap-only fast path. */
++typedef struct mfc_ea_guard {
++    uint32_t first, count;
++#ifdef _WIN32
++    uint32_t* slot;
++#endif
++ } mfc_ea_guard;
++
++static inline void mfc_ea_release(mfc_ea_guard* guard)
++{
++#ifdef _WIN32
++    if (guard->slot) {
++        __atomic_store_n(guard->slot, 0, __ATOMIC_RELEASE);
++        return;
++    }
++    while (guard->count) {
++        const uint32_t index = guard->first + --guard->count;
++        __atomic_fetch_sub(&g_spu_mm_page[index], 1u, __ATOMIC_RELEASE);
++    }
++#else
++    (void)guard;
++#endif
++}
++
++static inline int mfc_ea_pin(uint64_t ea, uint32_t size, mfc_ea_guard* guard)
++{
++    extern uint8_t g_vm_page_bitmap[65536 / 8];
++    const uint32_t e = (uint32_t)ea;
++    if (!size || !vm_base || size - 1u > UINT32_MAX - e) return 0;
++    const uint32_t last = (e + size - 1u) >> 16;
++#ifdef _WIN32
++retry:
++    guard->slot = NULL;
++    /* The common case publishes the entire range in one cache line
++     * private to this transfer. On a hash collision (including nested
++     * transfers) fall back to counted page pins, never a shared lock.
++     * SC publication before checking BUSY pairs with the writer's SC
++     * close before scanning. They cannot both miss each other. */
++    if (last >= SPU_MM_FIRST && (e >> 16) < SPU_MM_END) {
++        const uint32_t i = (GetCurrentThreadId() >> 2) & (SPU_MM_SLOTS - 1u);
++        for (unsigned n = 0; n < 4; ++n) {
++            uint32_t* slot = &g_spu_mm_active[(i + n) & (SPU_MM_SLOTS - 1u)].span;
++            uint32_t empty = 0;
++            if (__atomic_compare_exchange_n(slot, &empty, (last << 16) | (e >> 16),
++                                            0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) {
++                guard->slot = slot;
++                break;
++            }
++        }
++    }
++    guard->first = (e >> 16) < SPU_MM_FIRST ? 0 : (e >> 16) - SPU_MM_FIRST;
++#endif
++    guard->count = 0;
++    for (uint32_t pg = e >> 16; pg <= last; ++pg) {
++        uint8_t* p = vm_base + ((uintptr_t)pg << 16);
++        MEMORY_BASIC_INFORMATION mbi;
++#ifdef _WIN32
++        if (pg - SPU_MM_FIRST < SPU_MM_END - SPU_MM_FIRST) {
++            uint32_t* gate = &g_spu_mm_page[pg - SPU_MM_FIRST];
++            uint32_t state = __atomic_load_n(gate, __ATOMIC_SEQ_CST);
++            for (;;) {
++                if (state & SPU_MM_DENY) goto reject;
++                if (state & (SPU_MM_BUSY | SPU_MM_HOLE)) {
++                    /* Never wait for a fault with an earlier page pinned.
++                     * The pager may need to recycle that same block. */
++                    mfc_ea_release(guard);
++                    if (!VirtualQuery(p, &mbi, sizeof mbi)) return 0;
++                    if (state & SPU_MM_BUSY) {
++                        while (__atomic_load_n(gate, __ATOMIC_ACQUIRE) & SPU_MM_BUSY) SwitchToThread();
++                        goto retry;
++                    }
++                    if (mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) return 0;
++                    extern int ps3_mmapper_page_fault(uint32_t, int);
++                    if (!ps3_mmapper_page_fault(pg << 16, 0)) return 0;
++                    goto retry;
++                }
++                if (guard->slot) break;
++                if ((state & SPU_MM_REFS) == SPU_MM_REFS) goto reject;
++                if (__atomic_compare_exchange_n(gate, &state, state + 1u, 0,
++                                                __ATOMIC_ACQUIRE, __ATOMIC_ACQUIRE)) break;
++            }
++            if (!guard->slot) ++guard->count;
++            if (state & SPU_MM_LIVE) continue;
++        }
++#endif
++        const uint8_t bit = (uint8_t)(1u << (pg & 7));
++        uint8_t* flags = &g_vm_page_bitmap[pg >> 3];
++        if (__atomic_load_n(flags, __ATOMIC_ACQUIRE) & bit) continue;
++        if (!VirtualQuery(p, &mbi, sizeof mbi)) goto reject;
++        if (mbi.State != MEM_COMMIT) {
++            /* Windows notification pages are handled above. An ordinary
++             * pinned page cannot become managed until the guard is gone. */
++            if (!VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE)) goto reject;
++            if (!VirtualQuery(p, &mbi, sizeof mbi)) goto reject;
++        }
++        if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD))) goto reject;
++#ifdef _WIN32
++        /* A 4 KiB protection split must not bless the entire 64 KiB. */
++        if ((uintptr_t)mbi.BaseAddress + mbi.RegionSize < (uintptr_t)p + 0x10000u) {
++            /* Static VM fixtures and copy-on-write regions can split
++             * valid pages. Check this request only and leave it cold. */
++            uintptr_t cursor = (uintptr_t)p + (pg == (e >> 16) ? (e & 65535u) : 0);
++            const uintptr_t end = (uintptr_t)p + (pg == last ? ((e + size - 1u) & 65535u) + 1u : 65536u);
++            while (cursor < end) {
++                if (!VirtualQuery((const void*)cursor, &mbi, sizeof mbi) || mbi.State != MEM_COMMIT ||
++                    (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS))) goto reject;
++                const uintptr_t next = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
++                if (next <= cursor) goto reject;
++                cursor = next;
++            }
++            continue;
++        }
++#endif
++        __atomic_fetch_or(flags, bit, __ATOMIC_RELEASE);
++    }
++    return 1;
++reject:
++    mfc_ea_release(guard);
++    return 0;
++}
++
++/* A point-in-time probe only. Every actual transfer keeps its guard. */
+ static inline int mfc_ea_range_committed(uint64_t ea, uint32_t size)
+ {
+-    /* The VM reserves the full 32-bit guest space but only commits specific
+-     * regions (main mem, stack, RSX). A DMA to an uncommitted page must
+-     * commit it on demand rather than crash. A bitmap caches the per-64K-page
+-     * committed state so the steady-state cost is two bit tests; only a first
+-     * touch per page pays the VirtualQuery syscall. */
+-    uint32_t e = (uint32_t)ea;
+-    if (size == 0) return 0;
+-    if ((uint64_t)e + (uint64_t)size > 0x100000000ull) return 0;   /* past 4 GB */
+-    if (!vm_base) return 0;
+-    /* Committed-page bitmap as a self-healing CACHE of VirtualQuery. The
+-     * demand-commit fault handler seeds it, but regions the host commits
+-     * directly (the D3D12 backend's VRAM window never faults) start unseeded
+-     * -- treating the bitmap as authoritative rejected every Bink decode DMA
+-     * (green movie). On a miss, fall back to ONE VirtualQuery and remember
+-     * the answer: first touch per 64K page pays the syscall, steady state is
+-     * two bit tests. (The all-syscall version was 94 CPU-s per 50 s run.) */
+-    { extern uint8_t g_vm_page_bitmap[65536 / 8];
+-      uint32_t last = e + size - 1;
+-      uint32_t pg[2] = { e >> 16, last >> 16 };
+-      for (int i = 0; i < (pg[0] == pg[1] ? 1 : 2); i++) {
+-          if ((g_vm_page_bitmap[pg[i] >> 3] >> (pg[i] & 7)) & 1) continue;
+-          MEMORY_BASIC_INFORMATION mbi;
+-          uint8_t* p = vm_base + ((uintptr_t)pg[i] << 16);
+-          if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return 0;
+-          /* A page the title pages itself (sys_mmapper page-fault notification, sys_memory.c) has to be brought
+-           * in by the title's pager, as for a PPU access: committing it here handed the SPU a page of zeros
+-           * (Gran Turismo 6 reads its databases through such a window, and the job that decodes them is an SPU
+-           * job). Such a page is not remembered in the bitmap: the pager takes it away again. */
+-          int paged = 0;
+-          while (mbi.State != MEM_COMMIT) {
+-              extern int ps3_mmapper_page_fault(uint32_t addr, int writing);
+-              if (ps3_mmapper_page_fault((uint32_t)pg[i] << 16, 0)) {
+-                  paged = 1;
+-                  if (VirtualQuery(p, &mbi, sizeof mbi) == 0) return 0;
+-                  continue;                                  /* mapped now, or the pager was busy: look again */
+-              }
+-              if (!VirtualAlloc(p, 0x10000, MEM_COMMIT, PAGE_READWRITE)) return 0;
+-              break;
+-          }
+-          if (mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)))
+-              return 0;
+-          if (paged) continue;
+-          g_vm_page_bitmap[pg[i] >> 3] |= (uint8_t)(1u << (pg[i] & 7));
+-      }
+-    }
++    mfc_ea_guard guard;
++    if (!mfc_ea_pin(ea, size, &guard)) return 0;
++    mfc_ea_release(&guard);
+     return 1;
+ }
+ 
+@@ -216,6 +294,7 @@
+ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                    uint32_t size, uint32_t cmd)
+ {
++    mfc_ea_guard guard;
+     /* Upper16 command-channel bits carry replacement/transfer class IDs. */
+     if ((cmd & 0xFFFFu) == MFC_SDCRZ_CMD) {
+         /* CBEA 1.02 section 7.7.3: SDCRZ writes zeros in EA space, without an
+@@ -224,7 +303,7 @@
+          * Reject other forms visibly instead of applying ordinary LS DMA
+          * validation or claiming an unsupported command completed. */
+         if (!size || size > MFC_MAX_DMA_SIZE || (size & 127u) || (ea & 127u) ||
+-            (ea >> 32) || !mfc_ea_range_committed(ea, size)) {
++            (ea >> 32) || !mfc_ea_pin(ea, size, &guard)) {
+             fprintf(stderr, "[mfc] REJECTED SDCRZ range: ea=0x%016llX size=%u\n",
+                     (unsigned long long)ea, size);
+             return -1;
+@@ -235,6 +314,7 @@
+         if (spu->list_stall_mask & (1u << (spu->mfc_tag & 31u))) {
+             fprintf(stderr, "[mfc] REJECTED SDCRZ behind stalled tag %u\n",
+                     spu->mfc_tag & 31u);
++            mfc_ea_release(&guard);
+             return -1;
+         }
+         /* Serialize zeroing with reservation compare-and-commit. Notify each
+@@ -247,6 +327,7 @@
+         for (uint32_t offset = 0; offset < size; offset += 128u)
+             spu_coh_notify_write_except((uint32_t)ea + offset, spu);
+         spu_lockline_unlock();
++        mfc_ea_release(&guard);
+         return 0;
+     }
+     /* SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers
+@@ -347,19 +428,7 @@
+     /* SPU_PUTHIST=1: histogram of PUT destinations by 1 MB bucket. "the SPU
+      * ran 112k instructions" does not say whether its results reached the
+      * buffer the RSX reads; this says where they actually went. */
+-    /* SPU_GETHIST=1: the same accounting for GETs, on the SOURCE side. A solver
+-     * whose inputs read back as zeros produces zeros no matter how many
+-     * instructions it runs. */
+-    { static int s_gh = -1; if (s_gh < 0) s_gh = getenv("SPU_GETHIST") ? 1 : 0;
+-      if (s_gh && mfc_is_get(cmd) && vm_base) {
+-          static uint32_t seen[48]; static int ns = 0;
+-          uint32_t k = (uint32_t)ea & ~0xFFFFu;
+-          int f = 0; for (int i = 0; i < ns; i++) if (seen[i] == k) f = 1;
+-          if (!f && ns < 48) { seen[ns++] = k;
+-              uint32_t nzs = 0; const uint8_t* q = vm_base + (uint32_t)ea;
+-              for (uint32_t i7 = 0; i7 < size && i7 < 0x4000u; i7 += 7) if (q[i7]) nzs++;
+-              fprintf(stderr, "[getea] spu=0x%X 0x%08X size=%u srcNonZero=%u%c",
+-                      spu->spu_id, (uint32_t)ea, size, nzs, 10); } } }
++    /* SPU_GETHIST is sampled below, after EA admission. */
+     { static int s_ph = -1; if (s_ph < 0) s_ph = getenv("SPU_PUTHIST") ? 1 : 0;
+       if (s_ph) { static unsigned long long ngets, nputs, nother;
+           if (mfc_is_get(cmd)) ngets++; else if (mfc_is_put(cmd)) nputs++; else nother++;
+@@ -474,7 +543,7 @@
+     /* Reject transfers whose main-memory range is not committed guest memory,
+      * so a garbage EA (e.g. from an incomplete SPURS context) is a failed DMA
+      * rather than a host segfault. */
+-    if (!mfc_ea_range_committed(ea, size)) {
++    if (!mfc_ea_pin(ea, size, &guard)) {
+         static int s_warned = 0;
+         if (PS3_LOG_FIRST(s_warned, 32))
+             fprintf(stderr, "[spu-dma] SKIP %s img=%d pc=0x%05X lsa=0x%05X ea=0x%08X "
+@@ -496,6 +565,19 @@
+         return -1;
+     }
+ 
++    /* SPU_GETHIST=1: the same accounting for GETs, on the SOURCE side. A solver
++     * whose inputs read back as zeros produces zeros no matter how many
++     * instructions it runs. */
++    { static int s_gh = -1; if (s_gh < 0) s_gh = getenv("SPU_GETHIST") ? 1 : 0;
++      if (s_gh && mfc_is_get(cmd) && vm_base) {
++          static uint32_t seen[48]; static int ns = 0;
++          uint32_t k = (uint32_t)ea & ~0xFFFFu;
++          int f = 0; for (int i = 0; i < ns; i++) if (seen[i] == k) f = 1;
++          if (!f && ns < 48) { seen[ns++] = k;
++              uint32_t nzs = 0; const uint8_t* q = vm_base + (uint32_t)ea;
++              for (uint32_t i7 = 0; i7 < size && i7 < 0x4000u; i7 += 7) if (q[i7]) nzs++;
++              fprintf(stderr, "[getea] spu=0x%X 0x%08X size=%u srcNonZero=%u%c",
++                      spu->spu_id, (uint32_t)ea, size, nzs, 10); } } }
+     uint8_t* ls_ptr = &spu->ls[lsa];
+     uint8_t* ea_ptr = vm_base + (uint32_t)ea; /* PS3 uses 32-bit effective addresses for SPU DMA */
+ 
+@@ -603,7 +685,9 @@
+                         "(last imported SPU image: ls_start=0x%X span=%u) descriptor@0x%08X\n",
+                         spu->image_id, size, lsa, g_spu_image_src_ea,
+                         g_spu_image_ls_start, g_spu_image_span, s_desc_ea);
++            mfc_ea_release(&guard);
+             ea = g_spu_image_src_ea;
++            if (!mfc_ea_pin(ea, size, &guard)) return -1;
+             ea_ptr = vm_base + (uint32_t)ea;   /* the copy reads ea_ptr, not ea */
+         }
+     }
+@@ -620,6 +704,7 @@
+             static int _n = 0; if (PS3_LOG_FIRST(_n, 20))
+                 fprintf(stderr, "[nulldma] img%u GET ea=0x%08X size=%u -> ZEROED (skipped)\n",
+                         spu->image_id, (uint32_t)ea, size);
++            mfc_ea_release(&guard);
+             memset(ls_ptr, 0, size);
+             spu_overlay_note_ls_write(spu, lsa, size);
+             return 0;
+@@ -657,6 +742,7 @@
+         /* GET: main memory -> local store */
+         const unsigned long long js_t0 = SPU_JS_TSC();   /* [GT6 0270, Phase 6A-3] 0 when the profiler is off */
+         memcpy(ls_ptr, ea_ptr, size);
++        mfc_ea_release(&guard);
+         if (js_t0) spu_js_dma_done(spu, js_t0, size, ea, 0);
+         /* SPU_STACKEA_WATCH (b): scan the just-loaded payload for a 0xD00Cxxxx
+          * dword = the completion-word EA arriving in a job buffer. */
+@@ -805,6 +891,7 @@
+                 }
+             }
+         }
++        mfc_ea_release(&guard);
+         if (js_t0) spu_js_dma_done(spu, js_t0, size, ea, 1);
+         /* Tell whoever is listening where this PUT landed.
+          *
+@@ -858,6 +945,8 @@
+                   fprintf(stderr, "[POISON-DMA] img%u PUT ea=0x%08X size=0x%X lsa=0x%X hitregion=%d haspoison=%d\n",
+                           spu->image_id, e, size, lsa, hitregion, haspoison);
+           } }
++    } else {
++        mfc_ea_release(&guard);
+     }
+ 
+     return 0;
+@@ -1660,11 +1749,13 @@
+              * block and then computes a nonsense address is telling you the block
+              * was empty, not that its arithmetic is wrong -- but only if you can
+              * see the bytes. */
++            mfc_ea_guard trace_guard;
+             if (_n <= 160 && mfc_is_get(cmd) && size <= 64 && vm_base &&
+-                mfc_ea_range_committed(ea, size)) {
++                mfc_ea_pin(ea, size, &trace_guard)) {
+                 const uint8_t* s = vm_base + (uint32_t)ea;
+                 fprintf(stderr, "        got:");
+                 for (uint32_t k = 0; k < size; k++) fprintf(stderr, " %02X", s[k]);
++                mfc_ea_release(&trace_guard);
+                 fputc(10, stderr);
+             }
+             /* YDKJ_CRI_R4 diag: when the policy issues the mis-computed context
+@@ -1730,10 +1821,12 @@
+                 extern uint8_t* vm_base;
+                 static uint32_t seen[8]; static int ns=0; int f=0;
+                 for(int i=0;i<ns;i++) if(seen[i]==ea32){f=1;break;}
+-                if(!f && ns<8 && vm_base){ seen[ns++]=ea32;
++                        mfc_ea_guard dump_guard;
++                if(!f && ns<8 && vm_base && mfc_ea_pin(ea32,64,&dump_guard)){ seen[ns++]=ea32;
+                     const uint8_t* c = vm_base + ea32;
+                     fprintf(stderr,"[bink-taskctx] GET ea=0x%08X size=0x%X:",ea32,size);
+                     for(int i=0;i<0x40;i++){ if((i&15)==0) fprintf(stderr,"\n  +%02X:",i); fprintf(stderr," %02X",c[i]); }
++                            mfc_ea_release(&dump_guard);
+                     fprintf(stderr,"\n"); }
+             }
+             { uint32_t p=(uint32_t)spu->pc & 0x3FFFF; int f=0;
+diff --git a/runtime/spu/spu_helpers.h b/runtime/spu/spu_helpers.h
+--- a/runtime/spu/spu_helpers.h
++++ b/runtime/spu/spu_helpers.h
+@@ -1224,10 +1224,33 @@
+ SPU__X8_INLINE u128 spu__xv_fm(u128 a, u128 b) {
+     return spu__x8_st(spu__xv_pack(_mm256_mul_pd(spu__xv_wide(spu__x8_ld(a)), spu__xv_wide(spu__x8_ld(b)))));
+ }
++/* Sign extend first. Shifting the fraction into place then preserves
++ * the sign at bit 63. Erase the three other sign copies and add the
++ * bias delta to the whole word. This also works for SPU exponent 255.
++ * Exponent-zero inputs are SPU zero, independent of sign/fraction. */
++SPU__X8_INLINE __m256d spu__xv_fma_wide(__m128i x) {
++    const __m256i q = _mm256_slli_epi64(_mm256_cvtepi32_epi64(x), 29);
++    const __m256i v = _mm256_and_si256(q, _mm256_set1_epi64x((int64_t)0x8FFFFFFFFFFFFFFFull));
++    const __m256i nz = _mm256_cvtepi32_epi64(_mm_cmpgt_epi32(
++        _mm_and_si128(x, _mm_set1_epi32(0x7FFFFFFF)), _mm_set1_epi32(0x7FFFFF)));
++    return _mm256_castsi256_pd(_mm256_and_si256(nz, _mm256_add_epi64(v, _mm256_set1_epi64x(896ll << 52))));
++}
+ SPU__X8_INLINE u128 spu__xv_fma(u128 a, u128 b, u128 c, uint32_t negp, uint32_t negc) {
+-    const __m256d p = _mm256_mul_pd(spu__xv_wide(_mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp))),
+-                                    spu__xv_wide(spu__x8_ld(b)));                       /* exact */
+-    return spu__x8_st(spu__xv_pack(_mm256_add_pd(p, spu__xv_wide(_mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc))))));
++    const __m256d x = spu__xv_fma_wide(_mm_xor_si128(spu__x8_ld(a), _mm_set1_epi32((int)negp)));
++    const __m256d y = spu__xv_fma_wide(spu__x8_ld(b));
++    const __m256d z = spu__xv_fma_wide(_mm_xor_si128(spu__x8_ld(c), _mm_set1_epi32((int)negc)));
++    /* 24 x 24 is exact, and two successive truncations toward zero
++     * agree with one. Clamp magnitude before rebiasing so overflow
++     * cannot spill into the sign. No operand here is an IEEE NaN. */
++    const __m256d sum = _mm256_add_pd(_mm256_mul_pd(x, y), z);
++    const __m256d mag = _mm256_andnot_pd(_mm256_set1_pd(-0.0), sum);
++    const __m256d sat = _mm256_min_pd(mag, _mm256_set1_pd(0x1.fffffep128));
++    const __m256i bits = _mm256_srli_epi64(_mm256_castpd_si256(sat), 29);
++    const __m256i sign = _mm256_and_si256(_mm256_srli_epi64(_mm256_castpd_si256(sum), 32),
++                                          _mm256_set1_epi64x(0x80000000ll));
++    const __m256i packed = _mm256_or_si256(sign, _mm256_sub_epi64(bits, _mm256_set1_epi64x(896ll << 23)));
++    const __m256d nz = _mm256_cmp_pd(mag, _mm256_set1_pd(0x1p-126), _CMP_GE_OQ);
++    return spu__x8_st(spu__x8_narrow(_mm256_and_si256(packed, _mm256_castpd_si256(nz))));
+ }
+ SPU__X8_SLOW u128 spu__x8_fa_fix(u128 r, __m128i ok, u128 a, u128 b, uint32_t negb) {
+     const int m = _mm_movemask_ps(_mm_castsi128_ps(ok));
+diff --git a/runtime/spu/spu_mmapper_dma.h b/runtime/spu/spu_mmapper_dma.h
+new file mode 100644
+--- /dev/null
++++ b/runtime/spu/spu_mmapper_dma.h
+@@ -0,0 +1,26 @@
++/* Per-64 KiB reader gates for the Windows fault-notification window.
++ * One definition across the channel, inline MFC and syscall TUs. */
++#ifndef SPU_MMAPPER_DMA_H
++#define SPU_MMAPPER_DMA_H
++
++#include <stdint.h>
++#ifdef _WIN32
++#ifdef __cplusplus
++extern "C" {
++#endif
++#define SPU_MM_FIRST 0x4000u
++#define SPU_MM_END   0xC000u
++#define SPU_MM_BUSY  0x80000000u
++#define SPU_MM_HOLE  0x40000000u
++#define SPU_MM_LIVE  0x20000000u
++#define SPU_MM_DENY  0x10000000u
++#define SPU_MM_REFS  0x0FFFFFFFu
++#define SPU_MM_SLOTS 64u
++typedef struct __declspec(align(64)) spu_mm_slot { uint32_t span; } spu_mm_slot;
++__declspec(selectany) spu_mm_slot g_spu_mm_active[SPU_MM_SLOTS] = {{0}};
++__declspec(selectany) uint32_t g_spu_mm_page[SPU_MM_END - SPU_MM_FIRST] = {0};
++#ifdef __cplusplus
++}
++#endif
++#endif
++#endif
+diff --git a/runtime/syscalls/sys_memory.c b/runtime/syscalls/sys_memory.c
+--- a/runtime/syscalls/sys_memory.c
++++ b/runtime/syscalls/sys_memory.c
+@@ -726,6 +726,60 @@
+     return size;
+ }
+ 
++#include "../spu/spu_mmapper_dma.h"
++#if (SYS_MAPPER_BASE >> 16) != SPU_MM_FIRST || (SYS_MAPPER_END >> 16) != SPU_MM_END
++#error DMA guards must span every mapper reservation
++#endif
++
++/* Writers are serialized by s_mm_lock. Close the entire range before
++ * draining: a two-page reader must either complete or release and retry.
++ * No DMA path takes s_mm_lock while it owns a reader count. */
++static void mm_dma_close(uint32_t addr, uint32_t size)
++{
++    for (uint32_t o = 0; o < size; o += MM_PAGE) {
++        const uint32_t i = ((addr + o) >> 16) - SPU_MM_FIRST;
++        if (i < SPU_MM_END - SPU_MM_FIRST)
++            __atomic_fetch_or(&g_spu_mm_page[i], SPU_MM_BUSY, __ATOMIC_SEQ_CST);
++    }
++    const uint32_t first = addr >> 16, last = (addr + size - 1u) >> 16;
++    for (uint32_t i = 0; i < SPU_MM_SLOTS; ++i) {
++        for (;;) {
++            const uint32_t span = __atomic_load_n(&g_spu_mm_active[i].span, __ATOMIC_SEQ_CST);
++            if (!span || (span & 65535u) > last || (span >> 16) < first) break;
++            SwitchToThread();
++        }
++    }
++    for (uint32_t o = 0; o < size; o += MM_PAGE) {
++        const uint32_t i = ((addr + o) >> 16) - SPU_MM_FIRST;
++        if (i < SPU_MM_END - SPU_MM_FIRST)
++            while (__atomic_load_n(&g_spu_mm_page[i], __ATOMIC_ACQUIRE) & SPU_MM_REFS)
++                SwitchToThread();
++    }
++}
++
++static void mm_dma_publish(uint32_t addr, uint32_t size)
++{
++    for (uint32_t o = 0; o < size; o += MM_PAGE) {
++        const uint32_t pg = (addr + o) >> 16, i = pg - SPU_MM_FIRST;
++        if (i >= SPU_MM_END - SPU_MM_FIRST) continue;
++        uint32_t state = 0;
++        if (mm_region(addr + o)) {
++            state = SPU_MM_HOLE;
++            if (s_mm_page_id[pg]) {
++                /* Also covers blocks already present when notification
++                 * starts. Do not admit a partial or protected mapping. */
++                const void* p = vm_to_host(addr + o);
++                MEMORY_BASIC_INFORMATION mbi;
++                state = VirtualQuery(p, &mbi, sizeof mbi) && mbi.State == MEM_COMMIT &&
++                    mbi.Protect == PAGE_READWRITE &&
++                    (uintptr_t)mbi.BaseAddress + mbi.RegionSize >= (uintptr_t)p + MM_PAGE
++                    ? SPU_MM_LIVE : SPU_MM_DENY;
++            }
++        }
++        __atomic_store_n(&g_spu_mm_page[i], state, __ATOMIC_RELEASE);
++    }
++}
++
+ int64_t ps3_mmapper_block_map(uint32_t addr, uint32_t id)
+ {
+     int64_t rc = CELL_OK;
+@@ -741,6 +795,7 @@
+     }
+     if (rc == CELL_OK) {
+         uint8_t* host = (uint8_t*)vm_to_host(addr);
++        mm_dma_close(addr, b->size);
+         if (!VirtualAlloc(host, b->size, MEM_COMMIT, PAGE_READWRITE)) {
+             rc = (int64_t)(int32_t)CELL_ENOMEM;
+         } else {
+@@ -749,6 +804,7 @@
+             for (uint32_t o = 0; o < b->size; o += MM_PAGE) s_mm_page_id[(addr + o) >> 16] = id;
+             b->mapped_at = addr;
+         }
++        mm_dma_publish(addr, b->size);
+     }
+     ReleaseSRWLockExclusive(&s_mm_lock);
+     if (mm_log()) fprintf(stderr, "[mmapper] map(addr=0x%08X id=0x%X) -> 0x%X\n", addr, id, (unsigned)rc);
+@@ -770,10 +826,12 @@
+         if (!b->backing) {
+             rc = (int64_t)(int32_t)CELL_ENOMEM;
+         } else {
++            mm_dma_close(addr, b->size);
+             memcpy(b->backing, host, b->size);
+             for (uint32_t o = 0; o < b->size; o += MM_PAGE) s_mm_page_id[(addr + o) >> 16] = 0;
+             b->mapped_at = 0;
+             if (mm_region(addr)) VirtualFree(host, b->size, MEM_DECOMMIT);   /* the next access faults */
++            mm_dma_publish(addr, b->size);
+         }
+     }
+     ReleaseSRWLockExclusive(&s_mm_lock);
+@@ -813,6 +871,7 @@
+     if (mm_region(start) || s_mm_n_notify >= (int)(sizeof s_mm_notify / sizeof s_mm_notify[0]) || !mm_pages_ready()) {
+         rc = (int64_t)(int32_t)CELL_EBUSY;
+     } else {
++        mm_dma_close(start, end - start);
+         s_mm_notify[s_mm_n_notify].start = start;
+         s_mm_notify[s_mm_n_notify].end   = end;
+         s_mm_notify[s_mm_n_notify].queue = queue_id;
+@@ -825,6 +884,7 @@
+             VirtualFree(vm_to_host(a), run - a, MEM_DECOMMIT);
+             a = run;
+         }
++        mm_dma_publish(start, end - start);
+     }
+     ReleaseSRWLockExclusive(&s_mm_lock);
+     fprintf(stderr, "[mmapper] page-fault notification for 0x%08X-0x%08X -> queue %u (rc 0x%X)\n",
+diff --git a/tests/generate_rsx_0158_fixture.py b/tests/generate_rsx_0158_fixture.py
+new file mode 100644
+--- /dev/null
++++ b/tests/generate_rsx_0158_fixture.py
+@@ -0,0 +1,16 @@
++"""Expose only the process-lifetime readback pointer for final COM cleanup."""
++from pathlib import Path
++import re
++import sys
++
++source = Path(sys.argv[1]).read_text(encoding="utf8")
++out = Path(sys.argv[2]) / "rsx_live_draw.c"
++assert not out.exists() and out.resolve() != Path(sys.argv[1]).resolve()
++start = source.index("static int ld_surface_download(")
++end = source.index("\n}", start) + 2
++body = source[start:end]
++decl = "static ID3D12Resource* rb;"
++assert body.count(decl) == 1
++body = re.sub(r"\brb\b", "rb158", body.replace(decl, "", 1))
++with out.open("x", encoding="utf8", newline="\n") as f:
++    f.write(source[:start] + "static ID3D12Resource* rb158;\n" + body + source[end:])
+diff --git a/tests/test_pad_0158_ds3_hotplug.c b/tests/test_pad_0158_ds3_hotplug.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pad_0158_ds3_hotplug.c
+@@ -0,0 +1,129 @@
++/* No device access. Compile both with the default backend and SDL2. */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <string.h>
++#include <stdio.h>
++static const char name158[]="\\\\?\\hid#vid_054c&pid_0268#mock";
++static HANDLE open158(const char* path)
++{
++    return strcmp(path,name158) ? INVALID_HANDLE_VALUE : CreateEventA(NULL,FALSE,FALSE,NULL);
++}
++#ifdef PS3RECOMP_PAD_USE_SDL2
++#include <SDL2/SDL.h>
++#define SDL_GameControllerPath(gc) ((void)(gc),name158)
++#endif
++#define CreateFileA(a,b,c,d,e,f,g) open158(a)
++#define main prior156
++#include "test_pad_0156_ds3_offset.c"
++#undef main
++#undef CreateFileA
++static unsigned present158, scans158;
++static void WINAPI guid158(LPGUID p) { memset(p,0,sizeof *p); }
++static HDEVINFO WINAPI list158(const GUID* a,PCSTR b,HWND c,DWORD d)
++{
++    (void)a;(void)b;(void)c;(void)d; ++scans158;
++    return (HDEVINFO)(uintptr_t)1;
++}
++static BOOL WINAPI item158(HDEVINFO h,PSP_DEVINFO_DATA a,const GUID* g,DWORD i,PSP_DEVICE_INTERFACE_DATA d)
++{
++    (void)h;(void)a;(void)g;(void)d; return !i && present158;
++}
++static BOOL WINAPI detail158(HDEVINFO h,PSP_DEVICE_INTERFACE_DATA a,PSP_DEVICE_INTERFACE_DETAIL_DATA_A d,
++                            DWORD n,PDWORD r,PSP_DEVINFO_DATA b)
++{
++    (void)h;(void)a;(void)b;(void)n;(void)r;
++    memcpy(d->DevicePath,name158,sizeof name158); return TRUE;
++}
++static BOOL WINAPI destroy158(HDEVINFO h) { (void)h; return TRUE; }
++static BOOLEAN WINAPI attrs158(HANDLE h,PHIDD_ATTRIBUTES a)
++{
++    (void)h; a->VendorID=0x054c; a->ProductID=0x0268; return TRUE;
++}
++static BOOLEAN WINAPI pre158(HANDLE h,PHIDP_PREPARSED_DATA* p) { (void)h; *p=NULL; return TRUE; }
++static BOOLEAN WINAPI drop158(PHIDP_PREPARSED_DATA p) { (void)p; return TRUE; }
++static NTSTATUS WINAPI caps158(PHIDP_PREPARSED_DATA p,PHIDP_CAPS c)
++{
++    (void)p; c->UsagePage=1; c->Usage=5; c->FeatureReportByteLength=50; return HIDP_STATUS_SUCCESS;
++}
++static BOOLEAN WINAPI feature158(HANDLE h,PVOID bytes,ULONG n)
++{
++    u8* b=(u8*)bytes;
++    if (!h || !present158 || n!=50 || b[0]!=1) return FALSE;
++    packet(b+1,10,73); b[1]=0; b[2]=0x3f;
++    return TRUE;
++}
++static int hot158(void)
++{
++    ds3_hid_reader* r=&s_ds3_reader[0];
++    PadHostState* hs=&s_host_state[0];
++    r->initialized=1; r->guid=guid158; r->list=list158; r->item=item158; r->detail=detail158;
++    r->destroy=destroy158; r->attrs=attrs158; r->pre=pre158; r->drop=drop158;
++    r->caps=caps158; r->feature=feature158;
++    s_max_connect=1; s_port_setting[0]=CELL_PAD_SETTING_PRESS_ON;
++    pad_host_release(hs); pad_poll_ds3(100);
++    REQUIRE(scans158==1 && !hs->connected);
++    hs->connected=1; hs->buttons=1; /* virtual keyboard between polls */
++    for (unsigned cycle=0;cycle<2;cycle++) {
++        present158=1;
++        pad_host_release(hs);
++#if PAD_BACKEND_SDL2
++        s_sdl_controllers[0]=(SDL_GameController*)(uintptr_t)1;
++        s_sdl_ds3[0]=1; s_sdl_ids[0]=(SDL_JoystickID)(7+cycle);
++        hs->connected=1; hs->buttons=CELL_PAD_CTRL_CROSS; hs->analog_lx=99;
++#endif
++        const ULONGLONG now=PAD_BACKEND_SDL2 ? 150+cycle*100 : 500+cycle*800;
++        pad_poll_ds3(now);
++        REQUIRE(hs->ds3_native && hs->connected && hs->press_cross==73 && hs->buttons==CELL_PAD_CTRL_CROSS);
++        REQUIRE(hs->analog_lx==(PAD_BACKEND_SDL2?99:125));
++        REQUIRE(report156(0) && word156(offsets[10])==73 && !word156(offsets[11]));
++        pad_poll_ds3(now+5);
++        REQUIRE(scans158==2+cycle);
++        present158=0;
++#if PAD_BACKEND_SDL2
++        s_sdl_controllers[0]=NULL; s_sdl_ds3[0]=0; s_sdl_ids[0]=-1;
++#endif
++        pad_host_release(hs); pad_poll_ds3(now+50);
++        REQUIRE(!r->handle && !hs->connected && !hs->press_cross && !hs->ds3_native);
++        hs->connected=1; /* virtual keyboard resumes */
++    }
++    ds3_sixaxis_close(r);
++    printf("SDL=%d connect=1 detach=1 reconnect=1 scans=%u\n",PAD_BACKEND_SDL2,scans158);
++    return 0;
++}
++static int layout158(void)
++{
++    u8 b[65]={1};
++    ds3_sixaxis_pressure p;
++    packet(b+1,10,73); b[1]=0; b[2]=0x3f;
++    printf("01 00 3F 00 len=50 offset=%u\n",ds3_sixaxis_offset(b,50,1));
++    REQUIRE(ds3_sixaxis_offset(b,50,1)==15);
++    REQUIRE(ds3_sixaxis_feature(b,50,1,&p) && p.cross==73 && !p.square);
++    for (unsigned j=0;j<12;j++) {
++        packet(b+1,j,97); b[1]=0; b[2]=0x3f;
++        REQUIRE(ds3_sixaxis_feature(b,64,1,&p) && p.buttons==(1u<<(j+4)));
++        pad_ds3_apply(&s_host_state[1],&p,1);
++        REQUIRE(report156(1) && word156(offsets[j])==97);
++    }
++    const unsigned invalid[]={6,11,12,13,14};
++    for (unsigned i=0;i<sizeof invalid/sizeof *invalid;i++) {
++        b[invalid[i]]=1;
++        REQUIRE(!ds3_sixaxis_feature(b,50,1,&p));
++        b[invalid[i]]=0;
++    }
++    packet(b,0,43);
++    REQUIRE(ds3_sixaxis_offset(b,49,1)==14);
++    b[2]=0x3f;
++    REQUIRE(ds3_sixaxis_offset(b,49,1)==14 && ds3_sixaxis_feature(b,49,1,&p) && p.up==43);
++    REQUIRE(ds3_sixaxis_offset(b,50,1)==14 && ds3_sixaxis_feature(b,50,1,&p) && p.up==43);
++    memset(b+3,0,47);
++    REQUIRE(ds3_sixaxis_offset(b,49,1)==14 && ds3_sixaxis_offset(b,50,1)==15);
++    return 0;
++}
++int main(void)
++{
++    if (prior156()) return 1;
++    int a=layout158();
++    int b=hot158();
++    printf("layout=%d hotplug=%d checks=%u\n",a,b,checks156);
++    return a || b;
++}
+diff --git a/tests/test_rsx_0158_bind_srgb.c b/tests/test_rsx_0158_bind_srgb.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0158_bind_srgb.c
+@@ -0,0 +1,116 @@
++/* WARP, no game data. Run separately with sRGB unset/0/1, MIRROR158=0/1.
++ * Run generate_rsx_0158_fixture.py on the selected rsx_live_draw.c and
++ * put its output directory before libs/video in the include search. */
++#define main run155
++#include "test_rsx_0155_bind_spike.c"
++#undef main
++static void overlap158(void)
++{
++    const ld_unit_key k=ld_unit_key_for(0,0,1,0);
++    surface_t* s=&g.surfaces[0];
++    const u32 base=g.rsx.regs[0x1a00/4];
++    const int enabled=ld_bind_memo_on();
++    if (enabled && !ld_bind_find(0,&k,0)) failed=1;
++    s->offset=base-64; s->pitch=128; s->gx1=4; s->gy1=2;
++    ld_mirror_bounds(); /* [base,base+64) fits exactly between rows. */
++    if (enabled && !ld_bind_find(0,&k,0)) failed=1;
++    s->offset=base; s->pitch=16; s->gy1=4;
++    ld_mirror_bounds();
++    CHECK151(g_ld_mirror_pending && !ld_bind_find(0,&k,0));
++    D3D12_RESOURCE_DESC d={0};
++    d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    d.Width=4; d.Height=4; d.DepthOrArraySize=1; d.MipLevels=1; d.SampleDesc.Count=1;
++    d.Format=s->fmt=DXGI_FORMAT_R8G8B8A8_UNORM; d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    D3D12_HEAP_PROPERTIES hp={0}; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
++    D3D12_CLEAR_VALUE clear={0};
++    clear.Format=d.Format;
++    for (unsigned i=0;i<4;i++) clear.Color[i]=1;
++    OK151(g.dev->lpVtbl->CreateCommittedResource(g.dev,&hp,0,&d,D3D12_RESOURCE_STATE_RENDER_TARGET,
++          &clear,&IID_ID3D12Resource,(void**)&s->tex));
++    ID3D12DescriptorHeap* view=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,0);
++    const D3D12_CPU_DESCRIPTOR_HANDLE dst=cpu151(view);
++    const float white[]={1,1,1,1};
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev,s->tex,NULL,dst);
++    g.list->lpVtbl->ClearRenderTargetView(g.list,dst,white,0,NULL);
++    CHECK151(vm_base[base]!=255);
++    const u64 syncs=g_ld_mirror_syncs;
++    rsx_dsp_texture t;
++    rsx_dsp_get_texture(&g.rsx,0,&t);
++    CHECK151(texture_srv_slot(&t)>=SRV_TEXTURE_BASE && g.ready && !g_ld_mirror_pending);
++    CHECK151(g_ld_mirror_syncs==syncs+1);
++    for (unsigned j=0;j<64;j++) CHECK151(vm_base[base+j]==255);
++    ld_flush(LD_FLUSH_READBACK);
++    DROP151(s->tex); DROP151(view);
++    DROP151(rb158);
++    printf("overlap=MISS sync=1 guest_bytes=64 stale=0\n");
++}
++int main(void)
++{
++    const int mirror=getenv("MIRROR158") && *getenv("MIRROR158")=='1';
++    const int expect=!getenv("LD_DRAW_DIRTY_CACHE") && !getenv("LD_PSO_DBG");
++    CHECK151(!_putenv_s("LD_TEX_POOL","0") && !_putenv_s("LD_TEX_PLACED","0"));
++    vm_base=VirtualAlloc(NULL,AREA,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    init151(WIDTH,ROWS);
++    g.guest_ptr=resolve155;
++    g_ld_upload_bytes=4u<<20;
++    g.upload=upload151(g_ld_upload_bytes,&g.upload_mapped);
++    g.srv_step=g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    g.smp_step=g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
++    g.smp_cpu_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,32,0);
++    g.srv_cpu_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,SRV_CPU_HEAP_SLOTS,0);
++    g.srv_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,SRV_RING_TABLES*16,1);
++    const D3D12_DESCRIPTOR_RANGE range={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,16,0,0,0};
++    D3D12_ROOT_PARAMETER param={0};
++    param.ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    param.DescriptorTable.NumDescriptorRanges=1;
++    param.DescriptorTable.pDescriptorRanges=&range;
++    ID3D12RootSignature* sig=root151(&param,1);
++    ID3D12PipelineState* pso=pipeline151(sig,
++        "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?-3:1,0,1);}",
++        "Texture2D<float4> a[4]:register(t0);float4 main(float4 p:SV_Position):SV_Target{"
++        "uint i=(uint)p.x;int3 q=0;if(!i)return a[0].Load(q);if(i==1)return a[1].Load(q);"
++        "if(i==2)return a[2].Load(q);return a[3].Load(q);}",D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    surface_t* s=&g.surfaces[0];
++    s->w=s->gw=4; s->h=s->gh=4; s->pitch=16; s->offset=1u<<20;
++    s->gx1=s->gy1=mirror?4:0;
++    g.n_surfaces=1; ld_mirror_bounds();
++    CHECK151(g_ld_mirror_pending==(unsigned)mirror);
++    for (u32 i=1;i<=64;++i)page155(i);
++    for (u32 frame=0;frame<8;++frame) {
++        ++g_ld_frames; ++g_gcm_ww_epoch;
++        ld_srv_ring_reset();
++        page155(1+frame);
++        attach151();
++        LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        LDL_SetDescriptorHeaps(1,&g.srv_heap);
++        LDL_SetGraphicsRootSignature(sig); LDL_SetPipelineState(pso);
++        for(u32 j=0;j<DRAWS;++j) {
++            const u32 row=frame*DRAWS+j;
++            if(j==157)page155(51);
++            const D3D12_RECT sc={0,(LONG)row,WIDTH,(LONG)row+1};
++            LDL_RSSetScissorRects(1,&sc);
++            const D3D12_GPU_DESCRIPTOR_HANDLE h=material155(frame&1,j,expected[row]);
++            LDL_SetGraphicsRootDescriptorTable(0,h);
++            LDL_DrawInstanced(3,1,0,0);
++        }
++        ld_flush(LD_FLUSH_READBACK); CHECK151(g.ready);
++    }
++    pixels151(pixels);
++    for(u32 i=0;i<ROWS;++i)for(u32 j=0;j<WIDTH;++j)for(u32 c=0;c<4;++c)
++        CHECK151((int)(pixels[i][j][c]*255.0f+0.5f)==expected[i][j]);
++    printf("pixels=%u mismatches=0\n",ROWS*WIDTH);
++    printf("dirty=%d pending=%u hit=%u miss=%u\n",ld_draw_dirty_on(),g_ld_mirror_pending,hits,misses);
++    failed|=expect ? (hits*5<4*(hits+misses)) : hits!=0;
++    /* Warm after the readback so the only change on lookup is mirror coverage. */
++    (void)bind155(0,1,0); (void)bind155(0,1,0);
++    overlap158();
++    ld_flush(LD_FLUSH_READBACK);
++    for (u32 i=0;i<g.n_textures;++i) if (g.textures[i].tex) DROP151(g.textures[i].tex);
++    DROP151(pso); DROP151(sig); DROP151(g.srv_heap); DROP151(g.srv_cpu_heap); DROP151(g.smp_cpu_heap);
++    g.upload->lpVtbl->Unmap(g.upload,0,NULL); DROP151(g.upload);
++    free(g_ww_page_epoch);free(g_ww_page_gen);
++    CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    finish151();
++    return !!failed;
++}
+diff --git a/tests/test_spu_0158_fma.c b/tests/test_spu_0158_fma.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_spu_0158_fma.c
+@@ -0,0 +1,112 @@
++/* Build for AVX2 + FMA with SPU_ASSUME_RZ=1 and FP contraction off.
++ * Reference uses the integer SPU lane operation, including for NMA. */
++#include "spu_helpers.h"
++#include <stdio.h>
++#include <windows.h>
++
++enum { N=8192, ROUNDS=128 };
++typedef struct { u128 a,b,c; } inputs158;
++static inputs158 data158[N];
++static unsigned seed158=0x1585a12u;
++static unsigned rng158(void)
++{
++    seed158^=seed158<<13; seed158^=seed158>>17; seed158^=seed158<<5;
++    return seed158;
++}
++static unsigned edge158(void)
++{
++    static const unsigned v[]={0,0x80000000,1,0x7fffff,0x800000,0x807fffff,
++        0x3f800000,0xbf800000,0x7f000000,0xff000000,0x7f7fffff,0xff7fffff,
++        0x7f800000,0xff800000,0x7fffffff,0xffffffff,0x40000000,0x00800001};
++    return v[rng158()%(sizeof v/sizeof v[0])];
++}
++static void fill158(unsigned mode)
++{
++    for (int j=0;j<N;j++) for (int i=0;i<4;i++) {
++        unsigned x=rng158(),y=rng158(),z=rng158();
++        unsigned kind=mode==4 ? rng158()%4 : mode;
++        if (kind==1) { x=edge158(); y=edge158(); z=edge158(); }
++        if (kind==2 || kind==3) {
++            x=(x&0x807fffff)|0x3f000000;
++            y=(y&0x807fffff)|0x3e800000;
++            z=(z&0x807fffff)|0x3f800000;
++            if (kind==2 && i==3) { x=edge158(); y=edge158(); z=edge158(); }
++            if (kind==3 && !(j&3)) { y=0x3f800000; z=x^0x80000000; }
++        }
++        data158[j].a._u32[i]=x; data158[j].b._u32[i]=y; data158[j].c._u32[i]=z;
++    }
++}
++static inline u128 calc158(inputs158 t,unsigned op)
++{
++    switch (op) {
++    case 0:return spu_fma(t.a,t.b,t.c);
++    case 1:return spu_fms(t.a,t.b,t.c);
++    case 2:return spu_fnms(t.a,t.b,t.c);
++    default:return SPU__X8_FMA(t.a,t.b,t.c,0x80000000u,0x80000000u);
++    }
++}
++static int verify158(void)
++{
++    unsigned extended=0,limit=0,zero=0,plain=0,fixvectors=0,cancel=0;
++    for (int n=0;n<ROUNDS;n++) {
++        fill158(4);
++        for (unsigned op=0;op<4;op++) for (unsigned j=0;j<N;j++) {
++            const inputs158 t=data158[j];
++            const u128 r=calc158(t,op);
++            int fix=0;
++            for (int i=0;i<4;i++) {
++                unsigned x=t.a._u32[i],y=t.b._u32[i],z=t.c._u32[i];
++                unsigned np=(op>>1)<<31,nc=op<<31;
++                unsigned ref=spu__fma_lane(x,y,z,np,nc);
++                if (ref!=r._u32[i]) {
++                    printf("mismatch op=%u x=%x y=%x z=%x ref=%x got=%x\n",op,x,y,z,ref,r._u32[i]);
++                    return 1;
++                }
++                unsigned a=x&0x7fffffff,b=y&0x7fffffff,c=z&0x7fffffff;
++                if (a>=0x7f800000 || b>=0x7f800000 || c>=0x7f800000) {
++                    ++extended; fix=1;
++                    if (a<0x800000 || b<0x800000) ++zero;
++                } else if ((ref&0x7fffffff)>=0x7f7fffff) { ++limit; fix=1; }
++                else { ++plain; if (!ref && a && b && c) ++cancel; }
++            }
++            fixvectors+=fix;
++        }
++    }
++    printf("vectors=%u operations=4 mismatches=0 fix_vectors=%u ext_lanes=%u ext_zero_product=%u finite_limit=%u plain=%u zero_results=%u\n",
++           N*4*ROUNDS,fixvectors,extended,zero,limit,plain,cancel);
++    return 0;
++}
++static volatile unsigned sink158;
++__declspec(noinline) static unsigned batch158(unsigned n)
++{
++    u128 sum={0};
++    for (unsigned j=0;j<N;j++) {
++        u128 r=calc158(data158[j],n&3);
++        for (int i=0;i<4;i++) sum._u32[i]+=r._u32[i];
++    }
++    return sum._u32[0]^sum._u32[1]^sum._u32[2]^sum._u32[3];
++}
++int main(int argc,char** argv)
++{
++    (void)argv;
++    unsigned saved=_mm_getcsr();
++    _mm_setcsr((saved&~0x6000u)|0xffc0u);
++    g_spu_fix_vec=1;
++    if (argc==1) {
++        if (verify158()) return 1;
++    } else {
++        LARGE_INTEGER f,a,b;
++        QueryPerformanceFrequency(&f);
++        for (unsigned mode=0;mode<5;mode++) {
++            fill158(mode);
++            for (unsigned r=0;r<8;r++) sink158+=batch158(r);
++            QueryPerformanceCounter(&a);
++            for (unsigned r=0;r<256;r++) sink158+=batch158(r);
++            QueryPerformanceCounter(&b);
++            printf("set=%u ns=%.5f checksum=%08x\n",mode,
++                   (b.QuadPart-a.QuadPart)*1e9/((double)f.QuadPart*N*256),sink158);
++        }
++    }
++    _mm_setcsr(saved);
++    return 0;
++}
+diff --git a/tests/test_spu_0158_mmapper.c b/tests/test_spu_0158_mmapper.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_spu_0158_mmapper.c
+@@ -0,0 +1,222 @@
++/* Windows, real 4 GiB reserve, real block and DMA code. No external VM.
++ * Put the selected runtime/spu and runtime/syscalls first on /I.
++ * BEFORE158 refuses to dereference a stale admission on the old code. */
++#include <windows.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include <string.h>
++#include "sys_memory.c"
++
++static __declspec(thread) unsigned queries158;
++static SIZE_T WINAPI count158(LPCVOID p,PMEMORY_BASIC_INFORMATION q,SIZE_T n)
++{
++    ++queries158;
++    return VirtualQuery(p,q,n);
++}
++#define VirtualQuery count158
++#include "spu_dma.h"
++#undef VirtualQuery
++
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++uint8_t g_vm_page_bitmap[65536 / 8];
++int g_cri_video_dma;
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++uint32_t g_barrier_sync_watch;
++void (*g_spu_put_hook)(uint32_t, uint32_t);
++void* volatile g_sn_defer_ctx;
++volatile unsigned g_sn_defer;
++unsigned long long ps3_ms_now(void) { return 0; }
++unsigned spu_sn_defer_ticks(void) { return 0; }
++unsigned* spu_ls_watch_list(int* n) { *n=0;return NULL; }
++void spu_overlay_note_get(spu_context* c,uint32_t ea,const uint8_t* p,uint32_t n)
++{ (void)c;(void)ea;(void)p;(void)n; }
++int spu_coh_is_reserved(uint32_t ea) { (void)ea;return 0; }
++void spu_coh_notify_write(uint32_t ea) { (void)ea; }
++void spu_coh_notify_write_except(uint32_t ea,const void* c) { (void)ea;(void)c; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void spu_lockguard_check(spu_context* c,uint32_t ea,const uint8_t* p,uint32_t n,const char* what)
++{ (void)c;(void)ea;(void)p;(void)n;(void)what; }
++void spu_ch_wake(spu_context* c) { (void)c; }
++void spu_overlay_note_ls_write(spu_context* ctx,uint32_t lsa,uint32_t size)
++{ (void)ctx; (void)lsa; (void)size; }
++static void require158(int truth,int line)
++{
++    if (!truth) { fprintf(stderr,"FAIL line %d\n",line);exit(1); }
++}
++#define REQUIRE(x) require158(!!(x),__LINE__)
++enum { BASE158=0x41000000, WORKERS=5, N158=80000, BYTES158=128 };
++static HANDLE ready158, resume158;
++static volatile LONG faults158, race158, running158, started158, errors158;
++static uint32_t first158;
++static spu_context contexts158[WORKERS];
++static unsigned long long counts158[WORKERS], totals158[WORKERS];
++
++int sys_event_queue_push_by_id(uint32_t q,uint64_t src,uint64_t addr,uint64_t tid,uint64_t reason)
++{
++    REQUIRE(q==42 && src && reason==2 && addr>=BASE158 && addr<BASE158+2*MM_PAGE);
++    InterlockedIncrement(&faults158);
++    if (race158) REQUIRE(WaitForSingleObject(resume158,10000)==WAIT_OBJECT_0);
++    else REQUIRE(!ps3_mmapper_block_map(BASE158,first158));
++    REQUIRE(!ps3_mmapper_recover_page_fault(tid));
++    return 0;
++}
++static uint32_t new158(unsigned value)
++{
++    const uint32_t ea=BASE158+0x100000;
++    uint32_t id=ps3_mmapper_block_new(2*MM_PAGE),back;
++    REQUIRE(id && !ps3_mmapper_block_map(ea,id));
++    memset(vm_base+ea,value,2*MM_PAGE);
++    REQUIRE(!ps3_mmapper_block_unmap(ea,&back) && back==id);
++    return id;
++}
++static DWORD WINAPI worker158(void* arg)
++{
++    unsigned k=(unsigned)(uintptr_t)arg;
++    spu_context* ctx=contexts158+k;
++    queries158=0;
++    InterlockedIncrement(&started158);
++    REQUIRE(WaitForSingleObject(ready158,10000)==WAIT_OBJECT_0);
++    unsigned j=0;
++    do {
++        unsigned ea=BASE158+(race158 && (j&1) ? MM_PAGE-64 : k*BYTES158);
++#ifdef BEFORE158
++        /* Reproduce the uncached case explicitly; never report this
++         * controlled eviction as an observation of live hit rates. */
++        if (race158==2) {
++            ea=BASE158+(k+1)*8*MM_PAGE;
++            g_vm_page_bitmap[ea>>19]=0; /* private byte for this worker */
++        }
++#endif
++        if (mfc_do_transfer(ctx,0x1000,ea,BYTES158,MFC_GET_CMD)) InterlockedIncrement(&errors158);
++        const unsigned char* data=ctx->ls+0x1000;
++        if (data[0]!=0x33 && data[0]!=0xcc) InterlockedIncrement(&errors158);
++        if (race158==1) for (unsigned i=1;i<BYTES158;i++) if (data[i]!=data[0]) InterlockedIncrement(&errors158);
++        ++j;
++    } while (race158==1 ? running158!=0 : j<N158);
++    counts158[k]=queries158; totals158[k]=j;
++    return 0;
++}
++static void bench158(int mode,uint32_t alternate)
++{
++    HANDLE th[WORKERS];
++    LARGE_INTEGER f,a,b;
++    ResetEvent(ready158); started158=0; race158=mode; running158=1;
++    for (unsigned i=0;i<WORKERS;i++) {
++        th[i]=CreateThread(NULL,0,worker158,(void*)(uintptr_t)i,0,NULL);
++        REQUIRE(th[i]);
++    }
++    while (InterlockedCompareExchange(&started158,0,0)!=WORKERS) Sleep(1);
++    QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a);
++    SetEvent(ready158);
++    if (mode==1) {
++        for (unsigned i=0;i<1500;i++) {
++            uint32_t id;
++            ResetEvent(resume158);
++            REQUIRE(!ps3_mmapper_block_unmap(BASE158,&id) && id==((i&1)?alternate:first158));
++            if (!(i%64)) Sleep(1);
++            REQUIRE(!ps3_mmapper_block_map(BASE158,(i&1)?first158:alternate));
++            SetEvent(resume158);
++            SwitchToThread();
++        }
++        InterlockedExchange(&running158,0);
++    }
++    REQUIRE(WaitForMultipleObjects(WORKERS,th,TRUE,60000)==WAIT_OBJECT_0);
++    QueryPerformanceCounter(&b);
++    unsigned long long total=0,calls=0;
++    for (int i=0;i<WORKERS;i++) {
++        REQUIRE(totals158[i]);total+=totals158[i];calls+=counts158[i];CloseHandle(th[i]);
++    }
++    printf("mode=%d workers=5 DMA=%llu queries=%llu ns=%.4f errors=%ld faults=%ld\n",
++           mode,total,calls,(b.QuadPart-a.QuadPart)*1e9/((double)total*f.QuadPart),errors158,faults158);
++    REQUIRE(!errors158);
++#ifndef BEFORE158
++    if (!mode) REQUIRE(!calls);
++    if (mode==1) REQUIRE(faults158>1 && calls);
++#endif
++}
++int main(void)
++{
++    vm_base=VirtualAlloc(NULL,1ull<<32,MEM_RESERVE,PAGE_READWRITE);
++    REQUIRE(vm_base);
++    ready158=CreateEventA(NULL,TRUE,FALSE,NULL); resume158=CreateEventA(NULL,TRUE,TRUE,NULL);
++    REQUIRE(ready158 && resume158);
++    for (unsigned i=0;i<WORKERS;i++) spu_context_init(&contexts158[i],i);
++    first158=new158(0x33);
++    const uint32_t alternate=new158(0xcc);
++    s_mapper_reservations[0].start=BASE158; s_mapper_reservations[0].end=BASE158+2*MM_PAGE;
++    REQUIRE(!ps3_mmapper_enable_page_fault_notification(BASE158,42));
++    queries158=0;
++    REQUIRE(!mfc_do_transfer(contexts158,0x1000,BASE158,128,MFC_GET_CMD));
++    REQUIRE(faults158==1 && contexts158[0].ls[0x1000]==0x33);
++    printf("first_fault=1 queries=%u\n",queries158);
++    queries158=0;
++    for (int i=0;i<100;i++) REQUIRE(!mfc_do_transfer(contexts158,0x1000,BASE158,128,MFC_GET_CMD));
++    printf("resident100 queries=%u cached=%u\n",queries158,(unsigned)(g_vm_page_bitmap[BASE158>>19]&1));
++    bench158(0,alternate);
++    uint32_t id;
++#ifdef BEFORE158
++    for (unsigned i=1;i<=WORKERS;i++) {
++        const uint32_t ea=BASE158+i*8*MM_PAGE;
++        REQUIRE(VirtualAlloc(vm_base+ea,MM_PAGE,MEM_COMMIT,PAGE_READWRITE));
++        memset(vm_base+ea,0x33,MM_PAGE);
++    }
++    bench158(2,alternate);
++    g_vm_page_bitmap[BASE158>>19]|=1;
++    REQUIRE(!ps3_mmapper_block_unmap(BASE158,&id));
++    int stale=mfc_ea_range_committed(BASE158,128) && faults158==1;
++    printf("stale_admission=%d unsafe_copy_skipped=1\n",stale);
++    REQUIRE(!stale);
++#else
++    REQUIRE(!(g_vm_page_bitmap[BASE158>>19]&3));
++    /* Exhaust the per-thread fast slots and cover the counted fallback. */
++    mfc_ea_guard pins[5];
++    for (int i=0;i<5;i++) REQUIRE(mfc_ea_pin(BASE158+MM_PAGE-64,128,&pins[i]));
++    REQUIRE(!pins[4].slot && pins[4].count==2);
++    for (int i=4;i>=0;i--) mfc_ea_release(&pins[i]);
++    bench158(1,alternate);
++    race158=0;
++    REQUIRE(!ps3_mmapper_block_unmap(BASE158,&id) && id==first158);
++    const LONG old=faults158;
++    queries158=0;
++    REQUIRE(!mfc_do_transfer(contexts158,0x1000,BASE158+MM_PAGE-64,128,MFC_GET_CMD));
++    REQUIRE(queries158 && faults158==old+1 && contexts158[0].ls[0x1000]==0x33);
++    REQUIRE(!mfc_do_transfer(contexts158,0x1000,BASE158,128,MFC_PUT_CMD));
++    REQUIRE(!mfc_do_transfer(contexts158,0,BASE158,128,MFC_SDCRZ_CMD));
++    REQUIRE(!vm_base[BASE158]);
++    REQUIRE(!ps3_mmapper_block_unmap(BASE158,&id));
++    const unsigned page=BASE158+4*MM_PAGE;
++    for (int i=0;i<2;i++) {
++        DWORD prev;
++        REQUIRE(VirtualAlloc(vm_base+page,MM_PAGE,MEM_COMMIT,PAGE_READWRITE));
++        REQUIRE(VirtualProtect(vm_base+page,MM_PAGE,i ? PAGE_READWRITE|PAGE_GUARD : PAGE_NOACCESS,&prev));
++        REQUIRE(!mfc_ea_range_committed(page,1) && !(g_vm_page_bitmap[page>>19]&16));
++        REQUIRE(VirtualFree(vm_base+page,MM_PAGE,MEM_DECOMMIT));
++    }
++    REQUIRE(!mfc_ea_range_committed(UINT32_MAX,2) && !mfc_ea_range_committed(0,0));
++    /* A pre-existing mapping may have been marked committed by the host
++     * before notification. Sub-page protection must win over that bit. */
++    REQUIRE(!ps3_mmapper_block_map(page,first158));
++    s_mapper_reservations[1].start=page; s_mapper_reservations[1].end=page+2*MM_PAGE;
++    DWORD prev;
++    REQUIRE(VirtualProtect(vm_base+page+4096,4096,PAGE_NOACCESS,&prev));
++    g_vm_page_bitmap[page>>19]|=16;
++    REQUIRE(!ps3_mmapper_enable_page_fault_notification(page,42));
++    REQUIRE(!mfc_ea_range_committed(page,1));
++    REQUIRE(VirtualProtect(vm_base+page+4096,4096,PAGE_READWRITE,&prev));
++    REQUIRE(!ps3_mmapper_block_unmap(page,&id));
++    REQUIRE(!ps3_mmapper_block_map(page,id));
++    REQUIRE(mfc_ea_range_committed(page,MM_PAGE*2));
++    REQUIRE(!ps3_mmapper_block_unmap(page,&id));
++    REQUIRE(!ps3_mmapper_block_free(first158) && !ps3_mmapper_block_free(alternate));
++    for (unsigned i=0;i<128;i++) if (s_mm_wait[i].ev) CloseHandle(s_mm_wait[i].ev);
++    free(s_mm_blocks); free(s_mm_page_id);
++    CloseHandle(ready158); CloseHandle(resume158);
++    REQUIRE(VirtualFree(vm_base,0,MEM_RELEASE));
++    printf("cycles=1500 guards=2 cross_page=PASS fault_retry=PASS stale=0\n");
++#endif
++    return 0;
++}

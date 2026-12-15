@@ -309,6 +309,44 @@ static void test_deadband_damper_and_smoothing(void)
     gt6_ffb_pump_emergency_stop(&p, &f);
 }
 
+static void test_deferred_send_retries_without_stuck_opposite_force(void)
+{
+    Gt6Ffb f;
+    Gt6FfbPump p;
+    FakeMotor m = {0};
+    m.expected_duration = GT6_PUMP_INFINITE_MS;
+    gt6_ffb_init(&f);
+    gt6_ffb_set_gain(&f, 1.f);
+    gt6_ffb_set_watchdog(&f, 0);
+    gt6_ffb_pump_init(&p, &m, motor_write, motor_stop);
+    assert(gt6_ffb_pump_configure_native(&p, 1.f) == 0);
+    p.polarity = 1;
+    assert(gt6_ffb_pump_enable(&p, &f, 1) == GT6_PUMP_IDLE);
+
+    /* Apply +100% RIGHT force first. */
+    const uint8_t full_right[7] = { 0x11, 0x08, 0x00, 0x80, 0, 0, 0 };
+    assert(gt6_ffb_report(&f, full_right, 7, 100) == GT6_FFB_ACCEPTED);
+    assert(gt6_ffb_pump_tick(&p, &f, 0.f, 0.f, 100) == GT6_PUMP_SENT);
+    assert(m.sends == 1 && m.last > 30000 && p.last_level == m.last);
+    const int16_t applied_pos = p.last_level;
+
+    /* Guest flips force to -100% LEFT, but backend is inside its 8 ms throttle window. */
+    const uint8_t full_left[7] = { 0x11, 0x08, 0xFF, 0x80, 0, 0, 0 };
+    assert(gt6_ffb_report(&f, full_left, 7, 104) == GT6_FFB_ACCEPTED);
+    m.fail = GT6_PUMP_SEND_DEFERRED;
+    assert(gt6_ffb_pump_tick(&p, &f, 0.f, 0.f, 104) == GT6_PUMP_IDLE);
+    assert(!p.faulted && p.enabled && p.active);
+    /* Critical invariant: last_level MUST stay at +applied_pos, not jump to -32767. */
+    assert(p.last_level == applied_pos);
+
+    /* Next tick once throttle window opens: pump MUST retry and deliver -32767. */
+    m.fail = 0;
+    const int sends_before_retry = m.sends;
+    assert(gt6_ffb_pump_tick(&p, &f, 0.f, 0.f, 108) == GT6_PUMP_SENT);
+    assert(m.sends == sends_before_retry + 1 && m.last < -30000 && p.last_level == m.last);
+    gt6_ffb_pump_emergency_stop(&p, &f);
+}
+
 int main(void)
 {
     test_opt_in_and_slew();
@@ -318,6 +356,7 @@ int main(void)
     test_native_indefinite_guest_lifetime();
     test_polarity_unification_and_no_double_negation();
     test_deadband_damper_and_smoothing();
+    test_deferred_send_retries_without_stuck_opposite_force();
     puts("FFB safety pump: all tests passed");
     return 0;
 }

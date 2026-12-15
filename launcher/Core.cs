@@ -328,10 +328,14 @@ namespace GT6Launcher
                 env["PAD_NO_KEYBOARD"] = "1";                        // any value turns it off, so it is set only then
             string aa = launcher.Setting("AA");
             if (aa == "off" || aa == "spu")
+            {
                 env["GT6_AA"] = aa;                                  // "" = the game's own default, the GPU filter
+                env["LD_GPU_AA"] = "0";                              // override any stale LD_GPU_AA=1 from older bats/environment
+            }
             if (launcher.On("LowEnd"))
             {
                 env["GT6_AA"] = "off";                               // no AA pass at all (the lightest; wins over the AA choice above)
+                env["LD_GPU_AA"] = "0";
                 env["PS3_AUDIO_BUF_MS"] = "80";                      // the default is 60 ms (patch 0136; the bat sets no smaller value): a longer audio buffer rarely runs dry on a busy CPU (public issue #13)
                 if (!launcher.On("Cap30"))
                     env["LD_SYNC_INTERVAL"] = "0";                   // avoid double-buffered 30fps VSync quantization on 20-25ms iGPU/low-end laptops while Cap30 still applies its 30fps limit
@@ -405,9 +409,9 @@ namespace GT6Launcher
                     bool quoted = m.Groups[1].Success;
                     string name = quoted ? m.Groups[1].Value : m.Groups[3].Value;
                     string rawValue = quoted ? m.Groups[2].Value : m.Groups[4].Value.TrimEnd();
-                    string value = rawValue.Replace("%~dp0", dir);
-                    if (value.Contains("%"))
+                    if (rawValue.Replace("%~dp0", "").Contains("%"))
                         continue;   // made of another variable (GT6_EXIT=%ERRORLEVEL%): not a setting of the game
+                    string value = rawValue.Replace("%~dp0", dir);
                     if (value.Length == 0)
                     {
                         b.Env.Remove(name);

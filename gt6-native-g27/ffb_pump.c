@@ -169,7 +169,14 @@ int gt6_ffb_pump_tick_snapshot(Gt6FfbPump *p, const Gt6Ffb *decoder,
     if (p->active && (level == p->last_level || same_sign_deadband) &&
         (p->native_mode || now_ms - p->last_send_ms < 40)) return GT6_PUMP_IDLE;
 
-    if (p->send(p->context, level, p->hold_ms) != 0) {
+    const int send_rc = p->send(p->context, level, p->hold_ms);
+    if (send_rc == GT6_PUMP_SEND_DEFERRED) {
+        /* Backend throttled this update without changing motor state; keep
+         * p->last_level untouched so the next tick retries instead of idling
+         * forever on a stale opposite-direction force. */
+        return GT6_PUMP_IDLE;
+    }
+    if (send_rc != 0) {
         /* Fail closed and latch the error; no automatic motor re-arm. */
         p->faulted = 1;
         p->enabled = 0;

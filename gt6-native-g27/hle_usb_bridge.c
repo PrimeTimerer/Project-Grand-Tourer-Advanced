@@ -802,7 +802,7 @@ int32_t gt6_hle_usb_call(Gt6HleUsb *hle, Gt6HleUsbOp op,
             if (!(request[0]&0x80) && length>64) return HLE_BADARG;
             if (ep != 0) return HLE_BAD_TRANSFER;
         }
-        uint8_t data[GT6_G27_REPORT_DESCRIPTOR_LEN] = {0};
+        uint8_t data[256] = {0}; /* >= GT6_G27_REPORT_DESCRIPTOR_LEN (133) and GT6_G27_FEATURE_CALIB_LEN (145) */
         const int is_in = op != GT6_HLE_USB_CONTROL ? !!(ep & 0x80) :
             !!(request[0] & 0x80);
         const int deferred_input = op==GT6_HLE_USB_INTERRUPT && is_in && a[3]!=0;

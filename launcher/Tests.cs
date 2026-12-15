@@ -34,6 +34,7 @@ namespace GT6Launcher
                 TestAudioBufferFloorInBatSamples(root);
                 TestAudioBufferFloorInPackageBat();
                 TestSmoothLodMenuSettings(root);
+                TestAaLowEndPercentPathAndReadOnlyMods(root);
                 return 0;
             }
             finally
@@ -456,6 +457,68 @@ namespace GT6Launcher
             Check(MenuSettings.SmoothLod(settings) == 3, "out-of-range SmoothLod must clamp to 3");
             MenuSettings.SetSmoothLod(settings, 0);
             Check(MenuSettings.SmoothLod(settings) == 0, "SetSmoothLod(0) must persist Auto mode");
+        }
+
+        static void TestAaLowEndPercentPathAndReadOnlyMods(string root)
+        {
+            // 1. AA=off, AA=spu, and LowEnd=1 must explicitly force LD_GPU_AA=0 so stale bat/env LD_GPU_AA=1 cannot stay active.
+            string aaDir = Path.Combine(root, "aa_overrides");
+            Directory.CreateDirectory(aaDir);
+            var la = new Launcher(aaDir);
+            la.SetSetting("AA", "off");
+            Dictionary<string, string> envOff = Settings.Overrides(la, null);
+            Check(envOff.ContainsKey("GT6_AA") && envOff["GT6_AA"] == "off", "AA=off must emit GT6_AA=off");
+            Check(envOff.ContainsKey("LD_GPU_AA") && envOff["LD_GPU_AA"] == "0", "AA=off must emit LD_GPU_AA=0");
+            la.SetSetting("AA", "spu");
+            Dictionary<string, string> envSpu = Settings.Overrides(la, null);
+            Check(envSpu.ContainsKey("GT6_AA") && envSpu["GT6_AA"] == "spu", "AA=spu must emit GT6_AA=spu");
+            Check(envSpu.ContainsKey("LD_GPU_AA") && envSpu["LD_GPU_AA"] == "0", "AA=spu must emit LD_GPU_AA=0");
+            la.SetSetting("AA", "");
+            la.SetSetting("LowEnd", "1");
+            Dictionary<string, string> envLow = Settings.Overrides(la, null);
+            Check(envLow.ContainsKey("GT6_AA") && envLow["GT6_AA"] == "off", "LowEnd=1 must emit GT6_AA=off");
+            Check(envLow.ContainsKey("LD_GPU_AA") && envLow["LD_GPU_AA"] == "0", "LowEnd=1 must emit LD_GPU_AA=0");
+
+            // 2. An install folder containing '%' must not drop %~dp0-expanded bat variables, while %ERRORLEVEL% is still skipped.
+            string pctDir = Path.Combine(root, "GT6%20Port");
+            Directory.CreateDirectory(pctDir);
+            File.WriteAllBytes(Path.Combine(pctDir, "GT6Recomp.exe"), Encoding.ASCII.GetBytes("stub binary"));
+            File.WriteAllText(Path.Combine(pctDir, "PLAY_GT6.bat"), string.Join("\r\n", new[]
+            {
+                "@echo off",
+                "set \"PS3_VFS_ROOT=%~dp0game\\dev_bdvd\"",
+                "set \"GT6_EXIT=%ERRORLEVEL%\"",
+                "\"%~dp0GT6Recomp.exe\" >\"logs\\play_out.txt\" 2>\"logs\\play_err.txt\""
+            }), new UTF8Encoding(false));
+            GameBuild pb = GameBuild.Read(new Launcher(pctDir), "release");
+            Check(pb.Env.ContainsKey("PS3_VFS_ROOT") && pb.Env["PS3_VFS_ROOT"] == pctDir + "\\game\\dev_bdvd",
+                  "install folder with literal '%' must keep %~dp0-expanded PS3_VFS_ROOT");
+            Check(!pb.Env.ContainsKey("GT6_EXIT"), "other %VAR% references like %ERRORLEVEL% must still be skipped");
+
+            // 3. ModStore.Prepare must cleanly replace a read-only file from an earlier mod when a later mod overrides it.
+            string modDir = Path.Combine(root, "ro_mods");
+            Directory.CreateDirectory(modDir);
+            var lm = new Launcher(modDir);
+            string m1 = Path.Combine(lm.ModsDir, "mod_a", "USRDIR", "PDIPFS", "test.bin");
+            string m2 = Path.Combine(lm.ModsDir, "mod_b", "USRDIR", "PDIPFS", "test.bin");
+            Directory.CreateDirectory(Path.GetDirectoryName(m1));
+            Directory.CreateDirectory(Path.GetDirectoryName(m2));
+            File.WriteAllText(m1, "first");
+            File.SetAttributes(m1, FileAttributes.ReadOnly);
+            File.WriteAllText(m2, "second");
+            ModStore.SetEnabled(lm, "mod_a", true);
+            ModStore.SetEnabled(lm, "mod_b", true);
+            try
+            {
+                string active = ModStore.Prepare(lm);
+                Check(active != null && File.ReadAllText(Path.Combine(active, "PDIPFS", "test.bin")) == "second",
+                      "ModStore.Prepare must overwrite read-only file from earlier mod");
+            }
+            finally
+            {
+                if (File.Exists(m1))
+                    File.SetAttributes(m1, FileAttributes.Normal);
+            }
         }
     }
 }

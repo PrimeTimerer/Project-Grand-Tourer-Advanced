@@ -262,8 +262,9 @@ static void test_native_hle(void)
                base+561,0,0,0)==0);
     assert(gt6_usb_sync_hle_take_done(usb,&completed));
     assert(completed.result==0 && completed.count==0 && completed.guest_arg==base+561);
-    /* Real GT6 issues a Feature GET_REPORT unsupported by some G27s.
-     * The USB STALL is a completed transaction, not a fatal LDD detach. */
+    /* Real GT6 issues a short unsupported Feature GET_REPORT -> OHCI_CC_STALL=4,
+     * not a fatal LDD detach. Full 145-byte G27 shifter calibration (0x0091)
+     * succeeds with full [0,255] X/Y bounds so liblgff preserves shifter_x/y (#89). */
     const uint8_t feature[8]={0xa1,1,3,0,0,0,0,2};
     memcpy(vm+base+400,feature,sizeof feature);
     assert(HLE(usb,GT6_HLE_USB_CONTROL,ctrl,base+400,base+100,
@@ -271,6 +272,16 @@ static void test_native_hle(void)
     assert(gt6_usb_sync_hle_take_done(usb,&completed));
     assert(completed.result==4 && completed.count==0 &&
            completed.guest_arg==base+562);
+    const uint8_t calib_req[8]={0xa1,1,3,0,0,0,0,0x91};
+    memcpy(vm+base+400,calib_req,sizeof calib_req);
+    memset(vm+base+1400,0x55,0x91);
+    assert(HLE(usb,GT6_HLE_USB_CONTROL,ctrl,base+400,base+1400,
+               base+604,base+563,0,0,0)==0);
+    assert(gt6_usb_sync_hle_take_done(usb,&completed));
+    assert(completed.result==0 && completed.count==145 &&
+           completed.guest_arg==base+563);
+    assert(vm[base+1400+0x10]==0x00 && vm[base+1400+0x1A]==0xFF &&
+           vm[base+1400+0x1B]==0x00 && vm[base+1400+0x11]==0xFF);
     memcpy(vm+base+400,setcfg,sizeof setcfg);
     assert(HLE(usb,GT6_HLE_USB_INTERRUPT,pout,base+100,16,1,0,0,0,0)==
            (int32_t)0x80110004u); /* invalid guest OPD: no USB side effect */

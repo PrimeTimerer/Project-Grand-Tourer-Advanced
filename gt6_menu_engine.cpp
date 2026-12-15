@@ -1116,6 +1116,24 @@ extern "C" int gt6_menu_setting_mirror_half(void)
     }
 }
 
+// [GT6 0277] Car tessellation / SmoothMesh LOD mode (0=auto, 1=showroom default, 2=full, 3=coarse max-FPS):
+// read by main.cpp at startup so launcher/saved choices apply immediately even before bridgeReady() or with GT6_TRAINER_MENU=0.
+extern "C" int gt6_menu_setting_smooth_lod(void)
+{
+    try {
+        std::string text;
+        J j;
+        if (!readFile(settingsPath(), text) || !jsonParse(text, j) || j.t != J::Obj)
+            return 1;
+        const J* x = j.get("ScreenSmoothLod");
+        if (!x || x->t != J::Num) return 1;
+        const int v = (int)x->n;
+        return v >= 0 && v <= 3 ? v : 1;
+    } catch (...) {
+        return 1;
+    }
+}
+
 // [GT6 0114] LAN mode (Settings -> Network; Mabec's GT6 PC build brought it to RPCS3): read by main.cpp at its start like
 // the two above - the game takes its hidden "lanmode" boot argument then. No file, a broken file or no such key = off.
 extern "C" int gt6_menu_setting_lan_mode(void)

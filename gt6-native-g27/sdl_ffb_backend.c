@@ -250,7 +250,7 @@ int gt6_sdl_ffb_send(void *context, int16_t level, uint32_t duration_ms)
     if (b->stop_before_update && b->running && needs_update && !needs_run) {
         const uint32_t min_ms = sign_flip ? 8u : 16u;
         if ((uint32_t)(time - (uint32_t)b->last_update_ms) < min_ms)
-            return 0;
+            return GT6_PUMP_SEND_DEFERRED;
     }
     SDL_HapticEffect effect;
     if (needs_update)

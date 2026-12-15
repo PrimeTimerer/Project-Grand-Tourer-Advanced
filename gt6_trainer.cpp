@@ -377,7 +377,7 @@ extern "C" void gt6_menu_bank_book(uint32_t plain, uint32_t size);   /* gt6_menu
 extern "C" int rsx_live_draw_sync_host_range(const void* lo, const void* hi);   /* ps3recomp\libs\video\rsx_live_draw.c */
 static void thumb_save_site(ppu_context* c) {
     const uint32_t img = (uint32_t)c->gpr[3];
-    if (!range((uint64_t)img + 0x28, 4)) return;
+    if (!range((uint64_t)img + 8, 0x20)) return;
     const uint32_t buf = r32(img + 8), stride = r32(img + 0x14), bpp = r32(img + 0x1C), w = r32(img + 0x20), h = r32(img + 0x24);
     if (!buf || !stride || !h || bpp < 1 || bpp > 4 || w > 8192 || h > 8192 || (uint64_t)stride * bpp * h > (64u << 20)) return;
     const uint32_t bytes = stride * bpp * h;

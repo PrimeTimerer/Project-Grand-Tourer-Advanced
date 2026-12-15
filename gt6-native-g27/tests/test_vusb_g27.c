@@ -218,6 +218,15 @@ static void control_and_ffb_test(void)
     assert(gt6_ffb_force(&d.ffb, 0.f, 0.f, 110) == 0.f);
     assert(gt6_vusb_g27_control(&d, 0xa1, 1, 0x0100, 0, buf, sizeof buf, &n, 111) == GT6_USB_OK);
     assert(n == 11 && buf[0] == 8); /* HID Get_Report(input) */
+    /* GT6 liblgff 145-byte shifter calibration GET_REPORT(FEATURE) (#89). */
+    uint8_t calib[GT6_G27_FEATURE_CALIB_LEN];
+    memset(calib, 0x55, sizeof calib);
+    assert(gt6_vusb_g27_control(&d, 0xa1, 1, 0x0300, 0, calib, sizeof calib, &n, 112) == GT6_USB_OK);
+    assert(n == GT6_G27_FEATURE_CALIB_LEN);
+    assert(calib[0x10] == 0x00 && calib[0x1A] == 0xFF && calib[0x1B] == 0x00 && calib[0x11] == 0xFF);
+    /* Short or unknown feature report probes remain unsupported (STALL). */
+    assert(gt6_vusb_g27_control(&d, 0xa1, 1, 0x0300, 0, buf, 2, &n, 113) == GT6_USB_UNSUPPORTED && n == 0);
+    assert(gt6_vusb_g27_control(&d, 0xa1, 1, 0x0301, 0, calib, sizeof calib, &n, 114) == GT6_USB_UNSUPPORTED && n == 0);
     assert(gt6_vusb_g27_control(&d, 0xff, 9, 0, 0, buf, 7, &n, 120) == GT6_USB_UNSUPPORTED);
     assert(n == 0);
 }

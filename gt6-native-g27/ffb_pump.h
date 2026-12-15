@@ -12,9 +12,11 @@
 extern "C" {
 #endif
 
-/* Callback must return 0 only on success. duration_ms is either a finite
- * diagnostic duration or GT6_PUMP_INFINITE_MS for the native game-driven
- * mode. The caller must stop effects on guest STOP, detach and shutdown. */
+/* Callback must return 0 when the force was applied to the motor,
+ * GT6_PUMP_SEND_DEFERRED when benignly rate-limited (so the pump retains
+ * its previous last_level and retries on the next tick), or any other
+ * nonzero value on motor fault. duration_ms is either a finite diagnostic
+ * duration or GT6_PUMP_INFINITE_MS for the native game-driven mode. */
 typedef int (*Gt6FfbPumpSend)(void *context, int16_t level, uint32_t duration_ms);
 typedef void (*Gt6FfbPumpStop)(void *context);
 
@@ -56,6 +58,7 @@ static inline int gt6_ffb_resolve_di_polarity(const char *env_invert,
 enum {
     GT6_PUMP_IDLE = 0,
     GT6_PUMP_SENT = 1,
+    GT6_PUMP_SEND_DEFERRED = 2,
     GT6_PUMP_FAULT = -1,
     GT6_PUMP_HOLD_MS = 1000,
     GT6_PUMP_MAX_HOLD_MS = 1000,

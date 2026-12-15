@@ -239,6 +239,8 @@ extern "C" int gt6_lan_mode(void) { return g_gt6_lan; }
 extern "C" int gt6_menu_setting_real_res(void);     /* gt6_menu_engine.cpp */
 extern "C" int gt6_menu_setting_lan_mode(void);     /* gt6_menu_engine.cpp [GT6 0114] */
 extern "C" int gt6_menu_setting_mirror_half(void);  /* gt6_menu_engine.cpp [GT6 0265] */
+extern "C" int gt6_menu_setting_smooth_lod(void);   /* gt6_menu_engine.cpp [GT6 0277] */
+extern "C" void gt6_smooth_lod_set_mode(int mode);  /* gt6_frame_timing.h [GT6 0277] */
 extern "C" int gt6_menu_setting_game_language(char* out, int n);   /* gt6_menu_engine.cpp [GT6 0141] */
 extern "C" void rsx_live_draw_reports_tick(void);   /* rsx_live_draw.c: ZPASS counts the title may be waiting for [0056] */
 extern "C" int g_spu_force_ch_block;        /* runtime/spu/spu_channels.c: an empty SPU channel read sleeps */
@@ -417,7 +419,7 @@ static void gt6_ab_tick(int sec)
                 else if (!strcmp(name, "wwsub")) g_ld_wwsub_ab = v < 0 ? 0 : v > 3 ? 3 : v;
                 else if (!strcmp(name, "vleaves")) g_gt6_pdi_leaves2 = v ? 1 : 0;
                 else if (!strcmp(name, "burst")) g_gcm_fifo_burst = v ? 1 : 0;
-                else if (!strcmp(name, "spin")) g_gcm_wait_spin_us = v < 0 ? 0 : v > 20000 ? 20000 : v;
+                else if (!strcmp(name, "gspin")) g_gcm_wait_spin_us = v < 0 ? 0 : v > 20000 ? 20000 : v;
                 else if (!strcmp(name, "vpgen")) g_rsx_vp_gen_on_change = v ? 1 : 0;
                 fprintf(stderr, "[gt6] GT6_AB at %d s: %s=%d\n", sec, name, v);
                 if (PS3_FT_ON()) {              /* a mark in a PS3_FTRACE timeline (kind 99, a = the value): tools\ftrace_walker.py */
@@ -957,16 +959,23 @@ static DWORD WINAPI frame_clock(LPVOID)
                   ppu_lwcond_wake_all();
               } }
 
-            /* Window messages once a millisecond, not once a pass. This loop turns tens of thousands of times a
-             * second while the game kicks its command buffer in small pieces, and PeekMessage on every turn was
-             * 12.8% of this thread (win32u.dll in the sampling of run210) - the thread that limits the frame rate
-             * since the SPU job manager is lifted. GT6_PUMP_EVERY_PASS=1 = as before. */
+            /* Window messages every 4 ms (250 Hz, tunable via GT6_PUMP_US), not once a pass or every 1 ms.
+             * Calling PeekMessageA at 1,000 Hz still burned ~1.05 ms/f on gt6-draw (win32u.dll + user32.dll
+             * in diag_0160 frameprof). Keyboard driving polls GetAsyncKeyState and controllers use XInput/HID,
+             * so 250 Hz keeps window/ESC/ImGui response <= 4 ms while cutting win32u transitions 4x.
+             * GT6_PUMP_EVERY_PASS=1 = as before. */
             int pump_rc = 0;
-            { static unsigned long long pump_next = 0; static int every = -1;
-              if (every < 0) { const char* e = getenv("GT6_PUMP_EVERY_PASS"); every = (e && *e == '1') ? 1 : 0; }
+            { static unsigned long long pump_next = 0; static int every = -1; static unsigned long long pump_us = 0;
+              if (every < 0) {
+                  const char* e = getenv("GT6_PUMP_EVERY_PASS");
+                  every = (e && *e == '1') ? 1 : 0;
+                  const char* p = getenv("GT6_PUMP_US");
+                  long v = p ? strtol(p, nullptr, 10) : 4000;
+                  pump_us = (unsigned long long)(v < 250 ? 250 : v > 16000 ? 16000 : v);
+              }
               const unsigned long long t_us = ps3_qpc_us();
               if (every || t_us >= pump_next) {
-                  pump_next = t_us + 1000;
+                  pump_next = t_us + pump_us;
                   pump_rc = s_rsx_live ? rsx_null_backend_pump_messages() : rsx_d3d12_backend_pump_messages();
               } }
             if (pump_rc != 0) {
@@ -1368,13 +1377,16 @@ int main(int argc, char** argv)
     {
         const char* aa = getenv("GT6_AA");
         const char* legacy = getenv("GT6_NO_MLAA");
-        if (!aa && legacy) aa = *legacy == '1' ? "off" : "spu";
+        const int explicit_aa = (aa && *aa) || (legacy && *legacy);
+        if ((!aa || !*aa) && legacy && *legacy) aa = *legacy == '1' ? "off" : "spu";
         const int spu = aa && !_stricmp(aa, "spu");
         const int off = aa && !_stricmp(aa, "off");
         _putenv_s("GT6_NO_MLAA", spu ? "0" : "1");
-        if (!getenv("LD_GPU_AA")) _putenv_s("LD_GPU_AA", (!spu && !off) ? "1" : "0");
-        fprintf(stderr, "[gt6] anti-aliasing: %s (GT6_AA=gpu|spu|off)\n",
-                spu ? "original SPU MLAA" : off ? "off" : "GPU display filter");
+        if (explicit_aa || !getenv("LD_GPU_AA"))
+            _putenv_s("LD_GPU_AA", (!spu && !off) ? "1" : "0");
+        fprintf(stderr, "[gt6] anti-aliasing: %s (GT6_AA=gpu|spu|off, LD_GPU_AA=%s)\n",
+                spu ? "original SPU MLAA" : off ? "off" : "GPU display filter",
+                getenv("LD_GPU_AA") ? getenv("LD_GPU_AA") : "0");
     }
     /* The game reserves 512 MB of address space for its heap (sys_mmapper_allocate_address, alignment 256 MB) and
      * its page map names a page by (address >> 13) & 0xFFFF, kept sorted: right only when that window starts on a
@@ -1524,6 +1536,14 @@ int main(int argc, char** argv)
       else if (gt6_menu_setting_mirror_half()) {
           _putenv_s("GT6_MIRROR_HALF", "1");
           fprintf(stderr, "[gt6] rear-view mirror every other frame (the F2 menu's switch)\n");
+      } }
+    /* [GT6 0277] Apply saved SmoothMesh LOD mode at boot (before bridgeReady / when GT6_TRAINER_MENU=0).
+     * Explicit GT6_SMOOTH_LOD env still takes precedence inside gt6_frame_timing.h. */
+    { const int slod = gt6_menu_setting_smooth_lod();
+      gt6_smooth_lod_set_mode(slod);
+      if (!getenv("GT6_SMOOTH_LOD")) {
+          static const char* const names[4] = { "auto", "showroom", "full", "coarse" };
+          fprintf(stderr, "[gt6] SmoothMesh LOD mode: %d (%s, from settings file)\n", slod, names[slod & 3]);
       } }
 
     printf("=== GT6 native port (ps3recomp) ===\n");

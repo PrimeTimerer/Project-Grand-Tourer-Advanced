@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Install guarded SmoothMesh loops and interpolation entries, or restore the lift.
---fixture PATH emits the original bodies and an installed copy of the two new
-pairs for differential and timing tests. Preserve all unrelated source bytes.
+"""Install guarded SmoothMesh loops and interpolation and pack entries, or restore the lift.
+--fixture PATH emits the original bodies and an installed copy of the interpolation
+pairs and byte packer for differential and timing tests. Preserve all unrelated source bytes.
 """
 import argparse
 import hashlib
@@ -15,8 +15,26 @@ PCS = "11010 11298 114C0 11548 11590 115C0 11628 11690 11698 116C0 11738 11750 1
 DIGEST = "0ef00c2ef349e73157317f7d4a0d6555c83ba50bb9b97acc4723165e35428c54"
 
 
+PACK_DIGEST = "6f3b41c059a88192f369bc51fdbb9cc23a51bd78ec46de16568dc87c922989b6"
+BE38_DIGEST = "7d5398fdcb28bcf696f914007a43c6af0bf31d23a658b7120a925f6dd0d53ecd"
+XFORM_DIGEST = "d5a81185ef34719cb814713ce5e4aa759153f5f28076d3803c2e7a654d887fb8"
+BLEND_DIGEST = "22edfbcf6792ebd7d55f913d40c5662f292d681ad40fa6657b22be56d9decc0e"
+UNPACK_DIGEST = "6e333c508e1d67cc2f241fe49e556e88178691725639877bffa181c345375188"
+
+
 def proto(pc):
     return f"void {PREFIX}{pc}(spu_context* ctx)"
+
+
+def extract_plain_fn(plain, pc, marker=None):
+    head = proto(pc) + " {"
+    start = plain.index(head)
+    end = plain.index("\n}\n", start) + 3
+    body = plain[start:end]
+    if marker and marker in body:
+        after = body.index(marker) + len(marker)
+        body = head + "\n" + body[after:].lstrip("\n")
+    return body
 
 
 def main():
@@ -33,11 +51,18 @@ def main():
     text = raw.decode("utf-8")
     inserts = []
     original = text
-    for pc in ("11590", "11698", "11298", "11548"):
+    for pc in ("11590", "11698", "11298", "11548", "11C38", "0BE38", "14480", "0C250", "11B30"):
         fn = "gt6_native_smoothmesh_" + pc
         head = proto(pc) + " {" + nl
-        hook = (f"int {fn}(spu_context* ctx);{nl}" + head +
-                f"        if ({fn}(ctx)) {{ SPU_RET(ctx); }}   /* GT6_NATIVE_SMOOTHMESH */{nl}")
+        if pc == "0C250":
+            hook = (f"int {fn}(spu_context* ctx);{nl}" + head +
+                    f"        (void){fn}(ctx);   /* GT6_NATIVE_SMOOTHMESH */{nl}")
+        else:
+            transfer = (f"SPU_DIRECT(ctx, 0x11D10, {PREFIX}11D10);" if pc == "11C38"
+                        else f"SPU_DIRECT(ctx, 0xC158, {PREFIX}0C158);" if pc == "0BE38"
+                        else "SPU_RET(ctx);")
+            hook = (f"int {fn}(spu_context* ctx);{nl}" + head +
+                    f"        if ({fn}(ctx)) {{ {transfer} }}   /* GT6_NATIVE_SMOOTHMESH */{nl}")
         if text.count(head) != 1 or text.count(fn) != 2 * text.count(hook):
             raise ValueError(f"missing, duplicated or partial hook at {pc}")
         inserts.append((head, hook))
@@ -50,27 +75,69 @@ def main():
     body = plain[start:end]
     if hashlib.sha256(body.encode()).hexdigest() != DIGEST:
         raise ValueError("lift differs from audited bodies, refusing to edit")
+    start = plain.index(proto("11C38") + " {")
+    pack = plain[start:plain.index("\n}\n", start) + 3]
+    if hashlib.sha256(pack.encode()).hexdigest() != PACK_DIGEST:
+        raise ValueError("byte pack lift differs from audited body")
+    start = plain.index(proto("0BE38") + " {")
+    be38 = plain[start:plain.index("\n}\n", start) + 3]
+    if hashlib.sha256(be38.encode()).hexdigest() != BE38_DIGEST:
+        raise ValueError("0BE38 patch eval lift differs from audited body")
+    xform = extract_plain_fn(plain, "14480")
+    if hashlib.sha256(xform.encode()).hexdigest() != XFORM_DIGEST:
+        raise ValueError("14480 xform lift differs from audited body")
+    xform_loop = extract_plain_fn(plain, "14548", "/* GT6_NATIVE_PDI_14548_ORIGINAL_FALLBACK */")
+    blend = extract_plain_fn(plain, "0C250")
+    if hashlib.sha256(blend.encode()).hexdigest() != BLEND_DIGEST:
+        raise ValueError("0C250 blend lift differs from audited body")
+    blend_loop = extract_plain_fn(plain, "0C438", "/* GT6_PDI_LEAF_0000C438_ORIGINAL_FALLBACK */")
+    unpack_11b30 = extract_plain_fn(plain, "11B30")
+    unpack_11b58 = extract_plain_fn(plain, "11B58")
+    unpack_11d10 = extract_plain_fn(plain, "11D10")
+    unpack_11e18 = extract_plain_fn(plain, "11E18", "/* GT6_PDI_LEAF_00011E18_ORIGINAL_FALLBACK */")
+    unpack_12050 = extract_plain_fn(plain, "12050")
+    unpack_12088 = extract_plain_fn(plain, "12088")
+    unpack_12118 = extract_plain_fn(plain, "12118")
+    unpack_chain = (unpack_11b30 + unpack_11b58 + unpack_11d10 + unpack_11e18 +
+                    unpack_12050 + unpack_12088 + unpack_12118)
+    if hashlib.sha256(unpack_chain.encode()).hexdigest() != UNPACK_DIGEST:
+        raise ValueError("11B30 unpack chain lift differs from audited body")
     applied = original
     for head, hook in inserts:
         applied = applied.replace(head, hook)
-    # Accept only the complete previous two-hook installation as an upgrade.
+    # Accept complete earlier releases only. Missing newer hooks are
+    # valid upgrade sources, but fail --check until installed.
+    valid = [original, applied]
     prior = original
-    for head, hook in inserts[:2]:
+    for count, (head, hook) in enumerate(inserts[:-1], 1):
         prior = prior.replace(head, hook)
-    if text not in (original, prior, applied):
+        if count in (2, 4, 5, 6, 8):
+            valid.append(prior)
+    if text not in valid:
         raise ValueError("incomplete installation, refusing mixed state")
     if args.fixture:
+        unpack_pcs = ["11B30", "11B58", "11C38", "11D10", "11E18", "12050", "12088", "12118"]
+        unpack_orig = ("".join(proto(pc) + ";\n" for pc in unpack_pcs) +
+                       unpack_11b30 + unpack_11b58 + pack + unpack_11d10 +
+                       unpack_11e18 + unpack_12050 + unpack_12088 + unpack_12118).replace(PREFIX, "unpack_")
+        u_head, u_hook = inserts[-1]
+        unpack_inst = (unpack_11b30
+                       .replace(u_head.replace(nl, "\n"), u_hook.replace(nl, "\n"))
+                       .replace(PREFIX + "11B30", "installed_unpack_11B30")
+                       .replace(PREFIX, "unpack_"))
         with args.fixture.open("x", encoding="ascii", newline="\n") as out:
-            out.write("".join(proto(pc) + ";\n" for pc in PCS) + body)
-            pairs = "".join(proto(pc) + ";\n" for pc in PCS[:4])
-            pairs += body[:body.index(proto("11590") + " {")]
-            for head, hook in inserts[2:]:
+            out.write("".join(proto(pc) + ";\n" for pc in PCS + ["14548", "0C438"]) +
+                      body + pack + be38 + xform_loop + xform + blend_loop + blend)
+            pairs = "".join(proto(pc) + ";\n" for pc in PCS[:4] + ["14548", "0C438"])
+            pairs += body[:body.index(proto("11590") + " {")] + pack + be38 + xform_loop + xform + blend_loop + blend
+            for head, hook in inserts[2:-1]:
                 pairs = pairs.replace(head.replace(nl, "\n"), hook.replace(nl, "\n"))
             out.write(pairs.replace(PREFIX, "installed_"))
-        print("fixture", DIGEST)
+            out.write(unpack_orig + unpack_inst)
+        print("fixture", DIGEST, PACK_DIGEST, BE38_DIGEST, XFORM_DIGEST, BLEND_DIGEST, UNPACK_DIGEST)
         return 0
     if args.check:
-        print("four in place" if text == applied else "not installed")
+        print("nine in place" if text == applied else "not installed")
         return int(text != applied)
     result = original if args.restore else applied
     if text != result:

@@ -113,9 +113,18 @@ int main(void)
     const int32_t out=ok(call(537,HANDLE,DEV,0x1234,0,0,GT6_G27_EP_OUT));
     assert(ctrl>0 && in>0 && out>0 && ctrl!=in && in!=out);
 
-    /* Exact class-specific request seen by GT6 on RPCS3 #15565:
-     * feature GET_REPORT may STALL; it must not detach the G27. */
+    /* GT6 liblgff 145-byte shifter calibration GET_REPORT(FEATURE, id=0):
+     * must succeed with full [0, 255] X/Y bounds so shifter_x/y are not clamped (#89). */
     setup(0xa1,0x01,0x0300,0,0x0091);
+    const int32_t calib=ok(call(543,HANDLE,ctrl,300,145,200,0));
+    assert(calib>0);
+    expect_event(GT6_LV2_USB_TRANSFER_COMPLETE,(uint32_t)calib);
+    assert(ok(call(545,HANDLE,calib,0xbad,400,404,0))==0);
+    assert(u32be(400)==0 && u32be(404)==145);
+    assert(vm[300+0x10]==0x00 && vm[300+0x1A]==0xFF &&
+           vm[300+0x1B]==0x00 && vm[300+0x11]==0xFF);
+    /* Unsupported feature GET_REPORT (report id=1) still STALLs cleanly without detaching. */
+    setup(0xa1,0x01,0x0301,0,0x0091);
     const int32_t stall=ok(call(543,HANDLE,ctrl,300,145,200,0));
     assert(stall>0);
     expect_event(GT6_LV2_USB_TRANSFER_COMPLETE,(uint32_t)stall);

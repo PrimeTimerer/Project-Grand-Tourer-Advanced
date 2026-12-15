@@ -588,6 +588,7 @@ namespace GT6Launcher
             {"GT6Wheel.txt가 아직 없습니다. 휠을 연결하고 게임을 한 번 실행하면 자동으로 만들어집니다.", "GT6Wheel.txt does not exist yet. It is generated automatically on the first run with a wheel connected."},
             {"GT6Wheel.txt를 열지 못했습니다", "Could not open GT6Wheel.txt"},
             {"차량 곡면 정밀도 (SmoothMesh)", "Car tessellation (SmoothMesh)"},
+            {"차량 곡면 (SmoothMesh)", "Car curves (SmoothMesh)"},
             {"최대 프레임 (각진 차체)", "Max FPS (Coarse / Angular)"},
             {"자동 (프레임 우선)", "Auto (FPS priority)"},
             {"쇼룸 최고 (기본)", "Showroom Full (default)"},

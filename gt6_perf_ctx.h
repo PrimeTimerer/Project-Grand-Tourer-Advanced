@@ -550,9 +550,11 @@ extern "C" void gt6_perf_ctx_note_fs_path(const char* guest_path) {
     if (!mode_get() || !guest_path) return;
     char slug[64];
     if (!extract_crs_slug(guest_path, slug, sizeof(slug))) return;
+    char formatted[72];
+    snprintf(formatted, sizeof(formatted), "crs/%s", slug);
     AcquireSRWLockExclusive(&g_lock);
-    if (strcmp(g_course_vfs, slug) != 0) {
-        snprintf(g_course_vfs, sizeof(g_course_vfs), "crs/%s", slug);
+    if (strcmp(g_course_vfs, formatted) != 0) {
+        snprintf(g_course_vfs, sizeof(g_course_vfs), "%s", formatted);
         if (g_course_log_count < 32) {
             ++g_course_log_count;
             fprintf(stderr, "[perf-ctx-course] vfs=\"%s\" (from %s)\n", g_course_vfs, guest_path);

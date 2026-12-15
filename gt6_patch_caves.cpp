@@ -22,6 +22,7 @@
 #include "recompiled/ppu_recomp.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <atomic>
 #include <cstdint>
 #include <cstdio>
 #include <cmath>
@@ -73,7 +74,7 @@ Group g_groups[2] = {
  * The lifted job reads g_gt6p_hide_wheel at that instruction instead (tools\patch_wheel_spu_hook.py). */
 static_assert(sizeof k_wheel_data / sizeof k_wheel_data[0] == 1, "the wheel patch's SPU word is done by the lifted hook - check a new one");
 std::mutex g_lock;
-bool g_inited = false;
+std::atomic<bool> g_inited{false};
 
 uint32_t get(uint32_t a, uint32_t size) { return size == 4 ? vm_read32(a) : size == 2 ? vm_read16(a) : vm_read8(a); }
 void put(uint32_t a, uint32_t v, uint32_t size) { if (size == 4) vm_write32(a, v); else if (size == 2) vm_write16(a, (uint16_t)v); else vm_write8(a, (uint8_t)v); }
@@ -116,8 +117,7 @@ int parse_aspect(const char* s) {
 }
 
 void init_locked() {
-    if (g_inited) return;
-    g_inited = true;
+    if (g_inited.load(std::memory_order_relaxed)) return;
     g_gt6p_glare_scale_fix = scale_switch("GT6_PATCH_GLARE_SCALE_FIX", "Bloom/Glare Resolution Scale Fix");
     g_gt6p_smoke_scale_fix = scale_switch("GT6_PATCH_SMOKE_SCALE_FIX", "Smoke and Dust Resolution Scale Fix");
     const char* w = getenv("GT6_PATCH_HIDE_WHEEL");
@@ -142,6 +142,7 @@ void init_locked() {
     rsx_live_draw_present_aspect_milli = g_gt6p_aspect;
     apply_group(g_groups[0], "Bloom/Glare Resolution Scale Fix");
     apply_group(g_groups[1], "Smoke and Dust Resolution Scale Fix");
+    g_inited.store(true, std::memory_order_release);
 }
 
 /* ---- Bloom/Glare Resolution Scale Fix: the cave replaces `fmr f0,f11` (0x008C9900, the end of the glare levels' size loop):
@@ -431,7 +432,7 @@ extern "C" int gt6_patch_caves_site(ppu_context* c, uint32_t site) {
         return 0;
     }
     if (!c) return 1;
-    if (!g_inited) gt6_patch_caves_init();
+    if (!g_inited.load(std::memory_order_acquire)) gt6_patch_caves_init();
     switch (site) {
     case 0x008C9900: glare_site(c); break;
     case 0x008A615C: aspect_site(c); break;

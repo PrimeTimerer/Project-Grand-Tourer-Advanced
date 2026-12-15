@@ -232,12 +232,12 @@ int main(void)
     assert(iterations_seen == SDL_HAPTIC_INFINITY);
     assert(effect_seen.constant.level == 12000 && b.running);
 
-    /* Same-sign update within < 16 ms is throttled (zero extra syscalls). */
+    /* Same-sign update within < 16 ms is throttled (returns DEFERRED, zero extra syscalls). */
     fake_now_ms += 5;
     const int updates_before_throttle = update_count;
     const int stops_before_throttle = stop_count;
     const int runs_before_throttle = run_count;
-    assert(gt6_sdl_ffb_send(&b, 14000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(gt6_sdl_ffb_send(&b, 14000, GT6_PUMP_INFINITE_MS) == GT6_PUMP_SEND_DEFERRED);
     assert(update_count == updates_before_throttle);
     assert(stop_count == stops_before_throttle);
     assert(run_count == runs_before_throttle);
@@ -257,7 +257,7 @@ int main(void)
     const int stops_before_flip = stop_count;
     const int updates_before_flip = update_count;
     const int runs_before_flip = run_count;
-    assert(gt6_sdl_ffb_send(&b, -12000, GT6_PUMP_INFINITE_MS) == 0);
+    assert(gt6_sdl_ffb_send(&b, -12000, GT6_PUMP_INFINITE_MS) == GT6_PUMP_SEND_DEFERRED);
     assert(stop_count == stops_before_flip);
     assert(update_count == updates_before_flip);
     assert(run_count == runs_before_flip);

@@ -110,7 +110,7 @@ namespace GT6Launcher
 
         FrameworkElement Hero(GameFiles files, GameBuild build)
         {
-            var hero = new Grid { Height = 372, Margin = new Thickness(0, 0, 0, 18) };
+            var hero = new Grid { Height = build.SmoothLod ? 418 : 372, Margin = new Thickness(0, 0, 0, 18) };
             hero.SizeChanged += delegate { hero.Clip = new RectangleGeometry(new Rect(0, 0, hero.ActualWidth, hero.ActualHeight), 24, 24); };
             var gradient = new LinearGradientBrush { StartPoint = new Point(0, 0), EndPoint = new Point(1, 1) };
             gradient.GradientStops.Add(new GradientStop(Color.FromRgb(0x2A, 0x12, 0x0E), 0));
@@ -146,7 +146,7 @@ namespace GT6Launcher
                 Effect = new DropShadowEffect { Color = Color.FromRgb(0xFF, 0x5A, 0x3D), BlurRadius = 26, ShadowDepth = 0, Opacity = 0.55 },
             });
             bool fullHd = build.FullHd && MenuSettings.FullHd(build.SettingsFile);
-            int realRes = fullHd && build.RealRes && Launcher.Setting("AA") != "spu" ? MenuSettings.RealRes(build.SettingsFile) : 0;
+            int realRes = fullHd && build.RealRes && !(Launcher.Setting("AA") == "spu" && !Launcher.On("LowEnd")) ? MenuSettings.RealRes(build.SettingsFile) : 0;
             var subtitle = Ui.Text(build.Describe(), "Caption");
             subtitle.FontSize = 14;
             subtitle.Margin = new Thickness(0, 8, 0, 16);
@@ -187,6 +187,20 @@ namespace GT6Launcher
             var buttons = Ui.Row(play, picker);
             buttons.VerticalAlignment = VerticalAlignment.Center;
             left.Children.Add(buttons);
+            if (build.SmoothLod)
+            {
+                bool running = GameRunning;
+                FrameworkElement smoothPicker = SettingsPage.SmoothLodPicker(Window, build, running);
+                var smoothLabel = Ui.Text(L.T("차량 곡면 (SmoothMesh)"), "Caption");
+                smoothLabel.FontWeight = FontWeights.SemiBold;
+                smoothLabel.Foreground = Ui.Brush("SubText");
+                smoothLabel.VerticalAlignment = VerticalAlignment.Center;
+                smoothLabel.Margin = new Thickness(4, 0, 12, 0);
+                var smoothRow = Ui.Row(smoothLabel, smoothPicker);
+                smoothRow.Margin = new Thickness(0, 12, 0, 0);
+                smoothRow.VerticalAlignment = VerticalAlignment.Center;
+                left.Children.Add(smoothRow);
+            }
             var keys = Ui.Text(L.T("게임 안에서 F2: 트레이너 메뉴  ·  런처는 ") + build.BatName + L.T("과 같은 환경으로 게임을 시작합니다"), "Caption");
             keys.Margin = new Thickness(4, 14, 0, 0);
             left.Children.Add(keys);
@@ -295,6 +309,32 @@ namespace GT6Launcher
             return Ui.ToggleRow(label, hint, Launcher.On(key), delegate(bool on) { Launcher.SetSetting(key, on ? "1" : "0"); });
         }
 
+        // Shared SmoothMesh LOD selector used on both Home (Game Start) and Settings -> Display.
+        public static FrameworkElement SmoothLodPicker(MainWindow window, GameBuild build, bool running)
+        {
+            string smoothNow = MenuSettings.SmoothLod(build.SettingsFile).ToString();
+            var smoothPicker = Ui.Choices(smoothNow, delegate(string v)
+            {
+                int pick;
+                if (!int.TryParse(v, out pick))
+                    return;
+                try
+                {
+                    MenuSettings.SetSmoothLod(build.SettingsFile, pick);
+                }
+                catch (Exception error)
+                {
+                    window.Error(L.T("설정 파일을 쓰지 못했습니다"), error);
+                }
+            },
+                "3", L.T("최대 프레임 (각진 차체)"),
+                "0", L.T("자동 (프레임 우선)"),
+                "1", L.T("쇼룸 최고 (기본)"),
+                "2", L.T("항상 최고 (무거움)"));
+            smoothPicker.IsEnabled = !running;
+            return smoothPicker;
+        }
+
         // How the home page's chip names the resolution (realRes as in MenuSettings.RealRes).
         public static string ResolutionName(bool fullHd, int realRes)
         {
@@ -351,7 +391,7 @@ namespace GT6Launcher
                 string text = selected == "0" ? L.T("PS3와 같은 1280×720입니다. 가장 가볍고, 휴대용 PC나 약한 그래픽카드에 맞습니다.")
                     : selected == "1" ? L.T("게임 자체의 Full HD 모드입니다. 게임이 1440×1080으로 그린 그림을 1920×1080 창에 넓혀 보여 줍니다.")
                     : L.T("게임 그림을 PC에서 이 해상도로 실제로 그립니다 (늘이기가 아님). 창보다 크면 줄여서 보여 주니, 창을 최대화하거나 Alt+Enter 전체 화면에서 가장 선명합니다.");
-                if (selected != "0" && selected != "1" && Launcher.Setting("AA") == "spu")
+                if (selected != "0" && selected != "1" && !Launcher.On("LowEnd") && Launcher.Setting("AA") == "spu")
                     text += " " + L.T("안티에일리어싱이 원본 SPU MLAA인 동안에는 게임 기본 1080p로 그립니다.");
                 note.Text = text;
             };
@@ -435,26 +475,7 @@ namespace GT6Launcher
             }
             if (build.SmoothLod)
             {
-                string smoothNow = MenuSettings.SmoothLod(build.SettingsFile).ToString();
-                var smoothPicker = Ui.Choices(smoothNow, delegate(string v)
-                {
-                    int pick;
-                    if (!int.TryParse(v, out pick))
-                        return;
-                    try
-                    {
-                        MenuSettings.SetSmoothLod(build.SettingsFile, pick);
-                    }
-                    catch (Exception error)
-                    {
-                        Window.Error(L.T("설정 파일을 쓰지 못했습니다"), error);
-                    }
-                },
-                    "3", L.T("최대 프레임 (각진 차체)"),
-                    "0", L.T("자동 (프레임 우선)"),
-                    "1", L.T("쇼룸 최고 (기본)"),
-                    "2", L.T("항상 최고 (무거움)"));
-                smoothPicker.IsEnabled = !running;
+                FrameworkElement smoothPicker = SmoothLodPicker(Window, build, running);
                 FrameworkElement smoothSetting = Ui.Setting(L.T("차량 곡면 정밀도 (SmoothMesh)"),
                     running
                         ? L.T("게임이 켜져 있는 동안에는 게임 안 메뉴(F2 → 설정 → 화면)에서 바로 바꿀 수 있습니다.")
@@ -632,7 +653,8 @@ namespace GT6Launcher
                 L.T("휠이 코너에서 반대 방향으로 당겨질 때 켭니다. 꺼 두면 GT6Wheel.txt의 ffb_invert 설정을 따릅니다.")));
             wheel.Children.Add(wheelDetails);
 
-            string wheelConfig = System.IO.Path.Combine(Launcher.Dir, "GT6Wheel.txt");
+            string wheelDir = (build.Available && !string.IsNullOrEmpty(build.Exe)) ? Path.GetDirectoryName(build.Exe) : Launcher.Dir;
+            string wheelConfig = System.IO.Path.Combine(string.IsNullOrEmpty(wheelDir) ? Launcher.Dir : wheelDir, "GT6Wheel.txt");
             var wheelConfigNote = Ui.Text(L.T("GT6Wheel.txt는 휠을 연결한 채 게임을 처음 실행할 때 패키지 폴더에 자동으로 만들어집니다."), "Caption");
             wheelConfigNote.Margin = new Thickness(0, 6, 0, 0);
             wheelConfigNote.Visibility = File.Exists(wheelConfig) ? Visibility.Collapsed : Visibility.Visible;

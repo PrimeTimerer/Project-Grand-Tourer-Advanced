@@ -1,0 +1,1464 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1681,6 +1681,66 @@
+ 
+ /* rsx_live_draw.c: this thread wrote these guest bytes itself (see ld_ww_harvest: the pages are looked at again). */
+ extern void rsx_ww_note_write(u32 ea, u32 bytes);
++
++/* The inline transfer remains ordered with both the register mirror and
++ * VM store hooks. No other method can observe a partial packet here.
++ * A discontinuity ends the notification before the next row is written. */
++static void gcm_inline_color_run(u32 source, u32 count, u32 raw, u32 step, u32 single)
++{
++    const u32 x = s_gcm2d.point & 0xffffu, y = s_gcm2d.point >> 16;
++    const u32 pitch = s_gcm2d.pitch >> 16;
++    const u32 dma = gcm2d_dst_dma();
++    const u32 base = cellGcmResolveLocated(dma != 0xFEED0001u, s_gcm2d.dst_offset);
++    const u32 bpp = gcm2d_color_bpp(s_gcm2d.color_fmt);
++    const u32 ppw = 4u / bpp;
++    const u32 out = s_gcm2d.size_out & 0xffffu;
++    const u32 width = (s_gcm2d.size_in & 0xffffu) ? (s_gcm2d.size_in & 0xffffu) : out;
++    const u32 clip = out && out < width && width == ((out + ppw - 1u) & ~(ppw - 1u)) ? out : width;
++    const u32 wpr = (width + ppw - 1u) / ppw;
++    u32 span = 0, bytes = 0;
++    static int logged;
++    s_gcm2d.size_in_fresh = 0u;
++    while (count) {
++        const u32 idx = s_gcm2d.inl_idx;
++        const u32 row = wpr ? idx / wpr : 0;
++        const u32 col = idx - row * wpr;
++        const u32 n = wpr && wpr - col < count ? wpr - col : count;
++        const u32 px = x + col * ppw, py = y + row;
++        u32 ea = base + py * pitch + px * bpp;
++        if (bytes && ((u64)span + bytes != ea)) {
++            rsx_ww_note_write(span, bytes);
++            bytes = 0;
++        }
++        if (!bytes) span = ea;
++        for (u32 j = 0; j < n; ++j, ea += 4u) {
++            const u32 data = source ? vm_read32(source + j * 4u) : single;
++            if (raw) rsx_live_draw_method(raw + step * j, data);
++            ++s_gcm2d.inl_idx;
++            if (PS3_LOG_FIRST(logged, 6))
++                printf("[GCM2D] inline write dst=0x%08X (off=0x%X dma=0x%X pt=%u,%u pitch=%u bpp=%u) = 0x%08X\n",
++                       ea, s_gcm2d.dst_offset, dma, px + j * ppw, py, pitch, bpp, data);
++            if (bpp == 4u) {
++                vm_write32(ea, data);
++                bytes += 4u;
++            } else {
++                const u32 left = width ? clip - (col + j) * ppw : ppw;
++                const u32 pixels = left < ppw ? left : ppw;
++                if (bpp == 2u) {
++                    if (pixels) vm_write16(ea, (u16)(data >> 16));
++                    if (pixels > 1u) vm_write16(ea + 2u, (u16)data);
++                } else {
++                    for (u32 k = 0; k < pixels; ++k)
++                        vm_write8(ea + k, (u8)(data >> (24u - k * 8u)));
++                }
++                bytes += pixels * bpp;
++            }
++        }
++        count -= n;
++        source += n * 4u;
++        if (raw) raw += n * step;
++    }
++    if (bytes) rsx_ww_note_write(span, bytes);
++}
+ 
+ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+ {
+@@ -1861,55 +1921,7 @@
+              * and causes ld_surface_take_guest_writes to wait up to 150ms on
+              * partial display-buffer writes; GT6 emits ~1000+ 4-word NV308A
+              * FP-constant patches per frame outside display buffers. */
+-            s_gcm2d.size_in_fresh = 0u;
+-            const u32 word_idx  = s_gcm2d.inl_idx++;
+-            const u32 base_x    = s_gcm2d.point & 0xFFFFu;
+-            const u32 base_y    = s_gcm2d.point >> 16;
+-            const u32 dst_pitch = s_gcm2d.pitch >> 16;
+-            const u32 dst_dma   = gcm2d_dst_dma();
+-            const int local     = (dst_dma != 0xFEED0001u);
+-            const u32 base      = cellGcmResolveLocated(local, s_gcm2d.dst_offset);
+-            const u32 bpp       = gcm2d_color_bpp(s_gcm2d.color_fmt);
+-            const u32 in_w      = (s_gcm2d.size_in & 0xFFFFu)
+-                                ? (s_gcm2d.size_in & 0xFFFFu)
+-                                : (s_gcm2d.size_out & 0xFFFFu);
+-            const u32 out_w     = s_gcm2d.size_out & 0xFFFFu;
+-            const u32 ppw       = 4u / bpp; /* pixels per 32-bit FIFO word */
+-            const u32 clip_w    = (in_w && out_w && out_w < in_w &&
+-                                   in_w == ((out_w + ppw - 1u) & ~(ppw - 1u)))
+-                                ? out_w : in_w;
+-            u32 col, row;
+-            if (in_w) {
+-                const u32 wpr = (in_w + ppw - 1u) / ppw;
+-                row = word_idx / wpr;
+-                col = (word_idx % wpr) * ppw;
+-            } else {
+-                row = 0u;
+-                col = word_idx * ppw;
+-            }
+-            const u32 px = base_x + col;
+-            const u32 py = base_y + row;
+-            const u32 ea = base + py * dst_pitch + px * bpp;
+-            { static int _it = 0;
+-              if (PS3_LOG_FIRST(_it, 6))
+-                  printf("[GCM2D] inline write dst=0x%08X (off=0x%X dma=0x%X pt=%u,%u pitch=%u bpp=%u) = 0x%08X\n",
+-                         ea, s_gcm2d.dst_offset, dst_dma, px, py, dst_pitch, bpp, data); }
+-            if (bpp == 4u) {
+-                vm_write32(ea, data);
+-                rsx_ww_note_write(ea, 4u);
+-            } else if (bpp == 2u) {
+-                u32 n_px = in_w ? ((col < clip_w) ? (clip_w - col) : 0u) : 2u;
+-                if (n_px > 2u) n_px = 2u;
+-                if (n_px >= 1u) vm_write16(ea, (u16)(data >> 16));
+-                if (n_px >= 2u) vm_write16(ea + 2u, (u16)(data & 0xFFFFu));
+-                if (n_px) rsx_ww_note_write(ea, n_px * 2u);
+-            } else {
+-                u32 n_px = in_w ? ((col < clip_w) ? (clip_w - col) : 0u) : 4u;
+-                if (n_px > 4u) n_px = 4u;
+-                for (u32 k = 0; k < n_px; k++)
+-                    vm_write8(ea + k, (u8)(data >> (24u - k * 8u)));
+-                if (n_px) rsx_ww_note_write(ea, n_px);
+-            }
++            gcm_inline_color_run(0, 1, 0, 0, data);
+             return;
+         }
+         return;
+@@ -3459,6 +3471,8 @@
+     if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
+     if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+     const int wdiag = gcm_word_diag();
++    static int s_inline_diag = -1;
++    if (s_inline_diag < 0) s_inline_diag = getenv("GCM2D_TRACE") != NULL;
+     /* rsx_state feeds only the legacy vtable backend. With the draw engine
+      * up and no vtable registered, the state it builds is never read, and the
+      * only methods worth handing it are the ones with effects outside it
+@@ -4026,6 +4040,22 @@
+             }
+             static int s1_2d = -1;
+             if (s1_2d < 0) { const char* e = getenv("GCM_SUBCH1_2D"); s1_2d = e ? atoi(e) : 0; }
++            /* Header diagnostics and other consumers retain word dispatch.
++             * A live-only run must still mirror all raw subchannel bits. */
++            if ((subch == 4u || subch == 5u) && method >= 0x400u &&
++                !(s_nv309e.active && s_nv309e.subch == (int)subch) &&
++                (!wdiag || s_live_only) && !s_inline_diag &&
++                (type == 2u || count <= (0x2000u - method) / 4u) &&
++                ((s_fifo_getoff + 4u) >> 20) == ((s_fifo_getoff + count * 4u) >> 20) &&
++                s_gcm2d.inl_idx <= 0xffffffffu - count) {
++                const u32 src = gcm_io2ea(s_fifo_getoff + 4u);
++                if (src) {
++                    gcm_inline_color_run(src, count, s_live_only ? (subch << 13) | method : 0u,
++                                         type == 0 ? 4u : 0u, 0u);
++                    s_fifo_getoff += 4u + count * 4u;
++                    continue;
++                }
++            }
+             /* A run of 3D methods inside one 1 MB IO page, with no per-word
+              * diagnostic on: its words are contiguous in guest memory, so the
+              * offset is translated once and the per-word checks below, none of
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -722,7 +722,15 @@
+         /* the stream ahead: SPU jobs on other cores wrote it, and its lines are in their caches */
+         __builtin_prefetch(d + count * 4u + 512u);
+         __builtin_prefetch(d + count * 4u + 576u);
+-        if (top == 0u) {                                     /* incrementing, subchannel 0 */
++        /* A single ordinary word is independent of increment mode.
++         * Avoid the run-length lookup and inner kind loop for this case. */
++        if (count == 1u && !(top & ~0x40000000u) && s_bkind[m >> 2] == 1u) {
++            const u32 idx = m >> 2;
++            const u32 arg = rsx_run_word(d, 0);
++            dirty |= rsx_dirty_change(regs, seen, idx, arg);
++            seen[idx]++;
++            regs[idx] = arg;
++        } else if (top == 0u) {                              /* incrementing, subchannel 0 */
+             if (count > s_blen[m >> 2]) break;
+             u32 i = 0, mi = m >> 2;
+             do {
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5184,6 +5184,20 @@
+     /* Even before the first probe, a later stamp must reset these pages. */
+     const int published = g_ww_state == 1;
+     const u32 stamp = published ? ++g_ww_gen : 0u;
++    if (p0 == p1) {
++        if (published) __atomic_store_n(&g_ww_page_gen[p0], stamp, __ATOMIC_RELEASE);
++        g_ww_self_dirty[p0] = 1;
++        ld_ww_sub_dirty(p0 / LD_WW_SUB_PAGES);
++        if (g_ww_block_epoch_pages) {
++            const u32 b = p0 / g_ww_block_epoch_pages;
++            if (b < 8192u) {
++                g_ww_block_clean_frame[b] = 0;
++                g_ww_block_clean_run[b] = 0;
++            }
++        }
++        ld_ww_end();
++        return;
++    }
+     for (u32 pg = p0; pg <= p1 && pg < LD_WW_PAGES; pg++) {
+         if (published) __atomic_store_n(&g_ww_page_gen[pg], stamp, __ATOMIC_RELEASE);
+         g_ww_self_dirty[pg] = 1;
+@@ -14677,17 +14691,18 @@
+     return m;
+ }
+ 
++static inline int ld_program_equal(const u8* a, const u8* b, u32 n);
+ /* The same instruction words? With buffered constants the constant slots are not looked at (see above). */
+ static int ld_fp_memo_same(const ld_fp_memo* m, const u8* uc)
+ {
+-    if (!m->buffered || m->n_const == UINT32_MAX) return !memcmp(m->bytes, uc, m->size);
++    if (!m->buffered || m->n_const == UINT32_MAX) return ld_program_equal(m->bytes, uc, m->size);
+     u32 pos = 0;
+     for (u32 i = 0; i < m->n_const; i++) {
+         const u32 c = (u32)m->const_at[i] * 16u;
+-        if (c > pos && memcmp(m->bytes + pos, uc + pos, c - pos)) return 0;
++        if (c > pos && !ld_program_equal(m->bytes + pos, uc + pos, c - pos)) return 0;
+         pos = c + 16u;
+     }
+-    return pos >= m->size || !memcmp(m->bytes + pos, uc + pos, m->size - pos);
++    return pos >= m->size || ld_program_equal(m->bytes + pos, uc + pos, m->size - pos);
+ }
+ 
+ /* [GT6 0170] The fragment program memo without the vertex program in its key (an outside review's "bug A", checked
+@@ -15214,9 +15229,43 @@
+     return (k->cfg + k->fp * 3u + k->render * 5u + k->surface * 7u +
+             k->layout * 13u + k->mode * 11u + k->prim) & 63u;
+ }
++/* Unaligned fixed-size comparisons, including the padding and float
++ * representations used by the existing byte keys. Never overread an FP. */
++static inline int ld_key_equal(const void* lhs, const void* rhs, size_t size)
++{
++#if defined(__SSE2__) || defined(_M_X64)
++    const u8* a = lhs;
++    const u8* b = rhs;
++    if (size >= 16u) {
++        __m128i diff = _mm_setzero_si128();
++        for (size_t i = 0; i < size - 16u; i += 16u)
++            diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a + i)),
++                                                     _mm_loadu_si128((const __m128i*)(b + i))));
++        diff = _mm_or_si128(diff, _mm_xor_si128(_mm_loadu_si128((const __m128i*)(a + size - 16u)),
++                                                 _mm_loadu_si128((const __m128i*)(b + size - 16u))));
++        return _mm_movemask_epi8(_mm_cmpeq_epi8(diff, _mm_setzero_si128())) == 65535;
++    }
++#endif
++    return !memcmp(lhs, rhs, size);
++}
++static inline int ld_program_equal(const u8* a, const u8* b, u32 n)
++{
++    switch (n) {
++    case 16: return ld_key_equal(a, b, 16);
++    case 32: return ld_key_equal(a, b, 32);
++    case 48: return ld_key_equal(a, b, 48);
++    case 64: return ld_key_equal(a, b, 64);
++    default: return !memcmp(a, b, n);
++    }
++}
++static inline void ld_copy_literals(void* dst, const void* src, u32 n)
++{
++    if (n == 1u) memcpy(dst, src, 16);
++    else if (n) memcpy(dst, src, (size_t)n * 16u);
++}
+ static int ld_draw_key_matches(const ld_draw_memo* m, const ld_draw_key* key)
+ {
+-    if (!m->meta.valid || memcmp(&m->k, key, sizeof(*key)) ||
++    if (!m->meta.valid || !ld_key_equal(&m->k, key, sizeof *key) ||
+         (m->static_depth && (m->zgen != g_ld_zdepth_gen || m->zwseq != g_zd_wseq ||
+                               m->surface_gen != g_ld_surface_table_gen)) ||
+         m->slot >= g.n_psos ||
+@@ -15256,7 +15305,10 @@
+ }
+ static void ld_value_make(ld_value_key* v, const ld_draw_key* k, const render_state_t* rs, u32 vtex)
+ {
+-    memset(v, 0, sizeof *v);
++    /* Every scalar is initialized below. Keep any internal padding
++     * initialized by the render-state producer. */
++    _Static_assert(offsetof(ld_value_key, rs) == 18u * 4u &&
++                   sizeof *v == 18u * 4u + sizeof *rs, "value key padding");
+     v->upload = k->upload; v->start = rsx_dsp_vp_start(&g.rsx);
+     v->branch = rsx_dsp_reg(&g.rsx, 0x1FF8u);
+     v->program = rsx_dsp_reg(&g.rsx, 0x08E4u);
+@@ -15324,10 +15376,10 @@
+ {
+     if (g_ld_fp_owner != m) {
+         g.fp_constants.count = m->count;
+-        memcpy(g.fp_constants.values, g_ld_fp_image[i].constants, m->count * 16u);
++        ld_copy_literals(g.fp_constants.values, g_ld_fp_image[i].constants, m->count);
++        g_ld_current_pso = m->meta;
+         g_ld_fp_owner = m;
+     }
+-    g_ld_current_pso = m->meta;
+     if (m->meta.txl_mask && !(m->meta.txl_mask & m->meta.vtex_mask)) ++g_ld_vtex_missing_for_txl;
+     g_ld_draw_const_lo = m->lo; g_ld_draw_const_hi = m->hi; g_ld_draw_const_rel = m->rel;
+     g_ld_fp_units = m->units; g.fp_alpha_ref = m->alpha;
+@@ -15341,7 +15393,7 @@
+ static ID3D12PipelineState* ld_draw_restore(u32 i, const ld_draw_key* key, const u8* fp)
+ {
+     const ld_draw_memo* m = &g_ld_draw_memo[i];
+-    if (!fp || !ld_draw_key_matches(m, key) || memcmp(g_ld_fp_image[i].program, fp, m->meta.fp_size)) return NULL;
++    if (!fp || !ld_draw_key_matches(m, key) || !ld_program_equal(g_ld_fp_image[i].program, fp, m->meta.fp_size)) return NULL;
+     return ld_draw_apply(i, m);
+ }
+ static ID3D12PipelineState* ld_value_lookup(const ld_value_key* key, const ld_draw_key* current,
+@@ -15351,7 +15403,7 @@
+     for (u32 way = 0; way < 4; ++way) {
+         ld_value_entry* v = &set[way];
+         const ld_draw_memo* m = &v->result;
+-        if (!m->meta.valid || memcmp(&v->key, key, sizeof *key) ||
++        if (!m->meta.valid || !ld_key_equal(&v->key, key, sizeof *key) ||
+             m->slot >= g.n_psos || !g.psos[m->slot].pso || g_ld_ap_pending[m->slot] ||
+             g.psos[m->slot].key != m->meta.key) continue;
+         if (m->static_depth && (m->k.surface != current->surface ||
+@@ -15364,13 +15416,13 @@
+         for (; mask; mask &= mask - 1u) {
+             const u32 u = (u32)__builtin_ctz(mask);
+             const u32* words = &g.rsx.regs[0x1A00u / 4u + 8u*u];
+-            if (memcmp(v->texture[u] + first, words + first, (8u - first) * sizeof(u32)) ||
++            if (!ld_key_equal(v->texture[u] + first, words + first, (8u - first) * sizeof(u32)) ||
+                 v->texture[u][8] != rsx_dsp_reg(&g.rsx, 0x1840u + 4u*u)) break;
+         }
+         if (mask) continue;
+         const u8* fp = guest_ptr(m->meta.fp_location, m->meta.fp_offset, m->meta.fp_size);
+         if (!fp) continue;
+-        if (memcmp(v->image.bytes, fp, m->meta.fp_size)) {
++        if (!ld_program_equal(v->image.bytes, fp, m->meta.fp_size)) {
+             if (!v->image.buffered || !m->count || !ld_fp_memo_same(&v->image, fp)) continue;
+             ld_read_literals(&v->image, fp);
+             memcpy(v->image.bytes, fp, m->meta.fp_size);
+@@ -15379,14 +15431,17 @@
+         /* Refresh the L1 image and generations. Even the same L1 address
+          * may previously have represented another program. */
+         ld_draw_memo* dst = &g_ld_draw_memo[index];
+-        *dst = *m;
++        /* Do not copy the obsolete key and texture generations. */
++        const size_t off = offsetof(ld_draw_memo, check);
++        memcpy((u8*)dst + off, (const u8*)m + off, sizeof *m - off);
+         dst->k = *current;
+         memcpy(dst->tex, g.rsx.dirty_gen + RSX_DG_TEX0, sizeof dst->tex);
+         dst->alpha = rsx_fp_alpha_ref(rs->alpha_ref_raw, rs->alpha_ref_format);
+         dst->bias = g_ld_draw_bias_on;
+         dst->slope = g_ld_draw_bias_slope; dst->offset = g_ld_draw_bias_units;
+-        memcpy(g_ld_fp_image[index].program, fp, m->meta.fp_size);
+-        memcpy(g_ld_fp_image[index].constants, v->constants, m->count * 16u);
++        if (m->meta.fp_size == 48u) memcpy(g_ld_fp_image[index].program, fp, 48u);
++        else memcpy(g_ld_fp_image[index].program, fp, m->meta.fp_size);
++        ld_copy_literals(g_ld_fp_image[index].constants, v->constants, m->count);
+         g_ld_fp_owner = NULL;
+         ++g_ld_value_hits;
+         return ld_draw_apply(index, dst);
+@@ -15504,7 +15559,7 @@
+ {
+     const int cache = ld_draw_dirty_on() && !g_ld_la_mode && !g_ld_la_busy;
+     const int up = ld_draw_target_upscaled();
+-    ld_draw_key draw_key = {0};
++    ld_draw_key draw_key;
+     u32 draw_hash = 0, check_units = 0;
+     int static_depth = 0;
+     if (cache) {
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -18,6 +18,7 @@
+ #include "spu_helpers.h"   /* spu_splat_u32 / spu_ls_read128 (SMC microstep) */
+ #include "spu_lockstep.h"
+ #include "spu_interp.h"    /* spu_lifted_fn / spu_lifted_lookup -- defined below */
++#include "spu_interp_fast.h"
+ #include "ps3emu/ps3_ftrace.h"
+ #include "spu_overlay_residency.h"
+ #include <stdint.h>
+@@ -1539,11 +1540,11 @@
+     static _Thread_local int iters = -1;
+     if (iters < 0) {
+         const char* text = getenv("SPU_LLR_SPIN_ITERS");
+-        iters = 256;
++        iters = 512;
+         if (text && *text) {
+             char* end;
+             long n = strtol(text, &end, 10);
+-            if (end != text && !*end) iters = n < 0 ? 0 : n > 256 ? 256 : (int)n;
++            if (end != text && !*end) iters = n < 0 ? 0 : n > 2048 ? 2048 : (int)n;
+         }
+     }
+     return (unsigned)iters;
+@@ -1577,14 +1578,16 @@
+     if (channel == SPU_RdEventStat &&
+         (__atomic_load_n(&ctx->event_mask, __ATOMIC_RELAXED) & SPU_EVENT_LR) &&
+         __atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE)) {
+-        /* Replace the generic 512 pauses (and repeated line memcmps).
+-         * Do not add a second spin window to a configured budget. */
+-        spin_us = 0;
++        /* A zero budget selects the generic policy below. Do not stack
++         * the two budgets. Check the saved line as well as signalled LR:
++         * ordinary PPU stores need not have called a wake hook. */
+         const unsigned limit = spu_llr_spin_iters();
+-        for (unsigned i = 0; i < limit && !ctx->stop_request; ++i) {
++        if (limit) spin_us = 0;
++        for (unsigned i = 1; i <= limit && !ctx->stop_request; ++i) {
+             YieldProcessor();
+-            if (__atomic_load_n(&ctx->event_status, __ATOMIC_ACQUIRE) &
+-                __atomic_load_n(&ctx->event_mask, __ATOMIC_RELAXED)) {
++            if ((__atomic_load_n(&ctx->event_status, __ATOMIC_ACQUIRE) &
++                 __atomic_load_n(&ctx->event_mask, __ATOMIC_RELAXED)) ||
++                ((!(i & 63u) || i == limit) && spu_ch_ready(ctx, channel))) {
+                 if (js_prev >= 0) spu_js_wait_end(js_prev);
+                 return;
+             }
+@@ -2046,6 +2049,8 @@
+     else
+         s_hash_next[s_hash_tail[h] - 1] = i + 1;
+     s_hash_tail[h] = i + 1;
++    __atomic_fetch_or(&g_spu_entry_bits[(addr & SPU_LS_MASK) >> 7],
++                      1u << ((addr >> 2) & 31u), __ATOMIC_RELEASE);
+     /* Published after the entry is linked: the dispatch cache keys its entries
+      * by this count, so a lookup that sees the new count also finds the entry. */
+     __atomic_store_n(&s_registry_count, i + 1, __ATOMIC_RELEASE);
+@@ -4310,19 +4315,35 @@
+ /* The aggregate interpreter histogram records the outer image even
+  * when code belongs to a resident module. Sample the handoff itself.
+  * Never change ownership, probe a resolver or execute a guest instruction. */
+-static void spu_origin_sample(const spu_context* ctx, uint32_t pc, const char* path, int steps)
++static inline void spu_origin_sample(const spu_context* ctx, uint32_t pc, const char* path, int steps)
+ {
+     static _Thread_local int enabled = -1;
+     static _Thread_local unsigned char seen[6];
+     if (enabled < 0) {
+         const char* e = getenv("SPU_INTERP_ORIGIN");
+-        enabled = e && *e == '1';
++        enabled = e && *e == '2' ? 2 : e && *e == '1';
+     }
+     if (!enabled) return;
+     static const uint32_t sites[] = {0xad0, 0x7990, 0x17d0, 0x288c, 0x80c, 0xa34};
+     for (unsigned n = 0; n < 6; ++n) {
+         if (pc != sites[n] || seen[n] >= 4) continue;
+         ++seen[n];
++        if (enabled == 2) {
++            static unsigned captured;
++            if (!(__atomic_fetch_or(&captured, 1u << n, __ATOMIC_RELAXED) & (1u << n))) {
++                const uint32_t base = pc < 16u ? 0u : pc - 16u;
++                char words[16 * 9 + 1];
++                unsigned used = 0;
++                for (unsigned i = 0; i < 16u && base + 4u * i <= SPU_LS_MASK - 3u; ++i) {
++                    uint32_t word;
++                    memcpy(&word, ctx->ls + base + 4u * i, 4);
++                    used += (unsigned)snprintf(words + used, sizeof words - used, "%s%08x",
++                                               i ? "," : "", (unsigned)SPU_BSWAP32(word));
++                }
++                fprintf(stderr, "[spu-origin-code] image=%d pc=%05x base=%05x words=%s\n",
++                        ctx->image_id, pc, base, words);
++            }
++        }
+         int id = -1, state = -1;
+         for (unsigned i = 0; i < ctx->resident_code_count; ++i) {
+             if (pc - ctx->resident_code[i].lsa >= ctx->resident_code[i].size) continue;
+@@ -4533,6 +4554,25 @@
+             return 1;
+         }
+         spu_origin_sample(ctx, pc, "microstep", steps);
++        /* A single register instruction ending exactly at the host drain
++         * cannot skip an intervening lifted entry. Keep general runs in
++         * the interpreter, including interruptible and instrumented cases. */
++        if (ctx->drain_ret_pc && ctx->drain_ret_pc == ((pc + 4u) & 0x3fffcu) &&
++            ctx->image_id >= 0 && !ctx->int_enable && !ctx->stop_request &&
++            (ctx->status & SPU_STATUS_RUNNING) && !spu_entry_possible(pc) &&
++            pc != 0xA70u && ctx->drain_ret_pc != 0xA70u) {
++            static _Thread_local int allow = -1;
++            if (allow < 0)
++                allow = !getenv("SPU_INTERP_STATS") && !getenv("SPU_INTERP_CAPTURE") &&
++                        !getenv("YDKJ_SPU_TRACE") && !getenv("YDKJ_CRI_GATE1TRACE") &&
++                        !getenv("SPU_INTERP_PC_STATS") && !getenv("SPU_LS_DUMP") &&
++                        !getenv("SPU_INTERP_REJOIN_EVERY_STEP");
++            if (allow && !g_spu_job_stat && spu_fast_register(ctx->gpr, w)) {
++                ctx->pc = ctx->drain_ret_pc;
++                ctx->status = SPU_STATUS_RUNNING;
++                return 1;
++            }
++        }
+         { static int _n = 0;
+           if (PS3_LOG_FIRST(_n, 8))
+               fprintf(stderr, "[spu-smc] microstep img=%d pc=0x%05X word 0x%08X not in the"
+diff --git a/runtime/spu/spu_interp.c b/runtime/spu/spu_interp.c
+--- a/runtime/spu/spu_interp.c
++++ b/runtime/spu/spu_interp.c
+@@ -8,6 +8,7 @@
+ #include <time.h>
+ #include "spu_interp.h"
+ #include "spu_helpers.h"
++#include "spu_interp_fast.h"
+ #include "spu_job_stat.h"   /* [GT6 0270, Phase 6A-3] opt-in SPU job profiler */
+ #include <stdio.h>
+ #include <stdlib.h>
+@@ -562,7 +563,8 @@
+ 
+ static uint32_t spu_interp_run_until_impl(spu_context* ctx, uint32_t start_lsa, uint32_t stop_lsa) {
+     int capture_pending = interp_capture_on(ctx);
+-    if (interp_stats_on(ctx)) {
++    const int stats = interp_stats_on(ctx);
++    if (stats) {
+         /* Credit an entry inside a resident code region to the image that
+          * owns it, so the list names the lift that's missing the entry. */
+         uint32_t pc = start_lsa & 0x3FFFC; int owner = ctx->image_id;
+@@ -609,18 +611,14 @@
+     static int _g1=-1; if(_g1<0){const char*e=getenv("YDKJ_CRI_GATE1TRACE");_g1=e?atoi(e):0;}
+     static int _g1in=0;
+     uint32_t ring[64]; int rc=0, rn=0;
+-    /* The rejoin question ("is there lifted code at this pc?") is asked only
+-     * where control arrived by a branch, not on straight-line steps [GT6 0036].
+-     * It used to be asked on every step: sampling one SPU thread of Gran
+-     * Turismo 6 while its job manager ran here found 7.8% of the thread in
+-     * spu_lifted_lookup. A lifted function is entered at its first
+-     * instruction, and that is reached by a branch; code that falls into one
+-     * now runs on here until its next taken branch, which is the same program.
+-     * SPU_INTERP_REJOIN_EVERY_STEP=1 restores the old check. */
++    /* Unregistered straight-line PCs need no full lookup. A registered
++     * address is only a candidate: verify image and overlay ownership. */
+     static int s_every = -1;
+     if (s_every < 0) { const char* e = getenv("SPU_INTERP_REJOIN_EVERY_STEP"); s_every = (e && *e == '1') ? 1 : 0; }
+     uint32_t seq_pc = 0xFFFFFFFFu;   /* where the previous step falls through to */
++    const int observe = stats || capture_pending || _tr > 0 || _g1 > 0 || s_every;
+     for (;;) {
++next_boundary:
+         /* Match the lifted path: only synthetic HLE tasks may bypass the
+          * resident policy. Real tasksets also store 0xA70 in their API table.
+          * Preserve the legacy CRI return convention while invoking the HLE. */
+@@ -642,7 +640,44 @@
+          * another image's functions that happen to share an LS address. */
+         /* ponytail: pc-only match; a recursive call through the same site would stop early -- compare r1 too if one shows up. */
+         if (ctx->image_id >= 0 && ((stop_lsa && ctx->pc == stop_lsa) ||
+-                                   ((s_every || ctx->pc != seq_pc) && spu_lifted_lookup(ctx, ctx->pc)))) { g_spu_interp_steps = steps; g_spu_interp_last_pc = ctx->pc; return ctx->pc; }  /* rejoin fast path */
++            ((s_every || ctx->pc != seq_pc || spu_entry_possible(ctx->pc)) &&
++             spu_lifted_lookup(ctx, ctx->pc)))) {
++            g_spu_interp_steps = steps;
++            g_spu_interp_last_pc = ctx->pc;
++            return ctx->pc;
++        }
++        /* Run common straight-line register operations without repeatedly
++         * entering the generic decoder. Every boundary is checked before
++         * execution. Channel, LS, interrupt and watched paths stay below. */
++        if (!observe && !ctx->int_enable && !ctx->stop_request) {
++            uint32_t p = ctx->pc;
++            const uint8_t* const ls = ctx->ls;
++            u128* const regs = ctx->gpr;
++            for (;;) {
++                uint32_t w;
++                memcpy(&w, ls + p, sizeof w);
++                w = SPU_BSWAP32(w);
++                if (!spu_fast_register(regs, w)) {
++                    const unsigned t = w & 127u, a = (w >> 7) & 127u;
++                    const int32_t imm = sx((w >> 14) & 1023u, 10);
++                    if ((w >> 24) == 0x1Cu) regs[t] = spu_ai(regs[a], imm);
++                    else if ((w >> 24) == 0x04u) regs[t] = spu_ori(regs[a], imm);
++                    else if ((w >> 24) == 0x7Cu) regs[t] = spu_ceqi(regs[a], imm);
++                    else if ((w >> 28) == 0xBu)
++                        regs[(w >> 21) & 127u] = spu_shufb(regs[a], regs[(w >> 14) & 127u], regs[t]);
++                    else break;
++                }
++                ++steps;
++                p = (p + 4u) & 0x3FFFCu;
++                if (p == 0xA70u || ctx->stop_request ||
++                    (ctx->image_id >= 0 && (p == stop_lsa || spu_entry_possible(p)))) {
++                    ctx->pc = p;
++                    seq_pc = p;
++                    goto next_boundary;
++                }
++            }
++            ctx->pc = p;
++        }
+         if (capture_pending && ctx->pc >= s_ic_min_pc && ctx->pc <= s_ic_max_pc) {
+             interp_capture(ctx, start_lsa, stop_lsa);
+             capture_pending = 0;
+@@ -694,7 +729,7 @@
+         }
+         if (_tr>0) { ring[rc&63]=ctx->pc; rc++; if(rn<64)rn++; }
+         steps++;
+-        if (interp_stats_on(ctx)) interp_stats_step(ctx);
++        if (stats) interp_stats_step(ctx);
+         /* SPU_STEPCAP=N: a task that never halts (infinite work/wait loop) never
+          * dumps its ring. Force a one-shot dump after N steps to see where it loops. */
+         if (_tr>0 && _cap && steps == _cap) {
+diff --git a/runtime/spu/spu_interp_fast.h b/runtime/spu/spu_interp_fast.h
+new file mode 100644
+--- /dev/null
++++ b/runtime/spu/spu_interp_fast.h
+@@ -0,0 +1,35 @@
++/* Address-only negative filter. Hits always ask the real owner resolver.
++ * A standalone channel or interpreter fixture can link either TU alone. */
++#ifndef SPU_INTERP_FAST_H
++#define SPU_INTERP_FAST_H
++#if defined(_MSC_VER)
++__declspec(selectany)
++#else
++__attribute__((weak))
++#endif
++uint32_t g_spu_entry_bits[SPU_LS_SIZE / 128u] = {0};
++
++static inline int spu_entry_possible(uint32_t pc)
++{
++    /* Native IRQ glue is resolved before the generated function table. */
++    if (pc == 0x3FEC0u || (pc - 0xA2Cu <= 0x64u &&
++        (pc <= 0xA34u || pc == 0xA84u || pc == 0xA90u))) return 1;
++    const uint32_t word = __atomic_load_n(&g_spu_entry_bits[(pc & SPU_LS_MASK) >> 7], __ATOMIC_ACQUIRE);
++    return (word >> ((pc >> 2) & 31u)) & 1u;
++}
++
++/* Only register operations. No channels, memory, branches or diagnostics.
++ * Use the same lane helpers and immediate extension as spu_decode1. */
++static inline int spu_fast_register(u128* r, uint32_t w)
++{
++    const unsigned t = w & 127u, a = (w >> 7) & 127u, b = (w >> 14) & 127u;
++    switch (w >> 21) {
++    case 0x05B: r[t] = spu_shl(r[a], r[b]); return 1;
++    case 0x1DC: r[t] = spu_rotqby(r[a], r[b]); return 1;
++    case 0x1F6: r[t] = spu_cwd(r[a], (int)b); return 1;
++    default: break;
++    }
++    if ((w >> 23) == 0x065u) { r[t] = spu_fsmbi((w >> 7) & 65535u); return 1; }
++    return 0;
++}
++#endif
+diff --git a/tests/test_draw_0161.c b/tests/test_draw_0161.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_draw_0161.c
+@@ -0,0 +1,153 @@
++/* Replay paired FIFO bytes through actual WARP draws using resolved PSOs.
++ * COUNT161 is a separate build so the benchmark never times the probes. */
++#include <windows.h>
++#include <string.h>
++#ifdef COUNT161
++static unsigned crt161;
++static int compare161(const void* a,const void* b,size_t n)
++{
++    if(n==76 || n==48 || n==16 || n==32 || n==64 || n==240)++crt161;
++    return memcmp(a,b,n);
++}
++#define memcmp compare161
++#endif
++#include "rsx_0151_warp.h"
++#include "rsx_0151_program.h"
++#ifdef COUNT161
++#undef memcmp
++#endif
++static ID3D12PipelineState* slots161[3];
++static void select161(unsigned n)
++{
++    static const u32 mask[]={0x01010101u,0x01000101u,0x01010000u};
++    rsx_dispatch_method(&g.rsx,0x0324,mask[n]);
++}
++static void seed161(void)
++{
++    prepare151();
++    rsx_test_fp_instr(program151,RSX_TEST_FP_OPC(RSX_TEST_FP_OP_TEX) |
++        RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_INSRC_TC0,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_instr(program151+16,RSX_TEST_FP_OPC(RSX_TEST_FP_OP_MOV) |
++        RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_END,2u|RSX_TEST_FP_SWZ_IDENT);
++    rsx_test_fp_put_word(program151+32,0x3f800000u);
++    for(u32 k=0;k<3;++k){
++        select161(k);
++        resident151(cold151(NULL,0),slots161[k]);
++        CHECK151(get_pso_ex(NULL,1,0,0)==slots161[k]);
++    }
++}
++static void measure161(void)
++{
++    static ID3D12PipelineState tokens[3];
++    for(u32 i=0;i<3;++i)slots161[i]=tokens+i;
++    seed161();
++    for(u32 kind=0;kind<3;++kind) {
++        const u64 hits=g_ld_value_hits;
++        u32 bad=0;
++        const double start=time151();
++        for(u32 i=0;i<300000;++i){
++            u32 k=kind==0?2:kind==1?(i&1):i%3;
++            if(kind)select161(k);
++            if(kind==2)rsx_dispatch_method(&g.rsx,0x1a00,0x10000u*(1+(i%16)));
++            bad+=get_pso_ex(NULL,1,0,0)!=slots161[k];
++        }
++        const double ms=time151()-start;
++        printf("mode=%u ms=%.6f hits=%llu wrong=%u\n",kind,ms,g_ld_value_hits-hits,bad);
++        CHECK151(!bad);
++    }
++}
++/* Most captured CRT comparisons walked gaps between FP literals. Test
++ * every byte of a synthetic image, including the final 80-byte tail. */
++static __declspec(noinline) int span161(const ld_fp_memo* m,const u8* pc)
++{
++    return ld_fp_memo_same(m,pc);
++}
++static void literals161(void)
++{
++    static ld_fp_memo m;
++    static u8 bytes[320];
++    m.size=sizeof bytes;m.buffered=1;m.n_const=5;
++    const u16 at[]={1,4,8,13,14};
++    memcpy(m.const_at,at,sizeof at);
++    for(u32 j=0;j<sizeof bytes;++j){
++        bytes[j]^=1;
++        int literal=0;
++        for(u32 k=0;k<m.n_const;++k)literal|=(j/16==at[k]);
++        CHECK151(span161(&m,bytes)==literal);
++        bytes[j]^=1;
++    }
++    u32 wrong=0;
++#ifdef COUNT161
++    crt161=0;
++#endif
++    double start=time151();
++    for(u32 i=0;i<300000;++i){
++        bytes[16]=(u8)i;
++        wrong+=!span161(&m,bytes);
++    }
++    printf("literal_spans=300000 ms=%.6f wrong=%u\n",time151()-start,wrong);
++    CHECK151(!wrong);
++#ifdef COUNT161
++    printf("span_crt_calls=%u\n",crt161);
++#endif
++}
++static void render161(const char* file)
++{
++    FILE* in=fopen(file,"rb");CHECK151(in);
++    enum { count=240 };
++    init151(count,1);
++    D3D12_ROOT_PARAMETER p={0};p.ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    p.Constants.Num32BitValues=4;
++    ID3D12RootSignature* sig=root151(&p,1);
++    for(unsigned i=0;i<3;++i){
++        char ps[180];snprintf(ps,sizeof ps,"cbuffer C : register(b0) {uint4 c;} float4 main():SV_Target{return float4(c)+%u;}",i);
++        slots161[i]=pipeline151(sig,
++            "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?-3:1,0,1);}",ps,
++            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    }
++    seed161();
++    LDL_SetGraphicsRootSignature(sig);LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    float want[count][4],got[count][4];
++    for(int i=0;i<count;++i){
++        u8 pair[8];u32 arg[4];
++        CHECK151(fread(pair,1,sizeof pair,in)==sizeof pair);
++        unsigned k=(unsigned)i%3;
++        for(unsigned j=0;j<4;++j){arg[j]=pair[j];want[i][j]=(float)(pair[j+4]+k);}
++        select161(k);
++        ID3D12PipelineState* pipe=get_pso_ex(NULL,1,0,0);
++        CHECK151(pipe==slots161[k]);
++        D3D12_RECT rect={i,0,i+1,1};
++        LDL_RSSetScissorRects(1,&rect);LDL_SetPipelineState(pipe);
++        g.list->lpVtbl->SetGraphicsRoot32BitConstants(g.list,0,4,arg,0);
++        LDL_DrawInstanced(3,1,0,0);
++    }
++    CHECK151(fgetc(in)==EOF && !fclose(in));
++    pixels151(got);CHECK151(!memcmp(got,want,sizeof got));
++    for(unsigned i=0;i<3;++i)DROP151(slots161[i]);
++    DROP151(sig);finish151();
++    printf("fifo_pso_pixels=240 mismatches=0\n");
++}
++int main(int argc,char** argv)
++{
++    if(argc>1){render161(argv[1]);return 0;}
++    measure161();
++    literals161();
++    const ld_draw_key key=ld_make_draw_key(NULL,1,0,0);
++    u32 idx=ld_draw_hash(&key);
++    for(u32 i=0;i<sizeof key;++i){
++        ld_draw_key changed=key;((u8*)&changed)[i]^=1;
++        CHECK151(!ld_draw_key_matches(&g_ld_draw_memo[idx],&changed));
++    }
++    CHECK151(ld_draw_restore(idx,&key,program151)==slots161[2]);
++    for(unsigned i=0;i<48;++i) {
++        program151[i]^=1;CHECK151(!ld_draw_restore(idx,&key,program151));program151[i]^=1;
++    }
++#ifdef COUNT161
++    crt161=0;
++    for(unsigned j=0;j<128;++j)CHECK151(get_pso_ex(NULL,1,0,0)==slots161[2]);
++    printf("hot_crt_calls=%u key=%zu value=%zu\n",crt161,sizeof key,sizeof(ld_value_key));
++    return crt161!=0;
++#else
++    return 0;
++#endif
++}
+diff --git a/tests/test_fifo_0161.c b/tests/test_fifo_0161.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_fifo_0161.c
+@@ -0,0 +1,209 @@
++/* Standalone FIFO with the real write-watch fixture in test_ww_0161.
++ * Boundary stubs are from test_gcm_nop_runs. */
++#include <windows.h>
++#include "cellGcmSys.c"
++#include <stdio.h>
++#include <stdlib.h>
++uint8_t* vm_base;
++uint32_t ppu_vm_size;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++int spu_coh_is_reserved(uint32_t a) { (void)a; return 0; }
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++ps3_guest_caller_fn g_ps3_guest_caller;
++/* The walker's other consumers: no graphics backend, no lifted program. */
++PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++u32 g_rsx_last_reference;
++void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
++void ppu_dump_bctrl_ring(uint32_t n, const char* why) { (void)n; (void)why; }
++void ppu_dump_guest_stack(ppu_context* c, const char* why) { (void)c; (void)why; }
++void rsx_state_init(rsx_state* state) { (void)state; }
++/* Every method the walker delivers, in order. */
++#define PROBE_METHOD 0x1EE0u
++static u32 seen_m[16], seen_d[16], seen_n;
++int  rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
++/* cellGcmSys asks whether a vtable backend is registered (#466). */
++rsx_backend* rsx_get_backend(void) { return NULL; }
++int  rsx_process_method(rsx_state* state, u32 method, u32 data)
++{
++    (void)state;
++    if (seen_n < 16) { seen_m[seen_n] = method; seen_d[seen_n] = data; }
++    seen_n++;
++    return 0;
++}
++int  rsx_draw_engine_enabled(void) { return 0; }
++void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
++void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int  rsx_live_draw_enabled(void) { return 1; }
++static unsigned live_n,live_hash;
++void rsx_live_draw_method(u32 method, u32 arg) { ++live_n;live_hash=(live_hash^method^arg)*16777619u; }
++int  rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
++void rsx_live_draw_note_resolve(u32 a, u32 b, u32 c, u32 d) { (void)a; (void)b; (void)c; (void)d; }
++int  rsx_live_draw_resolve_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h,
++                                u32 i, u32 j, u32 k, u32 l)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; return 0; }
++
++void rsx_raise_user_cmd(uint32_t arg) { (void)arg; }
++
++#define IO_ADDR   0x00100000u
++#define IO_SIZE   0x00200000u     /* two IO pages */
++#define CMD_SIZE  0x00010000u
++#define PAGE2     0x00100000u     /* IO offset of the second page */
++
++static uint32_t g_heap = 0x00400000u;
++static u32 host_alloc(u32 size, u32 align)
++{
++    if (!align) align = 4;
++    g_heap = (g_heap + align - 1u) & ~(align - 1u);
++    u32 r = g_heap;
++    g_heap += size;
++    return r;
++}
++static void gw32(uint32_t ea, uint32_t v)
++{
++    uint8_t* p = vm_base + ea;
++    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
++}
++static void host_w32(u32 ea, u32 v) { gw32(ea, v); }
++
++
++void begin161(void);
++void done161(void);
++int check161(u32,u32);
++u32 locks161(void);
++#define REQUIRE161(x) do { if(!(x)){fprintf(stderr,"FAIL line=%d %s\n",__LINE__,#x);exit(2);} } while(0)
++static double tm161(void)
++{
++    LARGE_INTEGER x,f;QueryPerformanceFrequency(&f);QueryPerformanceCounter(&x);
++    return 1000.*x.QuadPart/f.QuadPart;
++}
++static void walk161(u32 put)
++{
++    s_fifo_getoff=0;
++    vm_write32(GCM_CONTROL_GUEST_ADDR+4,0);
++    vm_write32(GCM_CONTROL_GUEST_ADDR,put);
++    gcm_rsx_process_fifo_unlocked();
++    REQUIRE161(s_fifo_getoff==put);
++}
++static u32 packet161(u32 offset,u32 type,u32 sc,u32 count,u32 method)
++{
++    gw32(IO_ADDR+offset,(type<<29)|(count<<18)|(sc<<13)|method);
++    for(u32 i=0;i<count;++i)gw32(IO_ADDR+offset+4+4*i,0x11223344u+0x01030709u*i);
++    return offset+4+4*count;
++}
++static void config161(u32 bpp,u32 width,u32 out,u32 pitch,int local)
++{
++    memset(&s_gcm2d,0,sizeof s_gcm2d);
++    s_gcm2d.src_dma=0xFEED0001u;
++    s_gcm2d.dst_dma=local?0xFEED0000u:0;
++    s_gcm2d.dst_offset=0x1ffcu;
++    s_gcm2d.point=1u|(1u<<16);
++    s_gcm2d.size_out=out;
++    s_gcm2d.size_in=width;
++    s_gcm2d.size_in_fresh=1;
++    s_gcm2d.pitch=pitch<<16;
++    s_gcm2d.color_fmt=bpp==4?10:bpp==2?4:1;
++}
++static rsx_dispatch state161;
++static u32 burst161(const void* p,u32 size,rsx_fifo_burst* b)
++{
++    return rsx_dispatch_fifo_burst(&state161,p,size,b);
++}
++int main(int argc,char** argv)
++{
++    ppu_hle_inject_base=0x600000;
++    ppu_vm_size=0x800000;vm_base=calloc(1,ppu_vm_size);REQUIRE161(vm_base);
++    u32 outp=host_alloc(4,4);
++    (void)cellGcmSetupContext(outp,CMD_SIZE,IO_SIZE,IO_ADDR,host_alloc,host_w32);
++    s_config.localAddress=0x300000;
++    const u32 counts[]={1,4,16,64};
++    unsigned bad=0,tests=0,n4=0,n16=0,miss=0;
++    FILE* trace=argc>1?fopen(argv[1],"wb"):NULL;
++    if(argc>1)REQUIRE161(trace);
++    for(u32 type=0;type<=2;type+=2)for(u32 sc=4;sc<=5;sc++)
++    for(u32 z=0;z<4;z++)for(u32 bpp=1;bpp<=4;bpp*=2)
++    for(u32 mode=0;mode<5;++mode) {
++        u32 n=counts[z],ppw=4/bpp, width=mode?3*ppw:n*ppw;
++        u32 out=width-((mode==2 || mode==3) && ppw>1?1u:0u);
++        u32 pitch=mode==3?5000u:mode==4?48u:out*bpp;
++        config161(bpp,width,out,pitch,sc==5);
++        if(mode==4)s_gcm2d.inl_idx=2;
++        const u32 start=s_gcm2d.inl_idx;
++        u32 base=cellGcmResolveLocated(sc==5,s_gcm2d.dst_offset);
++        REQUIRE161(base==(sc==5?0x301ffcu:0x101ffcu));
++        static u8 want[120000];
++        memset(want,0xa5,sizeof want);
++        memset(vm_base+base,0xa5,sizeof want);
++        u32 put=packet161(0,type,sc,n,0x400);
++        live_n=live_hash=0;
++        unsigned hash=0;
++        for(u32 i=0;i<n;++i) {
++            u32 data=vm_read32(IO_ADDR+4+i*4);
++            hash=(hash^((sc<<13)|((type?0:i*4)+0x400))^data)*16777619u;
++            for(u32 k=0;k<4;k++) {
++                u32 pix=(start+i)*ppw+k/bpp;
++                if(pix%width<out)want[(1+pix/width)*pitch+(1+pix%width)*bpp+k%bpp]=(u8)(data>>(24-8*k));
++            }
++        }
++        begin161();walk161(put);
++        REQUIRE161(!memcmp(vm_base+base,want,sizeof want));
++        REQUIRE161(live_n==n && hash==live_hash && s_gcm2d.inl_idx==n+start && !s_gcm2d.size_in_fresh);
++        for(u32 k=0;k<sizeof want;++k)if(want[k]!=0xa5 && !check161(base+k,1))++miss;
++        if(trace) {
++            const u32 at=pitch+bpp+start*4;
++            REQUIRE161(fwrite(vm_base+base+at,4,1,trace)==1 && fwrite(want+at,4,1,trace)==1);
++        }
++        if(!mode){
++            bad+=locks161()!=1;
++            if(n==4)n4+=locks161();
++            if(n==16)n16+=locks161();
++        }
++        ++tests;
++    }
++    if(trace)REQUIRE161(!fclose(trace));
++    s_nv309e.active=1;s_nv309e.subch=4;s_nv309e.offset=0x508;
++    config161(4,4,4,16,1);begin161();walk161(packet161(0,0,4,4,0x400));
++    REQUIRE161(s_nv309e.offset==0x508 && locks161()==4);
++    s_nv309e.active=0;
++    printf("tests=%u n4=%u n16=%u bad=%u ww_miss=%u live=ok nv309e=ok\n",tests,n4,n16,bad,miss);
++    REQUIRE161(!miss);
++    for(u32 n=4;n<=16;n*=4) {
++        u32 end=0;
++        for(u32 i=0;i<1200;++i)end=packet161(end,i&2,4+(i&1),n,0x400);
++        config161(4,n,n,n*4,1);begin161();
++        double start=tm161();
++        for(unsigned j=0;j<100;++j){s_gcm2d.inl_idx=0;walk161(end);}
++        printf("words=%u headers=120000 locks=%u ms=%.6f\n",n,locks161(),tm161()-start);
++    }
++    rsx_dispatch_init(&state161,NULL);
++    g_gcm_live_fifo_burst=burst161;
++    u32 end=0;
++    for(unsigned i=0;i<2400;++i)end=packet161(end,i%9?0:2,0,i%8||!(i%9)?1:4,0x1a00+32*(i&15));
++    double start=tm161();
++    for(unsigned i=0;i<300;++i)walk161(end);
++    u32 seen=0;
++    for(unsigned i=0;i<16;++i)seen+=state161.seen[(0x1a00+32*i)/4];
++    REQUIRE161(seen==720000);
++    printf("fifo_headers=%u ms=%.6f\n",seen,tm161()-start);
++    done161();free(vm_base);
++    return bad!=0;
++}
++int rsx_live_draw_is_gpu_depth_ex(u32 a0,u32 a1,u32 a2,u32 a3,u32 a4,u32 a5,u32 a6)
++{ (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;return 0; }
++
++int rsx_live_draw_depth_resolve_blit(u32 a0,u32 a1,u32 a2,u32 a3,u32 a4,u32 a5,u32 a6,u32 a7,u32 a8,u32 a9,u32 a10,u32 a11)
++{ (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8;(void)a9;(void)a10;(void)a11;return 0; }
++
++int rsx_live_draw_resolve_blit_ex(u32 a0,u32 a1,u32 a2,u32 a3,u32 a4,u32 a5,u32 a6,u32 a7,u32 a8,u32 a9,u32 a10,u32 a11,u32 a12)
++{ (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8;(void)a9;(void)a10;(void)a11;(void)a12;return 0; }
++
++int rsx_live_draw_blit_ex(u32 a0,u32 a1,u32 a2,u32 a3,u32 a4,u32 a5,u32 a6,u32 a7,u32 a8)
++{ (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8;return 0; }
+diff --git a/tests/test_interp_0161.c b/tests/test_interp_0161.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_interp_0161.c
+@@ -0,0 +1,234 @@
++/* Compare individual legal instructions to the unchanged full decoder.
++ * The test runs in a fresh process for each origin mode. */
++#include "spu_channels.c"
++#define spu_trace_pc interp_hist161
++#include "spu_interp.c"
++#undef spu_trace_pc
++#include "spu_coherency.c"
++uint8_t* vm_base;
++unsigned cellGcm_flip_request_count(void){return 0;}
++unsigned cellGcm_ea_to_io(unsigned ea){(void)ea;return UINT32_MAX;}
++void ppu_resv_break_line(uint32_t ea){(void)ea;}
++static spu_context a161,b161;
++static void entry161(spu_context* c){(void)c;abort();}
++static void put161(spu_context* c,unsigned at,unsigned word)
++{
++    word=SPU_BSWAP32(word);memcpy(c->ls+at,&word,4);
++}
++static int supported161(spu_op op)
++{
++    switch(op){
++    case SPU_ila:
++    case SPU_il:
++    case SPU_ai:
++    case SPU_rotqby:
++    case SPU_ceqi:
++    case SPU_ori:
++    case SPU_fsmbi:
++    case SPU_andbi:
++    case SPU_cg:
++    case SPU_shufb:
++    case SPU_shl:
++    case SPU_addx:
++    case SPU_nor:
++    case SPU_shlqbyi:
++    case SPU_cbd:
++    case SPU_rotqbyi:
++    case SPU_or:
++    case SPU_and:
++    case SPU_cntb:
++    case SPU_andi:
++    case SPU_ceq:
++    case SPU_cwd:
++    case SPU_ilhu:
++    case SPU_ilh:
++    case SPU_sfi:
++    case SPU_rotm:
++    case SPU_selb:
++    case SPU_fsmb:
++    case SPU_rotmi:
++    case SPU_clgtb:
++    case SPU_roti:
++    case SPU_a:
++    case SPU_sf:
++    case SPU_clgtbi:
++    case SPU_rotqbii:
++    case SPU_ceqbi:
++    case SPU_xori:
++    case SPU_ceqb:
++    case SPU_orhi:
++    case SPU_clgth:
++    case SPU_gbb:
++    case SPU_ceqh:
++    case SPU_shli:
++    case SPU_andhi:
++    case SPU_clz:
++    case SPU_clgti:
++    case SPU_cgtbi:
++    case SPU_fsm:
++    case SPU_iohl:
++    case SPU_xsbh:
++    case SPU_andc:
++    case SPU_cdd:
++    case SPU_cbx:
++    case SPU_ceqhi:
++    case SPU_gb:
++    case SPU_cgti:
++    case SPU_cwx:
++    case SPU_rotqmbyi:
++    case SPU_bg:
++    case SPU_sfx:
++    case SPU_xshw:
++    case SPU_chd:
++    case SPU_ahi:
++    case SPU_clgt:
++    case SPU_stop:
++    case SPU_xor:
++    case SPU_lqd:
++    case SPU_stqd:
++    case SPU_lqa:
++    case SPU_stqa:
++    case SPU_lqr:
++    case SPU_stqr:
++    case SPU_lqx:
++    case SPU_stqx:
++    case SPU_nop:
++    case SPU_lnop:
++    case SPU_sync:
++    case SPU_dsync:
++    case SPU_br:
++    case SPU_brz:
++    case SPU_brnz:
++    case SPU_brsl:
++    case SPU_bra:
++    case SPU_brasl:
++    case SPU_bi:
++    case SPU_bisl:
++    case SPU_bihz:
++    case SPU_bihnz:
++    case SPU_biz:
++    case SPU_binz:
++    case SPU_iret:
++    case SPU_stopd:
++    case SPU_brhz:
++    case SPU_brhnz:
++        return 1;
++    default:return 0;
++    }
++}
++static double clock161(void)
++{
++    LARGE_INTEGER f,q;QueryPerformanceFrequency(&f);QueryPerformanceCounter(&q);
++    return q.QuadPart*1000./f.QuadPart;
++}
++static void check161(int ok,int line)
++{
++    if(!ok){fprintf(stderr,"bad line=%d\n",line);exit(2);}
++}
++#define OK161(x) check161(!!(x),__LINE__)
++static const unsigned sites[]={0xad0,0x7990,0x17d0,0x288c,0x80c,0xa34};
++static DWORD WINAPI trace161(void* p)
++{
++    for(unsigned i=0;i<8;++i)for(unsigned j=0;j<6;++j)
++        spu_origin_sample(p,sites[j],"microstep",3);
++    return 0;
++}
++int main(int argc,char** argv)
++{
++    spu_context* a=&a161;
++    spu_context_init(a,0);a->image_id=77;
++    if(argc>1 && !strcmp(argv[1],"trace")){
++        for(unsigned i=0;i<0x40000;i+=4)put161(a,i,0x12340000u+i);
++        HANDLE h[4];
++        for(unsigned i=0;i<4;++i){h[i]=CreateThread(NULL,0,trace161,a,0,NULL);OK161(h[i]);}
++        OK161(WaitForMultipleObjects(4,h,TRUE,3000)==WAIT_OBJECT_0);
++        for(unsigned i=0;i<4;++i)CloseHandle(h[i]);
++        return 0;
++    }
++    const unsigned pc=0x6000;
++    unsigned n=0,ops=0,miss=0,seed=19;unsigned char hit[SPU_OP_COUNT]={0};
++    for(unsigned i=0;i<2048;++i)for(unsigned j=0;j<12;++j){
++        seed=seed*1664525u+1013904223u;
++        unsigned w=(i<<21)|(seed&0x1fffffu);
++        spu_ins d;spu_decode1(w,pc,&d);
++        if(!supported161(d.op))continue;
++        a->int_enable=0;a->srr0=0x1104;a->status=SPU_STATUS_RUNNING;a->pc=pc;
++        a->stop_code=0;
++        for(unsigned k=0;k<128;++k)for(unsigned m=0;m<4;++m)
++            a->gpr[k]._u32[m]=seed=seed*1664525u+1013904223u;
++        put161(a,pc,w);b161=*a;b161.ls=b161.ls_store;
++        int stopped=spu_step(&b161);
++        if(!b161.pc || (b161.pc==pc && !stopped) || b161.pc==0xA70)continue;
++        spu_interp_run_until(a,pc,stopped?0:b161.pc);
++        miss+=memcmp(a->gpr,b161.gpr,sizeof(a->gpr))!=0 || a->pc!=b161.pc ||
++              a->status!=b161.status || a->stop_code!=b161.stop_code ||
++              a->int_enable!=b161.int_enable || memcmp(a->ls,b161.ls,SPU_LS_SIZE)!=0;
++        ++n;if(!hit[d.op]){hit[d.op]=1;++ops;}
++    }
++    /* Exercise legal channels without blocking or touching any device. */
++    const unsigned chan[]={ (0x10du<<21)|(SPU_WrEventMask<<7)|5u,
++        (0x00du<<21)|(SPU_RdEventMask<<7)|4u,
++        (0x00fu<<21)|(SPU_RdEventStat<<7)|3u };
++    for(unsigned i=0;i<3;++i){
++        a->int_enable=0;a->status=SPU_STATUS_RUNNING;a->pc=pc;
++        a->gpr[5]._u32[3]=SPU_EVENT_LR;
++        put161(a,pc,chan[i]);b161=*a;b161.ls=b161.ls_store;
++        OK161(!spu_step(&b161));
++        spu_interp_run_until(a,pc,pc+4);
++        miss+=memcmp(a->gpr,b161.gpr,sizeof(a->gpr))!=0 ||
++            a->pc!=b161.pc || a->event_mask!=b161.event_mask ||
++            a->event_status!=b161.event_status;
++        ++n;++ops;
++    }
++    OK161(!miss);
++    printf("diff=%u ops=%u errors=%u\n",n,ops,miss);
++    const unsigned code[]={0x32800003,0x0b618488,0x3ec02804,0x3b818488,
++        0x1c004183,0x04000185,0x7c080402,0xb0a18484};
++    const unsigned pcs[]={0x80c,0x7990,0x288c,0xa34};
++    const unsigned sizes[]={4,24,12,16};
++    a->int_enable=0;a->stop_code=0;
++    for(unsigned k=0;k<4;++k) {
++        unsigned base=pcs[k],len=sizes[k];
++        for(unsigned i=0;i<len;++i)put161(a,base+i*4,code[(i+k)%8]);
++        double start=clock161();
++        for(unsigned j=0;j<250000;++j) {
++            a->gpr[9]._u32[0]=j;
++            OK161(spu_interp_run_until(a,base,base+len*4)==base+len*4);
++        }
++        printf("site=%05x steps=%u ms=%.6f\n",base,len,clock161()-start);
++    }
++    a->int_enable=1;a->event_mask=a->event_status=0x400;
++    put161(a,0,0x30000000u|(0x300u<<5));put161(a,0x300,0);
++    spu_interp_run_until(a,pc,0x300);
++    OK161(a->pc==0x300 && !a->int_enable && a->srr0==pc);
++    a->event_status=0;
++    put161(a,0x80c,0x32800003);a->drain_ret_pc=0x810;a->pc=0x80c;
++    OK161(spu_smc_microstep(a) && a->pc==0x810);
++    /* At the synthetic syscall address the policy call has priority over
++     * the bytes at that address, even one instruction before the drain. */
++    a->image_id=22;a->pc=0xa70;a->drain_ret_pc=0xa74;
++    a->gpr[0]._u32[0]=0xa74;a->gpr[3]._u32[0]=3;a->gpr[5]._u32[0]=99;
++    put161(a,0xa70,0x32800005);
++    OK161(spu_smc_microstep(a) && a->pc==0xa74);
++    OK161(!a->gpr[3]._u32[0] && a->gpr[5]._u32[0]==99);
++    /* A pending stop excludes the register shortcut. The original
++     * interpreter still gives the explicit drain priority. */
++    a->image_id=77;a->stop_request=1;a->drain_ret_pc=pc+4;
++    a->pc=pc;put161(a,pc,0x32800005);
++    OK161(spu_smc_microstep(a) && a->pc==pc+4 && a->stop_request);
++    OK161(!a->gpr[5]._u32[0]);
++    a->stop_request=0;a->drain_ret_pc=0;
++    spu_begin_image(77);spu_register_function(0x17d0,entry161);
++    for(unsigned i=0;i<9;++i)put161(a,0x17b0+i*4,0x32800003);
++    spu_interp_run_until(a,0x17b0,0x17d4);
++    int bad=a->pc!=0x17d0;
++    printf("rejoin=%05x wrong=%d irq=ok drain=ok\n",a->pc,bad);
++    return bad;
++}
++/* Unreachable SPURS host services. */
++uint32_t g_ydkj_real_taskset_ea,g_ydkj_real_taskid,g_ydkj_real_spurs_ea,g_barrier_sync_watch;
++uint32_t g_spu_image_src_ea,g_spu_image_span,g_spu_image_ls_start;
++void spurs_ef_set_from_spu(uint32_t x,uint16_t y){(void)x;(void)y;abort();}
++void ydkj_wake_all_event_flags(void){abort();}
++uint64_t spurs_pm_build_context(uint8_t* p,uint32_t a,uint32_t b,uint32_t c,uint32_t d)
++{(void)p;(void)a;(void)b;(void)c;(void)d;abort();}
+diff --git a/tests/test_llr_0161.c b/tests/test_llr_0161.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_llr_0161.c
+@@ -0,0 +1,191 @@
++/* Delayed event and raw line mutation probes, followed by five consumers.
++ * Count real CV waits, time publication to observation, and check idle work.
++ * Build against the same channel/coherency sources as the engine. */
++#include <windows.h>
++#include <intrin.h>
++#include <stdio.h>
++#include <stdatomic.h>
++static _Thread_local unsigned parks;
++static _Thread_local int probe;
++static _Thread_local unsigned pauses;
++static _Thread_local unsigned trigger;
++static volatile LONG breaks;
++static void inject(void);
++static BOOL sleep160(CONDITION_VARIABLE* cv,SRWLOCK* lock,DWORD ms,ULONG flags)
++{
++    ++parks;
++    if(probe){ if(probe!=3)inject();return TRUE; }
++    return SleepConditionVariableSRW(cv,lock,ms,flags);
++}
++#undef YieldProcessor
++#define YieldProcessor() do { if(probe && ++pauses==trigger) inject();_mm_pause(); } while(0)
++#define SleepConditionVariableSRW sleep160
++#include "spu_channels.c"
++#undef SleepConditionVariableSRW
++#include "spu_0152_host.h"
++#include "spu_coherency.c"
++void ppu_resv_break_line(uint32_t ea) { if(ea) InterlockedIncrement(&breaks); }
++enum { N=5, rounds=2000 };
++static struct slot {
++    spu_context c;
++    atomic_uint ready;
++    unsigned slept, lost;
++    LONGLONG put,begin;
++    double* times;
++} slots[N];
++static double times[N*rounds];
++static LONGLONG freq;
++static LONGLONG now(void) { LARGE_INTEGER v;QueryPerformanceCounter(&v);return v.QuadPart; }
++static void inject(void)
++{
++    if(probe==2)vm_base[0x10007]^=1;
++    else SPU_EVENT_SET(&slots[0].c,SPU_EVENT_LR);
++    probe=3;
++}
++static void arm(spu_context* c)
++{
++    c->event_mask=SPU_EVENT_LR;c->event_status=0;c->resv_valid=1;
++}
++/* Keep the six participants on different physical cores on SMT2 hosts.
++ * Respect the process mask and use the scheduler on small machines. */
++static void pin161(unsigned slot)
++{
++    DWORD_PTR allowed,system,even=0;
++    if(!GetProcessAffinityMask(GetCurrentProcess(),&allowed,&system))return;
++    for(unsigned k=0;k<sizeof(allowed)*8;k+=2)even|=(DWORD_PTR)1<<k;
++    DWORD_PTR mask=allowed&even;
++    for(unsigned i=0;i<slot && mask;i++)mask&=mask-1;
++    if(mask)SetThreadAffinityMask(GetCurrentThread(),mask&(~mask+1));
++}
++static DWORD WINAPI cancel161(void* arg)
++{
++    spu_context* c=arg;
++    s_spu_halt_armed=1;
++    if(!SPU_SETJMP(s_spu_halt_env)){
++        spu_ch_wait(c,SPU_RdEventStat,"cancel");
++        return 2;
++    }
++    return c->status==SPU_STATUS_STOPPED && !c->ch_waiters?0:1;
++}
++static DWORD WINAPI consume(void* arg)
++{
++    struct slot* w=arg;spu_context* c=&w->c;
++    pin161(1+c->spu_id);
++    for(unsigned i=0;i<rounds;++i) {
++        spu_lockline_lock();
++        arm(c);
++        c->resv_ea=0x10000u+128u*c->spu_id;
++        spu_coh_reserve(c,c->resv_ea);
++        spu_lockline_unlock();
++        w->begin=now();
++        atomic_store_explicit(&w->ready,i+1,memory_order_release);
++        spu_ch_wait(c,SPU_RdEventStat,"llr");
++        if(!(__atomic_load_n(&c->event_status,__ATOMIC_ACQUIRE)&SPU_EVENT_LR)) ++w->lost;
++        w->times[i]=(now()-w->put)*1e6/freq;
++    }
++    w->slept=parks;
++    return 0;
++}
++static void publish(struct slot* w)
++{
++    spu_context* c=&w->c;
++    spu_lockline_lock();
++    w->put=now();
++    if(c->resv_ea)spu_coh_notify_write(c->resv_ea);
++    else { SPU_EVENT_SET(c,SPU_EVENT_LR);spu_ch_wake(c); }
++    spu_lockline_unlock();
++}
++static DWORD WINAPI idle(void* arg)
++{
++    struct slot* w=arg;
++    spu_ch_wait(&w->c,SPU_RdEventStat,"idle");
++    w->slept=parks;return 0;
++}
++static int cmp(const void* a0,const void* b0)
++{
++    double d=*(const double*)a0-*(const double*)b0;
++    return (d>0)-(d<0);
++}
++int main(int argc,char** argv)
++{
++    LARGE_INTEGER f;QueryPerformanceFrequency(&f);freq=f.QuadPart;
++    pin161(0);
++#ifndef BEFORE161
++    if(argc==3 && !strcmp(argv[1],"limit"))
++        return spu_llr_spin_iters()!=(unsigned)atoi(argv[2]);
++#endif
++    const int brief=argc>1 && !strcmp(argv[1],"brief");
++    g_spu_force_ch_block=1;g_spu_ch_spin_us=-1;
++    vm_base=calloc(1,0x20000);if(!vm_base)return 2;
++    spu_context* c=&slots[0].c;c->resv_ea=0x10000;
++    trigger=352;probe=1;arm(c);
++    LONGLONG st=now();
++    spu_ch_wait(c,SPU_RdEventStat,"delayed");
++    const double delay=(now()-st)*1e6/freq;
++    const unsigned parked=parks, delayed=pauses;
++    if(!(c->event_status&SPU_EVENT_LR))return 2;
++    parks=pauses=0;
++    trigger=96;probe=2;arm(c);
++    spu_ch_wait(c,SPU_RdEventStat,"raw");
++    unsigned polled=pauses;
++    const int slow=parked || delayed!=352 || parks || polled!=128 || c->resv_valid;
++    printf("probe_park=%u delayed=%u raw_park=%u raw_poll=%u probe_us=%.3f\n",
++        parked,delayed,parks,polled,delay);
++    probe=0;parks=pauses=0;vm_base[0x10007]=0;
++    if(argc>1 && !strcmp(argv[1],"probe")){ free(vm_base);return slow; }
++    HANDLE h[N];
++    for(unsigned k=0;k<N;++k) {
++        slots[k].c.spu_id=k;
++        slots[k].times=times+rounds*k;
++        h[k]=CreateThread(NULL,0,consume,slots+k,0,NULL);if(!h[k])return 2;
++    }
++    LONGLONG begin=now();
++    for(unsigned i=1;i<=rounds;++i) {
++        /* Stagger short reservation lifetimes over the spin-to-park boundary. */
++        const LONGLONG ticks=freq*(20+i%(brief?11:51))/10000000;
++        unsigned outstanding=(1u<<N)-1u;
++        while(outstanding) {
++            for(unsigned k=0;k<N;++k) if((outstanding&(1u<<k)) &&
++                atomic_load_explicit(&slots[k].ready,memory_order_acquire)==i && now()-slots[k].begin>=ticks) {
++                publish(slots+k);outstanding&=~(1u<<k);
++            }
++            _mm_pause();
++        }
++    }
++    if(WaitForMultipleObjects(N,h,TRUE,5000)!=WAIT_OBJECT_0)return 2;
++    double rate=(double)(N*rounds)*freq/(now()-begin);
++    unsigned total=0,lost=0;
++    for(unsigned k=0;k<N;++k) { CloseHandle(h[k]);total+=slots[k].slept;lost+=slots[k].lost; }
++    qsort(times,N*rounds,sizeof(double),cmp);
++    for(unsigned i=0;i<N;++i)spu_coh_unregister(&slots[i].c);
++    slots[0].c.resv_ea=0;
++    arm(&slots[0].c);slots[0].c.resv_valid=0;
++    HANDLE worker=CreateThread(NULL,0,idle,slots,0,NULL);
++    if(!worker)return 2;
++    Sleep(150);
++    FILETIME a,b,kernel,user;
++    if(!GetThreadTimes(worker,&a,&b,&kernel,&user))return 2;
++    publish(slots);
++    if(WaitForSingleObject(worker,1000)!=WAIT_OBJECT_0)return 2;
++    CloseHandle(worker);
++    printf("probe_park=%d wakes=%d lost=%u parks=%u p50=%.3f p99=%.3f max=%.3f rate=%.1f idle_parks=%u idle_cpu_ticks=%lu\n",
++        slow,N*rounds,lost,total,times[N*rounds/2],times[N*rounds*99/100],times[N*rounds-1],rate,
++        slots[0].slept,user.dwLowDateTime+kernel.dwLowDateTime);
++    c->resv_ea=0x10000;arm(c);
++    c->status=SPU_STATUS_RUNNING;
++    worker=CreateThread(NULL,0,cancel161,c,0,NULL);
++    if(!worker)return 2;
++    LONGLONG deadline=now()+freq;
++    while(!__atomic_load_n(&c->ch_waiters,__ATOMIC_SEQ_CST))
++        if(now()>deadline)return 2;
++    __atomic_store_n(&c->stop_request,1,__ATOMIC_RELEASE);
++    spu_ch_wake(c);
++    DWORD code;
++    if(WaitForSingleObject(worker,1000)!=WAIT_OBJECT_0 ||
++       !GetExitCodeThread(worker,&code) || code)return 2;
++    CloseHandle(worker);
++    free(vm_base);
++    printf("ppu_breaks=%ld cancel=ok\n",breaks);
++    if(lost || !slots[0].slept || breaks!=N*rounds)return 2;
++    return slow;
++}
+diff --git a/tests/test_ww_0161.c b/tests/test_ww_0161.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ww_0161.c
+@@ -0,0 +1,33 @@
++/* Link with test_fifo_0161. Observe the real writer and lock. */
++#include <windows.h>
++static unsigned acquisitions;
++static void count_lock161(SRWLOCK* lock)
++{
++    ++acquisitions;
++    AcquireSRWLockExclusive(lock);
++}
++#define AcquireSRWLockExclusive count_lock161
++#include "rsx_live_draw.c"
++#undef AcquireSRWLockExclusive
++static u32 start161, start2d161;
++static u64 seq161;
++void begin161(void)
++{
++    if(!g_ww_page_gen)g_ww_page_gen=calloc(LD_WW_PAGES,sizeof(u32));
++    if(!g_ww_page_gen)abort();
++    g_ww_state=1;
++    g_ww_block_epoch_pages=1024;
++    start161=g_ww_gen;start2d161=g_ld_2d_write_gen;seq161=g_ww_seq;
++    acquisitions=0;
++}
++u32 locks161(void) {return acquisitions;}
++int check161(u32 ea,u32 len)
++{
++    if(!ld_2d_written_since(vm_base+ea,len,start2d161))return 0;
++    if(g_ww_seq!=seq161+2ull*acquisitions || g_ww_gen!=start161+acquisitions)return 0;
++    for(u32 i=ea>>12;i<=((ea+len-1)>>12);++i)
++        if(!g_ww_self_dirty[i] || g_ww_page_gen[i]<=start161 ||
++           g_ww_sub_clean_run[i/LD_WW_SUB_PAGES] || g_ww_block_clean_frame[i/1024])return 0;
++    return 1;
++}
++void done161(void){free(g_ww_page_gen);g_ww_page_gen=NULL;}

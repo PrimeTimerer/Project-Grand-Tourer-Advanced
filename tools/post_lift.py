@@ -295,8 +295,9 @@ def apply_crs_reloc(text):
 SCENE_INTERVAL_HEAD = 'void func_001F90FC(ppu_context* ctx) {\n'
 SCENE_INTERVAL_DECL = 'extern "C" int gt6_scene_interval(int game);\n'
 SCENE_INTERVAL_RULES = [
-    ('else { ctx->gpr[0] = (int64_t)(int32_t)(%d); }  /* insn patch 0x%08X:' % (v, a),
-     'else { ctx->gpr[0] = (int64_t)(int32_t)gt6_scene_interval(%d); /*GT6_SCENE_INTERVAL*/ }  /* insn patch 0x%08X:' % (v, a))
+    ('if (g_gt6p_unlock_fps) { ctx->gpr[0] = (int64_t)(int32_t)(0); } else { ctx->gpr[0] = (int64_t)(int32_t)(%d); }  /* insn patch 0x%08X:' % (v, a),
+     'if (g_gt6p_unlock_fps) { (void)gt6_scene_interval(%d); ctx->gpr[0] = (int64_t)(int32_t)(0); } else { ctx->gpr[0] = (int64_t)(int32_t)gt6_scene_interval(%d); /*GT6_SCENE_INTERVAL*/ }  /* insn patch 0x%08X:' % (v, v, a),
+     'if (g_gt6p_unlock_fps) { ctx->gpr[0] = (int64_t)(int32_t)(0); } else { ctx->gpr[0] = (int64_t)(int32_t)gt6_scene_interval(%d); /*GT6_SCENE_INTERVAL*/ }  /* insn patch 0x%08X:' % (v, a))
     for v, a in ((1, 0x001F9468), (2, 0x001F9470))]
 # [GT6 0273] Issue #18: func_005F0DB0 (Adhoc/menu FrameInterval setter at 0x005F0E3C) also writes
 # *(DAT_016ED698 + 0x1C) directly; route it through gt6_scene_interval() so 60 FPS pacing never
@@ -313,8 +314,11 @@ def apply_scene_interval(text):
     total = 0
     if SCENE_INTERVAL_HEAD in text:
         n = 0
-        for old, new in SCENE_INTERVAL_RULES:
+        for old, new, prev in SCENE_INTERVAL_RULES:
             if new in text:
+                n += 1
+            elif text.count(prev) == 1:
+                text = text.replace(prev, new)
                 n += 1
             elif text.count(old) == 1:
                 text = text.replace(old, new)

@@ -246,6 +246,20 @@ Gt6UsbStatus gt6_vusb_g27_control(Gt6VirtualG27 *device,
         if (bRequest == 1 && (wValue >> 8) == 1)
             return gt6_vusb_g27_interrupt_in(device, GT6_G27_EP_IN,
                                               data, length, transferred);
+        /* GT6 liblgff (func_00B22CD0 / func_00B24E9C) issues GET_REPORT(FEATURE, id=0,
+         * wLength=0x91 = 145 bytes) when dst[10]&0x08 announces an H-shifter, reading
+         * shifter X/Y calibration min/max from [0x10]=Xmin, [0x1A]=Xmax, [0x1B]=Ymin,
+         * [0x11]=Ymax. Returning full 0..255 bounds passes dst[8..9] through 1:1 instead
+         * of stalling and clamping shifter_x/y to [0, 0] (issue #89). Short probes stay STALL. */
+        if (bRequest == 1 && wValue == 0x0300u && length >= GT6_G27_FEATURE_CALIB_LEN) {
+            uint8_t calib[GT6_G27_FEATURE_CALIB_LEN];
+            memset(calib, 0, sizeof calib);
+            calib[0x10] = 0x00u; /* shifter X min */
+            calib[0x1A] = 0xFFu; /* shifter X max */
+            calib[0x1B] = 0x00u; /* shifter Y min */
+            calib[0x11] = 0xFFu; /* shifter Y max */
+            return copy_response(calib, sizeof calib, data, length, transferred);
+        }
         if (bRequest == 2) return copy_response(&device->idle, 1, data, length, transferred);
         if (bRequest == 3) return copy_response(&device->protocol, 1, data, length, transferred);
     }

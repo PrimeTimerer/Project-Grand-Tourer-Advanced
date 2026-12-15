@@ -1,0 +1,1596 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2038,6 +2038,17 @@
+ #define GCM_SPU_BLK_N 16
+ static struct { u32 io_start, io_end; } s_spu_blk[GCM_SPU_BLK_N];
+ static int s_spu_blk_w = 0;
++/* A mapped PUT and an atomic line commit may now describe adjacent
++ * parts of one block. Keep start/end and the ring cursor consistent. */
++static atomic_flag s_spu_blk_guard = ATOMIC_FLAG_INIT;
++static void gcm_spu_blocks_lock(void)
++{
++    while (atomic_flag_test_and_set_explicit(&s_spu_blk_guard, memory_order_acquire)) {}
++}
++static void gcm_spu_blocks_unlock(void)
++{
++    atomic_flag_clear_explicit(&s_spu_blk_guard, memory_order_release);
++}
+ 
+ /* EA -> IO through the mapping list (range lookup; the by-ea helper is exact). */
+ static u32 gcm_ea2io_range(u32 ea, u32* room)
+@@ -2074,8 +2085,10 @@
+ 
+ void gcm_forget_spu_blocks(void)
+ {
++    gcm_spu_blocks_lock();
+     memset(s_spu_blk, 0, sizeof s_spu_blk);
+     s_spu_blk_w = 0;
++    gcm_spu_blocks_unlock();
+ }
+ 
+ /* GCM_LABEL_BANK=<hex label offset>: a RELEASE of that label is not lost when the previous one has not been
+@@ -2180,6 +2193,7 @@
+         if (io != 0xFFFFFFFFu && size <= room) {
+             /* Coalesce with the previous block when an SPU emits one buffer
+              * in several transfers, so a resync sees the complete stream. */
++            gcm_spu_blocks_lock();
+             int prev = (s_spu_blk_w + GCM_SPU_BLK_N - 1) % GCM_SPU_BLK_N;
+             if (s_spu_blk[prev].io_end == io) s_spu_blk[prev].io_end = io + size;
+             else {
+@@ -2187,6 +2201,7 @@
+                 s_spu_blk[s_spu_blk_w].io_end   = io + size;
+                 s_spu_blk_w = (s_spu_blk_w + 1) % GCM_SPU_BLK_N;
+             }
++            gcm_spu_blocks_unlock();
+         }
+     }
+     /* Wake only after every consumer has recorded the completed write. The
+@@ -2204,6 +2219,7 @@
+  * SPU alternates between two) is not chosen over the current one. */
+ static u32 gcm_spu_block_for_put(u32 put)
+ {
++    gcm_spu_blocks_lock();
+     u32 best = 0xFFFFFFFFu, best_end = 0;
+     for (int i = 0; i < GCM_SPU_BLK_N; i++) {
+         u32 s = s_spu_blk[i].io_start, e = s_spu_blk[i].io_end;
+@@ -2211,6 +2227,7 @@
+         if (put - e > 0x40u) continue;              /* too far back to be current */
+         if (e >= best_end) { best_end = e; best = s; }
+     }
++    gcm_spu_blocks_unlock();
+     return best;
+ }
+ 
+@@ -2629,7 +2646,7 @@
+     if (flags < 0) {
+         const char* enable = getenv("GCM_BLOCKED_WRITE_KICK");
+         const char* log = getenv("GCM_BLOCKED_WRITE_KICK_LOG");
+-        flags = ((enable && *enable == '1') ? 1 : 0) | ((log && *log == '1') ? 2 : 0);
++        flags = ((!enable || *enable != '0') ? 1 : 0) | ((log && *log == '1') ? 2 : 0);
+         atomic_store_explicit(&cached, flags, memory_order_relaxed);
+     }
+     return ((unsigned)flags & ~1u) | (ps3_ab_on(PS3_AB_GCM_BWW, flags & 1) ? 1u : 0u);
+@@ -2637,7 +2654,9 @@
+ 
+ static void gcm_blocked_write_clear(void)
+ {
+-    if (gcm_blocked_write_flags() & 1u) gcm_bww_clear(&s_gcm_blocked_write);
++    /* Retire a ticket even when an in-run A/B phase just disabled kicks. */
++    if (atomic_load_explicit(&s_gcm_blocked_write.generation, memory_order_relaxed) & 1u)
++        gcm_bww_clear(&s_gcm_blocked_write);
+ }
+ 
+ static void gcm_blocked_write_signal(unsigned kind, int from_write)
+@@ -2659,7 +2678,9 @@
+     /* Close write-before-arm: the producer may have completed after the
+      * walker's original blocked read but before this publication. Only this
+      * reader dereferences the blocked word, while still under the FIFO lock. */
+-    atomic_thread_fence(memory_order_acquire);
++    /* Publish before the recheck, including on StoreLoad-relaxed hosts.
++     * PUT publishers finish their visibility barrier before checking us. */
++    atomic_thread_fence(memory_order_seq_cst);
+     const u32 now = vm_read32(ea);
+     if ((kind == 1 ? now == value : now != value) && gcm_bww_claim(&s_gcm_blocked_write, &ticket))
+         gcm_blocked_write_signal(kind, 0);
+@@ -2667,6 +2688,8 @@
+ 
+ static void gcm_blocked_write_notify(u32 ea, u32 size)
+ {
++    /* No policy lookup, A/B evaluation or RMW on the unarmed path. */
++    if (!(atomic_load_explicit(&s_gcm_blocked_write.generation, memory_order_relaxed) & 1u)) return;
+     if (!(gcm_blocked_write_flags() & 1u)) return;
+     const unsigned kind = gcm_bww_written(&s_gcm_blocked_write, ea, size);
+     /* Only a write overlapping the currently blocked four-byte word can
+diff --git a/libs/video/rsx_async_pso_policy.h b/libs/video/rsx_async_pso_policy.h
+--- a/libs/video/rsx_async_pso_policy.h
++++ b/libs/video/rsx_async_pso_policy.h
+@@ -30,6 +30,7 @@
+ typedef struct {
+     u32 surf_last_f1[RSX_AP_RECURRING_SLOTS];
+     u8 surf_streak[RSX_AP_RECURRING_SLOTS];
++    u8 draws[RSX_AP_RECURRING_SLOTS], busy_frames[RSX_AP_RECURRING_SLOTS];
+     u8 surf_downloaded[RSX_AP_RECURRING_SLOTS];
+     rsx_ap_depth_entry depth[RSX_AP_RECURRING_DEPTH_SLOTS];
+     u32 depth_count;
+@@ -56,6 +57,7 @@
+     if (!st || slot >= RSX_AP_RECURRING_SLOTS) return;
+     st->surf_last_f1[slot] = 0u;
+     st->surf_streak[slot] = 0u;
++    st->draws[slot] = st->busy_frames[slot] = 0u;
+     st->surf_downloaded[slot] = 0u;
+ }
+ 
+@@ -64,7 +66,14 @@
+     if (!st || slot >= RSX_AP_RECURRING_SLOTS) return;
+     const u32 f1 = frame + 1u;
+     const u32 prev = st->surf_last_f1[slot];
+-    if (prev == f1) return;
++    if (prev == f1) {
++        if (st->draws[slot] < 8u) ++st->draws[slot];
++        return;
++    }
++    if (prev && prev + 1u == f1 && st->draws[slot] >= 8u) {
++        if (st->busy_frames[slot] < 255u) ++st->busy_frames[slot];
++    } else st->busy_frames[slot] = 0;
++    st->draws[slot] = 1;
+     if (prev && prev + 1u == f1) {
+         if (st->surf_streak[slot] < 255u) st->surf_streak[slot]++;
+     } else {
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2889,9 +2889,11 @@
+ static struct {
+     ID3D12DescriptorHeap *gpu, *cpu;
+     u32 frame, step;
+-    u64 stamp, floor, written[1024];
+-    ld_srv_record entries[64][4];
+-    u32 next[64];
++    /* CPU writes invalidate the actual slot, never an unrelated slot
++     * whose low ten bits happen to match. */
++    u64 stamp, floor, written[SRV_CPU_HEAP_SLOTS];
++    ld_srv_record entries[256][8];
++    u32 next[256];
+ } g_ld_srv_tables;
+ static u32 g_ld_bind_srv_gen;
+ static void ld_srv_forget_tables(void)
+@@ -2913,7 +2915,7 @@
+      * A shared stamp bucket can evict extra tables, never hide a write. */
+     if (e->stamp != g_ld_srv_tables.stamp) {
+         for (u32 i = 0; i < SRV_TABLE_SIZE; ++i)
+-            if (g_ld_srv_tables.written[slots[i] & 1023u] > e->stamp) return UINT32_MAX;
++            if (slots[i] >= SRV_CPU_HEAP_SLOTS || g_ld_srv_tables.written[slots[i]] > e->stamp) return UINT32_MAX;
+         e->stamp = g_ld_srv_tables.stamp;
+     }
+     return e->table1 - 1u;
+@@ -2923,7 +2925,8 @@
+ static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_write(u32 slot)
+ {
+     rsx_srv_memo_invalidate(&g.srv_memo, slot);
+-    g_ld_srv_tables.written[slot & 1023u] = ++g_ld_srv_tables.stamp;
++    if (slot < SRV_CPU_HEAP_SLOTS) g_ld_srv_tables.written[slot] = ++g_ld_srv_tables.stamp;
++    else ld_srv_forget_tables();
+     if (slot - SRV_TEXTURE_BASE < MAX_TEXTURES || slot - SRV_GAMMA_BASE < MAX_TEXTURES)
+         ++g_ld_bind_srv_gen;
+     return srv_cpu(slot);
+@@ -3049,9 +3052,10 @@
+         u32 table = rsx_srv_memo_find(&g.srv_memo, slots);
+         if (table == UINT32_MAX) {
+             for (u32 i = 0; i < SRV_TABLE_SIZE; ++i) hash = hash * 31u + slots[i];
+-            const u32 set = (hash * 2654435761u) >> 26;
++            hash ^= hash >> 16;
++            const u32 set = (hash * 2654435761u) >> 24;
+             ld_srv_record* ways = g_ld_srv_tables.entries[set];
+-            for (u32 n = 0; n < 4; ++n) {
++            for (u32 n = 0; n < 8; ++n) {
+                 if (ways[n].hash != hash) continue;
+                 table = ld_srv_cached(&ways[n], slots);
+                 if (table != UINT32_MAX) break;
+@@ -3060,7 +3064,7 @@
+                     break;
+                 }
+             }
+-            if (!rec && table == UINT32_MAX) rec = &ways[g_ld_srv_tables.next[set]++ & 3u];
++            if (!rec && table == UINT32_MAX) rec = &ways[g_ld_srv_tables.next[set]++ & 7u];
+         }
+         if (table != UINT32_MAX) {
+             if (g_ld_bind_stats.on) ++g_ld_bind_stats.hits;
+@@ -4745,6 +4749,35 @@
+     if (tds_t0) ld_tds_hash(tds_t0, *readable ? texture_source_span(t) : 0u);
+     return hash;
+ }
++#if defined(_M_X64) && (defined(__clang__) || defined(__AVX2__))
++#include <immintrin.h>
++#define LD_HASH_AVX2 1
++#if defined(__clang__)
++__attribute__((target("avx2")))
++#endif
++static u64 ld_texture_avx2(const u8* src, u32 span)
++{
++    __m256i v[4];
++    for (int k = 0; k < 4; ++k)
++        v[k] = _mm256_set_epi64x(0x165667B19E3779F9ll, 1469598103934665603ll,
++                                 0x2745A30B627A935Dll, 0x517CC1B727220A95ll + k);
++    u32 i = 0;
++    for (; span - i >= 128; i += 128) {
++        for (int k = 0; k < 4; ++k) {
++            __m256i x = _mm256_xor_si256(v[k], _mm256_loadu_si256((const __m256i*)(src+i+32*k)));
++            x = _mm256_add_epi64(x, _mm256_slli_epi64(x, 13));
++            v[k] = _mm256_shuffle_epi32(x, _MM_SHUFFLE(2,3,0,1));
++        }
++    }
++    u64 lanes[16], hash = span;
++    memcpy(lanes, v, sizeof lanes);
++    for (int k = 0; k < 16; ++k) hash = (hash ^ lanes[k]) * 0x9E3779B97F4A7C15ull;
++    for (; i < span; ++i) hash = (hash ^ src[i]) * 1099511628211ull;
++    return hash;
++}
++#elif defined(__SSE2__) || defined(_M_X64)
++#include <emmintrin.h>
++#endif
+ static u64 texture_content_hash_impl(const rsx_dsp_texture* t, int* readable)
+ {
+     const u32 span = texture_source_span(t);
+@@ -4779,16 +4812,45 @@
+           tsn++;
+       } }
+ 
+-    /* One hash per cached texture per presented frame.  Word-at-a-time FNV is
+-     * deliberately cheap; this is a mutation detector, not a content ID.
+-     * Four independent FNV lanes over 32-byte strides: the single multiply
+-     * chain was latency-bound, and with every texture of a match scene
+-     * re-hashed each frame it cost 12% of the frame-clock thread. Every word
+-     * still feeds one lane, so any rewrite still changes the result. */
++    /* Transient change detector only. Add/shift by an odd factor,
++     * half-word swap and XOR are permutations on each 64-bit lane.
++     * A single changed byte cannot cancel against another lane. */
++#ifdef LD_HASH_AVX2
++    if (span >= 2048u) {
++#if defined(__AVX2__)
++        const int avx2 = 1;
++#else
++        static _Thread_local int avx2 = -1;
++        if (avx2 < 0) avx2 = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE);
++#endif
++        if (avx2) {
++            *readable = 1;
++            return ld_texture_avx2(src, span);
++        }
++    }
++#endif
++#if defined(__SSE2__) || defined(_M_X64)
++    __m128i v[4];
++    for (int k = 0; k < 4; ++k) v[k] = _mm_set_epi64x(0x165667B19E3779F9ll + k, 1469598103934665603ll + k);
++    u32 i = 0;
++    for (; span - i >= 64u; i += 64u) {
++        for (int k = 0; k < 4; ++k) {
++            __m128i x = _mm_xor_si128(v[k], _mm_loadu_si128((const __m128i*)(src + i + 16*k)));
++            x = _mm_add_epi64(x, _mm_slli_epi64(x, 13));
++            v[k] = _mm_shuffle_epi32(x, _MM_SHUFFLE(2,3,0,1));
++        }
++    }
++    u64 hash = span;
++    for (int k = 0; k < 4; ++k) {
++        u64 pair[2];
++        memcpy(pair, v + k, sizeof pair);
++        hash = ((hash ^ pair[0]) * 0x9E3779B97F4A7C15ull ^ pair[1]) * 0xC2B2AE3D27D4EB4Full;
++    }
++#else
+     u64 h0 = 1469598103934665603ull, h1 = 0x9E3779B97F4A7C15ull,
+         h2 = 0xC2B2AE3D27D4EB4Full, h3 = 0x165667B19E3779F9ull;
+     u32 i = 0;
+-    for (; i + 32 <= span; i += 32) {
++    for (; span - i >= 32u; i += 32) {
+         u64 w[4];
+         memcpy(w, src + i, sizeof(w));
+         h0 = (h0 ^ w[0]) * 1099511628211ull;
+@@ -4797,6 +4859,7 @@
+         h3 = (h3 ^ w[3]) * 1099511628211ull;
+     }
+     u64 hash = h0 ^ ((h1 << 17) | (h1 >> 47)) ^ ((h2 << 31) | (h2 >> 33)) ^ ((h3 << 47) | (h3 >> 17));
++#endif
+     for (; i < span; i++) {
+         hash ^= src[i];
+         hash *= 1099511628211ull;
+@@ -7174,7 +7237,7 @@
+              * decoding a half-written image. Pure observation; it changes
+              * nothing. Counts per source so one torn texture is attributable. */
+             { static int race = -1;
+-              if (race < 0) race = getenv("LD_TEX_RACE") ? 1 : 0;
++              if (race < 0) { const char* r = getenv("LD_TEX_RACE"); race = r && *r && *r != '0'; }
+               if (race && readable) {
+                   int r2 = 0;
+                   const u64 again = texture_content_hash(t, &r2);
+@@ -13859,7 +13922,13 @@
+             if (!d->valid || d->location != t->location || !d->width || !d->height) continue;
+             if ((t->gw == d->width && t->gh == d->height) ||
+                 (t->offset == d->offset && t->gw >= d->width && t->gh >= d->height)) {
+-                if (!readback && !stencil) return 1;
++                /* Expand immediate admission only for an exact display
++                 * match with explicit KEEP, mask zero and no back face.
++                 * Prior recurring zero-mask draws retain their old gate. */
++                if (!readback && (!stencil || (t->gw == d->width && t->gh == d->height &&
++                    t->offset == d->offset && rsx_dsp_reg(&g.rsx, 0x033Cu) == 0x1E00u &&
++                    rsx_dsp_reg(&g.rsx, 0x0340u) == 0x1E00u &&
++                    rsx_dsp_reg(&g.rsx, 0x0344u) == 0x1E00u))) return 1;
+                 const u32 last = g_ld_ap_rec.surf_last_f1[cs];
+                 return rsx_ap_recurring_enabled() &&
+                     g_ld_ap_rec.surf_streak[cs] >= RSX_AP_RECURRING_MIN_STREAK &&
+@@ -13867,9 +13936,13 @@
+             }
+         }
+     }
+-    /* Only very wide mirror targets are eligible by default. Square
+-     * captures, thumbnails, ordinary offscreen passes stay synchronous. */
+-    return !stencil && (!harden || (harden == 2 && t->gw >= 3u * t->gh)) &&
++    /* A shape alone is not evidence of a live scene. Require three
++     * completed, populated frames plus the normal four-frame history.
++     * Reset, skipped frame or readback revokes that evidence. */
++    const int scene = ((t->gw == 258u && (t->gh == 529u || t->gh == 534u)) ||
++                       (t->gw == 512u && t->gh == 512u)) &&
++        g_ld_ap_rec.busy_frames[cs] >= 3u;
++    return !stencil && (!harden || (harden == 2 && (scene || t->gw >= 3u * t->gh))) &&
+         rsx_ap_color_recurring_ok(&g_ld_ap_rec, cs, t->gw, t->gh, g_ld_frames);
+ }
+ 
+@@ -14357,10 +14430,11 @@
+     pso = ld_pw_take(&pd, point_draw ? 1u : 0u);
+     const int prewarmed = pso != NULL;
+     HRESULT hr = pso ? S_OK : E_FAIL;
++    HRESULT library_hr = S_FALSE, store_hr = S_FALSE;
+     int lib_busy = 0; /* [GT6 0271, Phase 6B-0] a serialise held the library lock: no wait, no store of this state */
+     if (!pso && g_pso_lib) {
+         const LONGLONG start = ld_slow_qpc();
+-        hr = ld_pw_library_load(g_pso_lib, lib_name, &pd, &pso);
++        library_hr = hr = ld_pw_load_recipe(g_pso_lib, lib_name, &pd, point_draw ? 1u : 0u, &pso);
+         timing.lib = ld_slow_qpc() - start;
+         lib_busy = hr == LD_PW_E_BUSY; /* hr is overwritten by CreateGraphicsPipelineState below */
+         if (SUCCEEDED(hr)) g_pso_lib_loaded++;
+@@ -14379,12 +14453,29 @@
+                 const int disk_cache = ld_pw_disk_cache_on();
+                 if (disk_cache && ld_pw_lib_over_cap()) {
+                     InterlockedIncrement(&g_ld_pw.store_capped);
+-                } else if (SUCCEEDED(disk_cache ? ld_pw_library_store(g_pso_lib, lib_name, pso)
+-                                                : g_pso_lib->lpVtbl->StorePipeline(g_pso_lib, lib_name, pso))) {
+-                    g_pso_lib_dirty = 1;
+-                    InterlockedIncrement(&g_pso_lib_gen);
++                } else {
++                    store_hr = disk_cache ? ld_pw_library_store(g_pso_lib, lib_name, pso)
++                                          : g_pso_lib->lpVtbl->StorePipeline(g_pso_lib, lib_name, pso);
++                    if (SUCCEEDED(store_hr)) {
++                        g_pso_lib_dirty = 1;
++                        InterlockedIncrement(&g_pso_lib_gen);
++                    }
+                 }
+             }
++        }
++    }
++    if (g_pso_lib && !prewarmed && !g_ld_la_mode) {
++        static int trace = -1;
++        static unsigned logged;
++        if (trace < 0) {
++            const char* e = getenv("LD_PSO_LIBRARY_TRACE");
++            trace = e && *e == '1';
++        }
++        if (trace && logged < 4096u) {
++            ++logged;
++            fprintf(stderr, "[pso-recipe] frame=%u draw=%016llx legacy=%016llx name=%ls load=%08lx store=%08lx busy=%d capped=%ld\n",
++                g_ld_frames, (unsigned long long)pso_key, (unsigned long long)library_id,
++                lib_name, (unsigned long)library_hr, (unsigned long)store_hr, lib_busy, g_ld_pw.store_capped);
+         }
+     }
+     if (SUCCEEDED(hr) && pso && !prewarmed)
+@@ -16345,7 +16436,7 @@
+     const ld_pso_origin a = ld_miss_origin();
+     job->origin_draw = a.draw; job->origin_w = a.w; job->origin_h = a.h;
+     job->origin_fmt = a.fmt; job->origin_color = a.color; job->origin_disp = a.disp;
+-    g_ld_ap_count++;
++    if (!g_ld_ap_count++) __atomic_store_n(&g_ld_sp_pressure, 1, __ATOMIC_RELAXED);
+     g_ld_ap.started++;
+     *pending = 1;
+     return NULL;
+@@ -16364,6 +16455,9 @@
+     free(job->vs);
+     free(job->ps);
+     *job = g_ld_ap_jobs[--g_ld_ap_count];
++#ifdef RSX_SHADER_PREPARE_H
++    if (!g_ld_ap_count) __atomic_store_n(&g_ld_sp_pressure, 0, __ATOMIC_RELAXED);
++#endif
+ }
+ 
+ static void ld_ap_finish_sync(u32 slot)
+@@ -17290,7 +17384,7 @@
+     struct ld_vc_entry *prev_lru, *next_lru;    /* g_vc_keys or g_vc_data, recent first */
+     u32 frame_used, frame_made, ww_gen, iomap_gen;
+     u32 dirty_frame;
+-    u8 dirty_streak;
++    u8 dirty_streak, reused;
+     u32 indexed, n_tri, n_upload, vb_bytes, n_ranges;
+     int has_data;
+     ld_vc_range* ranges;
+@@ -17577,7 +17671,11 @@
+         on = !(option && *option == '0');
+     }
+     if (!on) return 0;
+-    if (e->dirty_streak < 7u) e->dirty_streak++;
++    /* One dirty miss can be the initial write-watch harvest. Only
++     * accelerate backoff after two misses with no intervening reuse.
++     * Previously reused keys keep their normal grace period. */
++    if (e->dirty_streak < 7u) ++e->dirty_streak;
++    if (!e->reused && e->dirty_streak >= 2u && e->dirty_streak < 7u) ++e->dirty_streak;
+     if (e->dirty_streak < 2u) return 0;
+     e->dirty_frame = frame;
+     ld_vc_drop_data(e);
+@@ -17653,6 +17751,7 @@
+         }
+         if (ok) {
+             hit = e;
++            e->reused = 1;
+             g_vcs.hit++;
+             g_vcs.hit_v += e->n_upload;
+         } else if (!dirty || !ld_vc_backoff(e, frame))
+diff --git a/libs/video/rsx_pso_warmup.h b/libs/video/rsx_pso_warmup.h
+--- a/libs/video/rsx_pso_warmup.h
++++ b/libs/video/rsx_pso_warmup.h
+@@ -1044,6 +1044,35 @@
+     return k ? k : 1ull;
+ }
+ 
++/* A guest key can contain state that compiles away. Use exactly the
++ * normalized, pointer-free prewarm identity for new library entries.
++ * Keep the original name as a read fallback for existing libraries. */
++static int ld_pw_recipe_name(WCHAR name[40], const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
++    unsigned root_kind)
++{
++    ld_pw_identity id;
++    if (!ld_pw_identity_make(&id, pd, root_kind)) return 0;
++    swprintf(name, 40, L"r%016llX", (unsigned long long)ld_pw_key(&id, pd));
++    return 1;
++}
++
++static HRESULT ld_pw_load_recipe(ID3D12PipelineLibrary* library, WCHAR name[40],
++    const D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd, unsigned root_kind, ID3D12PipelineState** out)
++{
++    WCHAR stable[40];
++    if (!ld_pw_recipe_name(stable, pd, root_kind)) return ld_pw_library_load(library, name, pd, out);
++    HRESULT hr = ld_pw_library_load(library, stable, pd, out);
++    const int stable_hit = SUCCEEDED(hr);
++    if (hr == E_INVALIDARG) {
++        *out = NULL;
++        hr = ld_pw_library_load(library, name, pd, out);
++    }
++    /* After a double miss the caller stores once. Never wait through
++     * serialization or duplicate a legacy hit in the same library. */
++    if (FAILED(hr) || stable_hit) wcscpy(name, stable);
++    return hr;
++}
++
+ static int ld_pw_path(char* path, size_t size, uint64_t key)
+ {
+     const int n = snprintf(path, size, "%s\\%016llX.gpso", g_ld_pw.dir, (unsigned long long)key);
+@@ -1181,7 +1210,15 @@
+     int lib_busy = 0; /* [GT6 0271, Phase 6B-0] the drawing thread found the library busy: no load, and no store afterwards */
+     if (g_ld_pw.library) {
+         swprintf(name, 40, L"p%016llX", (unsigned long long)rec->library_id);
+-        const HRESULT lhr = ld_pw_library_load(g_ld_pw.library, name, &pd, &pso);
++        /* Persisted recipes have a known original name. Try that first
++         * to preserve single-probe hits for existing warm libraries.
++         * The record key has already been verified during unpack. */
++        HRESULT lhr = ld_pw_library_load(g_ld_pw.library, name, &pd, &pso);
++        if (lhr == E_INVALIDARG) {
++            pso = NULL;
++            swprintf(name, 40, L"r%016llX", (unsigned long long)rec->key);
++            lhr = ld_pw_library_load(g_ld_pw.library, name, &pd, &pso);
++        }
+         if (SUCCEEDED(lhr)) InterlockedIncrement(&g_ld_pw.library_hits);
+         else { pso = NULL; lib_busy = lhr == LD_PW_E_BUSY; }
+     }
+diff --git a/libs/video/rsx_shader_prepare.h b/libs/video/rsx_shader_prepare.h
+--- a/libs/video/rsx_shader_prepare.h
++++ b/libs/video/rsx_shader_prepare.h
+@@ -65,6 +65,26 @@
+     uint64_t hits, waits, wait_us;
+ } g_ld_sp;
+ 
++/* The draw owner publishes a hint only. No worker inspects its queue.
++ * Yield outside prepare admission and bound each delay even on a track
++ * with a continuous stream of new materials. */
++static volatile LONG g_ld_sp_pressure;
++static int ld_sp_throttle(void)
++{
++    static _Thread_local int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("LD_SHADER_PREPARE_THROTTLE");
++        enabled = !(e && *e == '0');
++    }
++    return enabled;
++}
++static int ld_sp_enter(void)
++{
++    if (ld_sp_throttle() && __atomic_load_n(&g_ld_sp_pressure, __ATOMIC_RELAXED) &&
++        !__atomic_load_n(&g_ld_sp.stop, __ATOMIC_RELAXED)) Sleep(1);
++    return ld_prepare_enter(&g_ld_sp.stop);
++}
++
+ static ld_sp_manifest* ld_sp_published(void)
+ {
+     return (ld_sp_manifest*)InterlockedCompareExchangePointer(
+@@ -157,11 +177,11 @@
+ static DWORD WINAPI ld_sp_worker(LPVOID unused)
+ {
+     (void)unused;
+-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++    SetThreadPriority(GetCurrentThread(), ld_sp_throttle() ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+     ld_sp_manifest* m = ld_sp_published();
+     if (!m) return 0;
+     while (!InterlockedCompareExchange(&g_ld_sp.stop, 0, 0)) {
+-        if (!ld_prepare_enter(&g_ld_sp.stop)) break;
++        if (!ld_sp_enter()) break;
+         const LONG index = InterlockedIncrement(&g_ld_sp.next) - 1;
+         if ((unsigned)index >= m->count) { ld_prepare_leave(); break; }
+         ld_sp_entry* e = &m->entries[index];
+@@ -221,11 +241,43 @@
+     m->source_bytes += length + 1u;
+ }
+ 
++#define LD_SP_BATCH (128u * 1024u)
++typedef struct {
++    FILE* f;
++    unsigned char* buffer;
++    size_t pos, used;
++    int64_t left;
++} ld_sp_reader;
++static int ld_sp_read(ld_sp_reader* r, void* dst, size_t n)
++{
++    unsigned char* p = (unsigned char*)dst;
++    while (n) {
++        if (r->pos == r->used) {
++            if (!r->buffer || (!p && n >= LD_SP_BATCH)) {
++                if (r->left < (int64_t)n) return 0;
++                r->left -= n;
++                return p ? fread(p, 1, n, r->f) == n : !_fseeki64(r->f, (int64_t)n, SEEK_CUR);
++            }
++            size_t count = r->left < LD_SP_BATCH ? (size_t)r->left : LD_SP_BATCH;
++            if (!count || fread(r->buffer, 1, count, r->f) != count) return 0;
++            r->pos = 0;
++            r->used = count;
++            r->left -= count;
++        }
++        size_t part = r->used - r->pos;
++        if (part > n) part = n;
++        if (p) { memcpy(p, r->buffer + r->pos, part); p += part; }
++        r->pos += part;
++        n -= part;
++    }
++    return 1;
++}
++
+ /* Scan a bounded snapshot. Only vertex inputs have a pull variant.
+  * Skip pixel payloads without allocating them. Do not trust a torn tail. */
+ static void ld_sp_discover_pack(ld_sp_manifest* m)
+ {
+-    if (!ld_prepare_enter(&g_ld_sp.stop)) return;
++    if (!ld_sp_enter()) return;
+     char path[MAX_PATH];
+     int n = snprintf(path, sizeof(path), "%s\\shaders_v2.pack", g_ld_sp.dir);
+     DWORD attr = n > 0 && n < MAX_PATH ? GetFileAttributesA(path) : INVALID_FILE_ATTRIBUTES;
+@@ -234,11 +286,14 @@
+     if (f && _fseeki64(f, 0, SEEK_SET)) remain = 0;
+     ld_prepare_leave();
+     if (!f) return;
++    /* Coalesce sequential skips. The old two CRT seeks per skipped
++     * pixel shader flushed read-ahead twice. Bound reads to this snapshot. */
++    ld_sp_reader r = {f, (unsigned char*)malloc(LD_SP_BATCH), 0, 0, remain};
+     while (remain >= (int64_t)sizeof(ld_sp_header) && m->count < LD_SP_LIMIT &&
+-           ld_prepare_enter(&g_ld_sp.stop)) {
++           ld_sp_enter()) {
+         ld_sp_header h;
+         remain -= sizeof(h);
+-        int ok = fread(&h, sizeof(h), 1, f) == 1 &&
++        int ok = ld_sp_read(&r, &h, sizeof(h)) &&
+             h.magic == g_ld_sp.magic && h.version == g_ld_sp.version &&
+             (h.stage == 'V' || h.stage == 'P') &&
+             h.source_length && h.source_length <= LD_SP_MAX_SOURCE &&
+@@ -248,16 +303,17 @@
+             remain -= h.source_length + h.blob_length;
+             if (h.stage == 'V' && (!h.reserved || (h.reserved & 0x80000000u))) {
+                 char* source = (char*)malloc((size_t)h.source_length + 1u);
+-                ok = source && fread(source, 1, h.source_length, f) == h.source_length;
++                ok = source && ld_sp_read(&r, source, h.source_length);
+                 if (ok) ld_sp_add_source(m, h, source, 0);
+                 else free(source);
+-            } else ok = !_fseeki64(f, h.source_length, SEEK_CUR);
+-            if (ok) ok = !_fseeki64(f, h.blob_length, SEEK_CUR);
++                if (ok) ok = ld_sp_read(&r, NULL, h.blob_length);
++            } else ok = ld_sp_read(&r, NULL, (size_t)h.source_length + h.blob_length);
+             if (ok) InterlockedIncrement(&g_ld_sp.scanned);
+         }
+         ld_prepare_leave();
+         if (!ok) break;
+     }
++    free(r.buffer);
+     fclose(f);
+ }
+ 
+@@ -285,14 +341,14 @@
+ static DWORD WINAPI ld_sp_discover(LPVOID unused)
+ {
+     (void)unused;
+-    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
++    SetThreadPriority(GetCurrentThread(), ld_sp_throttle() ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+     ld_sp_manifest* m = (ld_sp_manifest*)calloc(1, sizeof(*m));
+     HANDLE find = INVALID_HANDLE_VALUE;
+     if (!m) goto done;
+     ld_sp_discover_pack(m);
+     char search[MAX_PATH]; snprintf(search, sizeof(search), "%s\\V_*.bin", g_ld_sp.dir);
+     WIN32_FIND_DATAA data;
+-    while (m->count < LD_SP_LIMIT && ld_prepare_enter(&g_ld_sp.stop)) {
++    while (m->count < LD_SP_LIMIT && ld_sp_enter()) {
+         /* Admission is per file, including the directory query. A movie can
+          * pause discovery without discarding its private partial manifest. */
+         int found;
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1213,6 +1213,7 @@
+         if (!d1_nores) spu_lockline_unlock();
+         mfc_ea_release(&guard);
+         if (ctx->atomic_stat == 0) {
++            mfc_publish_put(ea & ~127u, MFC_ATOMIC_LINE, 1);
+             spu_taskset_line_committed(ea & ~127u);
+             if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
+         }
+@@ -1234,6 +1235,7 @@
+         spu_coh_live_end(ctx);                         /* [GT6 0166] its live-holder count ends here */
+         spu_lockline_unlock();
+         mfc_ea_release(&guard);
++        mfc_publish_put(ea & ~127u, MFC_ATOMIC_LINE, 1);
+         spu_taskset_line_committed(ea & ~127u);
+         if (g_spu_line_commit_hook) g_spu_line_commit_hook(ea & ~127u);
+         return 1;
+@@ -1529,6 +1531,24 @@
+ }
+ 
+ /* Block the calling SPU host thread until `channel` is readable. */
++#ifdef _WIN32
++/* One bounded pass per wait. The normal park loop continues to handle
++ * late notifications, stop requests and uninstrumented PPU writes. */
++static unsigned spu_llr_spin_iters(void)
++{
++    static _Thread_local int iters = -1;
++    if (iters < 0) {
++        const char* text = getenv("SPU_LLR_SPIN_ITERS");
++        iters = 256;
++        if (text && *text) {
++            char* end;
++            long n = strtol(text, &end, 10);
++            if (end != text && !*end) iters = n < 0 ? 0 : n > 256 ? 256 : (int)n;
++        }
++    }
++    return (unsigned)iters;
++}
++#endif
+ static void spu_ch_wait(spu_context* ctx, uint32_t channel, const char* op)
+ {
+     spu_float_mode_resync();     /* x86: follow g_spu_float_rz inside a run (see spu_float_mode_enter) */
+@@ -1553,7 +1573,23 @@
+         }
+     }
+ #ifdef _WIN32
+-    const int spin_us = spu_ch_spin_budget();
++    int spin_us = spu_ch_spin_budget();
++    if (channel == SPU_RdEventStat &&
++        (__atomic_load_n(&ctx->event_mask, __ATOMIC_RELAXED) & SPU_EVENT_LR) &&
++        __atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE)) {
++        /* Replace the generic 512 pauses (and repeated line memcmps).
++         * Do not add a second spin window to a configured budget. */
++        spin_us = 0;
++        const unsigned limit = spu_llr_spin_iters();
++        for (unsigned i = 0; i < limit && !ctx->stop_request; ++i) {
++            YieldProcessor();
++            if (__atomic_load_n(&ctx->event_status, __ATOMIC_ACQUIRE) &
++                __atomic_load_n(&ctx->event_mask, __ATOMIC_RELAXED)) {
++                if (js_prev >= 0) spu_js_wait_end(js_prev);
++                return;
++            }
++        }
++    }
+     if (spin_us && !ctx->stop_request) {
+         LARGE_INTEGER clock, freq;
+         LONGLONG until = 0;
+@@ -4271,6 +4307,37 @@
+  * the small instruction set such stubs use, and exit back into lifted code at
+  * the first branch (trampoline re-dispatch). Returns 1 if it executed to a
+  * branch, 0 on an unknown opcode (caller falls through to BRANCH-TO-0). */
++/* The aggregate interpreter histogram records the outer image even
++ * when code belongs to a resident module. Sample the handoff itself.
++ * Never change ownership, probe a resolver or execute a guest instruction. */
++static void spu_origin_sample(const spu_context* ctx, uint32_t pc, const char* path, int steps)
++{
++    static _Thread_local int enabled = -1;
++    static _Thread_local unsigned char seen[6];
++    if (enabled < 0) {
++        const char* e = getenv("SPU_INTERP_ORIGIN");
++        enabled = e && *e == '1';
++    }
++    if (!enabled) return;
++    static const uint32_t sites[] = {0xad0, 0x7990, 0x17d0, 0x288c, 0x80c, 0xa34};
++    for (unsigned n = 0; n < 6; ++n) {
++        if (pc != sites[n] || seen[n] >= 4) continue;
++        ++seen[n];
++        int id = -1, state = -1;
++        for (unsigned i = 0; i < ctx->resident_code_count; ++i) {
++            if (pc - ctx->resident_code[i].lsa >= ctx->resident_code[i].size) continue;
++            id = ctx->resident_code[i].image_id;
++            state = ctx->resident_code[i].verify_state;
++            break;
++        }
++        const uint8_t* p = ctx->ls + pc;
++        fprintf(stderr, "[spu-origin] image=%d pc=%05x word=%02x%02x%02x%02x path=%s steps=%d "
++                "overlay=%d slot=%d state=%d overflow=%d lr=%05x drain=%05x\n",
++                ctx->image_id, pc, p[0], p[1], p[2], p[3], path, steps, ctx->resident_ovl,
++                id, state, ctx->resident_code_overflow, ctx->gpr[0]._u32[0], ctx->drain_ret_pc);
++    }
++}
++
+ static int spu_smc_microstep(spu_context* ctx)
+ {
+     uint32_t pc = ctx->pc & SPU_LS_MASK & ~3u;
+@@ -4454,12 +4521,23 @@
+          * III`s job kernel dies here on an `ilh` at LS 0x6638 -- a perfectly
+          * ordinary instruction the interpreter handles -- and with it the
+          * decompression job it was running never completes. */
++        /* A short stub can fall through into a verified lifted entry.
++         * The interpreter's first action would be the same ownership
++         * lookup, followed by another lookup here on zero-step return. */
++        ctx->pc = pc;
++        if (steps && ctx->image_id >= 0 && pc != 0xA70u &&
++            (!ctx->drain_ret_pc || pc != ctx->drain_ret_pc) &&
++            (ctx->status & SPU_STATUS_RUNNING) && spu_lifted_lookup(ctx, pc)) {
++            spu_origin_sample(ctx, pc, "rejoin", steps);
++            g_spu_trampoline_fn = spu_indirect_branch;
++            return 1;
++        }
++        spu_origin_sample(ctx, pc, "microstep", steps);
+         { static int _n = 0;
+           if (PS3_LOG_FIRST(_n, 8))
+               fprintf(stderr, "[spu-smc] microstep img=%d pc=0x%05X word 0x%08X not in the"
+                       " microstep set -- handing to the interpreter (steps=%d)\n",
+                       ctx->image_id, pc, w, steps); }
+-        ctx->pc = pc;
+         /* Stop at the drain's return point too: it sits mid-function, so it is
+          * no lifted entry, and a job's return would otherwise run on through
+          * the caller's code (GH3's song-freeze; see drain_ret_pc). */
+@@ -4717,6 +4795,7 @@
+         const uint32_t return_pc = ctx->drain_ret_pc;
+         const uint32_t ipc0 = ctx->pc;                                   /* [GT6 0206] */
+         const uint64_t it0 = unlifted_owner ? spu_host_ns() : 0;
++        spu_origin_sample(ctx, ctx->pc, unlifted_owner ? "manager" : "overflow", 0);
+         spu_interp_run_until(ctx, ctx->pc, return_pc);
+         if (unlifted_owner) spu_interp_owner_note(ctx, ipc0, spu_host_ns() - it0, unlifted_owner);
+         if (ctx->image_id >= 0 && (ctx->status & SPU_STATUS_RUNNING) &&
+@@ -4814,6 +4893,7 @@
+               if (PS3_LOG_FIRST(_n, 8))
+                   fprintf(stderr, "[spu] img=%d interpreting unlifted LS 0x%05X "
+                           "(runtime-loaded code)\n", ctx->image_id, p);
++              spu_origin_sample(ctx, p, "unlifted", 0);
+               spu_interp_run(ctx, p);
+               return;
+           } }
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -291,6 +291,25 @@
+  * Execute a single DMA transfer between local store and main memory.
+  * Returns 0 on success, -1 on error.
+  */
++/* Plain PUTs have a StoreLoad barrier in the reservation recheck.
++ * Locked transfers need it after the last protected store as well. */
++static inline void mfc_publish_put(uint32_t ea, uint32_t size, int locked)
++{
++    extern void (*g_spu_put_hook)(uint32_t, uint32_t);
++    if (g_spu_put_hook) {
++#if defined(_MSC_VER)
++        /* spu_lockline_unlock ends with a full InterlockedExchange.
++         * A second hardware fence here penalizes every reserved PUT. */
++        (void)locked;
++        __atomic_thread_fence(__ATOMIC_RELEASE);
++#else
++        if (locked) __atomic_thread_fence(__ATOMIC_SEQ_CST);
++        else __atomic_thread_fence(__ATOMIC_RELEASE);
++#endif
++        g_spu_put_hook(ea, size);
++    }
++}
++
+ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+                                    uint32_t size, uint32_t cmd)
+ {
+@@ -328,6 +347,7 @@
+             spu_coh_notify_write_except((uint32_t)ea + offset, spu);
+         spu_lockline_unlock();
+         mfc_ea_release(&guard);
++        mfc_publish_put((uint32_t)ea, size, 1);
+         return 0;
+     }
+     /* SPU_DMA_WATCH=<hex>: report any transfer whose destination RANGE covers
+@@ -820,6 +840,7 @@
+          * snapshot may be torn, so it gets its event and loses its reservation
+          * rather than committing against a line it never saw whole. */
+         const unsigned long long js_t0 = SPU_JS_TSC();   /* [GT6 0270, Phase 6A-3] 0 when the profiler is off */
++        int put_locked;
+         {
+             extern int  spu_coh_is_reserved(uint32_t);
+             extern void spu_coh_notify_write(uint32_t);
+@@ -832,6 +853,7 @@
+             uint32_t a1 = ((uint32_t)ea + size - 1u) & ~127u;
+             /* [Phase 6D-1] Pass 1: one inline scan of the whole span. */
+             int span_reserved = spu_coh_span_reserved(a0, a1);
++            put_locked = span_reserved;
+             /* Lines the unlocked pass left for the locked one: a 16 KiB
+              * transfer spans at most 129 lines. */
+             uint64_t locked_lines[3] = {0, 0, 0};
+@@ -900,8 +922,7 @@
+          * else -- so the DMA that writes it is the only evidence of which
+          * buffer the RSX is actually bound to. The GCM layer installs this to
+          * find the pushbuffer; NULL for every title that does not. */
+-        { extern void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
+-          if (g_spu_put_hook) g_spu_put_hook((uint32_t)ea, size); }
++        mfc_publish_put((uint32_t)ea, size, put_locked);
+         /* Bink sync-area watch (armed by the PPU barrier probe): log SPU PUTs
+          * that touch the per-SPU lane counters. */
+         { extern uint32_t g_barrier_sync_watch;
+diff --git a/runtime/spu/spu_gt6_irq.h b/runtime/spu/spu_gt6_irq.h
+--- a/runtime/spu/spu_gt6_irq.h
++++ b/runtime/spu/spu_gt6_irq.h
+@@ -1,9 +1,9 @@
+ /* GT6 WWS IRQ glue translated to native C, with live byte identity checked on
+  * EVERY resolution. Nothing from this path enters the ordinary dispatch cache:
+  * the save/restore thunk at 3FEC0 changes on each invocation. The interrupt is
+- * disabled throughout these bounded blocks. AD0..AEC (including iret and its
+- * host IRQ-frame restoration) continues in the full interpreter, as the old
+- * AB4 stqx handoff did. Sending it through microstep would change host unwind.
++ * disabled throughout these bounded blocks. AD0..AEC consumes
++ * a verified matching IRQ snapshot directly. Other paths still enter the
++ * full interpreter to preserve branch, debug and host unwind semantics.
+  * GT6_NATIVE_PDI_IRQ=1 opts in; unknown images/bytes/diagnostics fall back. */
+ #ifndef SPU_GT6_IRQ_H
+ #define SPU_GT6_IRQ_H
+@@ -79,11 +79,33 @@
+         ctx->gpr[r] = spu_ls_read128(ctx, 0x3F9C0 + 16*r);
+     const uint32_t target = ctx->gpr[79]._u32[0] & 0x3FFFCu;
+     if (target == 0xAD0) {
+-        /* Preserve the previous AB4 -> full-interpreter IRET contract. Its
+-         * IRQ snapshot must be consumed before a drain return-PC check or a
+-         * new indirect dispatch can trigger the host IRQ longjmp path. */
++        /* The lookup already verified the complete handler and restore
++         * stub. At AD0 the four LQAs and the final r78 load are dead on
++         * the zero-BINZ path if IRET consumes a matching full snapshot.
++         * Do not skip an intermediate drain, an alternate branch or a
++         * resume without the matching snapshot. */
+         const uint32_t return_pc = ctx->drain_ret_pc;
+-        spu_interp_run_until(ctx, target, return_pc);
++        const uint32_t resume = ctx->srr0 & 0x3FFFCu;
++        if (ctx->irq_saved && !ctx->int_enable && !ctx->stop_request && resume != 0xA70u &&
++            resume == (ctx->irq_resume_pc & SPU_LS_MASK) &&
++            (return_pc < 0xAD0u || return_pc > 0xAECu) &&
++            !spu_ls_read128(ctx, 0x3FEA0)._u32[0] &&
++            !memcmp(ctx->ls + 0xAD0, spu_gt6_irq_code + (0xAD0-0xA2C), 32)) {
++            memcpy(ctx->gpr, ctx->irq_gpr, sizeof ctx->irq_gpr);
++            ctx->irq_saved = 0;
++            ctx->int_enable = 1;
++            ctx->status = SPU_STATUS_RUNNING;
++            ctx->pc = resume;
++            if (return_pc && return_pc == resume) return;
++            if (spu_lifted_lookup(ctx, resume)) {
++                g_spu_trampoline_fn = spu_indirect_branch;
++                return;
++            }
++            /* Continue interpreting only the genuinely unlifted tail. */
++            spu_interp_run_until(ctx, resume, return_pc);
++        } else {
++            spu_interp_run_until(ctx, target, return_pc);
++        }
+         if (ctx->image_id >= 0 && (ctx->status & SPU_STATUS_RUNNING) &&
+             (!return_pc || (ctx->pc & SPU_LS_MASK) != return_pc) &&
+             spu_lifted_lookup(ctx, ctx->pc))
+diff --git a/tests/test_draw_0160.c b/tests/test_draw_0160.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_draw_0160.c
+@@ -0,0 +1,204 @@
++/* Standalone unit, timing and WARP checks. Run each mode in a fresh process. */
++#include <windows.h>
++#include <stdio.h>
++static unsigned seeks;
++static int seek160(FILE* f,__int64 pos,int origin)
++{
++    ++seeks;return _fseeki64(f,pos,origin);
++}
++#define _fseeki64 seek160
++#include "rsx_0151_warp.h"
++#undef _fseeki64
++
++static int pack160(void)
++{
++    char path[MAX_PATH];
++    snprintf(g_ld_sp.dir,sizeof g_ld_sp.dir,"prepare160-%lu-%llu",GetCurrentProcessId(),GetTickCount64());
++    CHECK151(CreateDirectoryA(g_ld_sp.dir,NULL));
++    snprintf(path,sizeof path,"%s\\shaders_v2.pack",g_ld_sp.dir);
++    FILE* f=fopen(path,"wb");CHECK151(f);
++    g_ld_sp.magic=0x1695;g_ld_sp.version=2;
++    ld_sp_header h={g_ld_sp.magic,2,'P',113,400,0,0};
++    char body[513]={0};
++    for(unsigned i=0;i<31722;++i) {
++        CHECK151(fwrite(&h,sizeof h,1,f)==1);
++        if(i!=31721)CHECK151(fwrite(body,sizeof body,1,f)==1);
++    }
++    CHECK151(!fclose(f));
++    ld_sp_manifest* m=calloc(1,sizeof *m);CHECK151(m);
++    double elapsed[2];
++    for(int pass=0;pass<2;++pass) {
++        g_ld_sp.scanned=0;seeks=0;
++        const double start=time151();ld_sp_discover_pack(m);
++        elapsed[pass]=time151()-start;
++        CHECK151(!m->count && g_ld_sp.scanned==31721);
++    }
++    unsigned calls=seeks;
++    g_ld_sp.scanned=0;
++#ifndef BEFORE160
++    __atomic_store_n(&g_ld_sp_pressure,1,__ATOMIC_RELAXED);
++#endif
++    HANDLE d=CreateThread(NULL,0,ld_sp_discover,NULL,0,NULL);CHECK151(d);
++    Sleep(50);
++    LONG pressured=InterlockedCompareExchange(&g_ld_sp.scanned,0,0);
++    int priority=GetThreadPriority(d);
++#ifndef BEFORE160
++    __atomic_store_n(&g_ld_sp_pressure,0,__ATOMIC_RELAXED);
++#endif
++    CHECK151(WaitForSingleObject(d,5000)==WAIT_OBJECT_0);CloseHandle(d);
++    CHECK151(g_ld_sp.scanned==31721 && ld_sp_published());
++    printf("scanned=%ld seeks=%u cold_ms=%.4f warm_ms=%.4f during=%ld priority=%d\n",
++        g_ld_sp.scanned,calls,elapsed[0],elapsed[1],pressured,priority);
++    ld_sp_free_manifest(m);ld_sp_free_manifest(ld_sp_published());
++    CHECK151(DeleteFileA(path) && RemoveDirectoryA(g_ld_sp.dir));
++    if(getenv("LD_SHADER_PREPARE_THROTTLE"))return calls>2 || pressured!=31721;
++    return calls>2 || pressured>=31721 || priority!=THREAD_PRIORITY_LOWEST;
++}
++static const u8* resolve160(void* p,u32 loc,u32 off,u32 n)
++{
++    (void)p;return !loc && (u64)off+n<=(5u<<20)?vm_base+off:NULL;
++}
++static volatile u64 result160;
++static int hash160(void)
++{
++    vm_base=malloc(5u<<20);CHECK151(vm_base);g.guest_ptr=resolve160;
++    for(unsigned i=0;i<(5u<<20);++i)vm_base[i]=(u8)((i*131u)^(i>>11));
++    rsx_dsp_texture t={.dimension=2,.mipmaps=1,.offset=3};
++    int ok=0;unsigned checked=0,miss=0;
++    const u32 formats[]={TEX_FMT_DXT1,TEX_FMT_DXT45,TEX_FMT_A8R8G8B8};
++    for(unsigned dim=64;dim<=1024;dim*=dim==64?4:2) for(unsigned j=0;j<3;++j) {
++        t.width=t.height=dim;t.format=formats[j];
++        unsigned bytes=texture_source_span(&t);CHECK151(bytes==dim*dim*(j==2?4:1)/(j?1:2));
++        u64 h=texture_content_hash_impl(&t,&ok);CHECK151(ok);
++        for(unsigned k=0;k<256;++k) {
++            unsigned at=k<64?k:k<128?bytes-1-(k-64):(k*2654435761u)%bytes;
++            vm_base[3+at]^=1u<<(k%8);
++            miss+=texture_content_hash_impl(&t,&ok)==h;++checked;
++            vm_base[3+at]^=1u<<(k%8);
++        }
++        unsigned reps=(32u<<20)/bytes;
++        double start=time151();
++        for(unsigned k=0;k<reps;++k)result160^=texture_content_hash_impl(&t,&ok);
++        printf("width=%u format=%u bytes=%u reps=%u ms=%.5f\n",dim,j,bytes,reps,time151()-start);
++    }
++    t.height=1;t.format=TEX_FMT_B8|TEX_FMT_LINEAR;
++    for(unsigned n=1;n<=192;++n) {
++        t.width=t.pitch=n;
++        u64 h=texture_content_hash_impl(&t,&ok);CHECK151(ok && texture_source_span(&t)==n);
++        for(unsigned k=0;k<n;++k) {
++            vm_base[k+3]^=0x80;
++            miss+=texture_content_hash_impl(&t,&ok)==h;++checked;
++            vm_base[k+3]^=0x80;
++        }
++    }
++    /* Construct an exact collision in the previous two rotated FNV lanes. */
++    t.width=t.pitch=64;memset(vm_base+3,0,64);
++    u64 zero=texture_content_hash_impl(&t,&ok);
++    u64 inv=1,prime=1099511628211ull;
++    for(int k=0;k<6;++k)inv*=2-prime*inv;
++    u64 x=1469598103934665603ull*prime,y=0x9E3779B97F4A7C15ull*prime;
++    u64 w[2]={x^((x*prime^1ull)*inv),y^((y*prime^(1ull<<47))*inv)};
++    memcpy(vm_base+35,w,sizeof w);int collision=texture_content_hash_impl(&t,&ok)==zero;
++    printf("mutations=%u missed=%u crafted_collision=%d\n",checked,miss,collision);
++    free(vm_base);return miss || collision;
++}
++static unsigned volatile160(unsigned* hits)
++{
++    static batch_t batch;
++    static rsx_vertex_ref refs[64];
++    rsx_vertex_layout_plan layout;
++    u32 payload[256]={0};
++    vm_base=VirtualAlloc(NULL,5u<<20,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());g.guest_ptr=resolve160;
++    g_vc_cap=2u<<20;g_vc_bucket=calloc(LD_VC_BUCKETS,sizeof *g_vc_bucket);CHECK151(g_vc_bucket);
++    rsx_vertex_layout_plan_init(&layout,1);
++    dc.n_arr=1;dc.arr=&batch;batch.count=64;dc.n_refs=64;dc.refs=refs;
++    for(unsigned i=0;i<64;++i)refs[i].vertex_id=i;
++    dc.fetch_plan.attr[0].desc.type=1;dc.fetch_plan.attr[0].desc.size=1;
++    dc.fetch_plan.attr[0].elem_size=1;dc.fetch_plan.attr[0].stride=1;
++    unsigned stored=0;
++    for(unsigned frame=1;frame<=240;++frame) {
++        for(unsigned i=32;i<160;++i)vm_base[(1+i)*8192]=(u8)frame;
++        g_ld_frames=frame;++g_gcm_ww_epoch;
++        for(unsigned i=0;i<160;++i) {
++            const unsigned off=(1+i)*8192;
++            batch.first=i*64;dc.fetch_plan.attr[0].desc.offset=off;
++            g_vs_plan_ready=1;
++            ld_vc_entry* store=NULL;int verify=0;
++            ld_vc_entry* hit=ld_vc_lookup(&layout,5,&store,&verify);
++            if(hit) {
++                CHECK151(i<32 && !verify && !store);++*hits;
++            }
++            if(store) {
++                payload[0]=vm_base[off];
++                ld_vc_store(store,verify,&layout,payload,sizeof payload,0,64,64,NULL);
++                stored+=i>=32;
++            }
++        }
++    }
++    while(g_vc_data.head)ld_vc_remove(g_vc_data.head);
++    while(g_vc_keys.head)ld_vc_remove(g_vc_keys.head);
++    free(g_vc_bucket);free(g_ww_page_epoch);free(g_ww_page_gen);
++    CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));vm_base=NULL;
++    return stored;
++}
++static void view160(ID3D12Resource* buf,u32 slot,u32 value)
++{
++    D3D12_SHADER_RESOURCE_VIEW_DESC v={0};
++    v.Format=FORMAT151;v.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;
++    v.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    v.Buffer.FirstElement=value;v.Buffer.NumElements=1;
++    g.dev->lpVtbl->CreateShaderResourceView(g.dev,buf,&v,srv_cpu_write(slot));
++}
++static int materials160(void)
++{
++    enum { count=160, total=count*12 };
++    init151(total,1);attach151();
++    g.srv_step=g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    g.srv_cpu_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,2048,0);
++    g.srv_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,(total+1)*16,1);
++    u8* data;ID3D12Resource* buf=upload151(512*16,&data);
++    for(unsigned j=0;j<512;++j) {
++        float v[4]={(float)j,0,0,1};memcpy(data+16*j,v,16);
++        view160(buf,j,j);
++    }
++    D3D12_DESCRIPTOR_RANGE range={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,16,0,0,0};
++    D3D12_ROOT_PARAMETER arg={0};arg.ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    arg.DescriptorTable.NumDescriptorRanges=1;arg.DescriptorTable.pDescriptorRanges=&range;
++    ID3D12RootSignature* sig=root151(&arg,1);
++    ID3D12PipelineState* pipe=pipeline151(sig,
++        "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?-3:1,0,1);}",
++        "Buffer<float4> t[16]:register(t0);float4 main():SV_Target{float4 c=0;"
++        "[unroll]for(int j=0;j<16;++j)c+=t[j][0];return c;}",D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    LDL_SetDescriptorHeaps(1,&g.srv_heap);LDL_SetGraphicsRootSignature(sig);LDL_SetPipelineState(pipe);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    static float rgba[total][4];
++    unsigned expected[total],values[count];
++    double start=time151();
++    for(int i=0;i<total;++i) {
++        u32 m=i%count,slots[16]={m};
++        if(i<count)values[m]=m;
++        if(i>=count && !(i%17))view160(buf,m,values[m]=(values[m]+197)%512);
++        view160(buf,m+1024,m);
++        expected[i]=values[m];
++        for(u32 k=1;k<16;++k)expected[i]+=slots[k]=count+(m*13+k*17)%256;
++        D3D12_RECT r={i,0,i+1,1};LDL_RSSetScissorRects(1,&r);
++        LDL_SetGraphicsRootDescriptorTable(0,srv_table(slots));LDL_DrawInstanced(3,1,0,0);
++    }
++    double ms=time151()-start;
++    unsigned misses=g.srv_ring_used;
++    pixels151(rgba);
++    unsigned wrong=0;
++    for(int k=0;k<total;++k)wrong+=rgba[k][0]!=expected[k] || rgba[k][3]!=16;
++    DROP151(pipe);DROP151(sig);DROP151(buf);DROP151(g.srv_cpu_heap);DROP151(g.srv_heap);finish151();
++    unsigned hits=0,stored=volatile160(&hits);
++    printf("tables=%u misses=%u copies=%u wrong=%u stores=%u static_hits=%u ms=%.4f\n",
++        total,misses,16*misses,wrong,stored,hits,ms);
++    return wrong || misses>350 || hits<7500 || stored>900;
++}
++int main(int argc,char** argv)
++{
++    if(argc==2 && !strcmp(argv[1],"hash"))return hash160();
++    if(argc==2 && !strcmp(argv[1],"pack"))return pack160();
++    return materials160();
++}
+diff --git a/tests/test_gcm_0160.c b/tests/test_gcm_0160.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_gcm_0160.c
+@@ -0,0 +1,71 @@
++/* Disposable SPU PUT / blocked self-jump fixture. No FIFO or game process. */
++#include "cellGcmSys.c"
++#include <mmsystem.h>
++uint8_t* vm_base;
++volatile unsigned g_ps3_ab_mask, g_ps3_ab_on_bits, g_ps3_ab_gen;
++volatile int g_ps3_ab_phase;
++static atomic_int ready, committed;
++static LONGLONG frequency, start, put_time;
++static LONGLONG ticks(void) { LARGE_INTEGER v; QueryPerformanceCounter(&v); return v.QuadPart; }
++enum { ea160=4096, cycles=1700 };
++static DWORD WINAPI patch_word(void* arg)
++{
++    (void)arg;
++    for (int n=1;n<=cycles;++n) {
++        while (atomic_load(&ready)!=n) YieldProcessor();
++        LONGLONG until=start+frequency*(150+n%151)/1000000;
++        while (ticks()<until) YieldProcessor();
++        InterlockedExchange((LONG*)(vm_base+ea160),1);
++        put_time=ticks();
++        gcm_note_spu_put(ea160,4);
++        gcm_note_spu_put(ea160,4);
++        atomic_store(&committed,n);
++    }
++    return 0;
++}
++static int cmp(const void* x,const void* y)
++{
++    double d=*(const double*)x-*(const double*)y;
++    return (d>0)-(d<0);
++}
++int main(void)
++{
++    vm_base=calloc(1,65536);
++    LARGE_INTEGER f; QueryPerformanceFrequency(&f); frequency=f.QuadPart;
++    HANDLE ev=cellGcm_fifo_kick_event();
++    if (!vm_base || !ev) return 2;
++    const int kicks=gcm_blocked_write_flags()&1;
++    gcm_blocked_write_arm(ea160,1,2); /* a write preceding arm */
++    int early=WaitForSingleObject(ev,0)==WAIT_OBJECT_0;
++    gcm_blocked_write_clear();
++    HANDLE h=CreateThread(NULL,0,patch_word,NULL,0,NULL);
++    if (!h) return 2;
++    int lost=0, extra=0, timeout=0;
++    double wait[cycles],lag[cycles];
++    timeBeginPeriod(1);
++    for (int n=1;n<=cycles;++n) {
++        InterlockedExchange((LONG*)(vm_base+ea160),0);
++        gcm_blocked_write_arm(ea160,0,2);
++        start=ticks();
++        atomic_store(&ready,n);
++        while (ticks()-start<frequency*80/1000000) YieldProcessor();
++        DWORD rc=WaitForSingleObject(ev,kicks?100:1);
++        LONGLONG end=ticks();
++        while (atomic_load(&committed)!=n) YieldProcessor();
++        wait[n-1]=(end-start)*1e6/frequency;
++        lag[n-1]=(end-put_time)*1e6/frequency;
++        timeout+=rc==WAIT_TIMEOUT;
++        lost+=kicks && (rc!=WAIT_OBJECT_0 || end<put_time);
++        extra+=WaitForSingleObject(ev,0)==WAIT_OBJECT_0;
++        gcm_blocked_write_clear();
++    }
++    timeEndPeriod(1);
++    WaitForSingleObject(h,INFINITE); CloseHandle(h);
++    qsort(wait,cycles,sizeof(double),cmp); qsort(lag,cycles,sizeof(double),cmp);
++    LONGLONG t=ticks();
++    for (int i=0;i<1000000;++i) gcm_note_spu_put(ea160,4);
++    printf("kick=%d cycles=%d pre=%d timeout=%d lost=%d extra=%d wait_us=%.3f lag_us=%.3f p99=%.3f max=%.3f unarmed_ns=%.3f\n",
++        kicks,cycles,early,timeout,lost,extra,wait[cycles/2],lag[cycles/2],lag[cycles*99/100],lag[cycles-1],(ticks()-t)*1e3/frequency);
++    free(vm_base);CloseHandle(ev);
++    return !early || !kicks || lost || extra;
++}
+diff --git a/tests/test_irq_0160.c b/tests/test_irq_0160.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_irq_0160.c
+@@ -0,0 +1,34 @@
++#include <windows.h>
++/* Use the same randomized IRQ snapshot and full SPU reference as the
++ * architectural differential. Count real entries to the interpreter. */
++#define main original_irq_test
++#include "tests/test_spu_gt6_irq.c"
++#undef main
++int main(void)
++{
++    _putenv_s("GT6_NATIVE_PDI_IRQ","1");
++    g_spu_ls_watch_n=g_spu_ls_probe=g_spu_smc_watch=0;
++    g_spu_ls_rdiag=g_spu_ls_wdiag=g_spu_wws_probe=0;
++    (void)spu_gt6_irq_lookup;
++    unsigned slow=0;
++    for(unsigned i=0;i<128;++i) {
++        init();
++        memcpy(als+0x3FEC0,spu_gt6_irq_restore_code,320);
++        memset(als+0x3FEA0,0,16);
++        a.irq_saved=1; a.irq_resume_pc=a.srr0;
++        for(unsigned r=0;r<128;++r) for(unsigned k=0;k<4;++k) a.irq_gpr[r]._u32[k]=rnd();
++        a.gpr[79]=spu_link(0xAD0);
++        g_spu_interp_steps=UINT64_MAX;
++        pair(0x3FEC0,0xAD0);
++        slow+=g_spu_interp_steps!=UINT64_MAX;
++    }
++    LARGE_INTEGER t,u,f; QueryPerformanceFrequency(&f);QueryPerformanceCounter(&t);
++    for(unsigned i=0;i<200000;++i) {
++        b.pc=0x3FEC0; b.int_enable=0; b.irq_saved=1; b.gpr[79]=spu_link(0xAD0);
++        spu_gt6_irq_restore_regs(&b);
++        CHECK(b.pc==b.srr0 && !b.irq_saved && b.int_enable);
++    }
++    QueryPerformanceCounter(&u);
++    printf("differentials=128 slow=%u mismatches=0 ns=%.3f\n",slow,(u.QuadPart-t.QuadPart)*5000.0/f.QuadPart);
++    return slow!=0;
++}
+diff --git a/tests/test_llr_0160.c b/tests/test_llr_0160.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_llr_0160.c
+@@ -0,0 +1,125 @@
++/* Five reservation waiters and one publishing thread. This test counts
++ * actual condition variable sleeps. One deterministic probe also injects
++ * a ready event on the first pause or at the park boundary. */
++#include <windows.h>
++#include <intrin.h>
++#include <stdio.h>
++#include <stdatomic.h>
++static _Thread_local unsigned parks;
++static _Thread_local int probe;
++static void inject(void);
++static BOOL sleep160(CONDITION_VARIABLE* cv,SRWLOCK* lock,DWORD ms,ULONG flags)
++{
++    ++parks;
++    if(probe){ inject();return TRUE; }
++    return SleepConditionVariableSRW(cv,lock,ms,flags);
++}
++#undef YieldProcessor
++#define YieldProcessor() do { if(probe) inject();_mm_pause(); } while(0)
++#define SleepConditionVariableSRW sleep160
++#include "spu_channels.c"
++#undef SleepConditionVariableSRW
++#include "spu_0152_host.h"
++#include "spu_coherency.c"
++void ppu_resv_break_line(uint32_t ea) { (void)ea; }
++enum { N=5, rounds=2000 };
++static struct slot {
++    spu_context c;
++    atomic_uint ready;
++    unsigned slept, lost;
++    LONGLONG put;
++    double* times;
++} slots[N];
++static double times[N*rounds];
++static LONGLONG freq;
++static LONGLONG now(void) { LARGE_INTEGER v;QueryPerformanceCounter(&v);return v.QuadPart; }
++static void inject(void) { probe=0; SPU_EVENT_SET(&slots[0].c,SPU_EVENT_LR); }
++static void arm(spu_context* c)
++{
++    c->event_mask=SPU_EVENT_LR;c->event_status=0;c->resv_valid=1;
++}
++static DWORD WINAPI consume(void* arg)
++{
++    struct slot* w=arg;spu_context* c=&w->c;
++    for(unsigned i=0;i<rounds;++i) {
++        spu_lockline_lock();
++        arm(c);
++        c->resv_ea=0x10000u+128u*c->spu_id;
++        spu_coh_reserve(c,c->resv_ea);
++        spu_lockline_unlock();
++        atomic_store_explicit(&w->ready,i+1,memory_order_release);
++        spu_ch_wait(c,SPU_RdEventStat,"llr");
++        if(!(__atomic_load_n(&c->event_status,__ATOMIC_ACQUIRE)&SPU_EVENT_LR)) ++w->lost;
++        w->times[i]=(now()-w->put)*1e6/freq;
++    }
++    w->slept=parks;
++    return 0;
++}
++static void publish(struct slot* w)
++{
++    spu_context* c=&w->c;
++    spu_lockline_lock();
++    w->put=now();
++    if(c->resv_ea)spu_coh_notify_write(c->resv_ea);
++    else { SPU_EVENT_SET(c,SPU_EVENT_LR);spu_ch_wake(c); }
++    spu_lockline_unlock();
++}
++static DWORD WINAPI idle(void* arg)
++{
++    struct slot* w=arg;
++    spu_ch_wait(&w->c,SPU_RdEventStat,"idle");
++    w->slept=parks;return 0;
++}
++static int cmp(const void* a0,const void* b0)
++{
++    double d=*(const double*)a0-*(const double*)b0;
++    return (d>0)-(d<0);
++}
++int main(int argc,char** argv)
++{
++    LARGE_INTEGER f;QueryPerformanceFrequency(&f);freq=f.QuadPart;
++    g_spu_force_ch_block=1;g_spu_ch_spin_us=0;
++    arm(&slots[0].c);probe=1;
++    spu_ch_wait(&slots[0].c,SPU_RdEventStat,"probe");
++    int slow=parks!=0;
++    if(argc>1 && !strcmp(argv[1],"default"))g_spu_ch_spin_us=-1;
++    vm_base=calloc(1,0x20000);if(!vm_base)return 2;
++    HANDLE h[N];
++    for(unsigned k=0;k<N;++k) {
++        slots[k].c.spu_id=k;
++        slots[k].times=times+rounds*k;
++        h[k]=CreateThread(NULL,0,consume,slots+k,0,NULL);if(!h[k])return 2;
++    }
++    LONGLONG begin=now();
++    for(unsigned i=1;i<=rounds;++i) {
++        unsigned outstanding=(1u<<N)-1u;
++        while(outstanding) {
++            for(unsigned k=0;k<N;++k) if((outstanding&(1u<<k)) &&
++                atomic_load_explicit(&slots[k].ready,memory_order_acquire)==i) {
++                publish(slots+k);outstanding&=~(1u<<k);
++            }
++            _mm_pause();
++        }
++    }
++    if(WaitForMultipleObjects(N,h,TRUE,5000)!=WAIT_OBJECT_0)return 2;
++    double rate=(double)(N*rounds)*freq/(now()-begin);
++    unsigned total=0,lost=0;
++    for(unsigned k=0;k<N;++k) { CloseHandle(h[k]);total+=slots[k].slept;lost+=slots[k].lost; }
++    qsort(times,N*rounds,sizeof(double),cmp);
++    for(unsigned i=0;i<N;++i)spu_coh_unregister(&slots[i].c);
++    slots[0].c.resv_ea=0;
++    arm(&slots[0].c);
++    HANDLE worker=CreateThread(NULL,0,idle,slots,0,NULL);
++    if(!worker)return 2;
++    Sleep(150);
++    FILETIME a,b,kernel,user;
++    if(!GetThreadTimes(worker,&a,&b,&kernel,&user))return 2;
++    publish(slots);
++    if(WaitForSingleObject(worker,1000)!=WAIT_OBJECT_0)return 2;
++    CloseHandle(worker);
++    printf("probe_park=%d wakes=%d lost=%u parks=%u p50=%.3f p99=%.3f max=%.3f rate=%.1f idle_parks=%u idle_cpu_ticks=%lu\n",
++        slow,N*rounds,lost,total,times[N*rounds/2],times[N*rounds*99/100],times[N*rounds-1],rate,
++        slots[0].slept,user.dwLowDateTime+kernel.dwLowDateTime);
++    free(vm_base);
++    return slow || lost || !slots[0].slept;
++}
+diff --git a/tests/test_pso_0160.c b/tests/test_pso_0160.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pso_0160.c
+@@ -0,0 +1,165 @@
++/* Real FXC, prewarm, library serialization, queue and pixel readback.
++ * Run with "lib" or "async" in a fresh disposable working directory. */
++#define main old_async160
++#include "test_rsx_0153_async_compile.c"
++#undef main
++static void begin160(void)
++{
++    _putenv_s("RSX_NO_SHADER_DISK_CACHE","1");
++    _putenv_s("LD_PSO_DISK_CACHE","0");
++    _putenv_s("LD_ASYNC_PSO","1");
++    _putenv_s("LD_PSO_PREWARM_THREADS","1");
++    init151(SIDE,SIDE);
++    color_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,1,0);
++    depth_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_DSV,1,0);
++    color=texture153(0);g.depth=texture153(1);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev,color,NULL,cpu151(color_heap));
++    g.dev->lpVtbl->CreateDepthStencilView(g.dev,g.depth,NULL,cpu151(depth_heap));
++    download=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,SIDE*1024,0,1,0);
++    g.rootsig_x=root151(NULL,0);
++    g.display_buffers[0]=(display_buffer_t){.valid=1,.location=RSX_LOCATION_LOCAL,
++        .width=1440,.height=1080,.offset=4096};
++}
++static render_state_t state160(int stencil)
++{
++    render_state_t rs={.depth_test=1,.depth_write=1,.depth_clip=1,.depth_func=0x207,.color_mask=UINT_MAX};
++    g.rsx.regs[0x328>>2]=rs.stencil_enable=!!stencil;
++    g.rsx.regs[0x32c>>2]=stencil==2?255u:0u;
++    g.rsx.regs[0x33c>>2]=g.rsx.regs[0x340>>2]=0x1e00;
++    g.rsx.regs[0x344>>2]=stencil==2?0x1e01:0x1e00;
++    if(stencil) {
++        rs.s_fail=rs.s_zfail=0x1e00;rs.s_zpass=g.rsx.regs[0x344>>2];
++        rs.s_func=0x207;rs.s_write_mask=g.rsx.regs[0x32c>>2];
++    }
++    return rs;
++}
++static int library160(void)
++{
++    ID3D12Device1* d=NULL;
++    OK151(g.dev->lpVtbl->QueryInterface(g.dev,&IID_ID3D12Device1,(void**)&d));
++    void* bytes=NULL;SIZE_T size=0;
++    for(int round=0;round<2;++round) {
++        HRESULT hr=d->lpVtbl->CreatePipelineLibrary(d,bytes,size,&IID_ID3D12PipelineLibrary,(void**)&g_pso_lib);
++        if(FAILED(hr)) {
++            printf("pipeline_library_unavailable=%08lx\n",(unsigned long)hr);
++            DROP151(d);free(bytes);return 2;
++        }
++        g_pso_lib_state=1;g_pso_lib_loaded=g_pso_lib_built=0;
++        for(unsigned j=0;j<3;++j) {
++            target153(j?1440:2048,j?1080:2176,0);
++            render_state_t rs=state160(j==1);
++            if(j==2)rs.depth_test=rs.depth_write=0;
++            if(!j)rsx_ap_note_readback(&g_ld_ap_rec,0,2048,2176);
++            /* Same normalized descriptor, different guest draw key. */
++            ID3DBlob *vs=shader151(vs_code,"vs_5_0"),*ps=shader151(ps_code,"ps_5_0");
++            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd={0};
++            pd.pRootSignature=g.rootsig_x;
++            pd.VS=(D3D12_SHADER_BYTECODE){vs->lpVtbl->GetBufferPointer(vs),vs->lpVtbl->GetBufferSize(vs)};
++            pd.PS=(D3D12_SHADER_BYTECODE){ps->lpVtbl->GetBufferPointer(ps),ps->lpVtbl->GetBufferSize(ps)};
++            apply_render_state(&pd,&rs);
++            pd.SampleMask=UINT_MAX;pd.SampleDesc.Count=1;
++            pd.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++            pd.NumRenderTargets=1;pd.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
++            u64 id=fnv1a(pd.PS.pShaderBytecode,(u32)pd.PS.BytecodeLength,
++                fnv1a(pd.VS.pShaderBytecode,(u32)pd.VS.BytecodeLength,1000+round*100+j));
++            WCHAR name[40];swprintf(name,40,L"p%016llX",id);
++            ID3D12PipelineState* pipe=NULL;
++            /* Cold library is known empty. Seed it without invalid-name
++             * probes (the D3D12 debug layer reports those as #971). */
++            if(!round) {
++#ifndef BEFORE160
++                CHECK151(ld_pw_recipe_name(name,&pd,0));
++#endif
++            } else {
++#ifdef BEFORE160
++                hr=ld_pw_library_load(g_pso_lib,name,&pd,&pipe);
++#else
++                hr=ld_pw_load_recipe(g_pso_lib,name,&pd,0,&pipe);
++#endif
++                if(SUCCEEDED(hr))++g_pso_lib_loaded;
++            }
++            if(!pipe) {
++                OK151(g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev,&pd,&IID_ID3D12PipelineState,(void**)&pipe));
++                OK151(ld_pw_library_store(g_pso_lib,name,pipe));
++                ++g_pso_lib_built;
++            }
++            DROP151(vs);DROP151(ps);
++            render153(pipe,0);DROP151(pipe);
++        }
++        if(!round) {
++            CHECK151(g_pso_lib_built==3);
++            size=g_pso_lib->lpVtbl->GetSerializedSize(g_pso_lib);
++            bytes=malloc(size);CHECK151(size && bytes);
++            OK151(g_pso_lib->lpVtbl->Serialize(g_pso_lib,bytes,size));
++        }
++        printf("round=%d loaded=%u built=%u bytes=%zu\n",round,g_pso_lib_loaded,g_pso_lib_built,size);
++        DROP151(g_pso_lib);
++    }
++    DROP151(d);free(bytes);
++    return g_pso_lib_loaded!=3 || g_pso_lib_built!=0;
++}
++static int async160(void)
++{
++    g_pso_lib_state=-1;
++    char dir[96];
++    snprintf(dir,sizeof dir,"cold160-%lu-%llu",GetCurrentProcessId(),GetTickCount64());
++    CHECK151(CreateDirectoryA(dir,NULL));
++    ld_pw_start(g.dev,NULL,g.rootsig_x,NULL,dir);
++    gate=CreateEventW(NULL,TRUE,FALSE,NULL);g_ld_scj_load=load153;
++    CHECK151(gate && g_ld_pw.active && ld_scj_begin(&g_ld_compile_jobs,1,1,ld_vs_compile_flags()));
++    const u32 sizes[][2]={{258,529},{258,534},{512,512},{1024,1024},{1440,1080},
++        {512,512},{1440,1080},{2048,2176},{1440,1080},{512,512},{1440,1080}};
++    unsigned async=0,safe=0,sync_calls=0;double max_ms=0;
++    for(unsigned j=0;j<ARRAYSIZE(sizes);++j) {
++        const int z=j==3;
++        render_state_t rs=state160(j==4||j==10?1:j==6?2:0);
++        if(j==8) rs.depth_test=rs.depth_write=0;
++        if(j==10)g.rsx.regs[0x344>>2]=rs.s_zpass=0x1e01;
++        if(z)rs.color_mask=0;
++        memset(&g_ld_ap_rec,0,sizeof g_ld_ap_rec);
++        target153(sizes[j][0],sizes[j][1],z);
++        g.rsx.regs[0x214>>2]=8192;
++        if(j<4||j==7||j==9) for(unsigned k=0;k<4;++k) {
++            ++g_ld_frames;
++            for(unsigned l=0;l<12;++l) {
++                if(z)rsx_ap_note_depth_draw(&g_ld_ap_rec,RSX_LOCATION_LOCAL,8192,g_ld_frames);
++                else rsx_ap_note_color_draw(&g_ld_ap_rec,0,g_ld_frames);
++            }
++        }
++        if(j==7||j==9)rsx_ap_note_readback(&g_ld_ap_rec,0,sizes[j][0],sizes[j][1]);
++        char v[256],p[256];
++        snprintf(v,sizeof v,"%s //cold%u",vs_code,j);
++        snprintf(p,sizeof p,"%s //cold%u",ps_code,j);
++        const u32 before=g_ld_setup_count[1]+g_ld_setup_count[2]+g_ld_setup_count[3];
++        const int eligible=ld_ap_eligible(&rs);
++        ID3D12PipelineState* pipe=NULL;
++        if(eligible) {
++            CHECK151(j<5);++async;ResetEvent(gate);
++            const double start=time151();
++            pipe=screen153(v,p,&rs,100+j);
++            double elapsed=time151()-start;if(elapsed>max_ms)max_ms=elapsed;
++            SetEvent(gate);
++            if(!pipe)pipe=ready153();
++            CHECK151(before==g_ld_setup_count[1]+g_ld_setup_count[2]+g_ld_setup_count[3]);
++        } else {
++            if(j>=5)++safe;
++            SetEvent(gate);
++            pipe=build_pso(v,p,&rs,NULL,0,100+j,0,1);
++            CHECK151(pipe && !g_ld_ap_count);
++            if(j<5)sync_calls+=g_ld_setup_count[1]+g_ld_setup_count[2]+g_ld_setup_count[3]-before;
++        }
++        render153(pipe,z);DROP151(pipe);
++    }
++    printf("async=%u protected=%u sync_calls=%u max_submit_ms=%.5f pixels=%u wrong=0\n",
++        async,safe,sync_calls,max_ms,(unsigned)ARRAYSIZE(sizes)*SIDE*SIDE);
++    ld_scj_shutdown(&g_ld_compile_jobs);CloseHandle(gate);ld_pw_stop();
++    return safe!=6 || (getenv("LD_ASYNC_PSO_HARDEN") ? async!=0 : async!=5 || sync_calls);
++}
++int main(int argc,char** argv)
++{
++    begin160();int rc=argc==2 && !strcmp(argv[1],"lib")?library160():async160();
++    shader_blob_cache_release(&g.vs_blobs);shader_blob_cache_release(&g.ps_blobs);
++    DROP151(g.rootsig_x);DROP151(color_heap);DROP151(depth_heap);
++    DROP151(color);DROP151(g.depth);DROP151(download);
++    finish151();return rc;
++}
+diff --git a/tests/test_puts_0160.c b/tests/test_puts_0160.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_puts_0160.c
+@@ -0,0 +1,54 @@
++/* Exercise real transfers, list decoding and reservation commit paths. */
++#include <windows.h>
++#define main original_sdcrz_test
++#include "tests/test_spu_sdcrz.c"
++#undef main
++static unsigned calls, bad;
++static unsigned char expect;
++static void note(uint32_t ea,uint32_t size)
++{
++    ++calls;
++    if(ea!=0x20000 || size!=128) { ++bad;return; }
++    for(unsigned k=0;k<size;++k) bad+=guest[ea+k]!=expect;
++}
++static void hot(uint32_t ea,uint32_t size)
++{
++    ++calls;bad+=guest[ea+size-1]!=expect;
++}
++int main(void)
++{
++    ppu_vm_size=sizeof guest;
++    spu_context_init(&writer,0);writer.image_id=-1;
++    writer.mfc_lsa=0x8000;writer.mfc_eal=0x20000;
++    g_spu_put_hook=note;
++    unsigned char* src=writer.ls+writer.mfc_lsa;
++    be32(writer.ls+4096,128);be32(writer.ls+4100,writer.mfc_eal);
++    for(unsigned q=0;q<3;++q) {
++        const unsigned base[]={0x20,0x28,0x30};
++        for(unsigned j=0;j<3;++j) {
++            memset(src,++expect,128);
++            assert(!mfc_do_transfer(&writer,writer.mfc_lsa,writer.mfc_eal,128,base[q]+j));
++            if(q!=1) {
++                memset(src,++expect,128);
++                assert(!mfc_do_list_transfer(&writer,4096,0,8,base[q]+4+j));
++            }
++        }
++    }
++    assert(spu_mfc_atomic(&writer,MFC_GETLLAR_CMD));
++    memset(src,++expect,128);assert(spu_mfc_atomic(&writer,MFC_PUTLLC_CMD));
++    unsigned before=calls;
++    assert(spu_mfc_atomic(&writer,MFC_PUTLLC_CMD));assert(before==calls);
++    memset(src,++expect,128);assert(spu_mfc_atomic(&writer,MFC_PUTLLUC_CMD));
++    memset(src,++expect,128);assert(spu_mfc_atomic(&writer,MFC_PUTQLLUC_CMD));
++    unsigned writes=calls;
++    expect=0;
++    assert(!mfc_do_transfer(&writer,0,writer.mfc_eal,128,MFC_SDCRZ_CMD));
++    unsigned zero=calls-writes;
++    g_spu_put_hook=hot;expect=77;memset(src,expect,128);
++    LARGE_INTEGER t,u,f; QueryPerformanceFrequency(&f);QueryPerformanceCounter(&t);
++    for(int i=0;i<1000000;++i)
++        assert(!mfc_do_transfer(&writer,writer.mfc_lsa,writer.mfc_eal,128,0x20));
++    QueryPerformanceCounter(&u);
++    printf("writes=%u zero=%u bad=%u ns=%.3f\n",writes,zero,bad,(u.QuadPart-t.QuadPart)*1000.0/f.QuadPart);
++    return writes!=18 || zero!=1 || bad || calls-writes-zero!=1000000;
++}
+diff --git a/tests/test_rsx_0153_async_compile.c b/tests/test_rsx_0153_async_compile.c
+--- a/tests/test_rsx_0153_async_compile.c
++++ b/tests/test_rsx_0153_async_compile.c
+@@ -2,9 +2,11 @@
+  * the eligible request returns. Only unrelated filler jobs hit the cache. */
+ static void wait_for_gate(void);
+ #define LD_SCJ_BEFORE_COMPILE_HOOK(s,j) wait_for_gate()
++#pragma push_macro("main")
++#undef main
+ #define main old_packet153
+ #include "test_rsx_0151_draw_packet.c"
+-#undef main
++#pragma pop_macro("main")
+ 
+ enum { SIDE = 8 };
+ static HANDLE gate;
