@@ -16,7 +16,20 @@ A native Windows PC port of **Gran Turismo 6** (PlayStation 3, Polyphony Digital
 - **Windows 10 / 11, 64-bit PCs only.** Steam Deck, Android, macOS, iOS and Linux are not supported, and support for them is not planned.
 - **A CPU with AVX2:** Intel Core 4th generation (2013, Haswell) or newer, or AMD Ryzen or newer. On an older CPU (and many Pentium, Celeron and Atom models) the game stops with error 0xC000001D; the launcher checks this before the setup starts.
 - **One region only: the European disc BCES01893** with its official update 1.22 (the launcher downloads it). Other regions are not supported, and support for them is not planned.
-- **Frame rate:** it will keep being improved, but that is a long road.
+- **Frame rate & visual quality:** Choose directly on the launcher's **Home (Game Start)** screen between maximum 60 FPS gameplay and full SmoothMesh car curves (see [Frame Rate vs. Car Curves (SmoothMesh)](#frame-rate-vs-car-curves-smoothmesh) below).
+
+## Frame Rate vs. Car Curves (SmoothMesh)
+
+Gran Turismo 6 uses SPU-driven adaptive tessellation (**SmoothMesh**) for car bodies and wheel arches. Because full SmoothMesh subdivision across 16 cars adds heavy SPU + RSX draw load, you can choose your preferred balance directly on the **Launcher Home screen (right below Play)**, in **Launcher → Settings → Display**, or live in-game via **`F2 → Settings → Display`**:
+
+| Mode | Visuals | Performance | Recommended for |
+|---|---|---|---|
+| **Max FPS (angular cars)** | Pre-#73 coarse car tessellation (wheel arches / curves may look slightly angular) | **Highest & most consistent 60 FPS** — drastically reduces SPU/draw load even in 16-car packs | Players who want locked, smooth 60 FPS racing above all else, and mid/low-end CPUs |
+| **Auto (FPS first)** | GT6's original dynamic SmoothMesh LOD (scales down automatically under load) | High frame rate with natural LOD scaling | Balanced racing without hard clamping |
+| **Showroom Full (default)** | **Full smooth car curves in Showroom / Garage / Menus**, dynamic SmoothMesh LOD during live races | Smooth racing while keeping crisp showroom/garage visuals | **Most players (default)** — best of both worlds |
+| **Always Full (heavy)** | Maximum SmoothMesh subdivision forced everywhere, including 16-car races | Heavy SPU/RSX load in dense packs (expect drops below 60 FPS in heavy traffic) | High-end CPUs prioritizing maximum curve fidelity during gameplay |
+
+> **Tip:** If you experience frame drops in dense 16-car packs or on lower-end CPUs, switch to **Max FPS (angular cars)** right below the **Play** button on the launcher Home screen (or switch live anytime in **`F2 → Settings → Display`**).
 
 ## Features
 
@@ -61,7 +74,13 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Debugging & Fixes (2026-12-06 – 2026-12-07)
+## Recent Updates (2026-12-14 – 2026-12-16, Patches 0154–0163)
+
+- **Launcher Home SmoothMesh Picker & #73/#81 balance:** Added a 4-way **Car curves (SmoothMesh)** selector (`Max FPS` / `Auto` / `Showroom Full (default)` / `Always Full`) directly on the Launcher Home screen below Play, synced two-way with Launcher Settings and in-game `F2 → Settings → Display`.
+- **RSX & SPU 60 FPS overhaul (Patches `0154`–`0163`):** Re-enabled sRGB framebuffer mirror caching, expanded UMA vertex-slab reuse and GPU vertex-pull fast paths (eliminating redundant write-combined uploads and dirty-buffer hashing), removed per-draw write-watch locking, raised startup PSO prewarm indexing (`98,304` recipes) with async read-only stencil deferral and hot-key persistence, accelerated GCM HALT wake-on-PUT and adaptive SPU wake spinning, and expanded bit-exact AVX2/FMA native SmoothMesh SPU acceleration to **9 hooks** (`0x11590`, `0x11698`, `0x11298`, `0x11548`, `0x11C38`, `0x0BE38`, `0x14480`, `0x0C250`, `0x11B30`).
+- **Controllers, Wheels & Quality of Life (#84, #86, #87, #89):** Added an ESC quit confirmation guard (#86), fixed keyboard arrow double-skipping in GT6 menus and F2 overlay (#87), fixed DualShock 3 DsHidMini SXS pressure-sensitive button offset (`14 -> 15`), hotplug reconnect & handle leaks (#84), fixed Logitech G29 initial clutch/auxiliary pedal reads and G27/G29 H-shifter `0x91` handling (#89), and resolved runtime syscall/thread/mutex leaks (`0159`).
+
+## Earlier Debugging & Fixes (2026-12-06 – 2026-12-07)
 
 - **Save & stability hardening (#56, #51):** Fixed 3-party SPU lock-line sweeper TOCTOU races (`spu_coh_sweep`), lock-free `MFC_GETLLAR` torn 128-byte reads, and `SPU_RdEventStat` (`ch=0` / `pc=0x011A8`) lost wakeups; hardened `cellSaveData` with atomic temp-file writes + serialization locks; fixed `cellFs` POSIX open flags, FD locking, `O_RDWR` seek barriers, overlay write isolation, and `ppu_fs` write-offset prefault/locking.
 - **Disk I/O, mechanical HDD & SSD wear (#55):** Added automatic rotational-HDD detection (`StorageDeviceSeekPenaltyProperty`, override via `LD_PSO_LOW_IO=0|1`) that serializes loose-file prewarm reads to 1 `IoPriorityVeryLow` worker with gentle pacing (`LD_PSO_LOOSE_PACE_MS`), skips background `[shader-memory]`/`[shader-prepare]` seek storms on HDD, eliminates the multi-second `FindFirstFileA` directory scan (`FindFirstFileExA` + direct pack-index boot), and streams `pipelines_v1.pack` on Run 1 with zero double reads and partial commit on early exit. Removed `MOVEFILE_WRITE_THROUGH` platter flushes from regenerable shader cache writes and stopped `[shader-prepare]`/`[shader-memory]` cleanly at exit. Zero behavior change on SSDs.
@@ -129,7 +148,20 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 - **Windows 10 / 11 64비트 PC 전용입니다.** Steam Deck, 안드로이드, macOS, iOS, 리눅스는 지원하지 않으며 지원할 예정도 없습니다.
 - **AVX2가 있는 CPU가 필요합니다:** 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후. 그보다 오래된 CPU(그리고 펜티엄 · 셀러론 · 아톰의 많은 모델)에서는 게임이 0xC000001D 오류로 멈춥니다. 런처가 설치를 시작하기 전에 확인합니다.
 - **한 지역판만 지원합니다: 유럽판 디스크 BCES01893**과 공식 업데이트 1.22(런처가 받아 줍니다). 다른 지역판은 지원하지 않으며 지원할 예정도 없습니다.
-- **프레임:** 앞으로도 계속 개선해 나가겠지만, 긴 여정이 될 것입니다.
+- **프레임과 그래픽(차량 곡면) 선택:** 런처 **홈(게임 시작) 화면**에서 60 FPS 최우선 모드와 최고 곡면 모드를 클릭 한 번으로 골라 플레이할 수 있습니다(아래 [프레임 vs 차량 곡면 (SmoothMesh) 모드 안내](#프레임-vs-차량-곡면-smoothmesh-모드-안내) 참고).
+
+### 프레임 vs 차량 곡면 (SmoothMesh) 모드 안내
+
+그란 투리스모 6는 SPU 기반 가변 테셀레이션(**SmoothMesh**)으로 차체와 휠 아치의 곡면을 그립니다. 16대 혼잡 주행에서 최고 곡면을 강제하면 SPU·RSX 부하가 크게 올라가므로, **런처 홈 화면(플레이 버튼 바로 아래)**, **런처 → 설정 → 화면**, 또는 게임 안 **`F2 → 설정 → 화면`**에서 원하는 성향을 바로 고를 수 있습니다.
+
+| 모드 | 그래픽(차량 곡면) | 프레임(성능) | 추천 대상 |
+|---|---|---|---|
+| **최대 프레임 (각진 차체)** | 이슈 #73 이전 고속 테셀레이션(휠 아치·차체 곡면이 다소 각져 보일 수 있음) | **전 구간 가장 높고 안정적인 60 FPS** — 16대 혼잡 구간에서도 SPU/드로우 부하 대폭 절감 | 그래픽보다 쾌적한 60 FPS 칼고정 플레이를 최우선하는 유저, 중·저사양 CPU |
+| **자동 (프레임 우선)** | GT6 본래의 동적 SmoothMesh LOD(부하에 따라 자동 완화) | 높은 프레임과 자연스러운 곡면 전환 | 강제 고정 없이 자연스러운 가변 균형을 원하는 유저 |
+| **쇼룸 최고 (기본)** | **쇼룸·차고·메뉴에서는 최고 곡면**, 실제 레이스 주행 중에는 동적 SmoothMesh LOD 적용 | 쇼룸 감상은 매끈하게, 실제 주행은 가볍고 쾌적하게 유지 | **대부분의 유저 (기본값)** — 쇼룸 그래픽과 주행 프레임 양립 |
+| **항상 최고 (무거움)** | 16대 레이스 포함 모든 구간에서 최고 SmoothMesh 곡면 강제 | 혼잡 구간에서 SPU·RSX 부하 매우 높음(60 FPS 미만 드롭 가능) | 고사양 CPU에서 주행 중에도 최대 곡면 품질을 우선하는 유저 |
+
+> **팁:** 16대 풀그리드 혼잡 구간에서 프레임 저하가 느껴지거나 쾌적한 60 FPS 플레이만 원하신다면, 런처 홈 화면 **플레이 버튼 바로 아래**에서 **`최대 프레임 (각진 차체)`**로 바꾸시면 바로 체감됩니다(게임 중에도 `F2 → 설정 → 화면`에서 실시간 변경 가능).
 
 ### 기능
 
@@ -169,7 +201,13 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 디버깅 및 수정 내역 (2026-12-06 ~ 2026-12-07)
+### 최근 업데이트 (2026-12-14 ~ 2026-12-16, 패치 0154~0163)
+
+- **런처 홈 화면 SmoothMesh 선택기 및 #73/#81 균형 조정:** 런처 홈 화면 플레이 버튼 바로 아래에 **차량 곡면 (SmoothMesh)** 4단계 선택기(`최대 프레임` / `자동` / `쇼룸 최고 (기본)` / `항상 최고`)를 추가했고, 런처 설정 및 게임 안 `F2 → 설정 → 화면`과 양방향 동기화됩니다.
+- **RSX·SPU 60 FPS 대규모 최적화 (패치 `0154`~`0163`):** sRGB 프레임버퍼 미러 캐시 재활성화, UMA 정점 슬랩 재사용 확대 및 GPU Vertex-Pull 고속화(불필요한 WC 업로드·반복 해시 제거), 드로우별 Write-Watch 잠금 제거, 기동 시 PSO 선행 준비 확대(`98,304`개)·읽기 전용 스텐실 비동기 처리·핫키 재시작 보존, GCM HALT 즉시 기상 및 적응형 SPU 대기 스핀 개선, 그리고 SmoothMesh SPU AVX2/FMA 비트 완전 일치 네이티브 가속을 **9종 훅**(`0x11590`, `0x11698`, `0x11298`, `0x11548`, `0x11C38`, `0x0BE38`, `0x14480`, `0x0C250`, `0x11B30`)으로 확대했습니다.
+- **컨트롤러·레이싱 휠 및 편의성 수정 (#84, #86, #87, #89):** ESC 종료 확인창 보호(#86), GT6 메뉴·F2 오버레이 키보드 방향키 2칸 건너뜀 수정(#87), DualShock 3 DsHidMini SXS 압력 버튼 오프셋(`14 → 15`)·핫플러그·핸들 누수 수정(#84), Logitech G29 최초 클러치·보조 페달 입력 및 G27/G29 H-시프터 `0x91` 처리 개선(#89), 런타임 스레드·뮤텍스·디렉터리 지연 수정(`0159`)을 반영했습니다.
+
+### 이전 디버깅 및 수정 내역 (2026-12-06 ~ 2026-12-07)
 
 - **세이브 안정성 및 SPU 행 수정 (#56, #51):** SPU 락라인 스위퍼 TOCTOU 레이스, 비잠금 `MFC_GETLLAR` 128바이트 찢어짐, `SPU_RdEventStat`(`ch=0` / `pc=0x011A8`) 웨이크업 유실을 수정했습니다. `cellSaveData` 원자적 쓰기·직렬화, `cellFs` POSIX 플래그·FD 락·오버레이 쓰기 격리, `ppu_fs` 오프셋 쓰기 프리폴트/락을 적용했습니다.
 - **HDD 100% 점유 및 SSD 쓰기 절감 (#55):** 회전식 HDD를 자동 감지(`StorageDeviceSeekPenaltyProperty`, `LD_PSO_LOW_IO=0|1`로 수동 제어 가능)하여 HDD에서는 `[shader-memory]`/`[shader-prepare]` 랜덤 I/O 경합을 차단하고 loose 프리웜 읽기를 1개 `IoPriorityVeryLow` 워커+페이싱(`LD_PSO_LOOSE_PACE_MS`)으로 제한했습니다. 또한 첫 실행에서 이중 읽기 없이 `pipelines_v1.pack`을 스트리밍 생성·부분 커밋해 Catch-22를 해소하고, `FindFirstFileExA`·2회차 팩 직접 부팅으로 수만 개 파일 스캔 프리징을 제거했으며 셰이더 캐시의 불필요한 `MOVEFILE_WRITE_THROUGH`를 제거했습니다(SSD 성능 회귀 0).
