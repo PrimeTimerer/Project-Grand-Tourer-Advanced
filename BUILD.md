@@ -52,7 +52,7 @@ python -X utf8 tools\optimize_pdi_leaves.py
 - The first line turns RPCS3's game patches for BCES01893 1.22 into the port's run-time switches (`GT6_PATCH_*`). It
   needs RPCS3's patch file; without it, leave out `--insn-patches ...` and those switches do nothing.
 - The lift takes about a minute. The post-lift tools check what they change against fixed hashes and are safe to run
-  twice. `trainer_post_lift.py` binds the in-game menu's game bridge (`gt6_trainer.cpp`) to the sites in
+  twice. `trainer_post_lift.py` binds the in-game menu's game bridge (`src/gt6_trainer.cpp`) to the sites in
   `tools\native_bindings.json`.
 
 ## 3b. Lift the firmware's SPURS library (libsre)

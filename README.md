@@ -90,8 +90,6 @@ The launcher checks this repository's releases once a day. A newer release is do
 - **Gamepad steering, universal native FFB wheel bridge & audio (#57, #32, #49, #27, #39, #46, #52):** Added DS3 squircle stick mapping (`PAD_STICK_SQUIRCLE`), fixed SDL2/XInput centering, deadzone stacking, Y-invert wrap, and PS3 wire header (`0x7C`); expanded the runtime opt-in native USB wheel & FFB HLE bridge (`GT6_NATIVE_WHEEL=1` / `GT6_NATIVE_G27=1`, motor OFF unless `GT6_NATIVE_WHEEL_TORQUE=EXPERIMENTAL` / `GT6_NATIVE_G27_TORQUE=EXPERIMENTAL`) beyond G29/G923 to Logitech RS50/G PRO (`046d:c272`/`c268`/`c276`), G920, G27, DFGT, G25, and non-Logitech DirectInput FFB wheels (Thrustmaster, Fanatec, Moza, Simagic, PXN, Cammus, Simucube, Asetek, plus custom `GT6Wheel.txt` rims & separate USB pedals/shifters); fixed `SDL2.dll` `SDL_HAPTIC_INFINITY` duration overflow, WGI blocking Xbox-mode wheel FFB, `DIERR_EFFECTPLAYING` sticky faults, desktop autocenter, `cellPadLddDataInsert` (`len=0/0x74` wheel menu drop), `cellPadLddRegisterController` `<4` port routing, `vusb_g27` byte 10 pedals-connected/stick-down bits, Port 0 latch isolation, and 128-button `PAD_WHEEL_LOG=1`; added missing SGX audio lift helpers (`spu_audio/audio_isa.{c,h}`, `spu_audio/audio_pm_kernel.c`) to the source tree; added C1 soft-knee audio limiting, per-channel NaN isolation, WASAPI underrun de-clicking, and fixed SPU EQ (`audeq5670`) NaN range rejection.
 - **CPU / RSX performance (#47, #17):** Added SSE4.1+FMA zero-spill `a8dec1` vertex kernel (`GT6_A8DEC1_SSE=1`), 4-way FP memo, O(log N) texture LRU heap, SRV/feedback memoization, and rebuilt with a clean PGO profile.
 
-> **Issue tracker policy:** To keep open issues actionable after these fixes, any open issue awaiting reporter confirmation or with **no response by Sunday, December 13, 2026** (including currently unanswered threads) will be closed. You can always reopen an issue or file a new one with fresh `logs\play_err.txt` and `logs\play_out.txt` from the latest build.
-
 ## Low-end PCs
 
 The port is limited by the CPU (the game's own threads, the SPU jobs and the draw submission), not by the graphics card, so a weaker GPU or a lower resolution helps less than one would expect. Frame rates are not promised; there is no measured number here. What can be done:
@@ -127,7 +125,7 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 - The port's own code and files are under the [MIT License](LICENSE).
 - `third_party/imgui` (Dear ImGui) and the `ps3recomp` submodule keep their own MIT licenses. The release contains SDL2 (zlib license) and the Visual C++ runtime DLLs.
 - RPCS3 is not part of this repository or its releases. The launcher downloads the official build during the setup and deletes it afterwards.
-- `gt6_patches.inc` names game patches by the authors of their RPCS3 patches (AlexHaust, illusion and others); those patches are their work.
+- `src/gt6_patches.inc` names game patches by the authors of their RPCS3 patches (AlexHaust, illusion and others); those patches are their work.
 - The license does not cover the game or anything taken from it; those belong to Sony Interactive Entertainment and Polyphony Digital. This includes the recompiled game code inside the release exe.
 
 ---
@@ -216,8 +214,6 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 - **2인 분할화면 · 21:9/32:9 울트라와이드 · 60 FPS 일관성 (#21, #2, #18):** 분할화면 `1440x540` 서브렉트 공유·클립·뷰포트를 수정하고, F2 `21:9`/`32:9` 설정이 실제 울트라와이드 모니터에 좌우 여백 없이 맞도록(`LD_PRESENT_ASPECT`) 보정했으며 메뉴 `FrameInterval`(`0x005F0E3C`) 페이싱을 통일했습니다.
 - **게임패드 조향 · 범용 네이티브 휠/FFB HLE · 오디오 (#57, #32, #49, #27, #39, #46, #52):** DS3 스쿼클 스틱 매핑(`PAD_STICK_SQUIRCLE`), SDL2/XInput 중앙·데드존·Y반전·PS3 헤더(`0x7C`) 버그를 수정했고, 런타임 옵트인 네이티브 USB 휠/FFB HLE 브리지(`GT6_NATIVE_WHEEL=1` / `GT6_NATIVE_G27=1`, 모터는 `GT6_NATIVE_WHEEL_TORQUE=EXPERIMENTAL` 추가 설정 시 동작, 미설정 시 오버헤드 0)를 Logitech RS50/G PRO(`046d:c272`/`c268`/`c276`)·G920·G27·DFGT·G25 및 비-로지텍 DirectInput 휠(Thrustmaster, Fanatec, Moza, Simagic, PXN, Cammus, Simucube, Asetek, `GT6Wheel.txt` 사용자 지정 휠 및 분리형 USB 페달/시프터)까지 확장했습니다. `SDL2.dll`의 `SDL_HAPTIC_INFINITY` 오버플로우·WGI Xbox 휠 FFB 차단·`DIERR_EFFECTPLAYING` 영구 락업·`cellPadLdd` 메뉴 버튼 유실(`len=0/0x74`) 및 포트 `<4` 라우팅·`vusb_g27` 바이트 10·포트 0 이중 입력·128버튼 `PAD_WHEEL_LOG=1`을 모두 수정했으며, SGX 오디오 헬퍼 3종(`spu_audio/audio_isa.{c,h}`, `audio_pm_kernel.c`)과 오디오 소프트리미터·NaN 격리·WASAPI 디클릭·SPU EQ NaN 누출 수정도 포함합니다.
 - **CPU · RSX 성능 (#47, #17):** `a8dec1` SSE4.1+FMA 커널(`GT6_A8DEC1_SSE=1`), 4-way FP 메모, O(log N) 텍스처 LRU 힙, SRV/피드백 메모와 청정 PGO 프로필을 반영했습니다.
-
-> **이슈 정리 안내:** 위 수정 사항 반영 후 트래커를 깔끔히 유지하기 위해, **2026년 12월 13일(일)까지** 제보자 확인이나 회신이 없는 이슈(기존 무응답 이슈 포함)는 일괄 종료합니다. 최신 빌드에서도 문제가 재현되면 새 `logs\play_err.txt` / `logs\play_out.txt`와 함께 언제든 다시 열거나 새 이슈로 제보해 주세요.
 
 ### 크레딧
 

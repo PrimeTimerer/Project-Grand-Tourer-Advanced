@@ -212,9 +212,11 @@ def main():
         inc.append(f'    {{ &{guard}, 0x{addr:08X}u, {len(raw)}u, (const unsigned char*)"{lit}" }},')
     inc.append("    { nullptr, 0u, 0u, nullptr }")
     inc.append("};")
-    with open(os.path.join(ROOT, "gt6_patches.inc"), "w", encoding="utf-8", newline="\n") as f:
+    src_dir = os.path.join(ROOT, "src") if os.path.isdir(os.path.join(ROOT, "src")) else ROOT
+    with open(os.path.join(src_dir, "gt6_patches.inc"), "w", encoding="utf-8", newline="\n") as f:
         f.write("\n".join(inc) + "\n")
-    print(f"wrote out\\EMAIN.insn_patches.json ({len(jp)} instruction patches) and gt6_patches.inc ({len(guards)} switches, {len(datas)} data writes)")
+    rel_inc = os.path.relpath(os.path.join(src_dir, "gt6_patches.inc"), ROOT)
+    print(f"wrote out\\EMAIN.insn_patches.json ({len(jp)} instruction patches) and {rel_inc} ({len(guards)} switches, {len(datas)} data writes)")
 
 
 if __name__ == "__main__":

@@ -41,6 +41,14 @@ set(RECOMP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/recompiled" CACHE PATH
     "Directory holding the lifter's output: ppu_recomp.h and the lifted sources")
 get_filename_component(RECOMP_DIR "${RECOMP_DIR}" ABSOLUTE)
 
+# Port sources live under src/ in the public repository layout (keeping the root directory clean)
+# and at the repository root in flat development checkouts.
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/main.cpp")
+    set(GT6_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/src")
+else()
+    set(GT6_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}")
+endif()
+
 message(STATUS "ps3recomp SDK:   ${PS3RECOMP_DIR}")
 message(STATUS "Lifted output:   ${RECOMP_DIR}")
 
@@ -160,19 +168,19 @@ if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
         # [GT6 0168] the car vertex job's cull + pack (module 9039b3cc346b, 0x13D20) as native code; the lifted
         # function calls it first (tools/native_cull_hook.py puts that call in). On by default; GT6_NATIVE_CULL=0 off,
         # GT6_AB=cull for an in-run A/B.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_cull.c")
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_smoothmesh.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_cull.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_smoothmesh.c")
         # [GT6 0171] the job CRT's local-store fill (0x4124 of every module) as one memset; tools/native_fill_hook.py
         # puts the call in. GT6_NATIVE_FILL=1 / GT6_AB=fill.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_fill.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_fill.c")
         # [GT6 0174] / [GT6 0179] module a8dec1's vertex loop (0x6750) fused into one function by tools/native_a8dec1_hook.py
         # (generated into the lifted module from its own code; the live-lane form by tools/spu_lanes.py); gt6_native_a8dec1.c
         # decides when it may run. On by default; GT6_NATIVE_A8DEC1=0 off, GT6_AB=a8dec1.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_a8dec1.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_a8dec1.c")
         # [GT6 0210] the curve step loop of graphics job module eb5784355e56 (0x4958, the largest graphics site of exact
         # float fix-ups, [GT6 0180]) as native code; tools/native_eb57_hook.py puts the call in. On by default;
         # GT6_NATIVE_EB57=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_eb57_4958.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_eb57_4958.c")
     endif()
     # The job manager itself (the WWS job manager policy module all eight PDI workloads run): its body lifted by
     # tools/lift_policy_module.py into spu_policy/ - a directory of its own, so adding or re-lifting it compiles two
@@ -205,34 +213,34 @@ if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/spu_audio/audio_isa.c")
         # [GT6 0198] the engine-sound biquad (socisynth leaf 0x9318) as native code; tools/native_aud9318_hook.py puts the
         # call at the top of the leaf's dispatcher. On by default; GT6_NATIVE_AUD9318=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud9318.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud9318.c")
         # [GT6 0199] the sound-filter biquad (socefilter leaf 0x12DC0) the same way; tools/native_aud12dc0_hook.py.
         # On by default; GT6_NATIVE_AUD12DC0=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud12dc0.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud12dc0.c")
         # [GT6 0200] the distortion level loop (socepdidist 0x19CE4) the same way; tools/native_aud19ce4_hook.py.
         # On by default; GT6_NATIVE_AUD19CE4=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud19ce4.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud19ce4.c")
         # [GT6 0201] the voice-record packer loop (socisynth 0xB468 / 0xB4D0) as native code; tools/native_audb468_hook.py
         # puts the call at the end of the dispatcher 0xB3E0. On by default; GT6_NATIVE_AUDB468=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_audb468.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_audb468.c")
         # [GT6 0202] the second engine-sound biquad (socisynth leaf 0x9878) the same way as 0x9318; tools/native_aud9878_hook.py.
         # On by default; GT6_NATIVE_AUD9878=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud9878.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud9878.c")
         # [GT6 0203] the equaliser block loop (socepdideq 0x5670 in 04c00, 0x1CE70 in its twin 1c400) as native code;
         # tools/native_audeq5670_hook.py puts the call behind the loop label of both modules. On by default; GT6_NATIVE_AUDEQ5670=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_audeq5670.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_audeq5670.c")
         # [GT6 0204] the engine-sound voice-decode output stage (socisynth leaf 0x6A80) the same way as 0x9878; tools/native_aud6a80_hook.py.
         # On by default; GT6_NATIVE_AUD6A80=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud6a80.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud6a80.c")
         # [GT6 0205] the engine-sound voice decode (socisynth leaf 0x6500), first half of the same loop; tools/native_aud6500_hook.py.
         # On by default; GT6_NATIVE_AUD6500=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud6500.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud6500.c")
         # [GT6 0217] the distortion matrix-vector leaf (socepdidist 0x19598), the tap loop that feeds 0x195CC; tools/native_auddist19598_hook.py.
         # On by default; GT6_NATIVE_AUDDIST=0 off. (gt6_native_audtverb8320.c, the reverb 0x8320, is kept out: about 2x only, [GT6 0216].)
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_auddist19598.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_auddist19598.c")
         # [GT6 0222] the engine-sound resampler (socisynth leaf 0x90C4: interpolating 8-tap, 256 samples) as native code; tools/native_aud90c4_hook.py.
         # On by default; GT6_NATIVE_AUD90C4=0 off.
-        list(APPEND SPU_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/gt6_native_aud90c4.c")
+        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud90c4.c")
     endif()
     # The audio JobChain policy is independent of the 33 codec/DSP load variants.
     # GT6_AUDIO_PM_LIFT=0 disables it at runtime for the same-binary control.
@@ -290,7 +298,7 @@ message(STATUS "Lifted PRX:      ${PRX_LIFTED_SOURCES}")
 # port) drawn by the live renderer. The ImGui include directory is scoped to these sources (see the SPU note below:
 # a target-wide include would rebuild every lifted TU).
 set(GT6_MENU_SOURCES
-    gt6_menu_ui.cpp
+    "${GT6_SRC_DIR}/gt6_menu_ui.cpp"
     third_party/imgui/imgui.cpp
     third_party/imgui/imgui_draw.cpp
     third_party/imgui/imgui_tables.cpp
@@ -300,15 +308,15 @@ set_source_files_properties(${GT6_MENU_SOURCES} PROPERTIES
     INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/third_party/imgui")
 
 add_executable(${PROJECT_NAME}
-    gt6_cpu_check.c
-    main.cpp
-    stubs.cpp
-    gt6_host.cpp
-    gt6_trainer.cpp
-    gt6_wall_sense.cpp
-    gt6_ai_lights.cpp
-    gt6_patch_caves.cpp
-    gt6_menu_engine.cpp
+    "${GT6_SRC_DIR}/gt6_cpu_check.c"
+    "${GT6_SRC_DIR}/main.cpp"
+    "${GT6_SRC_DIR}/stubs.cpp"
+    "${GT6_SRC_DIR}/gt6_host.cpp"
+    "${GT6_SRC_DIR}/gt6_trainer.cpp"
+    "${GT6_SRC_DIR}/gt6_wall_sense.cpp"
+    "${GT6_SRC_DIR}/gt6_ai_lights.cpp"
+    "${GT6_SRC_DIR}/gt6_patch_caves.cpp"
+    "${GT6_SRC_DIR}/gt6_menu_engine.cpp"
     ${GT6_MENU_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
@@ -366,7 +374,7 @@ if(SPU_SOURCES)
         list(APPEND _gt6_spu_defs SPU_ASSUME_RZ=1)
         target_compile_definitions(ps3recomp_runtime PRIVATE SPU_FLOAT_RZ_LOCKED=1)
         # main.cpp alone (APPEND: keep whatever the file already has); never target-wide on the exe, which holds the huge PPU sources.
-        set_property(SOURCE main.cpp APPEND PROPERTY COMPILE_DEFINITIONS GT6_SPU_ASSUME_RZ=1)
+        set_property(SOURCE "${GT6_SRC_DIR}/main.cpp" APPEND PROPERTY COMPILE_DEFINITIONS GT6_SPU_ASSUME_RZ=1)
     endif()
     if(GT6_SPU_CTX_TRAMPOLINE)
         list(APPEND _gt6_spu_defs SPU_CTX_TRAMPOLINE=1)
@@ -425,11 +433,11 @@ endif()
 # app.rc carries the icon, the version block and the manifest, and needs a
 # resource compiler. Listing it as a source on a host that has none is not a
 # link error, it is a "no rule to make" for a file nothing can consume.
-if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
-    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.rc")
+if(WIN32 AND EXISTS "${GT6_SRC_DIR}/app.rc")
+    target_sources(${PROJECT_NAME} PRIVATE "${GT6_SRC_DIR}/app.rc")
 endif()
-if(WIN32 AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/app.manifest")
-    target_sources(${PROJECT_NAME} PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/app.manifest")
+if(WIN32 AND EXISTS "${GT6_SRC_DIR}/app.manifest")
+    target_sources(${PROJECT_NAME} PRIVATE "${GT6_SRC_DIR}/app.manifest")
 endif()
 
 target_include_directories(${PROJECT_NAME} PRIVATE
@@ -443,6 +451,9 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     "${PS3RECOMP_DIR}/libs/video"
     "${CMAKE_CURRENT_SOURCE_DIR}"
 )
+if(NOT GT6_SRC_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+    target_include_directories(${PROJECT_NAME} PRIVATE "${GT6_SRC_DIR}")
+endif()
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
     ps3recomp_runtime
@@ -638,7 +649,7 @@ endif()
 # compiled for V3 runs: compiled WITHOUT those instruction sets (the later -mno-* wins over the target's -m* above), no
 # stack protector, no profile counters, no C library. It then calls the CRT's mainCRTStartup. Public issue #26.
 if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    set_source_files_properties(gt6_cpu_check.c PROPERTIES COMPILE_OPTIONS
+    set_source_files_properties("${GT6_SRC_DIR}/gt6_cpu_check.c" PROPERTIES COMPILE_OPTIONS
         "-mno-avx512f;-mno-avx2;-mno-avx;-mno-fma;-mno-bmi2;-mno-bmi;-mno-lzcnt;-mno-movbe;-mno-popcnt;-mno-f16c;/GS-;/clang:-fno-profile-instr-generate;/clang:-fno-builtin")
     target_link_options(${PROJECT_NAME} PRIVATE /ENTRY:gt6_cpu_entry)
     target_link_libraries(${PROJECT_NAME} PRIVATE user32)
@@ -654,7 +665,7 @@ if(GT6_PGO STREQUAL "GEN" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         target_compile_options(${_t} PRIVATE /clang:-fprofile-generate)
     endforeach()
     target_compile_definitions(${PROJECT_NAME} PRIVATE GT6_PGO_GEN)
-    target_sources(${PROJECT_NAME} PRIVATE gt6_pgo.cpp)
+    target_sources(${PROJECT_NAME} PRIVATE "${GT6_SRC_DIR}/gt6_pgo.cpp")
     # (CMake drives the linker itself, so the compiler's driver does not add the profile runtime)
     get_filename_component(_gt6_cl_dir "${CMAKE_CXX_COMPILER}" DIRECTORY)
     file(GLOB _gt6_prof_lib "${_gt6_cl_dir}/../lib/clang/*/lib/windows/clang_rt.profile-x86_64.lib")
