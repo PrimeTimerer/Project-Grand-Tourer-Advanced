@@ -1,0 +1,272 @@
+From 4454284ee504a1ee8a74a96dc8ed521cc92ebaea Mon Sep 17 00:00:00 2001
+From: GT6 local research <local@invalid>
+Date: Mon, 30 Nov 2026 20:04:53 +0100
+Subject: [PATCH 116/117] Recycle vertex texture cache slots and retry failed
+ uploads
+
+---
+ libs/video/rsx_live_draw.c                    | 85 +++++++++++------
+ .../tests/generate_live_descriptor_fixture.py |  7 ++
+ .../video/tests/test_live_texture_units_cpu.c | 94 ++++++++++++++++++-
+ 3 files changed, 154 insertions(+), 32 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index d66280e..7c728df 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -419,6 +419,7 @@ typedef struct {
+     u32 location, offset, format, width, height, pitch;
+     ID3D12Resource* tex;
+     u64 content_hash;
++    u64 last_use_serial;
+     u32 last_hash_frame;
+ } vtexcache_t;
+ typedef struct { u64 key; ID3D12PipelineState* pso; } psocache_t;
+@@ -5844,6 +5845,49 @@ static void write_vertex_texture_srv(u32 index, ID3D12Resource* tex)
+     LDD_CreateShaderResourceView(tex, &sd, srv_cpu_write(SRV_VTEX_BASE + index));
+ }
+ 
++static u64 g_ld_vtex_use_serial;
++
++/* The sample slots for the current draw are the most recent (at most four);
++ * a 64-entry cache never evicts those while resolving another unit. Failed
++ * entries have no descriptor in use and can be reclaimed first. */
++static u32 ld_vertex_texture_victim(void)
++{
++    u32 victim = 0;
++    for (u32 i = 1; i < g.n_vtex; ++i) {
++        const vtexcache_t* a = &g.vtex[i];
++        const vtexcache_t* b = &g.vtex[victim];
++        if ((!a->tex && b->tex) || (((a->tex == NULL) == (b->tex == NULL)) && a->last_use_serial < b->last_use_serial))
++            victim = i;
++    }
++    return victim;
++}
++
++static void ld_vertex_texture_refresh(u32 index, const rsx_dsp_vertex_texture* vt)
++{
++    vtexcache_t* e = &g.vtex[index];
++    e->last_hash_frame = g_ld_frames;
++    if (e->tex) {
++        const u64 hash = vertex_texture_hash(vt, NULL, NULL);
++        if (!hash || hash == e->content_hash) return;
++    }
++    u64 replacement_hash = 0;
++    ID3D12Resource* replacement = decode_vertex_texture(vt, &replacement_hash);
++    if (!replacement) return;
++    ID3D12Resource* old = e->tex;
++    e->tex = replacement;
++    e->content_hash = replacement_hash;
++    write_vertex_texture_srv(index, replacement);
++    if (old) {
++        retire_texture(old);
++        g_ld_vtex_refreshes++;
++    } else {
++        g_ld_vtex_uploads++;
++        if (vertex_texture_trace_enabled())
++            fprintf(stderr, "[vtex] upload unit-data %u:0x%08X fmt=0x%02X %ux%u pitch=%u\n",
++                    vt->location, vt->offset, vt->format, vt->width, vt->height, vt->pitch);
++    }
++}
++
+ static u32 vertex_texture_srv_slot(const rsx_dsp_vertex_texture* vt)
+ {
+     for (u32 i = 0; i < g.n_vtex; i++) {
+@@ -5852,28 +5896,15 @@ static u32 vertex_texture_srv_slot(const rsx_dsp_vertex_texture* vt)
+             e->format != vt->format || e->width != vt->width ||
+             e->height != vt->height || e->pitch != vt->pitch)
+             continue;
+-        if (e->tex && e->last_hash_frame != g_ld_frames) {
+-            const u64 hash = vertex_texture_hash(vt, NULL, NULL);
+-            e->last_hash_frame = g_ld_frames;
+-            if (hash && hash != e->content_hash) {
+-                u64 replacement_hash = 0;
+-                ID3D12Resource* replacement =
+-                    decode_vertex_texture(vt, &replacement_hash);
+-                if (replacement) {
+-                    ID3D12Resource* old = e->tex;
+-                    e->tex = replacement;
+-                    e->content_hash = replacement_hash;
+-                    write_vertex_texture_srv(i, e->tex);
+-                    retire_texture(old);
+-                    g_ld_vtex_refreshes++;
+-                }
+-            }
+-        }
++        e->last_use_serial = ++g_ld_vtex_use_serial;
++        /* A failed first upload must not cache white permanently. Retry at
++         * most once per frame, and keep an old valid resource on refresh failure. */
++        if (e->last_hash_frame != g_ld_frames) ld_vertex_texture_refresh(i, vt);
+         return e->tex ? SRV_VTEX_BASE + i : SRV_WHITE;
+     }
+-    if (g.n_vtex >= MAX_VTEX) return SRV_WHITE;
+-    const u32 index = g.n_vtex++;
++    const u32 index = g.n_vtex < MAX_VTEX ? g.n_vtex++ : ld_vertex_texture_victim();
+     vtexcache_t* e = &g.vtex[index];
++    ID3D12Resource* old = e->tex;
+     memset(e, 0, sizeof(*e));
+     e->location = vt->location;
+     e->offset = vt->offset;
+@@ -5881,17 +5912,11 @@ static u32 vertex_texture_srv_slot(const rsx_dsp_vertex_texture* vt)
+     e->width = vt->width;
+     e->height = vt->height;
+     e->pitch = vt->pitch;
+-    e->last_hash_frame = g_ld_frames;
+-    e->tex = decode_vertex_texture(vt, &e->content_hash);
+-    if (e->tex) {
+-        write_vertex_texture_srv(index, e->tex);
+-        g_ld_vtex_uploads++;
+-        if (vertex_texture_trace_enabled())
+-            fprintf(stderr,
+-                    "[vtex] upload unit-data %u:0x%08X fmt=0x%02X %ux%u pitch=%u\n",
+-                    vt->location, vt->offset, vt->format,
+-                    vt->width, vt->height, vt->pitch);
+-    }
++    e->last_use_serial = ++g_ld_vtex_use_serial;
++    ld_vertex_texture_refresh(index, vt);
++    /* Already recorded draws have immutable GPU descriptor tables; the old
++     * resource stays alive through their fence just like fragment textures. */
++    if (old) retire_texture(old);
+     return e->tex ? SRV_VTEX_BASE + index : SRV_WHITE;
+ }
+ 
+diff --git a/libs/video/tests/generate_live_descriptor_fixture.py b/libs/video/tests/generate_live_descriptor_fixture.py
+index 4e14113..01a1992 100644
+--- a/libs/video/tests/generate_live_descriptor_fixture.py
++++ b/libs/video/tests/generate_live_descriptor_fixture.py
+@@ -35,6 +35,13 @@ start = src.rfind("typedef struct {", 0, end)
+         "ld_bind_all_units", "ld_fragment_bind_mask", "vertex_texture_format",
+         "vertex_texture_trace_enabled", "vertex_texture_mask", "vp_txl_unit_mask"))) + "\n")
+ 
++end = src.index("} vtexcache_t;") + len("} vtexcache_t;")
++start = src.rfind("typedef struct {", 0, end)
++(dest / "live_vtexcache_type.inc").write_text(src[start:end] + "\n")
++(dest / "live_vtexcache_fixture.inc").write_text(
++    "static u64 g_ld_vtex_use_serial;\n\n" + "\n\n".join(map(extract, (
++        "ld_vertex_texture_victim", "ld_vertex_texture_refresh", "vertex_texture_srv_slot"))) + "\n")
++
+ end = src.index("} texcache_t;") + len("} texcache_t;")
+ start = src.rfind("typedef struct {", 0, end)
+ (dest / "live_texcache_type.inc").write_text(src[start:end] + "\n")
+diff --git a/libs/video/tests/test_live_texture_units_cpu.c b/libs/video/tests/test_live_texture_units_cpu.c
+index 60acd33..4911b59 100644
+--- a/libs/video/tests/test_live_texture_units_cpu.c
++++ b/libs/video/tests/test_live_texture_units_cpu.c
+@@ -15,10 +15,39 @@
+ #include "../rsx_test_programs.h"
+ 
+ #define TEX_FMT_BASE_MASK 0x9Fu
+-static struct { rsx_dispatch rsx; } g;
++#define MAX_VTEX 64u
++#define SRV_VTEX_BASE 100u
++#define SRV_WHITE 0u
++#include "live_vtexcache_type.inc"
++static struct { rsx_dispatch rsx; vtexcache_t vtex[MAX_VTEX]; u32 n_vtex; } g;
+ static u64 g_ld_vtex_enabled, g_ld_vtex_unsupported;
+ #include "live_texture_units_fixture.inc"
+ 
++static u32 g_ld_frames;
++static u64 g_ld_vtex_uploads, g_ld_vtex_refreshes;
++static ID3D12Resource fake_resources[2048];
++static ID3D12Resource* descriptors[MAX_VTEX];
++static u32 decode_calls, hash_calls, writes, retired, fail_offset=UINT32_MAX;
++static u64 content_generation=1;
++static u64 vertex_texture_hash(const rsx_dsp_vertex_texture* vt,const u8** src,u32* pitch)
++{
++    (void)src; (void)pitch; ++hash_calls;
++    return ((u64)vt->offset<<32)|content_generation;
++}
++static ID3D12Resource* decode_vertex_texture(const rsx_dsp_vertex_texture* vt,u64* hash)
++{
++    ++decode_calls;
++    if (vt->offset==fail_offset || decode_calls>=2048u) return NULL;
++    *hash=((u64)vt->offset<<32)|content_generation;
++    return &fake_resources[decode_calls];
++}
++static void write_vertex_texture_srv(u32 index,ID3D12Resource* r)
++{ descriptors[index]=r; ++writes; }
++static void retire_texture(ID3D12Resource* r)
++{ (void)r; ++retired; }
++#include "live_vtexcache_fixture.inc"
++
++
+ static unsigned checks;
+ #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+ 
+@@ -109,6 +138,67 @@ static void test_fragment(void)
+     printf("Fragment bind mask (all=%d): %u checks PASS\n",all,checks-before);
+ }
+ 
++static rsx_dsp_vertex_texture vertex_tex(u32 offset)
++{
++    rsx_dsp_vertex_texture t={0};
++    t.location=1; t.format=RSX_TEX_FMT_W16Z16Y16X16_FLOAT;
++    t.width=16; t.height=1; t.pitch=128; t.offset=offset; t.dimension=2; t.enabled=1;
++    return t;
++}
++static u32 bind_offset(u32 offset)
++{
++    const rsx_dsp_vertex_texture t=vertex_tex(offset);
++    return vertex_texture_srv_slot(&t);
++}
++static void test_vtex_cache(void)
++{
++    const unsigned before=checks;
++    g_ld_frames=1;
++    for (u32 i=0;i<MAX_VTEX;++i) {
++        CHECK(bind_offset(i)==SRV_VTEX_BASE+i);
++        CHECK(descriptors[i]==g.vtex[i].tex);
++    }
++    CHECK(g.n_vtex==MAX_VTEX && decode_calls==MAX_VTEX && writes==MAX_VTEX && retired==0);
++    /* Oldest slot was 0. Keep all current-draw entries stable when a fifth
++     * distinct key arrives (four is the architectural maximum). */
++    u32 recent[4];
++    for (u32 i=0;i<4;++i) recent[i]=bind_offset(i+1);
++    CHECK(decode_calls==MAX_VTEX);
++    CHECK(bind_offset(100)==SRV_VTEX_BASE);
++    CHECK(retired==1 && g.n_vtex==MAX_VTEX);
++    for (u32 i=0;i<4;++i) CHECK(bind_offset(i+1)==recent[i]);
++    CHECK(decode_calls==MAX_VTEX+1);
++    /* Failed miss stays white for this frame; it retries on next frame. */
++    fail_offset=200;
++    CHECK(bind_offset(200)==SRV_WHITE);
++    const u32 failed_count=decode_calls;
++    CHECK(bind_offset(200)==SRV_WHITE && decode_calls==failed_count);
++    ++g_ld_frames; fail_offset=UINT32_MAX;
++    u32 valid=bind_offset(200);
++    CHECK(valid>=SRV_VTEX_BASE && valid<SRV_VTEX_BASE+MAX_VTEX);
++    const u32 slot=valid-SRV_VTEX_BASE;
++    CHECK(descriptors[slot]==g.vtex[slot].tex);
++    /* Changed bytes and failed refresh retain a usable old resource until
++     * the next frame, which can publish the replacement. */
++    ID3D12Resource* old=g.vtex[slot].tex;
++    ++content_generation; ++g_ld_frames; fail_offset=200;
++    const u32 retired_before=retired, writes_before=writes;
++    CHECK(bind_offset(200)==valid && g.vtex[slot].tex==old);
++    CHECK(retired==retired_before && writes==writes_before);
++    ++g_ld_frames; fail_offset=UINT32_MAX;
++    CHECK(bind_offset(200)==valid && g.vtex[slot].tex!=old);
++    CHECK(descriptors[slot]==g.vtex[slot].tex && retired==retired_before+1);
++    /* More than 64 lifetime descriptors stay usable without growing the heap. */
++    for (u32 i=300;i<1300;++i) {
++        const u32 a=bind_offset(i);
++        CHECK(a>=SRV_VTEX_BASE && a<SRV_VTEX_BASE+MAX_VTEX);
++        CHECK(g.vtex[a-SRV_VTEX_BASE].offset==i && descriptors[a-SRV_VTEX_BASE]==g.vtex[a-SRV_VTEX_BASE].tex);
++    }
++    CHECK(g.n_vtex==MAX_VTEX);
++    CHECK(hash_calls>=1 && g_ld_vtex_refreshes==1);
++    printf("Vertex texture cache: %u checks PASS, %u uploads, %u retired\n",checks-before,decode_calls,retired);
++}
++
+ static volatile u64 result_sink;
+ static double bench(u32 mask,int fast)
+ {
+@@ -158,7 +248,7 @@ static void benchmark(void)
+ int main(int argc,char** argv)
+ {
+     rsx_dispatch_init(&g.rsx,NULL);
+-    test_fragment(); test_vertex();
++    test_fragment(); test_vertex(); test_vtex_cache();
+     if (argc>1 && !strcmp(argv[1],"--bench") && !ld_bind_all_units()) benchmark();
+     return 0;
+ }

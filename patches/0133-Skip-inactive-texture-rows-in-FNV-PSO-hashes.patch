@@ -1,0 +1,176 @@
+From 503231fb2033693a25046100e7c18dd1da987c57 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Tue, 1 Dec 2026 02:27:46 +0100
+Subject: [PATCH] Skip inactive texture rows in FNV PSO hashes without changing
+ keys
+
+---
+ libs/video/rsx_live_draw.c                    | 42 ++++++++++++-
+ .../tests/generate_render_state_fixture.py    |  2 +-
+ libs/video/tests/test_live_mrt_state_cpu.c    | 63 ++++++++++++++++++-
+ 3 files changed, 103 insertions(+), 4 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index baf7d74a..b3612400 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -9211,6 +9211,43 @@ static u64 fnv1a(const void* data, u32 n, u64 h)
+     return h;
+ }
+ 
++/* FNV-1a multiplies by P for every zero byte. Skip a run of zero rows
++ * with one multiplication by P^(row_bytes * count) modulo 2^64. Preserve
++ * exactly the old full-array key, including inactive units, and therefore
++ * keep existing shader/PSO caches valid. The scan marks every nonzero row. */
++static u64 ld_hash_sparse_texture_rows(const void* rows, u32 row_bytes, u32 mask, u64 h)
++{
++    static const u64 zero_4[17] = {
++        0x0000000000000001ull, 0x9FFAAC085635BC91ull, 0x1EFAC7090AEF4A21ull,
++        0xF54383A05ACE38B1ull, 0x4EFE15C813151841ull, 0xE22CBBE2283778D1ull,
++        0x26A7A93BBD69EA61ull, 0x56C104A22D31FCF1ull, 0x0558B2E6A2F64081ull,
++        0x571FDAFDD58E4511ull, 0x9E9C08CA72D29AA1ull, 0x58052D91CC2CD131ull,
++        0x48F9AA9B542778C1ull, 0x20F8D48C7CFE2151ull, 0x1A8845B3882D5AE1ull,
++        0x117DC3A4D702B571ull, 0x0E9BE24F4C2CC101ull,
++    };
++    static const u64 zero_12[17] = {
++        0x0000000000000001ull, 0xF54383A05ACE38B1ull, 0x26A7A93BBD69EA61ull,
++        0x571FDAFDD58E4511ull, 0x48F9AA9B542778C1ull, 0x117DC3A4D702B571ull,
++        0x63198598FB7E2B21ull, 0x00F36819CA3909D1ull, 0xE7487B0AABC38181ull,
++        0x46394E6D164EC231ull, 0x82D22B93245CFBE1ull, 0xC7ECD3B044715E91ull,
++        0xA82627F131C01A41ull, 0x04349E1565DE5EF1ull, 0x19A1CB0533725CA1ull,
++        0x4F8F6410B9E34351ull, 0x6386D864E2094301ull,
++    };
++    mask &= 0xffffu;
++    if ((row_bytes != 4u && row_bytes != 12u) || __builtin_popcount(mask) > 8)
++        return fnv1a(rows, 16u * row_bytes, h);
++    const u64* zero = row_bytes == 4u ? zero_4 : zero_12;
++    const u8* data = (const u8*)rows;
++    u32 end = 0;
++    for (u32 scan = mask; scan; scan &= scan - 1u) {
++        const u32 unit = (u32)__builtin_ctz(scan);
++        h *= zero[unit - end];
++        h = fnv1a(data + unit * row_bytes, row_bytes, h);
++        end = unit + 1u;
++    }
++    return h * zero[16u - end];
++}
++
+ static int sampler_table_needs_flush(const u32 slots[SMP_TABLE_SIZE])
+ {
+     if (g.smp_ring_used < SMP_RING_TABLES) return 0;
+@@ -11460,7 +11497,7 @@ static ID3D12PipelineState* get_pso(
+         const u32 shadow_tag = 0x31574853u; /* SHW1: explicit native depth comparisons */
+         key = fnv1a(&shadow_tag, sizeof(shadow_tag), key);
+         key = fnv1a(&shadow_mask, sizeof(shadow_mask), key);
+-        key = fnv1a(shadow, sizeof(shadow), key);
++        key = ld_hash_sparse_texture_rows(shadow, sizeof shadow[0], shadow_mask, key);
+     }
+     key = fnv1a(&vtex_mask, sizeof(vtex_mask), key);
+     /* BRB/CLB outcomes are baked into the program (rsx_vp_set_branch_bits). */
+@@ -11517,7 +11554,8 @@ static ID3D12PipelineState* get_pso(
+     const u64 cen_flags = key;                   /* the census (ld_pso_cen_add) */
+     /* the texel-addressed units: found above with the cube and 3D masks */
+     key = fnv1a(&unnorm_mask, sizeof(unnorm_mask), key);
+-    if (unnorm_mask & ~depth_unnorm_mask) key = fnv1a(unnorm_dim, sizeof(unnorm_dim), key);
++    if (unnorm_mask & ~depth_unnorm_mask)
++        key = ld_hash_sparse_texture_rows(unnorm_dim, sizeof unnorm_dim[0], unnorm_mask & ~depth_unnorm_mask, key);
+     if (depth_unnorm_mask) {
+         const u32 tag = 0x314E5544u; /* DUN1: dynamic depth texel scale */
+         key = fnv1a(&tag, sizeof tag, key);
+diff --git a/libs/video/tests/generate_render_state_fixture.py b/libs/video/tests/generate_render_state_fixture.py
+index 087dc5db..51e79b65 100644
+--- a/libs/video/tests/generate_render_state_fixture.py
++++ b/libs/video/tests/generate_render_state_fixture.py
+@@ -30,7 +30,7 @@ def extract_function(name):
+     return text[found.start():last]
+ 
+ for name in ("gcm_cmp", "gcm_blend_factor", "gcm_blend_op", "gcm_stencil_op",
+-             "apply_render_state", "fnv1a", "ld_hash_native_alpha_factor", "ld_blend_constant_rgb", "ld_hash_structural_render_state"):
++             "apply_render_state", "fnv1a", "ld_hash_sparse_texture_rows", "ld_hash_native_alpha_factor", "ld_blend_constant_rgb", "ld_hash_structural_render_state"):
+     parts.append(extract_function(name))
+ (destination / "render_state_fixture.inc").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+ (destination / "state_source_sha256.txt").write_text(hashlib.sha256(source.read_bytes()).hexdigest() + "\n")
+diff --git a/libs/video/tests/test_live_mrt_state_cpu.c b/libs/video/tests/test_live_mrt_state_cpu.c
+index 8fb1db0b..12cb88ac 100644
+--- a/libs/video/tests/test_live_mrt_state_cpu.c
++++ b/libs/video/tests/test_live_mrt_state_cpu.c
+@@ -194,6 +194,66 @@ static int check_masked_clears(void)
+     return 0;
+ }
+ 
++static int check_sparse_texture_hash(void)
++{
++    const unsigned before=checks;
++    for (u32 mask=0;mask<=0xffffu;++mask) {
++        u32 dims[16][3]={{0}};
++        u32 shadow[16]={0};
++        for (u32 u=0;u<16;++u) if (mask&(1u<<u)) {
++            for (u32 lane=0;lane<3;++lane) dims[u][lane]=next();
++            shadow[u]=next();
++        }
++        const u64 seed=((u64)next()<<32)|next();
++        CHECK(fnv1a(dims,sizeof dims,seed)==ld_hash_sparse_texture_rows(dims,sizeof dims[0],mask,seed));
++        CHECK(fnv1a(shadow,sizeof shadow,seed)==ld_hash_sparse_texture_rows(shadow,sizeof shadow[0],mask,seed));
++    }
++    printf("Sparse texture PSO hash equivalence: %u checks PASS\n",checks-before);
++    return 0;
++}
++
++static u32 hash_bench_rows[4096][16][3];
++static u32 hash_bench_masks[4096];
++static volatile u64 hash_sink;
++static double measure_texture_hash(int fast)
++{
++    const u32 iterations=500000u;
++    u64 sum=0;
++    const clock_t start=clock();
++    for (u32 i=0;i<iterations;++i) {
++        const u32 p=i&4095u;
++        const u64 seed=(u64)i*2654435761u;
++        const u64 h=fast ? ld_hash_sparse_texture_rows(hash_bench_rows[p],12u,hash_bench_masks[p],seed)
++                         : fnv1a(hash_bench_rows[p],sizeof hash_bench_rows[p],seed);
++        sum+=h;
++    }
++    hash_sink=sum;
++    return (double)(clock()-start)*1e9/CLOCKS_PER_SEC/iterations;
++}
++
++static int benchmark_texture_hash(void)
++{
++    for (u32 units=1;units<=16;units*=2) {
++        memset(hash_bench_rows,0,sizeof hash_bench_rows);
++        for (u32 i=0;i<4096;++i) {
++            u32 mask=0;
++            while ((u32)__builtin_popcount(mask)<units) mask|=1u<<(next()&15u);
++            hash_bench_masks[i]=mask;
++            for (u32 u=0;u<16;++u) if (mask&(1u<<u))
++                for (u32 k=0;k<3;++k) hash_bench_rows[i][u][k]=next();
++        }
++        double old=1e9,fast=1e9;
++        for (u32 trial=0;trial<3;++trial) {
++            const double a=measure_texture_hash(0); const u64 expected=hash_sink;
++            const double b=measure_texture_hash(1); CHECK(expected==hash_sink);
++            if (a<old) old=a;
++            if (b<fast) fast=b;
++        }
++        printf("UN dimension hash %2u units: %.2f -> %.2f ns/key (%.2fx)\n",units,old,fast,old/fast);
++    }
++    return 0;
++}
++
+ int main(int argc, char** argv)
+ {
+     if (check_independent_alpha() || check_masked_clears()) return 1;
+@@ -322,7 +382,8 @@ int main(int argc, char** argv)
+         ld_render_state_canonicalize(&again);
+         CHECK(!memcmp(&again, &canonical, sizeof again));
+     }
+-    if (check_depth_effects()) return 1;
++    if (check_depth_effects() || check_sparse_texture_hash()) return 1;
++    if (argc > 1 && !strcmp(argv[1], "--bench-hash") && benchmark_texture_hash()) return 1;
+     if (argc > 1 && !strcmp(argv[1], "--bench-depth") && benchmark_depth()) return 1;
+     printf("Live D3D12 MRT descriptors and PSO keys: %u checks PASS\n", checks);
+     return 0;
+-- 
+2.56.1
+

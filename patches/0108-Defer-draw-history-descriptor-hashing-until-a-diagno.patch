@@ -1,0 +1,332 @@
+From d6ca8292fe894a340292cee71dadc1db6223f1f2 Mon Sep 17 00:00:00 2001
+From: GT6 research <local@example.invalid>
+Date: Mon, 30 Nov 2026 12:27:43 +0100
+Subject: [PATCH 108/108] Defer draw-history descriptor hashing until a
+ diagnostic dump and test AA routing
+
+---
+ libs/video/rsx_live_draw.c                    | 91 ++++++++++++-------
+ ...enerate_draw_descriptor_history_fixture.py | 23 +++++
+ .../tests/test_draw_descriptor_history.c      | 81 +++++++++++++++++
+ libs/video/tests/test_present_aa_plan.c       | 38 ++++++++
+ 4 files changed, 201 insertions(+), 32 deletions(-)
+ create mode 100644 libs/video/tests/generate_draw_descriptor_history_fixture.py
+ create mode 100644 libs/video/tests/test_draw_descriptor_history.c
+ create mode 100644 libs/video/tests/test_present_aa_plan.c
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index f87733d..42bc5e2 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1102,7 +1102,12 @@ static void ld_layout_plan_get(u32 mask, rsx_vertex_layout_plan* out)
+ typedef struct {
+     u64 serial;
+     u64 pso_key;
+-    u64 descriptor_signature;
++    /* Preserve the descriptor identity inputs, computing the signature only
++     * when DRED actually prints these last 128 draws. */
++    u32 srv_slots[SRV_TABLE_SIZE];
++    u32 sampler_slots[SMP_TABLE_SIZE];
++    u32 vertex_slots[SRV_TABLE_SIZE];
++    int fast_signature, have_vertex_table;
+     u32 frame;
+     u32 vp_start, vp_instrs;
+     u32 fp_location, fp_offset, fp_size, fp_control;
+@@ -1112,6 +1117,18 @@ typedef struct {
+     u32 srv_ring_used, sampler_ring_used, cb_used, vb_used;
+ } ld_recent_draw;
+ 
++static inline void ld_recent_capture_descriptors(ld_recent_draw* draw,
++    const u32 srv[SRV_TABLE_SIZE], const u32 sampler[SMP_TABLE_SIZE],
++    const u32 vertex[SRV_TABLE_SIZE], int have_vertex_table, int fast_signature)
++{
++    draw->fast_signature = fast_signature;
++    draw->have_vertex_table = have_vertex_table;
++    memcpy(draw->srv_slots, srv, sizeof(draw->srv_slots));
++    memcpy(draw->sampler_slots, sampler, sizeof(draw->sampler_slots));
++    if (have_vertex_table)
++        memcpy(draw->vertex_slots, vertex, sizeof(draw->vertex_slots));
++}
++
+ static ld_recent_draw g_ld_recent_draws[LD_RECENT_DRAW_CAP];
+ static u64 g_ld_recent_draw_total = 0;
+ 
+@@ -1443,6 +1460,8 @@ static void ld_drain_info_queue(const char* where)
+         g_ld_info_queue->lpVtbl->ClearStoredMessages(g_ld_info_queue);
+ }
+ 
++static u64 ld_recent_draw_descriptor_signature(const ld_recent_draw* draw);
++
+ static void ld_dump_recent_draws(void)
+ {
+     const u64 first =
+@@ -1472,7 +1491,7 @@ static void ld_dump_recent_draws(void)
+                 draw->vtex_mask, draw->txl_mask, draw->primitive,
+                 draw->vertices, draw->target, draw->zslot,
+                 draw->clip_x, draw->clip_y, draw->clip_w, draw->clip_h,
+-                (unsigned long long)draw->descriptor_signature,
++                (unsigned long long)ld_recent_draw_descriptor_signature(draw),
+                 draw->srv_ring_used, draw->sampler_ring_used,
+                 draw->cb_used, draw->vb_used);
+     }
+@@ -12223,6 +12242,37 @@ static u64 ld_vr_mix(u64 h, u64 v)
+     return h ^ (h >> 29);
+ }
+ 
++static u64 ld_recent_draw_descriptor_signature(const ld_recent_draw* draw)
++{
++    u64 descriptor_signature;
++    if (draw->fast_signature) {
++        /* Preserve both historical signature algorithms, according to the captured AB mode. */
++        descriptor_signature = 0x9E3779B97F4A7C15ull;
++        for (u32 k = 0; k + 1u < SRV_TABLE_SIZE; k += 2u)
++            descriptor_signature = ld_vr_mix(descriptor_signature, ((u64)draw->srv_slots[k] << 32) | draw->srv_slots[k + 1u]);
++        if (SRV_TABLE_SIZE & 1u) descriptor_signature = ld_vr_mix(descriptor_signature, draw->srv_slots[SRV_TABLE_SIZE - 1u]);
++        for (u32 k = 0; k + 1u < SMP_TABLE_SIZE; k += 2u)
++            descriptor_signature = ld_vr_mix(descriptor_signature, ((u64)draw->sampler_slots[k] << 32) | draw->sampler_slots[k + 1u]);
++        if (SMP_TABLE_SIZE & 1u) descriptor_signature = ld_vr_mix(descriptor_signature, draw->sampler_slots[SMP_TABLE_SIZE - 1u]);
++        if (draw->have_vertex_table) {
++            descriptor_signature = ld_vr_mix(descriptor_signature, 0x7E87AB1E00000000ull);
++            for (u32 k = 0; k + 1u < SRV_TABLE_SIZE; k += 2u)
++                descriptor_signature = ld_vr_mix(descriptor_signature, ((u64)draw->vertex_slots[k] << 32) | draw->vertex_slots[k + 1u]);
++            if (SRV_TABLE_SIZE & 1u) descriptor_signature = ld_vr_mix(descriptor_signature, draw->vertex_slots[SRV_TABLE_SIZE - 1u]);
++        }
++    } else {
++        descriptor_signature =
++            fnv1a(draw->srv_slots, sizeof(draw->srv_slots), 1469598103934665603ull);
++        descriptor_signature =
++            fnv1a(draw->sampler_slots, sizeof(draw->sampler_slots), descriptor_signature);
++        if (draw->have_vertex_table)
++            descriptor_signature =
++                fnv1a(draw->vertex_slots, sizeof(draw->vertex_slots), descriptor_signature);
++    }
++
++    return descriptor_signature;
++}
++
+ static u64 ld_vr_bytes(u64 h, const u8* p, size_t n)
+ {
+     size_t i = 0;
+@@ -16825,33 +16875,6 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     D3D12_GPU_DESCRIPTOR_HANDLE vtex_table = {0};
+     if (have_vertex_table)
+         vtex_table = srv_table(vtex_slots);
+-    u64 descriptor_signature;
+-    if (g_ld_fast_ab) {
+-        /* [GT6 0051] by words: the signature only says whether two draws of this run bind the same tables, and
+-         * the three arrays (about 150 bytes) were hashed a byte at a time for every draw */
+-        descriptor_signature = 0x9E3779B97F4A7C15ull;
+-        for (u32 k = 0; k + 1u < SRV_TABLE_SIZE; k += 2u)
+-            descriptor_signature = ld_vr_mix(descriptor_signature, ((u64)slots[k] << 32) | slots[k + 1u]);
+-        if (SRV_TABLE_SIZE & 1u) descriptor_signature = ld_vr_mix(descriptor_signature, slots[SRV_TABLE_SIZE - 1u]);
+-        for (u32 k = 0; k + 1u < SMP_TABLE_SIZE; k += 2u)
+-            descriptor_signature = ld_vr_mix(descriptor_signature, ((u64)smp_slots[k] << 32) | smp_slots[k + 1u]);
+-        if (SMP_TABLE_SIZE & 1u) descriptor_signature = ld_vr_mix(descriptor_signature, smp_slots[SMP_TABLE_SIZE - 1u]);
+-        if (have_vertex_table) {
+-            descriptor_signature = ld_vr_mix(descriptor_signature, 0x7E87AB1E00000000ull);
+-            for (u32 k = 0; k + 1u < SRV_TABLE_SIZE; k += 2u)
+-                descriptor_signature = ld_vr_mix(descriptor_signature, ((u64)vtex_slots[k] << 32) | vtex_slots[k + 1u]);
+-            if (SRV_TABLE_SIZE & 1u) descriptor_signature = ld_vr_mix(descriptor_signature, vtex_slots[SRV_TABLE_SIZE - 1u]);
+-        }
+-    } else {
+-        descriptor_signature =
+-            fnv1a(slots, sizeof(slots), 1469598103934665603ull);
+-        descriptor_signature =
+-            fnv1a(smp_slots, sizeof(smp_slots), descriptor_signature);
+-        if (have_vertex_table)
+-            descriptor_signature =
+-                fnv1a(vtex_slots, sizeof(vtex_slots), descriptor_signature);
+-    }
+-
+     const float W = sf.clip_w ? (float)sf.clip_w : (float)g.width;
+     const float H = sf.clip_h ? (float)sf.clip_h : (float)g.height;
+     /* The guest viewport is in pixels; an antialiased surface's clip is in
+@@ -17019,11 +17042,14 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         const u64 serial = ++g_ld_recent_draw_total;
+         ld_recent_draw* draw =
+             &g_ld_recent_draws[(serial - 1u) & (LD_RECENT_DRAW_CAP - 1u)];
+-        memset(draw, 0, sizeof(*draw));
+-        draw->serial = serial;
++        /* Every field that the dump reads is assigned here. Vertex slots
++         * are read only if have_vertex_table is true. Avoid clearing the
++         * larger record and hashing any descriptor inputs on the hot path. */
++        draw->serial = 0;
+         draw->frame = g_ld_frames;
+         draw->pso_key = g_ld_current_pso.key;
+-        draw->descriptor_signature = descriptor_signature;
++        ld_recent_capture_descriptors(draw, slots, smp_slots, vtex_slots,
++                                      have_vertex_table, g_ld_fast_ab);
+         draw->vp_start = g_ld_current_pso.vp_start;
+         draw->vp_instrs = g_ld_current_pso.vp_instrs;
+         draw->fp_location = g_ld_current_pso.fp_location;
+@@ -17046,6 +17072,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         draw->sampler_ring_used = g.smp_ring_used;
+         draw->cb_used = g.cb_used;
+         draw->vb_used = g.vb_used;
++        draw->serial = serial;
+     }
+     if (indexed) {
+         D3D12_INDEX_BUFFER_VIEW ibv;
+diff --git a/libs/video/tests/generate_draw_descriptor_history_fixture.py b/libs/video/tests/generate_draw_descriptor_history_fixture.py
+new file mode 100644
+index 0000000..498f47d
+--- /dev/null
++++ b/libs/video/tests/generate_draw_descriptor_history_fixture.py
+@@ -0,0 +1,23 @@
++"""Extract current diagnostic capture and hash from the production draw path."""
++import re
++import sys
++from pathlib import Path
++
++src = (Path(__file__).resolve().parents[1] / "rsx_live_draw.c").read_text()
++dest = Path(sys.argv[1])
++dest.mkdir(parents=True, exist_ok=True)
++
++end = src.index("} ld_recent_draw;") + len("} ld_recent_draw;")
++start = src.rfind("typedef struct {", 0, end)
++pieces = [src[start:end]]
++for name in ("fnv1a", "ld_vr_mix", "ld_recent_capture_descriptors", "ld_recent_draw_descriptor_signature"):
++    match = re.search(r"^static [^\n]+\b" + name + r"\([^;]*?\)\s*\{", src, re.M)
++    if not match:
++        raise ValueError(name)
++    depth, end = 1, match.end()
++    while depth:
++        depth += (src[end] == "{") - (src[end] == "}")
++        end += 1
++    pieces.append(src[match.start():end])
++(dest / "draw_descriptor_history.inc").write_text("\n\n".join(pieces) + "\n")
++assert src.count("ld_recent_draw_descriptor_signature(draw)") == 1
+diff --git a/libs/video/tests/test_draw_descriptor_history.c b/libs/video/tests/test_draw_descriptor_history.c
+new file mode 100644
+index 0000000..3614917
+--- /dev/null
++++ b/libs/video/tests/test_draw_descriptor_history.c
+@@ -0,0 +1,81 @@
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include <string.h>
++#include <time.h>
++
++typedef uint8_t u8;
++typedef uint32_t u32;
++typedef uint64_t u64;
++#define SRV_TABLE_SIZE 16u
++#define SMP_TABLE_SIZE 16u
++#include "draw_descriptor_history.inc"
++
++/* Independent per-draw hash reference, matching the old direct calculation. */
++static u64 old_hash(const u32 data[3][16], int vertex, int fast)
++{
++    u64 h=fast?0x9E3779B97F4A7C15ull:1469598103934665603ull;
++    for (u32 t=0;t<(vertex?3u:2u);++t) {
++        if (fast) {
++            if (t==2) h=ld_vr_mix(h,0x7E87AB1E00000000ull);
++            for (u32 i=0;i<16;i+=2) h=ld_vr_mix(h,((u64)data[t][i]<<32)|data[t][i+1]);
++        } else h=fnv1a(data[t],16*sizeof(u32),h);
++    }
++    return h;
++}
++
++static u32 rng=0xabcdef01;
++static u32 random_u32(void)
++{ rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; return rng; }
++
++static ld_recent_draw ring[128];
++static u64 old_ring[128];
++static u32 data[64][3][16];
++static double now(void)
++{ struct timespec t; clock_gettime(CLOCK_MONOTONIC,&t); return t.tv_sec+t.tv_nsec/1e9; }
++
++static double bench(int fast,int defer)
++{
++    const u32 iterations=1000000;
++    double start=now();
++    for (u32 i=0;i<iterations;++i) {
++        const u32 (*d)[16]=data[i%64];
++        const int vertex=i&1;
++        if (defer)
++            ld_recent_capture_descriptors(&ring[i%128],d[0],d[1],d[2],vertex,fast);
++        else old_ring[i%128]=old_hash(d,vertex,fast);
++        /* Prevent removal of the circular writes while timing the normal path. */
++        __asm__ __volatile__("" : : "g"(ring), "g"(old_ring) : "memory");
++    }
++    return (now()-start)*1e9/iterations;
++}
++int main(void)
++{
++    unsigned checks=0;
++    for (unsigned j=0;j<64;++j)
++        for (unsigned t=0;t<3;++t)
++            for (unsigned i=0;i<16;++i) data[j][t][i]=random_u32();
++    for (unsigned i=0;i<100000;++i) {
++        u32 stream[3][16];
++        for (unsigned t=0;t<3;++t)
++            for (unsigned j=0;j<16;++j) stream[t][j]=random_u32();
++        const int fast=i&1, vertex=(i>>1)&1;
++        u64 reference=old_hash(stream,vertex,fast);
++        ld_recent_draw* d=&ring[i%128];
++        ld_recent_capture_descriptors(d,stream[0],stream[1],stream[2],vertex,fast);
++        memset(stream,0,sizeof stream);
++        if (ld_recent_draw_descriptor_signature(d)!=reference) return 1;
++        ++checks;
++    }
++    for (int fast=0;fast<=1;++fast) {
++        double a=bench(fast,0),b=bench(fast,1);
++        for (unsigned j=0;j<128;++j) {
++            if (old_ring[j]!=ld_recent_draw_descriptor_signature(&ring[j])) return 1;
++            ++checks;
++        }
++        printf("Descriptor history %s: %.1f -> %.1f ns/record (%.2fx)\n",
++               fast?"word hash":"FNV",a,b,a/b);
++    }
++    printf("Deferred diagnostic hash: %u checks PASS, record %zu B\n",checks,sizeof(ld_recent_draw));
++    return 0;
++}
+diff --git a/libs/video/tests/test_present_aa_plan.c b/libs/video/tests/test_present_aa_plan.c
+new file mode 100644
+index 0000000..1be60e1
+--- /dev/null
++++ b/libs/video/tests/test_present_aa_plan.c
+@@ -0,0 +1,38 @@
++#include "../rsx_present_aa_plan.h"
++#include <stdio.h>
++#include <stdlib.h>
++
++static unsigned checks;
++#define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n",__LINE__,#x); return 1; } } while (0)
++
++int main(void)
++{
++    rsx_present_aa_history h={0};
++    const uint32_t sizes[][2]={{1280,720},{1920,1080},{2560,1440},{3840,2160}};
++    for (unsigned i=0;i<sizeof sizes/sizeof sizes[0];++i) {
++        const uint32_t w=sizes[i][0], y=sizes[i][1];
++        h=(rsx_present_aa_history){0};
++        CHECK(rsx_present_aa_direct(&h,0,w,y,w,y,w,y,1));
++        CHECK(rsx_present_aa_direct(&h,0,w+32,y+64,w,y,w,y,1));
++        CHECK(!rsx_present_aa_direct(&h,0,w-1,y,w,y,w,y,1));
++        CHECK(!rsx_present_aa_direct(&h,0,w,y,w,y+1,w,y+1,1));
++        CHECK(!rsx_present_aa_direct(&h,0,w,y,w,y,w+1,y,1));
++        CHECK(!rsx_present_aa_direct(&h,0,w,y,w,y,w,y-1,1));
++        CHECK(!rsx_present_aa_direct(&h,0,w,y,w,y,w,y,0));
++        CHECK(!rsx_present_aa_direct(&h,0,w,y,0,0,w,y,1));
++        rsx_present_aa_note_direct(&h,0);
++        /* The next unchanged present can use legacy once, and then copy only. */
++        CHECK(!rsx_present_aa_direct(&h,0,w,y,w,y,w,y,1));
++        CHECK(!rsx_present_aa_already_filtered(&h,0));
++        rsx_present_aa_note_legacy(&h,1);
++        CHECK(rsx_present_aa_already_filtered(&h,1));
++        CHECK(!rsx_present_aa_direct(&h,1,w,y,w,y,w,y,1));
++        CHECK(rsx_present_aa_direct(&h,2,w,y,w,y,w,y,1));
++        h=(rsx_present_aa_history){0}; /* replacement/reset */
++        CHECK(rsx_present_aa_direct(&h,1,w,y,w,y,w,y,1));
++    }
++    /* Normal native-size flip versus an actual scale to a larger window. */
++    CHECK(!rsx_present_aa_direct(&h,4,1440,1080,1440,1080,1920,1080,1));
++    printf("Exact-size AA routing: %u checks PASS\n",checks);
++    return 0;
++}
+-- 
+2.56.1
+

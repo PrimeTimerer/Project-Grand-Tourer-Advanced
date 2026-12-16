@@ -1,0 +1,432 @@
+From 7ada70ae2d3ef4a3de09b390bdc726190eed87cf Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Tue, 1 Dec 2026 02:10:35 +0100
+Subject: [PATCH] Reuse immutable D3D12 heap and upload buffer base addresses
+
+---
+ libs/video/rsx_live_addresses.h             | 41 +++++++++++
+ libs/video/rsx_live_draw.c                  | 52 +++++++-------
+ libs/video/tests/test_live_descriptor_cpu.c | 80 +++++++++++++++++++--
+ libs/video/tests/test_live_lookup_cpu.c     |  2 +
+ 4 files changed, 141 insertions(+), 34 deletions(-)
+ create mode 100644 libs/video/rsx_live_addresses.h
+
+diff --git a/libs/video/rsx_live_addresses.h b/libs/video/rsx_live_addresses.h
+new file mode 100644
+index 00000000..1fab1b67
+--- /dev/null
++++ b/libs/video/rsx_live_addresses.h
+@@ -0,0 +1,41 @@
++#ifndef RSX_LIVE_ADDRESSES_H
++#define RSX_LIVE_ADDRESSES_H
++
++/* D3D12 descriptor heaps and committed buffer resources keep their start
++ * addresses for their entire lifetime. The live renderer holds its context
++ * heaps and rings until shutdown. Cache by owner so context rotation and
++ * extra sampler heaps naturally refresh only the affected addresses. */
++typedef struct {
++    ID3D12DescriptorHeap* owner;
++    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
++    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
++} rsx_live_heap_address;
++
++static inline const rsx_live_heap_address* rsx_live_heap_start(
++    rsx_live_heap_address* cache, ID3D12DescriptorHeap* heap, int visible)
++{
++    if (cache->owner != heap) {
++        heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(heap, &cache->cpu);
++        if (visible)
++            heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(heap, &cache->gpu);
++        cache->owner = heap;
++    }
++    return cache;
++}
++
++typedef struct {
++    ID3D12Resource* owner;
++    D3D12_GPU_VIRTUAL_ADDRESS va;
++} rsx_live_buffer_address;
++
++static inline D3D12_GPU_VIRTUAL_ADDRESS rsx_live_buffer_start(
++    rsx_live_buffer_address* cache, ID3D12Resource* resource)
++{
++    if (cache->owner != resource) {
++        cache->va = resource->lpVtbl->GetGPUVirtualAddress(resource);
++        cache->owner = resource;
++    }
++    return cache->va;
++}
++
++#endif
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 40dca7cc..c470a6c5 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -122,6 +122,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include <windows.h>
+ #include <initguid.h>
+ #include <d3d12.h>
++#include "rsx_live_addresses.h"
+ #include <d3d12sdklayers.h>
+ #include <dxgi1_4.h>
+ #include <dxgi1_6.h>   /* [GT6 0106] IDXGIFactory6::EnumAdapterByGpuPreference */
+@@ -472,6 +473,7 @@ typedef struct {
+     ID3D12Resource*            backbuf[LD_SWAP_BUFFERS];
+     ID3D12DescriptorHeap*      rtv_heap;
+     u32                        rtv_step;
++    rsx_live_heap_address      rtv_base;
+ 
+     surface_t                  surfaces[MAX_SURFACES];
+     u32                        n_surfaces;
+@@ -482,6 +484,7 @@ typedef struct {
+ 
+     ID3D12DescriptorHeap*      dsv_heap;
+     u32                        dsv_step;
++    rsx_live_heap_address      dsv_base;
+     ID3D12Resource*            depth;
+     int                        depth_cleared;
+     zdepth_t                   zdepths[MAX_SURFACES];
+@@ -492,6 +495,7 @@ typedef struct {
+ 
+     ID3D12DescriptorHeap*      srv_cpu_heap;
+     ID3D12DescriptorHeap*      srv_heap;
++    rsx_live_heap_address      srv_cpu_base, srv_gpu_base;
+     u32                        srv_step, srv_ring_used;
+     u32                        srv_compute_row, srv_compute_used;
+     rsx_srv_table_memo         srv_memo;
+@@ -532,6 +536,7 @@ typedef struct {
+ 
+     ID3D12DescriptorHeap*      smp_cpu_heap;
+     ID3D12DescriptorHeap*      smp_heap;
++    rsx_live_heap_address      smp_cpu_base, smp_gpu_base;
+     u32                        smp_step, smp_ring_used;
+     u32                        smp_ring_slots[SMP_RING_TABLES][SMP_TABLE_SIZE];
+     rsx_sampler_key_value      smp_keys[SMP_CACHE_SLOTS];
+@@ -549,6 +554,7 @@ typedef struct {
+     shader_blob_cache_t        vs_blobs;
+     shader_blob_cache_t        ps_blobs;
+ 
++    rsx_live_buffer_address    cb_base, ps_cb_base, vb_base, ib_base;
+     ID3D12Resource*            cb;
+     u8*                        cb_mapped;
+     u32                        cb_used;
+@@ -2397,15 +2403,13 @@ static D3D12_SAMPLER_DESC decode_sampler(rsx_sampler_key_value key)
+  * -----------------------------------------------------------------------*/
+ static D3D12_CPU_DESCRIPTOR_HANDLE rtv_handle(u32 idx)
+ {
+-    D3D12_CPU_DESCRIPTOR_HANDLE h;
+-    g.rtv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.rtv_heap, &h);
++    D3D12_CPU_DESCRIPTOR_HANDLE h = rsx_live_heap_start(&g.rtv_base, g.rtv_heap, 0)->cpu;
+     h.ptr += (size_t)idx * g.rtv_step;
+     return h;
+ }
+ static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu(u32 slot)
+ {
+-    D3D12_CPU_DESCRIPTOR_HANDLE h;
+-    g.srv_cpu_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.srv_cpu_heap, &h);
++    D3D12_CPU_DESCRIPTOR_HANDLE h = rsx_live_heap_start(&g.srv_cpu_base, g.srv_cpu_heap, 0)->cpu;
+     h.ptr += (size_t)slot * g.srv_step;
+     return h;
+ }
+@@ -2512,8 +2516,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
+     if (memo_on) {
+         const u32 table = rsx_srv_memo_find(&g.srv_memo, slots);
+         if (table != UINT32_MAX) {
+-            D3D12_GPU_DESCRIPTOR_HANDLE h;
+-            g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, &h);
++            D3D12_GPU_DESCRIPTOR_HANDLE h = rsx_live_heap_start(&g.srv_gpu_base, g.srv_heap, 1)->gpu;
+             h.ptr += (u64)table * SRV_TABLE_SIZE * g.srv_step;
+             return h;
+         }
+@@ -2524,10 +2527,10 @@ static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
+     }
+     const u32 table = g.srv_ring_used++;
+     const u32 base = table * SRV_TABLE_SIZE;
+-    D3D12_CPU_DESCRIPTOR_HANDLE dst;
++    const rsx_live_heap_address* heap = rsx_live_heap_start(&g.srv_gpu_base, g.srv_heap, 1);
++    D3D12_CPU_DESCRIPTOR_HANDLE dst = heap->cpu;
+     D3D12_CPU_DESCRIPTOR_HANDLE src[SRV_TABLE_SIZE];
+     const UINT dst_size = SRV_TABLE_SIZE;
+-    g.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.srv_heap, &dst);
+     dst.ptr += (size_t)base * g.srv_step;
+     /* One immutable heap base for this copy; slot selection is unchanged. */
+     const D3D12_CPU_DESCRIPTOR_HANDLE src_base = srv_cpu(0);
+@@ -2536,8 +2539,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
+     LDD_CopyDescriptors(1, &dst, &dst_size, SRV_TABLE_SIZE, src, NULL,
+         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     if (memo_on) rsx_srv_memo_store(&g.srv_memo, slots, table);
+-    D3D12_GPU_DESCRIPTOR_HANDLE h;
+-    g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, &h);
++    D3D12_GPU_DESCRIPTOR_HANDLE h = heap->gpu;
+     h.ptr += (u64)base * g.srv_step;
+     return h;
+ }
+@@ -2566,9 +2568,10 @@ static int srv_compute_alloc(u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* cpu,
+     }
+     const u32 base = g.srv_compute_row * SRV_TABLE_SIZE + g.srv_compute_used;
+     g.srv_compute_used += count;
+-    g.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.srv_heap, cpu);
++    const rsx_live_heap_address* heap = rsx_live_heap_start(&g.srv_gpu_base, g.srv_heap, 1);
++    *cpu = heap->cpu;
+     cpu->ptr += (size_t)base * g.srv_step;
+-    g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, gpu);
++    *gpu = heap->gpu;
+     gpu->ptr += (u64)base * g.srv_step;
+     return 1;
+ }
+@@ -2601,8 +2604,7 @@ static int depth_snapshot_descriptors(
+ }
+ static D3D12_CPU_DESCRIPTOR_HANDLE smp_cpu(u32 slot)
+ {
+-    D3D12_CPU_DESCRIPTOR_HANDLE h;
+-    g.smp_cpu_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.smp_cpu_heap, &h);
++    D3D12_CPU_DESCRIPTOR_HANDLE h = rsx_live_heap_start(&g.smp_cpu_base, g.smp_cpu_heap, 0)->cpu;
+     h.ptr += (size_t)slot * g.smp_step;
+     return h;
+ }
+@@ -2685,9 +2687,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE sampler_table(const u32 slots[SMP_TABLE_SIZE]
+ {
+     { const int i = sampler_table_find(slots);
+       if (i >= 0) {
+-            D3D12_GPU_DESCRIPTOR_HANDLE cached;
+-            g.smp_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(
+-                g.smp_heap, &cached);
++            D3D12_GPU_DESCRIPTOR_HANDLE cached = rsx_live_heap_start(&g.smp_gpu_base, g.smp_heap, 1)->gpu;
+             cached.ptr += (u64)((u32)i * SMP_TABLE_SIZE) * g.smp_step;
+             return cached;
+       }
+@@ -2702,18 +2702,17 @@ static D3D12_GPU_DESCRIPTOR_HANDLE sampler_table(const u32 slots[SMP_TABLE_SIZE]
+     memcpy(g.smp_ring_slots[base / SMP_TABLE_SIZE], slots,
+            sizeof(g.smp_ring_slots[0]));
+     g_smp_tab_last = base / SMP_TABLE_SIZE + 1u;
+-    D3D12_CPU_DESCRIPTOR_HANDLE dst;
++    const rsx_live_heap_address* heap = rsx_live_heap_start(&g.smp_gpu_base, g.smp_heap, 1);
++    D3D12_CPU_DESCRIPTOR_HANDLE dst = heap->cpu;
+     D3D12_CPU_DESCRIPTOR_HANDLE src[SMP_TABLE_SIZE];
+     const UINT dst_size = SMP_TABLE_SIZE;
+-    g.smp_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.smp_heap, &dst);
+     dst.ptr += (size_t)base * g.smp_step;
+     const D3D12_CPU_DESCRIPTOR_HANDLE src_base = smp_cpu(0);
+     for (u32 i = 0; i < SMP_TABLE_SIZE; i++)
+         src[i].ptr = src_base.ptr + (size_t)slots[i] * g.smp_step;
+     LDD_CopyDescriptors(1, &dst, &dst_size, SMP_TABLE_SIZE, src, NULL,
+         D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
+-    D3D12_GPU_DESCRIPTOR_HANDLE h;
+-    g.smp_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.smp_heap, &h);
++    D3D12_GPU_DESCRIPTOR_HANDLE h = heap->gpu;
+     h.ptr += (u64)base * g.smp_step;
+     return h;
+ }
+@@ -8295,8 +8294,7 @@ static int honor_zeta_track(void)
+ 
+ static D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle(u32 slot)
+ {
+-    D3D12_CPU_DESCRIPTOR_HANDLE h;
+-    g.dsv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.dsv_heap, &h);
++    D3D12_CPU_DESCRIPTOR_HANDLE h = rsx_live_heap_start(&g.dsv_base, g.dsv_heap, 0)->cpu;
+     h.ptr += (size_t)slot * g.dsv_step;
+     return h;
+ }
+@@ -17370,10 +17368,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         LDL_SetGraphicsRootSignature(draw_rootsig);
+         g_ls.rs = draw_rootsig;
+     }
+-    LDL_SetGraphicsRootConstantBufferView(0, g.cb->lpVtbl->GetGPUVirtualAddress(g.cb) + g.cb_used);
++    LDL_SetGraphicsRootConstantBufferView(0, rsx_live_buffer_start(&g.cb_base, g.cb) + g.cb_used);
+     if (ld_fp_constants_buffered())
+         LDL_SetGraphicsRootConstantBufferView(4,
+-            g.ps_cb->lpVtbl->GetGPUVirtualAddress(g.ps_cb) +
++            rsx_live_buffer_start(&g.ps_cb_base, g.ps_cb) +
+                 ps_cb_offset);
+     LDL_SetGraphicsRootDescriptorTable(1, table);
+     LDL_SetGraphicsRootDescriptorTable(2, stbl);
+@@ -17471,7 +17469,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+       } }
+ 
+     D3D12_VERTEX_BUFFER_VIEW vbv;
+-    vbv.BufferLocation = g.vb->lpVtbl->GetGPUVirtualAddress(g.vb) + g.vb_used;
++    vbv.BufferLocation = rsx_live_buffer_start(&g.vb_base, g.vb) + g.vb_used;
+     vbv.StrideInBytes = vertex_stride;
+     vbv.SizeInBytes = (u32)draw_vb_bytes;
+     if (vs_on == 1) {                /* the slab itself: element `lo` of the block is vertex 0 */
+@@ -17528,7 +17526,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     if (indexed) {
+         D3D12_INDEX_BUFFER_VIEW ibv;
+         ibv.BufferLocation =
+-            g.ib->lpVtbl->GetGPUVirtualAddress(g.ib) + g.ib_used;
++            rsx_live_buffer_start(&g.ib_base, g.ib) + g.ib_used;
+         ibv.SizeInBytes = (u32)draw_ib_bytes;
+         ibv.Format = DXGI_FORMAT_R32_UINT;
+         LDL_IASetIndexBuffer(&ibv);
+diff --git a/libs/video/tests/test_live_descriptor_cpu.c b/libs/video/tests/test_live_descriptor_cpu.c
+index b29399b0..1d75eaf8 100644
+--- a/libs/video/tests/test_live_descriptor_cpu.c
++++ b/libs/video/tests/test_live_descriptor_cpu.c
+@@ -18,6 +18,7 @@
+ #include "../rsx_srv_table_memo.h"
+ #include "../rsx_texture_typed.h"
+ #include "live_unit_view_type.inc"
++#include "../rsx_live_addresses.h"
+ 
+ #define TEX_FMT_UNNORM 0x40u
+ #define TEX_FMT_LINEAR 0x20u
+@@ -43,6 +44,7 @@
+ 
+ static struct {
+     ID3D12DescriptorHeap *srv_cpu_heap, *srv_heap, *smp_cpu_heap, *smp_heap;
++    rsx_live_heap_address srv_cpu_base, srv_gpu_base, smp_cpu_base, smp_gpu_base;
+     u32 srv_step, srv_ring_used, smp_step, smp_ring_used, n_samplers;
+     rsx_srv_table_memo srv_memo;
+     ld_unit_view_t depth_views[16];
+@@ -63,11 +65,19 @@ static int border_on = 1;
+ #define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
+ static int ld_border_color_on(void) { return border_on; }
+ 
+-static ID3D12DescriptorHeap srv_cpu_heap, srv_gpu_heap, smp_cpu_heap, smp_gpu_heap;
++static ID3D12DescriptorHeap srv_cpu_heap, srv_gpu_heap, smp_cpu_heap, smp_gpu_heap, alternate_heap, alternate_smp;
++static u32 cpu_getters, gpu_getters, buffer_getters;
++#define ALT_CPU_BASE (GPU_SRV_CPU_BASE + 4096u)
++#define ALT_GPU_BASE (GPU_SRV_BASE + 4096u)
++#define ALT_SMP_CPU_BASE (GPU_SMP_CPU_BASE + 4096u)
++#define ALT_SMP_GPU_BASE (GPU_SMP_BASE + 4096u)
+ static D3D12_CPU_DESCRIPTOR_HANDLE* STDMETHODCALLTYPE cpu_start(
+     ID3D12DescriptorHeap* self, D3D12_CPU_DESCRIPTOR_HANDLE* out)
+ {
+-    if (self == &srv_cpu_heap) out->ptr = CPU_SRV_BASE;
++    ++cpu_getters;
++    if (self == &alternate_heap) out->ptr = ALT_CPU_BASE;
++    else if (self == &alternate_smp) out->ptr = ALT_SMP_CPU_BASE;
++    else if (self == &srv_cpu_heap) out->ptr = CPU_SRV_BASE;
+     else if (self == &srv_gpu_heap) out->ptr = GPU_SRV_CPU_BASE;
+     else if (self == &smp_cpu_heap) out->ptr = CPU_SMP_BASE;
+     else { CHECK(self == &smp_gpu_heap); out->ptr = GPU_SMP_CPU_BASE; }
+@@ -76,8 +86,10 @@ static D3D12_CPU_DESCRIPTOR_HANDLE* STDMETHODCALLTYPE cpu_start(
+ static D3D12_GPU_DESCRIPTOR_HANDLE* STDMETHODCALLTYPE gpu_start(
+     ID3D12DescriptorHeap* self, D3D12_GPU_DESCRIPTOR_HANDLE* out)
+ {
+-    CHECK(self == &srv_gpu_heap || self == &smp_gpu_heap);
+-    out->ptr = self == &srv_gpu_heap ? GPU_SRV_BASE : GPU_SMP_BASE;
++    ++gpu_getters;
++    CHECK(self == &srv_gpu_heap || self == &smp_gpu_heap || self == &alternate_heap || self == &alternate_smp);
++    out->ptr = self == &alternate_smp ? ALT_SMP_GPU_BASE : self == &alternate_heap ? ALT_GPU_BASE :
++        self == &srv_gpu_heap ? GPU_SRV_BASE : GPU_SMP_BASE;
+     return out;
+ }
+ static ID3D12DescriptorHeapVtbl heap_vtbl = {
+@@ -85,7 +97,7 @@ static ID3D12DescriptorHeapVtbl heap_vtbl = {
+     .GetGPUDescriptorHandleForHeapStart = gpu_start
+ };
+ static ID3D12DescriptorHeap srv_cpu_heap = { &heap_vtbl }, srv_gpu_heap = { &heap_vtbl },
+-    smp_cpu_heap = { &heap_vtbl }, smp_gpu_heap = { &heap_vtbl };
++    smp_cpu_heap = { &heap_vtbl }, smp_gpu_heap = { &heap_vtbl }, alternate_heap = { &heap_vtbl }, alternate_smp = { &heap_vtbl };
+ 
+ static void LDD_CreateSampler(const D3D12_SAMPLER_DESC* sd, D3D12_CPU_DESCRIPTOR_HANDLE h)
+ {
+@@ -99,7 +111,7 @@ static void LDD_CopyDescriptors(UINT nd, const D3D12_CPU_DESCRIPTOR_HANDLE* dst,
+ {
+     CHECK(nd == 1 && (ns == 16 || ns == 2 || ns == 3) && sizes[0] == ns && !source_sizes);
+     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+-        size_t base = dst->ptr - GPU_SMP_CPU_BASE;
++        size_t base = dst->ptr - (g.smp_heap==&alternate_smp ? ALT_SMP_CPU_BASE : GPU_SMP_CPU_BASE);
+         CHECK(base + ns <= sizeof smp_gpu_slots / sizeof smp_gpu_slots[0]);
+         for (u32 i = 0; i < ns; ++i) {
+             CHECK(src[i].ptr >= CPU_SMP_BASE && src[i].ptr < CPU_SMP_BASE + SMP_TRANSIENT_BASE + SMP_TABLE_SIZE);
+@@ -108,7 +120,7 @@ static void LDD_CopyDescriptors(UINT nd, const D3D12_CPU_DESCRIPTOR_HANDLE* dst,
+         ++smp_copies;
+     } else {
+         CHECK(type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-        size_t base = dst->ptr - GPU_SRV_CPU_BASE;
++        size_t base = dst->ptr - (g.srv_heap==&alternate_heap ? ALT_CPU_BASE : GPU_SRV_CPU_BASE);
+         CHECK(base + ns <= sizeof srv_gpu_slots / sizeof srv_gpu_slots[0]);
+         for (u32 i = 0; i < ns; ++i) {
+             CHECK(src[i].ptr >= CPU_SRV_BASE && src[i].ptr < CPU_SRV_BASE + CPU_SRV_SLOTS);
+@@ -530,6 +542,59 @@ static void test_compute_descriptors(void)
+     CHECK(srv_compute_alloc(2,&cpu,&gpu) && gpu.ptr==GPU_SRV_BASE);
+     printf("Disjoint compute/graphics descriptors and reservation: %u checks PASS\n",checks-before);
+ }
++static ID3D12Resource buffer_a, buffer_b;
++static D3D12_GPU_VIRTUAL_ADDRESS STDMETHODCALLTYPE buffer_start(ID3D12Resource* self)
++{
++    ++buffer_getters;
++    return self == &buffer_a ? 0x100000u : 0x200000u;
++}
++static ID3D12ResourceVtbl buffer_vtbl = { .GetGPUVirtualAddress = buffer_start };
++static ID3D12Resource buffer_a={&buffer_vtbl}, buffer_b={&buffer_vtbl};
++
++static void test_address_memo(void)
++{
++    const u32 before=checks;
++    u32 cpu=cpu_getters, gpu=gpu_getters;
++    const u32 slots[16]={0};
++    ld_srv_ring_reset();
++    g.srv_heap=&alternate_heap;
++    CHECK(srv_table(slots).ptr==ALT_GPU_BASE);
++    CHECK(cpu_getters==cpu+1 && gpu_getters==gpu+1);
++    ld_srv_ring_reset();
++    g.srv_heap=&srv_gpu_heap;
++    CHECK(srv_table(slots).ptr==GPU_SRV_BASE);
++    CHECK(cpu_getters==cpu+2 && gpu_getters==gpu+2);
++    /* Even with descriptor ring recycling, same live heap's start is fixed. */
++    cpu=cpu_getters; gpu=gpu_getters;
++    for (u32 j=0;j<1000;++j) {
++        ld_srv_ring_reset();
++        CHECK(srv_table(slots).ptr==GPU_SRV_BASE);
++    }
++    CHECK(cpu_getters==cpu && gpu_getters==gpu);
++    g.smp_ring_used=0; g.smp_heap=&alternate_smp;
++    CHECK(sampler_table(slots).ptr==ALT_SMP_GPU_BASE);
++    CHECK(cpu_getters==cpu+1 && gpu_getters==gpu+1);
++    g.smp_ring_used=0; g.smp_heap=&smp_gpu_heap;
++    CHECK(sampler_table(slots).ptr==GPU_SMP_BASE);
++    CHECK(cpu_getters==cpu+2 && gpu_getters==gpu+2);
++    cpu=cpu_getters; gpu=gpu_getters;
++    for (u32 j=0;j<1000;++j) CHECK(sampler_table(slots).ptr==GPU_SMP_BASE);
++    CHECK(cpu_getters==cpu && gpu_getters==gpu);
++    rsx_live_heap_address cpu_only={0};
++    CHECK(rsx_live_heap_start(&cpu_only,&srv_cpu_heap,0)->cpu.ptr==CPU_SRV_BASE);
++    CHECK(cpu_getters==cpu+1 && gpu_getters==gpu);
++    memset(&cpu_only,0,sizeof cpu_only);
++    CHECK(rsx_live_heap_start(&cpu_only,&srv_cpu_heap,0)->cpu.ptr==CPU_SRV_BASE);
++    CHECK(cpu_getters==cpu+2 && gpu_getters==gpu);
++    rsx_live_buffer_address va={0};
++    for (u32 j=0;j<1000;++j) CHECK(rsx_live_buffer_start(&va,&buffer_a)==0x100000u);
++    CHECK(buffer_getters==1);
++    CHECK(rsx_live_buffer_start(&va,&buffer_b)==0x200000u && buffer_getters==2);
++    CHECK(rsx_live_buffer_start(&va,&buffer_a)==0x100000u && buffer_getters==3);
++    memset(&va,0,sizeof va); /* shutdown/reinit: owner identity may be reused */
++    CHECK(rsx_live_buffer_start(&va,&buffer_a)==0x100000u && buffer_getters==4);
++    printf("Heap and buffer address reuse: %u checks PASS; 1000 table copies: 0 base getters after warmup; 1000 buffer addresses: 1 getter\n",checks-before);
++}
+ int main(void)
+ {
+     test_srv();
+@@ -539,5 +604,6 @@ int main(void)
+     test_sampler_lookup();
+     test_depth_views();
+     test_compute_descriptors();
++    test_address_memo();
+     return 0;
+ }
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index fa16c05b..1b323f32 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -22,6 +22,7 @@
+ #include "../rsx_texture_typed.h"
+ #include "ps3emu/log_first.h"
+ #include "../rsx_present_aa_plan.h"
++#include "../rsx_live_addresses.h"
+ #include "live_lookup_types.inc"
+ 
+ static struct {
+@@ -40,6 +41,7 @@ static struct {
+     ID3D12RootSignature* depth_snapshot_rootsig;
+     ID3D12PipelineState* depth_snapshot_pso;
+     ID3D12DescriptorHeap* srv_heap;
++    rsx_live_heap_address srv_gpu_base;
+     ID3D12DescriptorHeap* smp_heap;
+     u32 srv_step, srv_ring_used;
+     u32 srv_compute_row, srv_compute_used;
+-- 
+2.56.1
+

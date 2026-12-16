@@ -1,0 +1,299 @@
+From 9a5c693bb0c3b7f57e396e1f238a9cb7bd0ab0bf Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Mon, 30 Nov 2026 22:16:57 +0100
+Subject: [PATCH 123/128] Reuse unchanged per-unit depth SRV descriptors across
+ draws
+
+---
+ libs/video/rsx_live_draw.c                    | 76 +++++++++++++++----
+ .../tests/generate_live_descriptor_fixture.py |  6 +-
+ libs/video/tests/test_live_descriptor_cpu.c   | 59 ++++++++++++++
+ libs/video/tests/test_live_lookup_cpu.c       |  1 +
+ 4 files changed, 125 insertions(+), 17 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index ee1bf98e..f83928f2 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -352,6 +352,12 @@ typedef struct {
+     int valid;
+     int resolve_src;   /* surface slot + 1 a scaled blit resolves into this buffer; 0 = none */
+ } display_buffer_t;
++typedef struct {
++    ID3D12Resource* resource;
++    DXGI_FORMAT format;
++    u32 mapping;
++} ld_unit_view_t;
++
+ typedef struct {
+     u32 location, offset;
+     ID3D12Resource* tex;
+@@ -486,6 +492,7 @@ typedef struct {
+     ID3D12DescriptorHeap*      srv_heap;
+     u32                        srv_step, srv_ring_used;
+     rsx_srv_table_memo         srv_memo;
++    ld_unit_view_t             depth_views[16];
+     ID3D12Resource*            white_tex;
+     texcache_t                 textures[MAX_TEXTURES];
+     struct {
+@@ -2426,20 +2433,50 @@ static void srv_write_zdepth(u32 slot, ID3D12Resource* tex)
+     sd.Texture2D.MipLevels = 1;
+     LDD_CreateShaderResourceView(tex, &sd, srv_cpu_write(slot));
+ }
+-static void srv_write_zdepth_view(u32 slot, ID3D12Resource* tex,
+-                                  const rsx_dsp_texture* t)
++/* These CPU slots are private to the fragment texture units and survive
++ * GPU-table ring rotation. Contents change only with resource/format/mapping. */
++static u32 srv_bind_unit_view(u32 unit, ID3D12Resource* tex, DXGI_FORMAT fmt, u32 mapping)
+ {
+-    rsx_typed_texture f;
+-    if (!rsx_typed_depth_snapshot_format(t->format, &f)) {
+-        srv_write_zdepth(slot, tex);
+-        return;
++    static int memo_on = -1;
++    if (memo_on < 0) {
++        const char* e = getenv("LD_DEPTH_VIEW_MEMO");
++        memo_on = !(e && *e == '0');
+     }
++    const u32 slot = SRV_ZDEPTH_VIEW_BASE + unit;
++    ld_unit_view_t* view = &g.depth_views[unit];
++    if (memo_on && view->resource == tex && view->format == fmt &&
++        view->mapping == mapping)
++        return slot;
+     D3D12_SHADER_RESOURCE_VIEW_DESC sd = {0};
+-    sd.Format = f.dxgi;
++    sd.Format = fmt;
+     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+-    sd.Shader4ComponentMapping = rsx_typed_texture_mapping(&f, t->format, t->remap);
++    sd.Shader4ComponentMapping = mapping;
+     sd.Texture2D.MipLevels = 1;
+     LDD_CreateShaderResourceView(tex, &sd, srv_cpu_write(slot));
++    view->resource = tex;
++    view->format = fmt;
++    view->mapping = mapping;
++    return slot;
++}
++
++static void srv_forget_unit_view(ID3D12Resource* tex)
++{
++    for (u32 unit=0; unit<16; ++unit)
++        if (g.depth_views[unit].resource == tex)
++            g.depth_views[unit].resource = NULL;
++}
++
++static u32 srv_write_zdepth_view(u32 unit, ID3D12Resource* tex, const rsx_dsp_texture* t)
++{
++    rsx_typed_texture f;
++    const u32 rgb_depth_alpha_one = D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(
++        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
++        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
++        D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
++        D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
++    const u32 mapping = t && rsx_typed_depth_snapshot_format(t->format, &f)
++        ? rsx_typed_texture_mapping(&f, t->format, t->remap) : rgb_depth_alpha_one;
++    return srv_bind_unit_view(unit, tex, DXGI_FORMAT_R32_FLOAT, mapping);
+ }
+ static void srv_write_depth_source(u32 slot, ID3D12Resource* tex)
+ {
+@@ -3157,6 +3194,15 @@ static void retire_texture(ID3D12Resource* tex)
+     ld_profile_note_ring_highwater();
+ }
+ 
++/* Clear producer memo identity before a resource can be retired and its
++ * COM address reused. Submitted descriptors remain alive until their fence. */
++static void retire_depth_view_resource(ID3D12Resource* tex)
++{
++    if (!tex) return;
++    srv_forget_unit_view(tex);
++    retire_texture(tex);
++}
++
+ /* ---------------------------------------------------------------------------
+  * texture upload (single-level + mip)
+  * -----------------------------------------------------------------------*/
+@@ -8232,7 +8278,7 @@ static void zdepth_grow_snapshot(u32 i, u32 rt_w, u32 rt_h)
+     fprintf(stderr, "[zetatrack] snapshot %u:0x%X grown %ux%u -> %ux%u\n",
+             z->location, z->offset, z->snapshot_w, z->snapshot_h, nw, nh);
+     /* The open command list may still read the old one. */
+-    retire_texture(z->snapshot);
++    retire_depth_view_resource(z->snapshot);
+     z->snapshot = snap;
+     z->snapshot_w = nw;
+     z->snapshot_h = nh;
+@@ -8320,11 +8366,11 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+             old->tex = NULL;
+         }
+         if (old->snapshot) {
+-            retire_texture(old->snapshot);
++            retire_depth_view_resource(old->snapshot);
+             old->snapshot = NULL;
+         }
+         for (u32 k = 0; k < 2; k++) {
+-            if (old->win[k].tex) retire_texture(old->win[k].tex);
++            if (old->win[k].tex) retire_depth_view_resource(old->win[k].tex);
+             memset(&old->win[k], 0, sizeof old->win[k]);
+         }
+         for (u32 k = 0; k < LD_ZS_VIEWS; k++) {
+@@ -8575,7 +8621,7 @@ static ID3D12Resource* zdepth_window(u32 i, const rsx_dsp_texture* t)
+             if (FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COPY_DEST,
+                                                               NULL, &IID_ID3D12Resource, (void**)&tex)))
+                 return z->snapshot;
+-            if (z->win[k].tex) retire_texture(z->win[k].tex);   /* the open list may still read it */
++            if (z->win[k].tex) retire_depth_view_resource(z->win[k].tex);   /* the open list may still read it */
+             z->win[k].tex = tex; z->win[k].w = w; z->win[k].h = h;
+             z->win[k].state = D3D12_RESOURCE_STATE_COPY_DEST;
+             z->win[k].serial = z->snap_serial - 1u;
+@@ -16913,11 +16959,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                     /* Each unit can view the same depth resource with a different
+                      * crossbar. The GPU table captures this CPU descriptor before
+                      * the next draw reuses it; no resource or GPU pass is added. */
+-                    slots[u] = SRV_ZDEPTH_VIEW_BASE + u;
+-                    srv_write_zdepth_view(slots[u], zres, &t);
++                    slots[u] = srv_write_zdepth_view(u, zres, &t);
+                 } else if (zres != g.zdepths[sampled_depth].snapshot) {
+-                    slots[u] = SRV_ZDEPTH_VIEW_BASE + u;
+-                    srv_write_zdepth(slots[u], zres);
++                    slots[u] = srv_write_zdepth_view(u, zres, NULL);
+                 }
+                 g_ld_zdepth_srv_binds++;
+                 int seen = 0;
+diff --git a/libs/video/tests/generate_live_descriptor_fixture.py b/libs/video/tests/generate_live_descriptor_fixture.py
+index 01a1992a..b6150468 100644
+--- a/libs/video/tests/generate_live_descriptor_fixture.py
++++ b/libs/video/tests/generate_live_descriptor_fixture.py
+@@ -18,7 +18,7 @@ def extract(name):
+     return src[match.start():end]
+ 
+ sets = {
+-    "live_srv_fixture.inc": ("srv_cpu", "srv_cpu_write", "ld_srv_ring_reset", "srv_table"),
++    "live_srv_fixture.inc": ("srv_cpu", "srv_cpu_write", "ld_srv_ring_reset", "srv_bind_unit_view", "srv_forget_unit_view", "srv_write_zdepth_view", "srv_table"),
+     "live_sampler_fixture.inc": ("gcm_wrap", "ld_sampler_aniso", "sampler_key", "decode_sampler", "smp_cpu",
+         "sampler_slot", "smp_tab_hash_of", "sampler_table_find", "sampler_table", "sampler_table_needs_flush"),
+     "live_lru_fixture.inc": ("ld_tex_lru_less", "ld_tex_lru_sift", "ld_tex_lru_rebuild",
+@@ -27,6 +27,10 @@ sets = {
+ for filename, names in sets.items():
+     (dest / filename).write_text("\n\n".join(map(extract, names)) + "\n")
+ 
++end = src.index("} ld_unit_view_t;") + len("} ld_unit_view_t;")
++start = src.rfind("typedef struct {", 0, end)
++(dest / "live_unit_view_type.inc").write_text(src[start:end] + "\n")
++
+ # Exact sampled-unit selection and vertex format checks for the CPU fixture.
+ end = src.index("} vertex_texture_format_t;") + len("} vertex_texture_format_t;")
+ start = src.rfind("typedef struct {", 0, end)
+diff --git a/libs/video/tests/test_live_descriptor_cpu.c b/libs/video/tests/test_live_descriptor_cpu.c
+index 7ba47ac5..224d4fc4 100644
+--- a/libs/video/tests/test_live_descriptor_cpu.c
++++ b/libs/video/tests/test_live_descriptor_cpu.c
+@@ -16,6 +16,8 @@
+ #include "../rsx_dispatch.h"
+ #include "../rsx_sampler_key_index.h"
+ #include "../rsx_srv_table_memo.h"
++#include "../rsx_texture_typed.h"
++#include "live_unit_view_type.inc"
+ 
+ #define TEX_FMT_UNNORM 0x40u
+ #define TEX_FMT_LINEAR 0x20u
+@@ -28,6 +30,7 @@
+ #define SMP_RING_TABLES 128u
+ #define SMP_TRANSIENT_BASE (SMP_CACHE_SLOTS + 1u)
+ #define CPU_SRV_SLOTS 128u
++#define SRV_ZDEPTH_VIEW_BASE 96u
+ #define CPU_SRV_BASE 1024u
+ #define GPU_SRV_CPU_BASE 8192u
+ #define GPU_SRV_BASE 65536u
+@@ -39,6 +42,7 @@ static struct {
+     ID3D12DescriptorHeap *srv_cpu_heap, *srv_heap, *smp_cpu_heap, *smp_heap;
+     u32 srv_step, srv_ring_used, smp_step, smp_ring_used, n_samplers;
+     rsx_srv_table_memo srv_memo;
++    ld_unit_view_t depth_views[16];
+     rsx_sampler_key_value smp_keys[SMP_CACHE_SLOTS];
+     rsx_sampler_key_index smp_key_index;
+     u32 smp_ring_slots[SMP_RING_TABLES][SMP_TABLE_SIZE];
+@@ -110,6 +114,19 @@ static void LDD_CopyDescriptors(UINT nd, const D3D12_CPU_DESCRIPTOR_HANDLE* dst,
+     }
+ }
+ 
++static u32 view_creations;
++static ID3D12Resource* view_resources[CPU_SRV_SLOTS];
++static u32 view_mappings[CPU_SRV_SLOTS];
++static void LDD_CreateShaderResourceView(ID3D12Resource* resource,
++    const D3D12_SHADER_RESOURCE_VIEW_DESC* sd, D3D12_CPU_DESCRIPTOR_HANDLE dst)
++{
++    CHECK(dst.ptr>=CPU_SRV_BASE && dst.ptr<CPU_SRV_BASE+CPU_SRV_SLOTS);
++    const u32 slot=(u32)(dst.ptr-CPU_SRV_BASE);
++    CHECK(sd->ViewDimension==D3D12_SRV_DIMENSION_TEXTURE2D && sd->Texture2D.MipLevels==1);
++    view_resources[slot]=resource;
++    view_mappings[slot]=sd->Shader4ComponentMapping;
++    srv_cpu_slots[slot]=++view_creations;
++}
+ #include "live_srv_fixture.inc"
+ #include "live_sampler_fixture.inc"
+ 
+@@ -412,6 +429,47 @@ static void test_sampler_lookup(void)
+     }
+ }
+ 
++static void test_depth_views(void)
++{
++    const u32 before=checks;
++    const char* option=getenv("LD_DEPTH_VIEW_MEMO");
++    const int enabled=!(option && *option=='0');
++    static ID3D12Resource resources[2];
++    rsx_dsp_texture t={0};
++    t.format=0xB0u; t.remap=0xAAE4u;
++    u32 slots[16]={0};
++    ld_srv_ring_reset();
++    const u32 copies_before=srv_copies;
++    const u32 creates_before=view_creations;
++    for (u32 i=0;i<50;++i) {
++        slots[0]=srv_write_zdepth_view(0,&resources[0],&t);
++        slots[1]=srv_write_zdepth_view(1,&resources[0],&t);
++        CHECK(slots[0]==SRV_ZDEPTH_VIEW_BASE && slots[1]==SRV_ZDEPTH_VIEW_BASE+1);
++        bind_srv(slots);
++    }
++    CHECK(view_creations-creates_before==(enabled ? 2u : 100u));
++    const char* srv_option=getenv("LD_SRV_TABLE_MEMO");
++    const int srv_enabled=!(srv_option && srv_option[0]=='0' && !srv_option[1]);
++    CHECK(srv_copies-copies_before==(enabled&&srv_enabled ? 1u : 50u));
++    printf("Depth SRV repeated binds: %u view creations, %u GPU table copies\n",view_creations-creates_before,srv_copies-copies_before);
++    t.remap=0x5500u;
++    CHECK(srv_write_zdepth_view(0,&resources[0],&t)==slots[0]);
++    CHECK(view_mappings[slots[0]]!=view_mappings[slots[1]]);
++    const u32 mutations=view_creations;
++    /* Ring rotation preserves CPU descriptor identity. */
++    ld_srv_ring_reset();
++    srv_write_zdepth_view(0,&resources[0],&t);
++    CHECK(view_creations==mutations+(enabled?0u:1u));
++    srv_write_zdepth_view(0,&resources[1],&t);
++    CHECK(view_resources[slots[0]]==&resources[1]);
++    srv_forget_unit_view(&resources[1]);
++    const u32 old=view_creations;
++    srv_write_zdepth_view(0,&resources[1],&t); /* same COM pointer reused */
++    CHECK(view_creations==old+1);
++    srv_write_zdepth_view(0,&resources[1],NULL); /* legacy window mapping */
++    CHECK(view_mappings[slots[0]]==D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0,0,0,5));
++    printf("Depth SRV identity: %u checks PASS\n",checks-before);
++}
+ int main(void)
+ {
+     test_srv();
+@@ -419,5 +477,6 @@ int main(void)
+     test_anisotropy();
+     test_convolution_filter();
+     test_sampler_lookup();
++    test_depth_views();
+     return 0;
+ }
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index 38b231f8..b9ad74ac 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -83,6 +83,7 @@ static ID3D12Device device = { &device_vtable };
+ #define UAV_ZDEPTH_BASE 2000
+ static void zdepth_grow_snapshot(u32 i, u32 w, u32 h) { (void)i; (void)w; (void)h; ++grow_calls; }
+ static void retire_texture(ID3D12Resource* r) { if (r) ++retired; }
++static void retire_depth_view_resource(ID3D12Resource* r) { retire_texture(r); }
+ static D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle(u32 i) { D3D12_CPU_DESCRIPTOR_HANDLE h = { i }; return h; }
+ static void LDD_CreateDepthStencilView(ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* d,
+                                       D3D12_CPU_DESCRIPTOR_HANDLE h) { (void)r; (void)d; (void)h; }

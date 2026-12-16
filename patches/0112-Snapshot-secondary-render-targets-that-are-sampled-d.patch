@@ -1,0 +1,343 @@
+From 8156a21dedaa329dc8cddc727cbc99f8781bc678 Mon Sep 17 00:00:00 2001
+From: GT6 local research <local@invalid>
+Date: Mon, 30 Nov 2026 19:43:05 +0100
+Subject: [PATCH 112/113] Snapshot secondary render targets that are sampled
+ during an MRT draw
+
+---
+ libs/video/rsx_live_draw.c                    | 74 +++++++++++----
+ .../tests/generate_live_lookup_fixture.py     |  3 +-
+ .../tests/test_live_draw_mrt_color_state.c    | 17 ++++
+ libs/video/tests/test_live_lookup_cpu.c       | 92 ++++++++++++++++++-
+ 4 files changed, 164 insertions(+), 22 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 3682008..8a3324c 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -239,6 +239,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define SRV_VERTEX_PULL (SRV_ZDEPTH_VIEW_BASE + 16)
+ #define SRV_CPU_HEAP_SLOTS (SRV_VERTEX_PULL + 1)
+ #define SRV_TABLE_SIZE   16
++#define LD_DRAW_SURFACE_CAP (RSX_DSP_NUM_TEXTURES + RSX_DSP_NUM_VERTEX_TEXTURES)
+ _Static_assert(SRV_TABLE_SIZE == RSX_SRV_MEMO_WIDTH, "SRV memo width");
+ /* 8192 since [GT6 0134] (it was 4096): a draw takes one or two tables and one block of each constant ring, and a dense
+  * race start has more than 4,096 of them in a frame - then the ring is full in the middle of the frame and the draw
+@@ -6216,9 +6217,19 @@ static void surface_window_copy(surface_t* s, u32 k)
+ }
+ /* The window a draw reads of its OWN render target, for a draw that has to be run a primitive at a time
+  * (ld_seq_feedback): surface index and window, or the whole-surface copy (k = LD_SWIN_PER). */
+-static struct { u32 si, k; } g_ld_fb_bound[4];
++static struct { u32 si, k; } g_ld_fb_bound[LD_DRAW_SURFACE_CAP];
+ static u32 g_ld_fb_bound_n;
+ static u32 g_ld_swin_last_k;      /* the window surface_window_at returned last */
++static void ld_feedback_note(u32 si, u32 k)
++{
++    for (u32 i = 0; i < g_ld_fb_bound_n; ++i)
++        if (g_ld_fb_bound[i].si == si && g_ld_fb_bound[i].k == k) return;
++    if (g_ld_fb_bound_n < LD_DRAW_SURFACE_CAP) {
++        g_ld_fb_bound[g_ld_fb_bound_n].si = si;
++        g_ld_fb_bound[g_ld_fb_bound_n].k = k;
++        ++g_ld_fb_bound_n;
++    }
++}
+ /* LD_SEQ_FEEDBACK (default on) [GT6 0036]: a small draw of several quads that samples its own render target is
+  * run one quad at a time, with the copy it samples refreshed in between. Gran Turismo 6 builds the nine mip
+  * levels of each face of its reflection map with ONE draw of nine quads into the face's target, each quad reading
+@@ -6384,18 +6395,36 @@ static u32 surface_feedback_srv(u32 slot)
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b[1].Transition.pResource = s->fb_tex;
+-    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
++                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
+     LDL_ResourceBarrier(fresh ? 1 : 2, b);
+     LDL_CopyResource(s->fb_tex, s->tex);
+     b[0].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_SOURCE;
+     b[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     b[1].Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+-    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
++                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     LDL_ResourceBarrier(2, b);
+     return SRV_FEEDBACK_BASE + slot;
+ }
+ 
++/* Sample a bound colour attachment through a copy, never by changing the
++ * attachment's own resource state to shader-read while it is still an RTV. */
++static u32 ld_fragment_feedback_bind(u32 target, const rsx_dsp_texture* t)
++{
++    static int fbw = -1;
++    if (fbw < 0) { const char* e = getenv("LD_FEEDBACK_WINDOW"); fbw = (e && *e == '0') ? 0 : 1; }
++    const int fw = fbw ? surface_window(target, t, LD_DIAG_ENABLED("LD_ALIAS_DBG")) : -1;
++    if (fw >= 0) {
++        ld_feedback_note(target, g_ld_swin_last_k);
++        return (u32)fw;
++    }
++    const u32 slot = surface_feedback_srv(target);
++    if (slot != SRV_WHITE) ld_feedback_note(target, LD_SWIN_PER);
++    return slot;
++}
++
+ /* Find the live surface whose guest rows (at `pitch`) contain byte `abs`, with
+  * room for a w x h rect there. Returns the slot and the rect's origin. */
+ static int surface_containing(u32 location, u32 abs, u32 pitch, u32 w, u32 h,
+@@ -15782,10 +15811,16 @@ static D3D12_RECT ld_surface_scissor(const rsx_dsp_surface* sf, const surface_t*
+     return rect;
+ }
+ 
++static int ld_draw_surface_is_target(const u32 targets[4], u32 count, u32 slot)
++{
++    for (u32 i = 0; i < count; ++i)
++        if (targets[i] == slot) return 1;
++    return 0;
++}
++
+ /* There can be 16 fragment and 4 vertex texture bindings in one draw.
+  * Store every unique live render surface; the vertex bindings must not be
+  * dropped when all fragment units already refer to different surfaces. */
+-#define LD_DRAW_SURFACE_CAP (RSX_DSP_NUM_TEXTURES + RSX_DSP_NUM_VERTEX_TEXTURES)
+ static void ld_draw_surface_add(u32 surfaces[LD_DRAW_SURFACE_CAP], u32* count, u32 slot)
+ {
+     for (u32 k = 0; k < *count; ++k)
+@@ -16590,33 +16625,27 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+              * wrote, with texel coordinates; the whole-surface copy bound here put the entire surface under those
+              * coordinates, so the passes summed an almost black picture and the game's auto exposure went wrong.
+              * LD_FEEDBACK_WINDOW=0 = the whole copy, as before. */
+-            static int fbw = -1;
+-            if (fbw < 0) { const char* e = getenv("LD_FEEDBACK_WINDOW"); fbw = (e && *e == '0') ? 0 : 1; }
+-            const int fw = fbw ? surface_window(target, &t, LD_DIAG_ENABLED("LD_ALIAS_DBG")) : -1;
+-            slots[u] = fw >= 0 ? (u32)fw : surface_feedback_srv(target);
++            slots[u] = ld_fragment_feedback_bind(target, &t);
+             g_ld_bind_surf++;
+-            if (g_ld_fb_bound_n < 4) {
+-                g_ld_fb_bound[g_ld_fb_bound_n].si = target;
+-                g_ld_fb_bound[g_ld_fb_bound_n].k = fw >= 0 ? g_ld_swin_last_k : LD_SWIN_PER;
+-                g_ld_fb_bound_n++;
+-            }
+         } else if (!zeta_pref && ld_feedback_subrect(target, &t, sampled, &fb_x, &fb_y) &&
+                    (fw_at = surface_window_at(target, &t, LD_DIAG_ENABLED("LD_ALIAS_DBG"), fb_x, fb_y)) >= 0) {
+             /* The texture is the target's own memory from some row on (see ld_seq_feedback_on).
+              * GT6 motion blur also reads the lower half of an FP16 atlas: 0x2590000 = 0x22C0000 + 8192*360. */
+             slots[u] = (u32)fw_at;
+             g_ld_bind_surf++;
+-            if (g_ld_fb_bound_n < 4) {
+-                g_ld_fb_bound[g_ld_fb_bound_n].si = target;
+-                g_ld_fb_bound[g_ld_fb_bound_n].k = g_ld_swin_last_k;
+-                g_ld_fb_bound_n++;
+-            }
++            ld_feedback_note(target, g_ld_swin_last_k);
+             { static u32 said = 0;
+               if (PS3_LOG_FIRST(said, 6))
+                   fprintf(stderr, "[live-draw] texture %u:0x%X %ux%u reads its own render target %u:0x%X %ux%u from row %u on, "
+                                   "frame %u\n", t.location, t.offset, t.width, t.height, g.surfaces[target].location,
+                           g.surfaces[target].offset, g.surfaces[target].w, g.surfaces[target].h,
+                           (t.offset - g.surfaces[target].offset) / g.surfaces[target].pitch, g_ld_frames); }
++        } else if (sampled >= 0 && n_mrt > 1u &&
++                   ld_draw_surface_is_target(mrt, n_mrt, (u32)sampled)) {
++            /* B/C/D may also be read through an alias. Keep their RTV state
++             * and use the same feedback-copy path as for A. */
++            slots[u] = ld_fragment_feedback_bind((u32)sampled, &t);
++            g_ld_bind_surf++;
+         } else if (sampled >= 0) {
+             /* LD_ALIAS_DBG also reports the HIT. A texture that aliases a render
+              * surface when it should not is exactly as interesting as one that
+@@ -16792,10 +16821,15 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+               }
+           }
+           if (vsurf >= 0) {
+-              vtex_slots[u] = SRV_SURFACE_BASE + (u32)vsurf;
++              if (n_mrt > 1u && ld_draw_surface_is_target(mrt, n_mrt, (u32)vsurf)) {
++                  vtex_slots[u] = surface_feedback_srv((u32)vsurf);
++                  if (vtex_slots[u] != SRV_WHITE) ld_feedback_note((u32)vsurf, LD_SWIN_PER);
++              } else {
++                  vtex_slots[u] = SRV_SURFACE_BASE + (u32)vsurf;
++                  ld_draw_surface_add(surf_used, &n_surf_used, (u32)vsurf);
++              }
+               g_ld_vtex_binds++;
+               g_ld_vtex_surface_binds++;
+-              ld_draw_surface_add(surf_used, &n_surf_used, (u32)vsurf);
+               static u32 said = 0;
+               if (PS3_LOG_FIRST(said, 8))
+                   fprintf(stderr, "[vtex] unit %u %u:0x%08X fmt=0x%02X %ux%u -> render surface[%d] %ux%u\n",
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+index 85290fd..5e0ee59 100644
+--- a/libs/video/tests/generate_live_lookup_fixture.py
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -44,7 +44,8 @@ for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZS_VIEWS", "LD_INVALID_SURFACE",
+     "\n\n".join(extract_function(name) for name in (
+         "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
+         "ld_fragment_surface_find", "zdepth_get", "zdepth_snapshot",
+-        "ld_draw_surface_add", "ld_draw_surface_barriers")) + "\n",
++        "ld_draw_surface_is_target", "ld_draw_surface_add", "ld_draw_surface_barriers",
++        "ld_feedback_note", "surface_feedback_srv", "ld_fragment_feedback_bind")) + "\n",
+     encoding="utf-8")
+ (dest / "live_lookup_source_sha256.txt").write_text(
+     hashlib.sha256(source.read_bytes()).hexdigest() + "\n")
+diff --git a/libs/video/tests/test_live_draw_mrt_color_state.c b/libs/video/tests/test_live_draw_mrt_color_state.c
+index c15bcc8..73caa27 100644
+--- a/libs/video/tests/test_live_draw_mrt_color_state.c
++++ b/libs/video/tests/test_live_draw_mrt_color_state.c
+@@ -7,6 +7,7 @@
+ #define C 0x00030000u
+ #define D 0x00040000u
+ #define FP 0x00001000u
++#define FP_TEX 0x00001100u
+ 
+ static void check_rgb(u32 offset, const char* path, u8 r, u8 g, u8 b)
+ {
+@@ -66,6 +67,22 @@ int main(void)
+     check_rgb(A, "mrt_clear_a_blue.ppm", 0, 0, 255);
+     check_rgb(B, "mrt_clear_b_blue.ppm", 0, 0, 255);
+ 
++    /* B remains bound as an RTV even with its write mask zero. Reading B
++     * directly as an SRV would put it in the wrong D3D12 resource state. */
++    ldh_m(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_1);
++    ldh_m(NV4097_SET_COLOR_CLEAR_VALUE, 0xFF00FF00u);
++    ldh_m(NV4097_CLEAR_SURFACE, 0xF0u);
++    ldh_m(NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_MRT1);
++    ldh_m(NV4097_SET_COLOR_MASK, 0x01010101u);
++    ldh_m(NV4097_SET_COLOR_MASK_MRT, 0u);
++    ldh_m(NV4097_SET_BLEND_ENABLE_MRT, 0u);
++    rsx_test_fp_tex_r0_tc0(ldh_main + FP_TEX, 0);
++    ldh_texture0(B, 0x85u | 0x20u, 8, 8, 32);
++    ldh_draw(FP_TEX, 0x40u, 0, 0, 0x207u);
++    check_rgb(A, "mrt_feedback_a_green.ppm", 0, 255, 0);
++    check_rgb(B, "mrt_feedback_b_green.ppm", 0, 255, 0);
++    ldh_m(NV4097_SET_TEXTURE_CONTROL0, 0u);
++
+     ldh_m(NV4097_SET_CONTEXT_DMA_COLOR_C, CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
+     ldh_m(NV4097_SET_CONTEXT_DMA_COLOR_D, CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER);
+     ldh_m(NV4097_SET_SURFACE_COLOR_COFFSET, C);
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index 935e192..f4af0db 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -7,8 +7,12 @@
+ #ifndef _WIN32
+ #define COM_NO_WINDOWS_H
+ #include <unknwn.h>
+-#endif
++#define _WIN32
++#include <d3d12.h>
++#undef _WIN32
++#else
+ #include <d3d12.h>
++#endif
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
+@@ -70,6 +74,8 @@ static HRESULT STDMETHODCALLTYPE create_resource(ID3D12Device* dev,
+ static ID3D12DeviceVtbl device_vtable = { .CreateCommittedResource = create_resource };
+ static ID3D12Device device = { &device_vtable };
+ 
++#define SRV_WHITE 0u
++#define SRV_FEEDBACK_BASE 3000u
+ #define SRV_DEPTH_SOURCE_BASE 100
+ #define SRV_ZDEPTH_BASE 1000
+ #define UAV_ZDEPTH_BASE 2000
+@@ -107,6 +113,40 @@ static void LDL_SetComputeRootDescriptorTable(UINT i, D3D12_GPU_DESCRIPTOR_HANDL
+ static void LDL_Dispatch(UINT x, UINT y, UINT z)
+ { (void)x; (void)y; (void)z; ++resolves; ++list_commands; }
+ 
++/* Production feedback copies and window-selection decisions, using a
++ * fake D3D12 resource described by the same API as the Windows renderer. */
++static D3D12_RESOURCE_DESC* STDMETHODCALLTYPE get_desc(ID3D12Resource* self,
++                                                        D3D12_RESOURCE_DESC* out)
++{
++    (void)self;
++    memset(out, 0, sizeof(*out));
++    out->Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    out->Width = out->Height = 8;
++    out->MipLevels = out->DepthOrArraySize = out->SampleDesc.Count = 1;
++    out->Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    out->Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    return out;
++}
++static ID3D12ResourceVtbl resource_vtable = { .GetDesc = get_desc };
++static u32 sampled_slot, feedback_copies, pre_count, g_ld_swin_last_k;
++static ID3D12Resource *sampled_resource, *copy_src, *copy_dst;
++static D3D12_RESOURCE_BARRIER pre_copy_barriers[2];
++static void srv_write(u32 slot, ID3D12Resource* resource)
++{ sampled_slot = slot; sampled_resource = resource; }
++static void LDL_CopyResource(ID3D12Resource* dst, ID3D12Resource* src)
++{
++    ++feedback_copies;
++    copy_src = src; copy_dst = dst;
++    pre_count = recorded_count;
++    if (pre_count <= 2) memcpy(pre_copy_barriers, recorded_barriers, pre_count*sizeof(*pre_copy_barriers));
++}
++static struct { u32 si, k; } g_ld_fb_bound[LD_DRAW_SURFACE_CAP];
++static u32 g_ld_fb_bound_n;
++static int window_result = -1;
++static int surface_window(u32 slot, const rsx_dsp_texture* t, int debug)
++{ (void)slot; (void)t; (void)debug; return window_result; }
++#define LD_DIAG_ENABLED(name) 0
++
+ #include "live_lookup_functions.inc"
+ 
+ static unsigned checks;
+@@ -393,12 +433,62 @@ static void check_draw_surface_barriers(void)
+            checks-before, list_commands-calls_before);
+ }
+ 
++static void check_mrt_feedback(void)
++{
++    const u32 before = checks;
++    const u32 targets[4] = {1, 3, 5, 7};
++    for (u32 n=1; n<=4; ++n)
++        for (u32 i=0; i<8; ++i)
++            CHECK(ld_draw_surface_is_target(targets, n, i) == (i%2 && i<2*n));
++    /* B is a live render attachment, copied into its feedback resource.
++     * The original must be RENDER_TARGET again before drawing, and the
++     * copy must be readable by both the pixel and vertex shader stages. */
++    const u32 slot = targets[1];
++    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
++                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    surface_t* s = &g.surfaces[slot];
++    s->tex = &resources[0]; resources[0].lpVtbl = &resource_vtable;
++    s->fb_tex = NULL; g.dev = &device;
++    create_calls = fail_call = 0;
++    rsx_dsp_texture t = {0};
++    CHECK(ld_fragment_feedback_bind(slot, &t) == SRV_FEEDBACK_BASE+slot);
++    CHECK(sampled_slot == SRV_FEEDBACK_BASE+slot && sampled_resource == s->fb_tex);
++    CHECK(copy_src == s->tex && copy_dst == s->fb_tex && feedback_copies == 1);
++    CHECK(pre_count == 1 && pre_copy_barriers[0].Transition.StateBefore == D3D12_RESOURCE_STATE_RENDER_TARGET &&
++          pre_copy_barriers[0].Transition.StateAfter == D3D12_RESOURCE_STATE_COPY_SOURCE);
++    CHECK(recorded_count == 2 && recorded_barriers[0].Transition.pResource == s->tex &&
++          recorded_barriers[0].Transition.StateAfter == D3D12_RESOURCE_STATE_RENDER_TARGET);
++    CHECK(recorded_barriers[1].Transition.pResource == s->fb_tex &&
++          recorded_barriers[1].Transition.StateAfter == read);
++    CHECK(g_ld_fb_bound_n == 1 && g_ld_fb_bound[0].si == slot && g_ld_fb_bound[0].k == LD_SWIN_PER);
++    CHECK(ld_fragment_feedback_bind(slot, &t) == SRV_FEEDBACK_BASE+slot);
++    CHECK(create_calls == 1 && feedback_copies == 2 && g_ld_fb_bound_n == 1);
++    CHECK(pre_count == 2 && pre_copy_barriers[1].Transition.StateBefore == read &&
++          pre_copy_barriers[1].Transition.StateAfter == D3D12_RESOURCE_STATE_COPY_DEST);
++    window_result = 4000; g_ld_swin_last_k = 2;
++    CHECK(ld_fragment_feedback_bind(slot, &t) == 4000 && feedback_copies == 2);
++    CHECK(g_ld_fb_bound_n == 2 && g_ld_fb_bound[1].si == slot && g_ld_fb_bound[1].k == 2);
++    window_result = -1;
++    g.surfaces[5].tex = &resources[0]; g.surfaces[5].fb_tex = NULL;
++    fail_call = create_calls + 1;
++    CHECK(ld_fragment_feedback_bind(5, &t) == SRV_WHITE);
++    CHECK(!g.surfaces[5].fb_tex && feedback_copies == 2 && g_ld_fb_bound_n == 2);
++    g_ld_fb_bound_n = 0;
++    for (u32 i=0; i<LD_DRAW_SURFACE_CAP; ++i) {
++        ld_feedback_note(i, LD_SWIN_PER);
++        ld_feedback_note(i, LD_SWIN_PER);
++        CHECK(g_ld_fb_bound_n == i+1);
++    }
++    printf("MRT feedback copies: %u checks PASS\n", checks-before);
++}
++
+ int main(int argc, char** argv)
+ {
+     check_lookup();
+     check_alias();
+     check_allocation_and_snapshot();
+     check_draw_surface_barriers();
++    check_mrt_feedback();
+     if (argc > 1 && !strcmp(argv[1], "--bench")) benchmark();
+     printf("Live lookup / alias / depth mock: %u checks PASS\n", checks);
+     return 0;

@@ -1,0 +1,400 @@
+From 717763157e78c438595c63e6bb22f4bd4fc44590 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Mon, 30 Nov 2026 22:24:21 +0100
+Subject: [PATCH 125/128] Pack depth compute descriptors and reserve ring space
+ before texture binding
+
+---
+ libs/video/rsx_live_draw.c                    | 141 +++++++++++-------
+ .../tests/generate_live_descriptor_fixture.py |   2 +-
+ .../tests/generate_live_lookup_fixture.py     |   2 +-
+ libs/video/tests/test_live_descriptor_cpu.c   |  63 +++++++-
+ libs/video/tests/test_live_lookup_cpu.c       |   8 +-
+ 5 files changed, 160 insertions(+), 56 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index f48e397b..c4b330ce 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -489,6 +489,7 @@ typedef struct {
+     ID3D12DescriptorHeap*      srv_cpu_heap;
+     ID3D12DescriptorHeap*      srv_heap;
+     u32                        srv_step, srv_ring_used;
++    u32                        srv_compute_row, srv_compute_used;
+     rsx_srv_table_memo         srv_memo;
+     ld_unit_view_t             depth_views[16];
+     u64                        depth_bind_serial;
+@@ -2411,6 +2412,7 @@ static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_write(u32 slot)
+ static void ld_srv_ring_reset(void)
+ {
+     g.srv_ring_used = 0;
++    g.srv_compute_row = g.srv_compute_used = 0;
+     rsx_srv_memo_reset(&g.srv_memo);
+ }
+ static void srv_write(u32 slot, ID3D12Resource* tex)
+@@ -2532,30 +2534,62 @@ static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
+     h.ptr += (u64)base * g.srv_step;
+     return h;
+ }
++static int ld_srv_compute_pack_on(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("LD_SRV_COMPUTE_PACK");
++        enabled = !(e && *e == '0');
++    }
++    return enabled;
++}
++
++/* Graphics tables retain their immutable sixteen-slot rows. Depth/stencil
++ * compute tables use only two/three entries, so reserve a row and append
++ * disjoint ranges there until full. No live descriptor is ever overwritten. */
++static int srv_compute_alloc(u32 count, D3D12_CPU_DESCRIPTOR_HANDLE* cpu,
++                             D3D12_GPU_DESCRIPTOR_HANDLE* gpu)
++{
++    if (!count || count > SRV_TABLE_SIZE) return 0;
++    const int packed = ld_srv_compute_pack_on();
++    if (!packed || !g.srv_compute_used || count > SRV_TABLE_SIZE - g.srv_compute_used) {
++        if (g.srv_ring_used >= SRV_RING_TABLES) return 0;
++        g.srv_compute_row = g.srv_ring_used++;
++        g.srv_compute_used = 0;
++    }
++    const u32 base = g.srv_compute_row * SRV_TABLE_SIZE + g.srv_compute_used;
++    g.srv_compute_used += count;
++    g.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.srv_heap, cpu);
++    cpu->ptr += (size_t)base * g.srv_step;
++    g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, gpu);
++    gpu->ptr += (u64)base * g.srv_step;
++    return 1;
++}
++
++static u32 ld_srv_draw_reserve(u32 bind_mask, int vertex_table)
++{
++    const u32 units = (u32)__builtin_popcount(bind_mask & 0xFFFFu);
++    /* Each unit can generate at most one two/three-descriptor compute pass.
++     * Even with three each, a fresh row holds five such passes. */
++    const u32 compute_rows = ld_srv_compute_pack_on() ? (units + 4u) / 5u : units;
++    return 1u + (vertex_table != 0) + compute_rows;
++}
++
+ static int depth_snapshot_descriptors(
+     u32 zindex, D3D12_GPU_DESCRIPTOR_HANDLE* out_source,
+     D3D12_GPU_DESCRIPTOR_HANDLE* out_destination)
+ {
+-    if (zindex >= MAX_SURFACES || g.srv_ring_used >= SRV_RING_TABLES)
+-        return 0;
+-    const u32 base = g.srv_ring_used++ * SRV_TABLE_SIZE;
+     D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+-    g.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(
+-        g.srv_heap, &cpu);
+-    cpu.ptr += (size_t)base * g.srv_step;
+-    LDD_CopyDescriptorsSimple(1, cpu, srv_cpu(SRV_DEPTH_SOURCE_BASE + zindex),
+-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-    cpu.ptr += g.srv_step;
+-    LDD_CopyDescriptorsSimple(1, cpu, srv_cpu(UAV_ZDEPTH_BASE + zindex),
+-        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-
+-    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
+-    g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(
+-        g.srv_heap, &gpu);
+-    gpu.ptr += (u64)base * g.srv_step;
+-    *out_source = gpu;
+-    gpu.ptr += g.srv_step;
+-    *out_destination = gpu;
++    if (zindex >= MAX_SURFACES || !srv_compute_alloc(2, &cpu, out_source))
++        return 0;
++    const D3D12_CPU_DESCRIPTOR_HANDLE src[] = {
++        srv_cpu(SRV_DEPTH_SOURCE_BASE + zindex), srv_cpu(UAV_ZDEPTH_BASE + zindex)
++    };
++    const UINT count = 2;
++    LDD_CopyDescriptors(1, &cpu, &count, count, src, NULL,
++                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    *out_destination = *out_source;
++    out_destination->ptr += g.srv_step;
+     return 1;
+ }
+ static D3D12_CPU_DESCRIPTOR_HANDLE smp_cpu(u32 slot)
+@@ -3097,6 +3131,20 @@ static void ld_flush(ld_flush_reason reason)
+ #endif
+ }
+ 
++/* Only at a point before this draw's texture binding or internal blit.
++ * A synchronous flush fences the old ranges before recycling their heap. */
++static int ld_srv_reserve(u32 rows)
++{
++    if (rows <= SRV_RING_TABLES - g.srv_ring_used) return 1;
++    g_ld_desc_flush_srv++;
++    ld_flush(LD_FLUSH_DESCRIPTOR_RING);
++    if (!g.ready) return 0;
++    ld_srv_ring_reset();
++    g.smp_ring_used = 0;
++    ld_smp_first_heap();
++    return 1;
++}
++
+ /* Public wrapper for the RSX SET_REFERENCE / sync fence: block until the GPU
+  * has finished all queued draws (mirrors RPCS3 nv406e::set_reference's sync(),
+  * RSXThread.cpp), so the game's REF poll advances only after the GPU has really
+@@ -8523,11 +8571,10 @@ static int zdepth_snapshot(u32 slot)
+     D3D12_GPU_DESCRIPTOR_HANDLE source_table, destination_table;
+     if (!depth_snapshot_descriptors(
+             slot - 1u, &source_table, &destination_table)) {
+-        fprintf(stderr,
+-                "[zetatrack] depth snapshot descriptor ring exhausted "
+-                "at frame %u\n",
+-                g_ld_frames);
+-        return z->snapshot_valid;
++        static u32 exhausted;
++        if (PS3_LOG_FIRST(exhausted, 8))
++            fprintf(stderr, "[zetatrack] depth snapshot descriptor ring exhausted at frame %u\n", g_ld_frames);
++        return 0;
+     }
+ 
+     /* Only a real compute resolve changes the graphics-list state.
+@@ -8564,11 +8611,7 @@ static int zdepth_snapshot(u32 slot)
+     LDL_Dispatch((z->snapshot_w + 7u) / 8u,
+         (z->snapshot_h + 7u) / 8u, 1);
+ 
+-    D3D12_RESOURCE_BARRIER uav_done = {0};
+-    uav_done.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+-    uav_done.UAV.pResource = z->snapshot;
+-    LDL_ResourceBarrier(1, &uav_done);
+-
++    /* Transition UAV -> SRV orders writes before the next consumer. */
+     D3D12_RESOURCE_BARRIER done[2] = {0};
+     done[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+     done[0].Transition.pResource = z->tex;
+@@ -8846,26 +8889,19 @@ static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th, u32 unit)
+     entry->last_use = g.depth_bind_serial;
+     if (entry->valid && entry->gen == z->stencil_gen)
+         return srv_bind_unit_view(unit, entry->tex, packed.dxgi, mapping);
+-    if (g.srv_ring_used >= SRV_RING_TABLES) return 0;
+-
+-    ld_ls_invalidate();   /* sets list state (compute PSO, heaps) the draw path caches */
+-    const u32 base = g.srv_ring_used++ * SRV_TABLE_SIZE;
+     D3D12_CPU_DESCRIPTOR_HANDLE cpu;
+-    g.srv_heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(g.srv_heap, &cpu);
+-    cpu.ptr += (size_t)base * g.srv_step;
+-    LDD_CopyDescriptorsSimple(1, cpu, srv_cpu(SRV_DEPTH_SOURCE_BASE + zi),
+-                                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-    cpu.ptr += g.srv_step;
+-    LDD_CopyDescriptorsSimple(1, cpu, srv_cpu(SRV_ZS_SOURCE_BASE + zi),
+-                                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+-    cpu.ptr += g.srv_step;
+-    LDD_CopyDescriptorsSimple(1, cpu, srv_cpu(UAV_ZS_VIEW_BASE + zi * LD_ZS_VIEWS + vi),
+-                                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     D3D12_GPU_DESCRIPTOR_HANDLE source_table, destination_table;
+-    g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, &source_table);
+-    source_table.ptr += (u64)base * g.srv_step;
++    if (!srv_compute_alloc(3, &cpu, &source_table)) return 0;
++    const D3D12_CPU_DESCRIPTOR_HANDLE sources[] = {
++        srv_cpu(SRV_DEPTH_SOURCE_BASE + zi), srv_cpu(SRV_ZS_SOURCE_BASE + zi),
++        srv_cpu(UAV_ZS_VIEW_BASE + zi * LD_ZS_VIEWS + vi)
++    };
++    const UINT count = 3;
++    LDD_CopyDescriptors(1, &cpu, &count, count, sources, NULL,
++                        D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+     destination_table = source_table;
+     destination_table.ptr += 2u * (u64)g.srv_step;
++    ld_ls_invalidate();   /* sets list state (compute PSO, heaps) the draw path caches */
+ 
+     D3D12_RESOURCE_BARRIER bars[2] = {0};
+     u32 nbar = 0;
+@@ -8895,10 +8931,7 @@ static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th, u32 unit)
+     LDL_SetComputeRoot32BitConstants(2, 4, constants, 0);
+     LDL_Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1);
+ 
+-    D3D12_RESOURCE_BARRIER uav_done = {0};
+-    uav_done.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+-    uav_done.UAV.pResource = entry->tex;
+-    LDL_ResourceBarrier(1, &uav_done);
++    /* Transition UAV -> SRV orders writes before the next consumer. */
+     D3D12_RESOURCE_BARRIER done[2] = {0};
+     done[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+     done[0].Transition.pResource = z->tex;
+@@ -8993,6 +9026,7 @@ int rsx_live_draw_depth_resolve_blit(u32 src_loc, u32 src_abs, u32 src_pitch, u3
+     if (zi < 0) return 0;
+     ID3D12PipelineState* pso = ld_depth_resolve_pso();
+     if (!pso) return 0;
++    if (!ld_srv_reserve(1u + (g.zdepths[zi].had_write != 0))) return 0;
+     ld_ls_invalidate();   /* sets list state the draw path caches */
+     if (!zdepth_snapshot(1u + (u32)zi)) return 0;   /* the last depth-writing pass, R32F, shader-readable */
+     zdepth_t* z = &g.zdepths[zi];
+@@ -16652,9 +16686,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+       } }
+     g_ld_fb_bound_n = 0;
+     ++g.depth_bind_serial;
++    const u32 bind_mask = ld_fragment_bind_mask(g_ld_fp_units);
++    /* Reserve space before resolving any textures; no stale depth view or
++     * half-built draw may result from a full descriptor ring. The common
++     * case skips the reservation calculation entirely. */
++    if (g.srv_ring_used > SRV_RING_TABLES - 18u &&
++        !ld_srv_reserve(ld_srv_draw_reserve(bind_mask, g_ld_current_pso.vtex_mask != 0 || vertex_pull)))
++        return;
+     /* The unused slots already contain SRV_WHITE/SMP_DEFAULT. Traverse the
+      * exact same subset as the previous post-decode test, in unit order. */
+-    for (u32 scan = ld_fragment_bind_mask(g_ld_fp_units); scan; scan &= scan - 1u) {
++    for (u32 scan = bind_mask; scan; scan &= scan - 1u) {
+         const u32 u = (u32)__builtin_ctz(scan);
+         rsx_dsp_texture t; rsx_dsp_get_texture(&g.rsx, u, &t);
+         /* LD_PS1_BUF0=1 -- DIAGNOSTIC, not a fix. Force a 24-bit PS1 VRAM
+diff --git a/libs/video/tests/generate_live_descriptor_fixture.py b/libs/video/tests/generate_live_descriptor_fixture.py
+index b6150468..f36b970d 100644
+--- a/libs/video/tests/generate_live_descriptor_fixture.py
++++ b/libs/video/tests/generate_live_descriptor_fixture.py
+@@ -18,7 +18,7 @@ def extract(name):
+     return src[match.start():end]
+ 
+ sets = {
+-    "live_srv_fixture.inc": ("srv_cpu", "srv_cpu_write", "ld_srv_ring_reset", "srv_bind_unit_view", "srv_forget_unit_view", "srv_write_zdepth_view", "srv_table"),
++    "live_srv_fixture.inc": ("srv_cpu", "srv_cpu_write", "ld_srv_ring_reset", "srv_bind_unit_view", "srv_forget_unit_view", "srv_write_zdepth_view", "srv_table", "ld_srv_compute_pack_on", "srv_compute_alloc", "ld_srv_draw_reserve", "depth_snapshot_descriptors"),
+     "live_sampler_fixture.inc": ("gcm_wrap", "ld_sampler_aniso", "sampler_key", "decode_sampler", "smp_cpu",
+         "sampler_slot", "smp_tab_hash_of", "sampler_table_find", "sampler_table", "sampler_table_needs_flush"),
+     "live_lru_fixture.inc": ("ld_tex_lru_less", "ld_tex_lru_sift", "ld_tex_lru_rebuild",
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+index 3a3b6efd..e848bee9 100644
+--- a/libs/video/tests/generate_live_lookup_fixture.py
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -44,7 +44,7 @@ write_enum = re.search(r"enum \{\s*LD_SURFACE_WRITE_NONE\s*=.*?\};", text, re.S)
+ (dest / "live_lookup_functions.inc").write_text(
+     "\n\n".join(extract_function(name) for name in (
+         "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
+-        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "ld_zdepth_note_clear", "ld_zdepth_note_draw", "zdepth_snapshot", "ld_zhx", "ld_zhy", "ld_zeta_view_slot", "zdepth_window", "zstencil_view",
++        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "ld_zdepth_note_clear", "ld_zdepth_note_draw", "zdepth_snapshot", "ld_zhx", "ld_zhy", "ld_zeta_view_slot", "zdepth_window", "ld_srv_compute_pack_on", "srv_compute_alloc", "zstencil_view",
+         "ld_draw_surface_is_target", "ld_draw_surface_add", "ld_draw_surface_barriers",
+         "ld_feedback_note", "ld_feedback_memo_on", "surface_feedback_srv", "ld_fragment_feedback_bind",
+         "ld_surface_note_write", "ld_surface_upload")) + "\n",
+diff --git a/libs/video/tests/test_live_descriptor_cpu.c b/libs/video/tests/test_live_descriptor_cpu.c
+index 224d4fc4..5adbd796 100644
+--- a/libs/video/tests/test_live_descriptor_cpu.c
++++ b/libs/video/tests/test_live_descriptor_cpu.c
+@@ -31,6 +31,9 @@
+ #define SMP_TRANSIENT_BASE (SMP_CACHE_SLOTS + 1u)
+ #define CPU_SRV_SLOTS 128u
+ #define SRV_ZDEPTH_VIEW_BASE 96u
++#define MAX_SURFACES 512u
++#define SRV_DEPTH_SOURCE_BASE 16u
++#define UAV_ZDEPTH_BASE 32u
+ #define CPU_SRV_BASE 1024u
+ #define GPU_SRV_CPU_BASE 8192u
+ #define GPU_SRV_BASE 65536u
+@@ -43,6 +46,7 @@ static struct {
+     u32 srv_step, srv_ring_used, smp_step, smp_ring_used, n_samplers;
+     rsx_srv_table_memo srv_memo;
+     ld_unit_view_t depth_views[16];
++    u32 srv_compute_row, srv_compute_used;
+     rsx_sampler_key_value smp_keys[SMP_CACHE_SLOTS];
+     rsx_sampler_key_index smp_key_index;
+     u32 smp_ring_slots[SMP_RING_TABLES][SMP_TABLE_SIZE];
+@@ -93,7 +97,7 @@ static void LDD_CopyDescriptors(UINT nd, const D3D12_CPU_DESCRIPTOR_HANDLE* dst,
+     const UINT* sizes, UINT ns, const D3D12_CPU_DESCRIPTOR_HANDLE* src,
+     const UINT* source_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type)
+ {
+-    CHECK(nd == 1 && ns == 16 && sizes[0] == 16 && !source_sizes);
++    CHECK(nd == 1 && (ns == 16 || ns == 2 || ns == 3) && sizes[0] == ns && !source_sizes);
+     if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
+         size_t base = dst->ptr - GPU_SMP_CPU_BASE;
+         CHECK(base + ns <= sizeof smp_gpu_slots / sizeof smp_gpu_slots[0]);
+@@ -470,6 +474,62 @@ static void test_depth_views(void)
+     CHECK(view_mappings[slots[0]]==D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING(0,0,0,5));
+     printf("Depth SRV identity: %u checks PASS\n",checks-before);
+ }
++static void test_compute_descriptors(void)
++{
++    const u32 before=checks;
++    const int packed=ld_srv_compute_pack_on();
++    u32 occupied[SRV_RING_TABLES*SRV_TABLE_SIZE]={0};
++    g.srv_step=1;
++    ld_srv_ring_reset();
++    for (u32 i=0;i<40;++i) {
++        const u32 count=i&1u ? 3u : 2u;
++        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
++        D3D12_GPU_DESCRIPTOR_HANDLE gpu;
++        CHECK(srv_compute_alloc(count,&cpu,&gpu));
++        const u32 at=(u32)(gpu.ptr-GPU_SRV_BASE);
++        CHECK(cpu.ptr-GPU_SRV_CPU_BASE==at);
++        CHECK(at+count<=SRV_RING_TABLES*SRV_TABLE_SIZE && at/16==(at+count-1u)/16);
++        for (u32 k=0;k<count;++k) {
++            CHECK(!occupied[at+k]); occupied[at+k]=1u;
++        }
++        if (i%6u==0u) {
++            u32 slots[16]={0}; slots[0]=i;
++            const u32 base=bind_srv(slots);
++            for (u32 k=0;k<16;++k) {
++                CHECK(!occupied[base+k]); occupied[base+k]=1;
++            }
++        }
++    }
++    const u32 rows=g.srv_ring_used;
++    CHECK(rows==(packed ? 14u : 47u));
++    printf("Compute SRV rows, 40 mixed passes + 7 graphics tables: %u (packing=%d)\n",rows,packed);
++    ld_srv_ring_reset();
++    srv_cpu_slots[SRV_DEPTH_SOURCE_BASE]=111u;
++    srv_cpu_slots[UAV_ZDEPTH_BASE]=222u;
++    D3D12_GPU_DESCRIPTOR_HANDLE a,b;
++    CHECK(depth_snapshot_descriptors(0,&a,&b));
++    CHECK(a.ptr==GPU_SRV_BASE && b.ptr==GPU_SRV_BASE+1);
++    CHECK(srv_gpu_slots[0]==111u && srv_gpu_slots[1]==222u);
++    CHECK(!depth_snapshot_descriptors(MAX_SURFACES,&a,&b));
++    /* Verify every possible binding mask's worst-case reservation covers
++     * all depth/stencil allocations and both graphics tables. */
++    for (u32 mask=0;mask<65536;++mask) {
++        const u32 n=(u32)__builtin_popcount(mask);
++        for (u32 v=0;v<2;++v) {
++            const u32 reserve=ld_srv_draw_reserve(mask,v);
++            CHECK(reserve==1u+v+(packed?(n+4u)/5u:n));
++        }
++    }
++    ld_srv_ring_reset();
++    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
++    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
++    CHECK(!srv_compute_alloc(0,&cpu,&gpu) && !srv_compute_alloc(17,&cpu,&gpu));
++    for (u32 i=0;i<SRV_RING_TABLES;++i) CHECK(srv_compute_alloc(16,&cpu,&gpu));
++    CHECK(!srv_compute_alloc(2,&cpu,&gpu));
++    ld_srv_ring_reset();
++    CHECK(srv_compute_alloc(2,&cpu,&gpu) && gpu.ptr==GPU_SRV_BASE);
++    printf("Disjoint compute/graphics descriptors and reservation: %u checks PASS\n",checks-before);
++}
+ int main(void)
+ {
+     test_srv();
+@@ -478,5 +538,6 @@ int main(void)
+     test_convolution_filter();
+     test_sampler_lookup();
+     test_depth_views();
++    test_compute_descriptors();
+     return 0;
+ }
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index 59724944..17a7c031 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -42,6 +42,7 @@ static struct {
+     ID3D12DescriptorHeap* srv_heap;
+     ID3D12DescriptorHeap* smp_heap;
+     u32 srv_step, srv_ring_used;
++    u32 srv_compute_row, srv_compute_used;
+     u64 depth_bind_serial;
+ } g;
+ 
+@@ -199,8 +200,9 @@ static void LDD_CreateShaderResourceView(ID3D12Resource* tex,const D3D12_SHADER_
+ { (void)tex; (void)d; (void)h; }
+ static void LDD_CreateUnorderedAccessView(ID3D12Resource* tex,ID3D12Resource* counter,const D3D12_UNORDERED_ACCESS_VIEW_DESC* d,D3D12_CPU_DESCRIPTOR_HANDLE h)
+ { (void)tex; (void)counter; (void)d; (void)h; }
+-static void LDD_CopyDescriptorsSimple(UINT n,D3D12_CPU_DESCRIPTOR_HANDLE dst,D3D12_CPU_DESCRIPTOR_HANDLE src,D3D12_DESCRIPTOR_HEAP_TYPE type)
+-{ (void)n; (void)dst; (void)src; (void)type; }
++static void LDD_CopyDescriptors(UINT nd,const D3D12_CPU_DESCRIPTOR_HANDLE* dst,const UINT* sizes,
++    UINT ns,const D3D12_CPU_DESCRIPTOR_HANDLE* src,const UINT* source_sizes,D3D12_DESCRIPTOR_HEAP_TYPE type)
++{ (void)nd; (void)dst; (void)sizes; (void)ns; (void)src; (void)source_sizes; (void)type; }
+ static void LDL_SetComputeRoot32BitConstants(UINT root,UINT n,const void* bytes,UINT off)
+ { (void)root; (void)n; (void)bytes; (void)off; ++list_commands; }
+ static ID3D12Resource* bound_views[16];
+@@ -424,7 +426,7 @@ static void check_allocation_and_snapshot(void)
+     CHECK(!invalidations && !list_commands && !resolves);
+     z->had_write = 1;
+     descriptors_available = 0;
+-    CHECK(zdepth_snapshot(1) && z->had_write);
++    CHECK(!zdepth_snapshot(1) && z->had_write);
+     CHECK(!invalidations && !list_commands);
+     descriptors_available = 1;
+     const u32 serial = z->snap_serial;

@@ -1,0 +1,175 @@
+From 969534d5e008dcb408e67502fa7defa62fb56560 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Mon, 30 Nov 2026 20:58:22 +0100
+Subject: [PATCH 118/120] Use independent constant alpha blend factors when
+ supported
+
+---
+ libs/video/rsx_live_draw.c                    | 39 +++++++++++++++++--
+ .../tests/generate_render_state_fixture.py    |  2 +-
+ libs/video/tests/test_live_mrt_state_cpu.c    | 38 ++++++++++++++++++
+ 3 files changed, 74 insertions(+), 5 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 55f0b943..c39fb08b 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1965,6 +1965,8 @@ static D3D12_COMPARISON_FUNC gcm_cmp(u32 f)
+     default:     return D3D12_COMPARISON_FUNC_ALWAYS;
+     }
+ }
++/* Immutable after device initialization. Older drivers retain the existing mapping. */
++static int g_ld_alpha_blend_factor;
+ static D3D12_BLEND gcm_blend_factor(u32 f, int alpha)
+ {
+     switch (f) {
+@@ -1981,8 +1983,8 @@ static D3D12_BLEND gcm_blend_factor(u32 f, int alpha)
+     case 0x0308: return D3D12_BLEND_SRC_ALPHA_SAT;
+     case 0x8001: return D3D12_BLEND_BLEND_FACTOR;
+     case 0x8002: return D3D12_BLEND_INV_BLEND_FACTOR;
+-    case 0x8003: return D3D12_BLEND_BLEND_FACTOR;
+-    case 0x8004: return D3D12_BLEND_INV_BLEND_FACTOR;
++    case 0x8003: return !alpha && g_ld_alpha_blend_factor ? D3D12_BLEND_ALPHA_FACTOR : D3D12_BLEND_BLEND_FACTOR;
++    case 0x8004: return !alpha && g_ld_alpha_blend_factor ? D3D12_BLEND_INV_ALPHA_FACTOR : D3D12_BLEND_INV_BLEND_FACTOR;
+     default:     return D3D12_BLEND_ONE;
+     }
+ }
+@@ -9410,6 +9412,25 @@ static void ld_scj_disk_store(unsigned stage, const char* source, uint32_t lengt
+     InterlockedIncrement(&g_ld_scj_stored);
+ }
+ 
++/* Only descriptors using the new RGB blend enums need a different PSO key. */
++static u64 ld_hash_native_alpha_factor(const render_state_t* rs, u64 key)
++{
++    if (g_ld_alpha_blend_factor &&
++        (rs->blend_enable || (rs->rt_count > 1u && rs->blend_mrt)) &&
++        ((rs->sf_rgb == 0x8003u || rs->sf_rgb == 0x8004u) ||
++         (rs->df_rgb == 0x8003u || rs->df_rgb == 0x8004u))) {
++        const u32 tag = 0x31414642u; /* BFA1 */
++        key = fnv1a(&tag, sizeof tag, key);
++    }
++    return key;
++}
++
++static void ld_blend_constant_rgb(float c[4], int rgb_alpha, int rgb_colour)
++{
++    if (!g_ld_alpha_blend_factor && rgb_alpha && !rgb_colour)
++        c[0] = c[1] = c[2] = c[3];
++}
++
+ static u64 ld_hash_structural_render_state(
+     const render_state_t* state, u64 hash)
+ {
+@@ -11258,6 +11279,7 @@ static ID3D12PipelineState* get_pso(
+         key = ld_hash_structural_render_state(&rs, key);
+     else
+         key = fnv1a(&rs, sizeof(rs), key);
++    key = ld_hash_native_alpha_factor(&rs, key);
+ #if defined(YZ_PERF_PROFILE)
+     ld_profile_note_fp_variants(
+         fp_uc, fp_size, fp_ctrl_key, cube_mask, &rs);
+@@ -17136,7 +17158,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+      * The colour is NV4097_SET_BLEND_COLOR (0x031C): A8R8G8B8 for an 8-bit target. For a 16-bit float target the
+      * title writes four HALF FLOATS (its own setter FUN_00c3f1e0 converts each float with a float-to-half routine):
+      * red in the low and green in the high half of 0x031C, blue and alpha in those of 0x037C.
+-     * D3D12 has one factor for the colour channels: where they ask for the constant ALPHA, alpha goes into all four.
++     * With Options13, D3D12 supports independent constant alpha and colour factors.
++     * Older devices retain the legacy alpha broadcast when only constant alpha is used.
+      * LD_BLEND_CONSTANT=0: as before. LD_BLEND_CONSTANT_GATE=<file>: only while that file exists (an A/B in one run). */
+     { const u32 sfac = rsx_dsp_reg(&g.rsx, 0x0314), dfac = rsx_dsp_reg(&g.rsx, 0x0318);
+       const u32 f4[4] = { sfac & 0xFFFFu, dfac & 0xFFFFu, sfac >> 16, dfac >> 16 };
+@@ -17161,7 +17184,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                   c[2] = (float)(bc & 0xFFu) / 255.0f; c[3] = (float)(bc >> 24) / 255.0f;
+               }
+               for (int q = 0; q < 4; q++) if (!(c[q] == c[q])) c[q] = 0.0f;       /* (a half NaN) */
+-              if (rgb_alpha && !rgb_colour) c[0] = c[1] = c[2] = c[3];
++              ld_blend_constant_rgb(c, rgb_alpha, rgb_colour);
+               g_ld_blend_const.draws++;
+               if (rgb_alpha && rgb_colour) g_ld_blend_const.mixed++;
+               { static u32 told, told_float;
+@@ -18104,6 +18127,14 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+                                      &IID_ID3D12GraphicsCommandList, (void**)&g.list);
+     if (g.queue) g.queue->lpVtbl->SetName(g.queue, L"rsx-live-queue");
+     if (g.list) g.list->lpVtbl->SetName(g.list, L"rsx-live-list");
++    { const char* e = getenv("LD_ALPHA_BLEND_FACTOR");
++      D3D12_FEATURE_DATA_D3D12_OPTIONS13 options = {0};
++      g_ld_alpha_blend_factor = !(e && *e == '0') &&
++          SUCCEEDED(g.dev->lpVtbl->CheckFeatureSupport(g.dev, D3D12_FEATURE_D3D12_OPTIONS13,
++                                                      &options, sizeof options)) &&
++          options.AlphaBlendFactorSupported;
++      fprintf(stderr, "[blend-constant] independent hardware constant alpha: %s\n",
++              g_ld_alpha_blend_factor ? "on" : "legacy mapping"); }
+     /* Depth bias as command-list state (ld_dynamic_depth_bias): the device has to offer it and the list has to be
+      * the version that carries RSSetDepthBias. LD_DYNAMIC_DEPTH_BIAS=0 = not used. */
+     g.list9 = NULL;
+diff --git a/libs/video/tests/generate_render_state_fixture.py b/libs/video/tests/generate_render_state_fixture.py
+index b7d9feaa..087dc5db 100644
+--- a/libs/video/tests/generate_render_state_fixture.py
++++ b/libs/video/tests/generate_render_state_fixture.py
+@@ -30,7 +30,7 @@ def extract_function(name):
+     return text[found.start():last]
+ 
+ for name in ("gcm_cmp", "gcm_blend_factor", "gcm_blend_op", "gcm_stencil_op",
+-             "apply_render_state", "fnv1a", "ld_hash_structural_render_state"):
++             "apply_render_state", "fnv1a", "ld_hash_native_alpha_factor", "ld_blend_constant_rgb", "ld_hash_structural_render_state"):
+     parts.append(extract_function(name))
+ (destination / "render_state_fixture.inc").write_text("\n\n".join(parts) + "\n", encoding="utf-8")
+ (destination / "state_source_sha256.txt").write_text(hashlib.sha256(source.read_bytes()).hexdigest() + "\n")
+diff --git a/libs/video/tests/test_live_mrt_state_cpu.c b/libs/video/tests/test_live_mrt_state_cpu.c
+index fc9e9238..862b76af 100644
+--- a/libs/video/tests/test_live_mrt_state_cpu.c
++++ b/libs/video/tests/test_live_mrt_state_cpu.c
+@@ -18,6 +18,7 @@
+ #include "../rsx_dispatch.h"
+ 
+ static struct { void* depth; rsx_dispatch rsx; } g;
++static int g_ld_alpha_blend_factor;
+ #include "render_state_fixture.inc"
+ #include "../rsx_render_state_canonical.h"
+ #include "render_state_decode_fixture.inc"
+@@ -106,8 +107,45 @@ static int benchmark_depth(void)
+     return 0;
+ }
+ 
++static int check_independent_alpha(void)
++{
++    const unsigned before = checks;
++    const u32 factor[] = {0x8001u, 0x8002u, 0x8003u, 0x8004u};
++    const D3D12_BLEND legacy[] = {D3D12_BLEND_BLEND_FACTOR, D3D12_BLEND_INV_BLEND_FACTOR,
++                                 D3D12_BLEND_BLEND_FACTOR, D3D12_BLEND_INV_BLEND_FACTOR};
++    const D3D12_BLEND native[] = {D3D12_BLEND_BLEND_FACTOR, D3D12_BLEND_INV_BLEND_FACTOR,
++                                 D3D12_BLEND_ALPHA_FACTOR, D3D12_BLEND_INV_ALPHA_FACTOR};
++    for (u32 support=0; support<2; ++support) {
++        g_ld_alpha_blend_factor = (int)support;
++        for (u32 a=0; a<4; ++a) for (u32 b=0; b<4; ++b) {
++            render_state_t rs = {0};
++            rs.rt_count=2; rs.blend_mrt=2;
++            rs.sf_rgb=factor[a]; rs.df_rgb=factor[b];
++            rs.sf_a=factor[b]; rs.df_a=factor[a];
++            D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
++            apply_render_state(&pd, &rs);
++            CHECK(!pd.BlendState.RenderTarget[0].BlendEnable);
++            CHECK(pd.BlendState.RenderTarget[1].SrcBlend == (support ? native : legacy)[a]);
++            CHECK(pd.BlendState.RenderTarget[1].DestBlend == (support ? native : legacy)[b]);
++            CHECK(pd.BlendState.RenderTarget[1].SrcBlendAlpha == legacy[b]);
++            CHECK(pd.BlendState.RenderTarget[1].DestBlendAlpha == legacy[a]);
++            const u64 key=29;
++            CHECK((ld_hash_native_alpha_factor(&rs,key)!=key) == (support && (a>=2 || b>=2)));
++            rs.blend_mrt=0;
++            CHECK(ld_hash_native_alpha_factor(&rs,key)==key);
++            float c[4]={0.1f, 0.2f, 0.3f, 0.4f};
++            ld_blend_constant_rgb(c, a>=2 || b>=2, a<2 || b<2);
++            CHECK(c[3]==0.4f && c[0]==(!support && a>=2 && b>=2 ? 0.4f : 0.1f));
++        }
++    }
++    g_ld_alpha_blend_factor=0;
++    printf("Independent constant-alpha blend mapping: %u checks PASS\n", checks-before);
++    return 0;
++}
++
+ int main(int argc, char** argv)
+ {
++    if (check_independent_alpha()) return 1;
+     const u64 seed = 1469598103934665603ull;
+     rsx_dispatch_init(&g.rsx, NULL);
+     rsx_dispatch_method(&g.rsx, NV4097_SET_COLOR_MASK, 0x01010101u);
