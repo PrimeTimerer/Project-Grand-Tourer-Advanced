@@ -500,6 +500,7 @@ const PageDef kPages[] = {
     {T_("PP 고정"), T_("차고의 차마다 표시 PP를 원하는 값으로 고정합니다."), T_("차고"), 4},
     {T_("게임 · 해제"), T_("언제든 쓰는 기능: 크레딧, 커리어·라이선스 해제."), T_("언제든"), 5},
     {T_("설정"), T_("메뉴 조작과 글자 크기."), nullptr, 6},
+    {"Physics", "Suspension roll, damper oscillation, tyre grip and sidewall flex (stock GT6 or scaled), live.", "Live", 2},
 };
 constexpr int kPageCount = (int)(sizeof kPages / sizeof kPages[0]);
 
@@ -958,6 +959,61 @@ void pageSettings(Settings& s)
 
 }
 
+void pagePhysics(Settings& s)
+{
+    beginCard("physmode", "Mode & A/B Presets", s.physEnabled ? "GT7 Physics" : "Stock GT6", s.physEnabled ? kGood : kMuted);
+    if (beginRows("phm")) {
+        U.dirty |= rowToggle("GT7 Suspension & Tire Physics (OFF = Stock GT6)",
+                             "Instant live A/B toggle without restarting. OFF restores 100% original GT6 spring, ARB, damper & tire values.", &s.physEnabled);
+        rowLabel("Presets", "Baseline GT7 Street Balanced softens springs & ARBs (keeping static ride height), loosens dampers for body oscillation, and adds tire sidewall flex.");
+        {
+            const float sp = ImGui::GetStyle().ItemSpacing.x;
+            const float w = std::floor((ImGui::GetContentRegionAvail().x - sp * 2.0f) / 3.0f);
+            if (button("GT7 Street Balanced", s.physEnabled && s.physSpring > 70.0 && s.physSpring < 90.0 ? 1 : 2, w)) {
+                s.physEnabled = true;
+                s.physSpring = 81.0; s.physArb = 65.0; s.physDamper = 72.0; s.physGrip = 90.0; s.physSidewall = 75.0;
+                U.dirty = true;
+                toast("Applied GT7 Street Balanced physics");
+            }
+            ImGui::SameLine();
+            if (button("Soft / Classic Roll", s.physEnabled && s.physSpring <= 70.0 ? 1 : 2, w)) {
+                s.physEnabled = true;
+                s.physSpring = 64.0; s.physArb = 48.0; s.physDamper = 56.0; s.physGrip = 88.0; s.physSidewall = 65.0;
+                U.dirty = true;
+                toast("Applied Soft / Classic Roll preset");
+            }
+            ImGui::SameLine();
+            if (button("Stock GT6 (100%)", !s.physEnabled ? 1 : 2, w)) {
+                s.physEnabled = false;
+                s.physSpring = 100.0; s.physArb = 100.0; s.physDamper = 100.0; s.physGrip = 100.0; s.physSidewall = 100.0;
+                U.dirty = true;
+                toast("Switched to Stock GT6 (100%)");
+            }
+        }
+        endRows();
+    }
+    endCard();
+
+    beginCard("physsusp", "Chassis & Suspension Feel");
+    if (beginRows("phs")) {
+        U.dirty |= rowSlider("Spring Rate (Body Roll / Pitch)", "Lower = softer springs and more weight transfer under braking & cornering (static ride height preserved).", nullptr, &s.physSpring, 50.0, 125.0, 35.0, 150.0, "%.0f %%");
+        U.dirty |= rowSlider("Anti-Roll Bars (Roll Stiffness)", "Lower = more lateral body roll and less artificial chassis rigidity mid-corner.", nullptr, &s.physArb, 30.0, 125.0, 20.0, 150.0, "%.0f %%");
+        U.dirty |= rowSlider("Dampers (Chassis Oscillation)", "Lower = looser bump & rebound damping so the chassis breathes and oscillates over curbs & bumps.", nullptr, &s.physDamper, 40.0, 125.0, 30.0, 150.0, "%.0f %%");
+        endRows();
+    }
+    endCard();
+
+    beginCard("phystire", "Tire Grip & Sidewall Flex");
+    if (beginRows("pht")) {
+        U.dirty |= rowSlider("Peak Tire Grip (mu)", "Scales peak lateral/longitudinal tire grip. Lower lets the car slide and carry speed naturally.", nullptr, &s.physGrip, 70.0, 115.0, 60.0, 125.0, "%.0f %%");
+        U.dirty |= rowSlider("Tire Sidewall Rigidity", "Lower = softer sidewall flex & rounder slip breakaway instead of snappy on-rails grip.", nullptr, &s.physSidewall, 50.0, 120.0, 45.0, 135.0, "%.0f %%");
+        endRows();
+    }
+    note(gt6_lan_mode() ? "Off in LAN mode: every player of a LAN race drives the stock cars."
+                        : "Applied live every frame. Toggle it on track to compare against stock GT6.", kFaint);
+    endCard();
+}
+
 // ---- the frame ----------------------------------------------------------------------------------------------------
 void icon(ImDrawList* dl, int kind, ImVec2 c, float r, ImU32 color)
 {
@@ -1198,7 +1254,8 @@ void drawMenu(unsigned w, unsigned h)
         switch (U.page) {
         case 0: pagePP(s); break;
         case 1: pageGame(s); break;
-        default: pageSettings(s); break;
+        case 2: pageSettings(s); break;
+        default: pagePhysics(s); break;
         }
         ImGui::EndChild();
         ImGui::PopStyleVar();

@@ -5,6 +5,8 @@
 #include "gt6_menu.h"
 #include "gt6_trainer.h"
 
+extern "C" int gt6_lan_mode(void);   /* main.cpp [GT6 0114]: this run is in LAN mode */
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -296,6 +298,45 @@ void cameraTick(const Settings& s)
     last = on;
     lastSpring = spring;
     lastAngle = angle;
+}
+
+// Suspension roll, damper oscillation, tyre peak grip and sidewall flex, live. Off in LAN mode, so that every
+// player of a LAN race drives the same cars.
+// Writes to the trainer bridge page (gt6_trainer.cpp, PHYS_BASE = P + 0x340):
+//   +0x00 flags (bit 0 = enable), +0x04 gen (bumped on change),
+//   +0x08 springScale, +0x0C arbScale, +0x10 damperScale, +0x14 gripScale, +0x18 sidewallScale.
+void physicsTick(const Settings& s)
+{
+    if (!bridgeReady())
+        return;
+    const uint32_t on = s.physEnabled && !gt6_lan_mode() ? 1u : 0u;
+    const float spring = (float)std::clamp(std::isfinite(s.physSpring) ? s.physSpring : 81.0, 35.0, 150.0) * 0.01f;
+    const float arb = (float)std::clamp(std::isfinite(s.physArb) ? s.physArb : 65.0, 20.0, 150.0) * 0.01f;
+    const float damper = (float)std::clamp(std::isfinite(s.physDamper) ? s.physDamper : 72.0, 30.0, 150.0) * 0.01f;
+    const float grip = (float)std::clamp(std::isfinite(s.physGrip) ? s.physGrip : 90.0, 60.0, 125.0) * 0.01f;
+    const float sidewall = (float)std::clamp(std::isfinite(s.physSidewall) ? s.physSidewall : 75.0, 45.0, 135.0) * 0.01f;
+
+    static uint32_t gen = 0;
+    static uint32_t lastOn = 0xFFFFFFFFu;
+    static float lSp = -1.0f, lAr = -1.0f, lDm = -1.0f, lGr = -1.0f, lSw = -1.0f;
+
+    wpf32(P + 0x348, spring);
+    wpf32(P + 0x34C, arb);
+    wpf32(P + 0x350, damper);
+    wpf32(P + 0x354, grip);
+    wpf32(P + 0x358, sidewall);
+    wp32(P + 0x340, on);
+
+    if (gen == 0 || on != lastOn || spring != lSp || arb != lAr || damper != lDm || grip != lGr || sidewall != lSw) {
+        ++gen;
+        wp32(P + 0x344, gen);
+        lastOn = on;
+        lSp = spring;
+        lAr = arb;
+        lDm = damper;
+        lGr = grip;
+        lSw = sidewall;
+    }
 }
 
 // [GT6 0215] RPCS3 community patches by AlexHaust for BCES01893 1.22 (public), live from the F2 menu. Everything stays as the game
@@ -962,6 +1003,12 @@ std::string settingsToJson(const Settings& s)
     w.kv("MenuLang", s.menuLang);
     w.kv("GameLang", s.gameLang);
     w.kv("MenuLastPage", s.lastPage);
+    w.kv("PhysEnabled", s.physEnabled);
+    w.kv("PhysSpring", s.physSpring);
+    w.kv("PhysArb", s.physArb);
+    w.kv("PhysDamper", s.physDamper);
+    w.kv("PhysGrip", s.physGrip);
+    w.kv("PhysSidewall", s.physSidewall);
     w.close('}');
     w.o += "\n";
     return w.o;
@@ -1052,6 +1099,15 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         if (s.gameLang.size() > 7)
             s.gameLang.clear();
         I("MenuLastPage", s.lastPage);
+        auto clampFin = [](double v, double lo, double hi, double def) {
+            return std::clamp(std::isfinite(v) ? v : def, lo, hi);
+        };
+        B("PhysEnabled", s.physEnabled);
+        D("PhysSpring", s.physSpring);                s.physSpring = clampFin(s.physSpring, 35.0, 150.0, 81.0);
+        D("PhysArb", s.physArb);                      s.physArb = clampFin(s.physArb, 20.0, 150.0, 65.0);
+        D("PhysDamper", s.physDamper);                s.physDamper = clampFin(s.physDamper, 30.0, 150.0, 72.0);
+        D("PhysGrip", s.physGrip);                    s.physGrip = clampFin(s.physGrip, 60.0, 125.0, 90.0);
+        D("PhysSidewall", s.physSidewall);            s.physSidewall = clampFin(s.physSidewall, 45.0, 135.0, 75.0);
     }
 }
 
@@ -1885,6 +1941,7 @@ struct Engine {
             // [GT6 0277] Car tessellation (SmoothMesh LOD, Settings -> Display), live
             gt6_smooth_lod_set_mode(std::clamp(s.smoothLod, 0, 3));
             cameraTick(s);
+            physicsTick(s);
             patchTick(s);
             control(now, s);
             std::vector<Command> cmds;
@@ -1991,5 +2048,6 @@ void engineStart()
         CloseHandle(h);
     }
 }
+
 
 }  // namespace gt6menu

@@ -359,6 +359,248 @@ static void lan_site(ppu_context* c, uint32_t site) {
     c->gpr[3] = c->gpr[30];
 }
 
+/* ---- suspension and tyre feel (menu Physics page) ---------------------------------------------------------------------
+ * Adjusts suspension stiffness + static sag compensation, damper oscillation, anti-roll bars, and tire grip/sidewall flex
+ * on active car_phys structs (plus MEASURED_TIRE_PARAMETER @ 0x0166C9A8) from P + 0x340..0x35C with clean stock snapshots. */
+namespace {
+constexpr uint32_t PHYS_BASE = P + 0x340;
+constexpr uint32_t TIRE_TABLE_BASE = 0x0166C9A8u;
+constexpr uint32_t TIRE_TABLE_STRIDE = 0xA0u;
+constexpr int TIRE_TABLE_COUNT = 6;
+constexpr int TIRE_SLOPE_COUNT = 6;
+constexpr uint32_t TIRE_SLOPE_OFF[TIRE_SLOPE_COUNT] = { 0x28, 0x3C, 0x50, 0x54, 0x64, 0x68 };
+
+struct PhysCfg {
+    uint32_t flags, gen;
+    float spring, arb, damper, grip, sidewall;
+};
+PhysCfg read_phys_cfg() {
+    PhysCfg o{};
+    o.flags    = r32(PHYS_BASE + 0x00);
+    o.gen      = r32(PHYS_BASE + 0x04);
+    o.spring   = std::clamp(rf32(PHYS_BASE + 0x08), 0.35f, 1.50f);
+    o.arb      = std::clamp(rf32(PHYS_BASE + 0x0C), 0.20f, 1.50f);
+    o.damper   = std::clamp(rf32(PHYS_BASE + 0x10), 0.30f, 1.50f);
+    o.grip     = std::clamp(rf32(PHYS_BASE + 0x14), 0.60f, 1.25f);
+    o.sidewall = std::clamp(rf32(PHYS_BASE + 0x18), 0.45f, 1.35f);
+    if (!std::isfinite(o.spring))   o.spring = 1.0f;
+    if (!std::isfinite(o.arb))      o.arb = 1.0f;
+    if (!std::isfinite(o.damper))   o.damper = 1.0f;
+    if (!std::isfinite(o.grip))     o.grip = 1.0f;
+    if (!std::isfinite(o.sidewall)) o.sidewall = 1.0f;
+    return o;
+}
+
+struct AxleStock {
+    float f14, f18, f1C, f24, f28, f2C, f38, f3C, f40, f68;
+};
+struct LutStock {
+    uint16_t cnt_damp, cnt_spr;
+    float damp_a[6], damp_b[6];
+    float spr_a[8], spr_b[8];
+    float f0C;
+};
+struct CarPhysStock {
+    bool used = false;
+    uint32_t car_obj = 0;
+    uint32_t car_phys = 0;
+    uint32_t applied_gen = 0;
+    uint32_t applied_flags = 0;
+    uint32_t marker = 0;   /* front spring rate's bits as last left by us: anything else means the game reloaded the car */
+    AxleStock ax[2]{};
+    float f126C, f1270, f127C;
+    float f12A8, f12AC, f12B0, f12B4;
+    float f132C, f1330, f1334, f1338, f133C;
+    float f148C, f1490;
+    LutStock lut[6]{};
+};
+
+SRWLOCK g_phys_lock = SRWLOCK_INIT;
+CarPhysStock g_phys_cars[32]{};
+bool g_tire_snap = false;
+float g_tire_stock[TIRE_TABLE_COUNT][TIRE_SLOPE_COUNT]{};
+uint32_t g_tire_gen = 0, g_tire_flags = 0;
+
+void sync_tire_table(const PhysCfg& cfg) {
+    if (!range(TIRE_TABLE_BASE, TIRE_TABLE_STRIDE * TIRE_TABLE_COUNT)) return;
+    if (!g_tire_snap) {
+        for (int i = 0; i < TIRE_TABLE_COUNT; ++i) {
+            const uint32_t e = TIRE_TABLE_BASE + (uint32_t)i * TIRE_TABLE_STRIDE;
+            for (int j = 0; j < TIRE_SLOPE_COUNT; ++j)
+                g_tire_stock[i][j] = rf32(e + TIRE_SLOPE_OFF[j]);
+        }
+        g_tire_snap = true;
+    }
+    if (g_tire_gen == cfg.gen && g_tire_flags == cfg.flags) return;
+    const float mult = (cfg.flags & 1u) ? cfg.sidewall : 1.0f;
+    for (int i = 0; i < TIRE_TABLE_COUNT; ++i) {
+        const uint32_t e = TIRE_TABLE_BASE + (uint32_t)i * TIRE_TABLE_STRIDE;
+        for (int j = 0; j < TIRE_SLOPE_COUNT; ++j)
+            wf32(e + TIRE_SLOPE_OFF[j], g_tire_stock[i][j] * mult);
+    }
+    g_tire_gen = cfg.gen;
+    g_tire_flags = cfg.flags;
+}
+
+void snapshot_car_phys(CarPhysStock& st, uint32_t car_phys, uint32_t car_obj) {
+    st = {};
+    st.used = true;
+    st.car_obj = car_obj;
+    st.car_phys = car_phys;
+    for (int a = 0; a < 2; ++a) {
+        const uint32_t b = car_phys + (a == 0 ? 0x3DCu : 0x474u);
+        st.ax[a] = { rf32(b+0x14), rf32(b+0x18), rf32(b+0x1C), rf32(b+0x24), rf32(b+0x28),
+                     rf32(b+0x2C), rf32(b+0x38), rf32(b+0x3C), rf32(b+0x40), rf32(b+0x68) };
+    }
+    st.f126C = rf32(car_phys + 0x126C); st.f1270 = rf32(car_phys + 0x1270); st.f127C = rf32(car_phys + 0x127C);
+    st.f12A8 = rf32(car_phys + 0x12A8); st.f12AC = rf32(car_phys + 0x12AC);
+    st.f12B0 = rf32(car_phys + 0x12B0); st.f12B4 = rf32(car_phys + 0x12B4);
+    st.f132C = rf32(car_phys + 0x132C); st.f1330 = rf32(car_phys + 0x1330);
+    st.f1334 = rf32(car_phys + 0x1334); st.f1338 = rf32(car_phys + 0x1338); st.f133C = rf32(car_phys + 0x133C);
+    st.f148C = rf32(car_phys + 0x148C); st.f1490 = rf32(car_phys + 0x1490);
+    for (int s = 0; s < 6; ++s) {
+        const uint32_t lp = car_phys + 0x5ACu + (uint32_t)s * 0x204u;
+        st.lut[s].f0C = rf32(lp + 0x0C);
+        const uint16_t cd = (uint16_t)(r32(lp + 0xC4) >> 16);
+        const uint16_t cs = (uint16_t)(r32(lp + 0x178) >> 16);
+        st.lut[s].cnt_damp = (cd <= 6) ? cd : 0;
+        st.lut[s].cnt_spr  = (cs <= 8) ? cs : 0;
+        for (uint16_t i = 0; i < st.lut[s].cnt_damp; ++i) {
+            st.lut[s].damp_a[i] = rf32(lp + 0xD0u + i * 4u);
+            st.lut[s].damp_b[i] = rf32(lp + 0xE8u + i * 4u);
+        }
+        for (uint16_t i = 0; i < st.lut[s].cnt_spr; ++i) {
+            st.lut[s].spr_a[i] = rf32(lp + 0x184u + i * 4u);
+            st.lut[s].spr_b[i] = rf32(lp + 0x1A4u + i * 4u);
+        }
+    }
+    st.marker = r32(car_phys + 0x3DCu + 0x2C);
+}
+
+void apply_car_phys(CarPhysStock& st, const PhysCfg& cfg) {
+    const uint32_t cp = st.car_phys;
+    const bool on = (cfg.flags & 1u) != 0;
+    const float kS = on ? cfg.spring : 1.0f;
+    const float kA = on ? cfg.arb    : 1.0f;
+    const float kD = on ? cfg.damper : 1.0f;
+    const float kG = on ? cfg.grip   : 1.0f;
+    for (int a = 0; a < 2; ++a) {
+        const uint32_t b = cp + (a == 0 ? 0x3DCu : 0x474u);
+        const AxleStock& ax = st.ax[a];
+        const float ds = (kS > 0.1f) ? ax.f28 * (1.0f / kS - 1.0f) : 0.0f;
+        wf32(b + 0x14, ax.f14 + ds);
+        wf32(b + 0x18, ax.f18 + ds);
+        wf32(b + 0x1C, ax.f1C + ds);
+        wf32(b + 0x24, ax.f24 + ds);
+        wf32(b + 0x28, ax.f28 + ds);
+        wf32(b + 0x2C, ax.f2C * kS);
+        wf32(b + 0x38, ax.f38 * kS);
+        wf32(b + 0x3C, ax.f3C * kD);
+        wf32(b + 0x40, ax.f40 * kD);
+        wf32(b + 0x68, ax.f68 * kS);
+    }
+    wf32(cp + 0x126C, st.f126C * kA); wf32(cp + 0x1270, st.f1270 * kA); wf32(cp + 0x127C, st.f127C * kA);
+    wf32(cp + 0x12A8, st.f12A8 * kS); wf32(cp + 0x12AC, st.f12AC * kS);
+    wf32(cp + 0x12B0, st.f12B0 * kS); wf32(cp + 0x12B4, st.f12B4 * kS);
+    wf32(cp + 0x132C, st.f132C * kA); wf32(cp + 0x1330, st.f1330 * kA);
+    wf32(cp + 0x1334, st.f1334 * kD); wf32(cp + 0x1338, st.f1338 * kD); wf32(cp + 0x133C, st.f133C * kD);
+    wf32(cp + 0x148C, st.f148C * kG); wf32(cp + 0x1490, st.f1490 * kG);
+    for (int s = 0; s < 6; ++s) {
+        const uint32_t lp = cp + 0x5ACu + (uint32_t)s * 0x204u;
+        wf32(lp + 0x0C, st.lut[s].f0C * kS);
+        for (uint16_t i = 0; i < st.lut[s].cnt_damp; ++i) {
+            wf32(lp + 0xD0u + i * 4u, st.lut[s].damp_a[i] * kD);
+            wf32(lp + 0xE8u + i * 4u, st.lut[s].damp_b[i] * kD);
+        }
+        for (uint16_t i = 0; i < st.lut[s].cnt_spr; ++i) {
+            wf32(lp + 0x184u + i * 4u, st.lut[s].spr_a[i] * kS);
+            wf32(lp + 0x1A4u + i * 4u, st.lut[s].spr_b[i] * kS);
+        }
+    }
+    st.applied_gen = cfg.gen;
+    st.applied_flags = cfg.flags;
+    st.marker = r32(cp + 0x3DCu + 0x2C);
+}
+
+void phys_on_car_init(uint32_t car_phys, uint32_t site) {
+    if (!active() || !range((uint64_t)car_phys, 0x1500)) return;
+    const PhysCfg cfg = read_phys_cfg();
+    AcquireSRWLockExclusive(&g_phys_lock);
+    sync_tire_table(cfg);
+    int slot = -1;
+    for (int i = 0; i < 32; ++i) {
+        if (g_phys_cars[i].used && g_phys_cars[i].car_phys == car_phys) { slot = i; break; }
+        if (slot < 0 && !g_phys_cars[i].used) slot = i;
+    }
+    if (slot < 0) slot = 0;
+    snapshot_car_phys(g_phys_cars[slot], car_phys, 0);
+    if (cfg.flags & 1u) apply_car_phys(g_phys_cars[slot], cfg);
+    else { g_phys_cars[slot].applied_gen = cfg.gen; g_phys_cars[slot].applied_flags = cfg.flags; }
+    static int said;
+    if (said < 4) {
+        ++said;
+        const auto& s = g_phys_cars[slot];
+        fprintf(stderr, "[physics] init site=%08X phys=%08X on=%u | spr=%.0f/%.0f dmp=%.0f/%.0f arb=%.1f/%.1f grip=%.3f/%.3f\n",
+                site, car_phys, (cfg.flags & 1u), s.ax[0].f2C, s.ax[1].f2C, s.ax[0].f3C, s.ax[1].f3C, s.f126C, s.f1270, s.f148C, s.f1490);
+    }
+    ReleaseSRWLockExclusive(&g_phys_lock);
+}
+
+void phys_on_step(uint32_t car_obj) {
+    if (!active()) return;
+    const PhysCfg cfg = read_phys_cfg();
+    if (!cfg.gen && !(cfg.flags & 1u) && !g_tire_snap) return;
+    uint32_t car_phys = 0;
+    // Fast lookup by car_obj first before probing memory.
+    AcquireSRWLockExclusive(&g_phys_lock);
+    sync_tire_table(cfg);
+    int idx = -1;
+    for (int i = 0; i < 32; ++i) {
+        if (g_phys_cars[i].used && g_phys_cars[i].car_obj == car_obj) { idx = i; break; }
+    }
+    if (idx >= 0 && r32(car_obj + 0x10) != g_phys_cars[idx].car_phys) { g_phys_cars[idx].car_obj = 0; idx = -1; }
+    /* The car pool is reused from race to race at the same addresses: when the game has loaded another car there, the
+     * snapshot is of the previous car and must be retaken before anything is applied. */
+    if (idx >= 0 && r32(g_phys_cars[idx].car_phys + 0x3DCu + 0x2C) != g_phys_cars[idx].marker) {
+        snapshot_car_phys(g_phys_cars[idx], g_phys_cars[idx].car_phys, car_obj);
+        g_phys_cars[idx].applied_gen = ~cfg.gen;
+        static long resnaps;
+        if (++resnaps <= 64 || !(resnaps & 1023))
+            fprintf(stderr, "[physics] resnap #%ld obj=%08X phys=%08X\n", resnaps, car_obj, g_phys_cars[idx].car_phys);
+    }
+    if (idx >= 0) {
+        if (g_phys_cars[idx].applied_gen == cfg.gen && g_phys_cars[idx].applied_flags == cfg.flags) {
+            ReleaseSRWLockExclusive(&g_phys_lock);
+            return;
+        }
+        car_phys = g_phys_cars[idx].car_phys;
+    } else {
+        if (!range((uint64_t)car_obj + 0x10, 4)) { ReleaseSRWLockExclusive(&g_phys_lock); return; }
+        car_phys = r32(car_obj + 0x10);
+        if (!range((uint64_t)car_phys, 0x1500)) { ReleaseSRWLockExclusive(&g_phys_lock); return; }
+        int free_i = -1;
+        for (int i = 0; i < 32; ++i) {
+            if (g_phys_cars[i].used && g_phys_cars[i].car_phys == car_phys) { idx = i; g_phys_cars[i].car_obj = car_obj; break; }
+            if (free_i < 0 && !g_phys_cars[i].used) free_i = i;
+        }
+        if (idx < 0) {
+            idx = (free_i >= 0) ? free_i : 0;
+            snapshot_car_phys(g_phys_cars[idx], car_phys, car_obj);
+            static int said2;
+            if (said2 < 4) {
+                ++said2;
+                const auto& s = g_phys_cars[idx];
+                fprintf(stderr, "[physics] snap step obj=%08X phys=%08X | spr=%.0f/%.0f dmp=%.0f/%.0f arb=%.1f/%.1f grip=%.3f/%.3f\n",
+                        car_obj, car_phys, s.ax[0].f2C, s.ax[1].f2C, s.ax[0].f3C, s.ax[1].f3C, s.f126C, s.f1270, s.f148C, s.f1490);
+            }
+        }
+    }
+    if (g_phys_cars[idx].applied_gen != cfg.gen || g_phys_cars[idx].applied_flags != cfg.flags)
+        apply_car_phys(g_phys_cars[idx], cfg);
+    ReleaseSRWLockExclusive(&g_phys_lock);
+}
+} // namespace
+
 /* ---- the game's bank book [GT6 0120, 2026-11-25, public issue #8] -------------------------------------------------------------
  * Next to the credits Gran Turismo 6 keeps a "bank book" of every amount it paid out or took itself, sealed with its own cipher
  * (the script class pdistd::MCipher). Before it takes a payment it opens the book, and when the credits are more than the book
@@ -619,6 +861,9 @@ extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
     if (site == 0x003A3E0C) { graph_search_leave(); return; }
     if (c) graph_search_selftest(c);
     if (!c || !ready()) return;
+    if (site == 0x005B7E44) { phys_on_step((uint32_t)c->gpr[3]); return; }
+    if (site == 0x005CB2EC) { phys_on_car_init((uint32_t)c->gpr[30], site); return; }
+    if (site == 0x005CB420) { phys_on_car_init((uint32_t)c->gpr[27], site); return; }
     if (site == 0x002F6B84 || site == 0x002F71BC) { chase_cam(site); return; }   /* [GT6 0113] */
     if (site == 0x009E66B0) {                                                    /* [GT6 0120] */
         if ((c->gpr[3] & 0xFF) && range((uint64_t)(uint32_t)c->gpr[28], 0x30)) gt6_menu_bank_book((uint32_t)c->gpr[28], (uint32_t)c->gpr[29]);

@@ -69,6 +69,13 @@ struct Settings {
     int menuLang = 0;              // [GT6 0087] 0 = by Windows' display language, 1 = Korean, 2 = English (from the next start)
     std::string gameLang;          // [GT6 0141] the game's own language: "" = by Windows' display language, else a code of the runtime's (en, en-gb, fr ...; main.cpp gt6_menu_setting_game_language)
     int lastPage = 0;
+    // Suspension and tyre feel, applied live to the cars in play (gt6_trainer.cpp); off in LAN mode
+    bool physEnabled = false;      // false = stock GT6 (original rates), true = the scales below
+    double physSpring = 81.0;      // % (35..150) lower = softer springs & more body roll/pitch
+    double physArb = 65.0;         // % (20..150) lower = softer anti-roll bars & more roll oscillation
+    double physDamper = 72.0;      // % (30..150) lower = looser damping / longer chassis oscillation
+    double physGrip = 90.0;        // % (60..125) scales peak tire friction (mu)
+    double physSidewall = 75.0;    // % (45..135) lower = softer tire sidewall & rounder slip breakaway
 };
 
 unsigned toastSeq();               // counts the engine's / menu's messages (cheap: for the closed menu's notice)
