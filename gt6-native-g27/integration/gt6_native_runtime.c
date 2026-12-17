@@ -28,6 +28,7 @@ static Gt6FfbPump s_pump;
 static Gt6G29Motion s_motion;
 static int s_attached;
 static int s_trace_enabled;
+static int s_clutch_diag;
 static uint64_t s_last_log_ms;
 static uint64_t s_last_guest_ffb_ms;
 #ifdef GT6_NATIVE_G27_HLE_ABI_COMPLETE
@@ -213,11 +214,48 @@ static int guest_read(void *ctx, uint32_t ea, void *dst, size_t count)
     return 0;
 }
 
+/* Optional comparison of the delivered report against a caller-supplied
+ * current vehicle part. No guessed address or modification of guest input.
+ * Restrict reads to the existing guest adapter's checked ranges. */
+static uint32_t clutch_be32(const uint8_t* b)
+{
+    return ((uint32_t)b[0] << 24) | ((uint32_t)b[1] << 16) | ((uint32_t)b[2] << 8) | b[3];
+}
+static void clutch_sample(const uint8_t* b)
+{
+    static _Atomic uint32_t last, serial;
+    const uint32_t key = 0x1000000u | b[2] | ((uint32_t)b[10] << 8) | ((uint32_t)(b[7] >> 5) << 16);
+    const uint32_t n = atomic_fetch_add_explicit(&serial, 1u, memory_order_relaxed);
+    if (atomic_exchange_explicit(&last, key, memory_order_relaxed) == key && n % 512u) return;
+    fprintf(stderr, "[gt6-native-usb] wire11 #%u b1=%02X b2=%02X b7=%02X x=%02X y=%02X b10=%02X\n",
+            n, (unsigned)b[1], (unsigned)b[2], (unsigned)b[7], (unsigned)b[8], (unsigned)b[9], (unsigned)b[10]);
+    const char* addr = getenv("GT6_CLUTCH_PART_EA");
+    if (!addr || !*addr) return;
+    char* end = NULL;
+    const unsigned long long part = strtoull(addr, &end, 16);
+    uint8_t pair[8], verify[8], bits[4], mode;
+    if (!*end && !(part & 3u) && part >= 0x10000u && part <= UINT32_MAX - 0x14u &&
+        !guest_read(NULL, (uint32_t)part + 12u, pair, sizeof pair)) {
+        const uint32_t state = clutch_be32(pair), prm = clutch_be32(pair + 4);
+        if (state >= 0x10000u && prm >= 0x10000u && !((state | prm) & 3u) &&
+            state <= UINT32_MAX - 0x820u && prm <= UINT32_MAX - 0x2c2u &&
+            !guest_read(NULL, prm + 0x2c1u, &mode, 1) &&
+            !guest_read(NULL, state + 0x81cu, bits, sizeof bits) &&
+            !guest_read(NULL, (uint32_t)part + 12u, verify, sizeof verify) && !memcmp(pair, verify, sizeof pair)) {
+            fprintf(stderr, "[gt6-native-usb] drive #%u mode=%u gate=%u clutch_bits=%08X\n",
+                    n, (unsigned)mode, (unsigned)(mode == 1 || mode == 2), (unsigned)clutch_be32(bits));
+            return;
+        }
+    }
+    fprintf(stderr, "[gt6-native-usb] drive #%u unavailable\n", n);
+}
+
 static int guest_write(void *ctx, uint32_t ea, const void *src, size_t count)
 {
     (void)ctx;
     if (!guest_access(ea, count, 1)) return -1;
     if (count) vm_memcpy_to(ea, src, count); /* guest/SPU coherence */
+    if (s_clutch_diag && count == GT6_G27_INPUT_LEN) clutch_sample((const uint8_t*)src);
     return 0;
 }
 
@@ -593,6 +631,7 @@ USB_HANDLER(559)
 void gt6_native_g27_register_syscalls(lv2_syscall_table *tbl)
 {
     if (!tbl || !env_either_equals("GT6_NATIVE_G27", "GT6_NATIVE_WHEEL", "1")) return;
+    s_clutch_diag = env_equals("GT6_CLUTCH_DIAG", "1");
     s_trace_enabled = env_either_equals("GT6_NATIVE_G27_TRACE",
                                         "GT6_NATIVE_WHEEL_TRACE", "1");
 #ifndef GT6_NATIVE_G27_HLE_ABI_COMPLETE
@@ -636,6 +675,7 @@ void gt6_native_g27_attach_ex(void *motor_ctx, Gt6FfbPumpSend send,
 {
     if (!gt6_native_g27_enabled() || s_attached) return;
     const char *name = (wheel_name && *wheel_name) ? wheel_name : "steering wheel";
+    s_clutch_diag = env_equals("GT6_CLUTCH_DIAG", "1");
     s_trace_enabled = env_either_equals("GT6_NATIVE_G27_TRACE",
                                         "GT6_NATIVE_WHEEL_TRACE", "1");
     gt6_g29_motion_init(&s_motion);
@@ -697,9 +737,12 @@ static void native_poll_finish(const Gt6G27Input *g27, uint64_t now_ms)
     }
     if (s_trace_enabled &&
         (!s_last_log_ms || now_ms - s_last_log_ms >= 3000)) {
-        fprintf(stderr, "[gt6-native-usb] input steer=%u throttle=%u brake=%u clutch=%u\n",
+        fprintf(stderr, "[gt6-native-usb] input steer=%u throttle=%u brake=%u clutch=%u"
+                        " gear=%u rev=%u sx=%02X sy=%02X buttons=%08X\n",
                 (unsigned)g27->steering, (unsigned)g27->throttle,
-                (unsigned)g27->brake, (unsigned)g27->clutch);
+                (unsigned)g27->brake, (unsigned)g27->clutch,
+                (unsigned)g27->gear, (unsigned)g27->reverse,
+                (unsigned)g27->shifter_x, (unsigned)g27->shifter_y, (unsigned)g27->buttons);
         s_last_log_ms = now_ms;
     }
 }

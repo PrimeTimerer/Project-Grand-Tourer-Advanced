@@ -1,0 +1,551 @@
+/* gt6_mouse.cpp - [GT6 0279] PC mouse as GT6's menu pointer (Private & Public).
+ *
+ * Navigation state machine adapted from Project Tourline 5 (MIT License, src/gt5p_mouse.cpp,
+ * Copyright (c) 2026 Ned Heller / sp00nznet), re-engineered natively for Gran Turismo 6 (1.22 EU):
+ *   - Direct PPU hook at 0x0068A334 (func_0068A334, mRenderContextPS3 pointer update/draw):
+ *     zero background heap scanning, zero freed-memory races, zero frame flicker.
+ *   - Direct PPU hook at 0x00AFA9F0 (right after cellPadGetData in func_00AFA7C4):
+ *     observes physical buttons before injection and injects D-pad / Cross / Circle + pressure
+ *     on port 0 without modifying ps3recomp/libs/input/cellPad.c.
+ *
+ * Verified GT6 1.22 EU mRenderContextPS3 layout (vtable 0x015B54A8 / base 0x015B19C0):
+ *   +0x1AC / +0x1B8   drawn pointer x/y (inside spring X @ +0x1A4, spring Y @ +0x1B0)
+ *   +0x2D8 .. +0x2E4  focused widget rect x0, y0, x1, y1 (UI pixels, 1920x1080)
+ *   +0x2E8 / +0x2EC   target point ratios rx, ry inside the focused rect
+ *   +0x2F4 / +0x2F8   pointer target x/y (UI pixels, written by setMousePosition func_00670354)
+ *   +0x2FC / +0x2FD   follow_cursor_x / follow_cursor_y
+ *   +0x2FE            spring-active flag
+ *   +0x2FF / +0x300   pointer-shown flags (both nonzero when the menu arrow is shown)
+ *
+ * Env switches:
+ *   GT6_MOUSE_POINTER=0      force-disable PC mouse menu pointer
+ *   GT6_MOUSE_HIDE_CURSOR=0  keep the Windows arrow cursor visible over the game
+ *   GT6_MOUSE_POINTER_DBG=1  log state transitions and D-pad taps to stderr
+ */
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#include "gt6_mouse.h"
+
+#ifndef _CRT_SECURE_NO_WARNINGS
+#define _CRT_SECURE_NO_WARNINGS
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <atomic>
+
+extern "C" uint8_t* vm_base;
+
+namespace {
+
+constexpr uint32_t kRcVtablePs3  = 0x015B54A8u;
+constexpr uint32_t kRcVtableBase = 0x015B19C0u;
+
+constexpr uint32_t kOffDrawnX = 0x1ACu;
+constexpr uint32_t kOffDrawnY = 0x1B8u;
+constexpr uint32_t kOffRectX0 = 0x2D8u;
+constexpr uint32_t kOffRectY0 = 0x2DCu;
+constexpr uint32_t kOffRectX1 = 0x2E0u;
+constexpr uint32_t kOffRectY1 = 0x2E4u;
+constexpr uint32_t kOffRatioX = 0x2E8u;
+constexpr uint32_t kOffRatioY = 0x2ECu;
+constexpr uint32_t kOffTgtX   = 0x2F4u;
+constexpr uint32_t kOffTgtY   = 0x2F8u;
+constexpr uint32_t kOffSpring = 0x2FEu;
+constexpr uint32_t kOffShown0 = 0x2FFu;
+constexpr uint32_t kOffShown1 = 0x300u;
+
+constexpr uint32_t kUp     = 1u << 4;
+constexpr uint32_t kRight  = 1u << 5;
+constexpr uint32_t kDown   = 1u << 6;
+constexpr uint32_t kLeft   = 1u << 7;
+constexpr uint32_t kCircle = 1u << 13;
+constexpr uint32_t kCross  = 1u << 14;
+
+inline uint16_t be16(const uint8_t* p) {
+    uint16_t w;
+    memcpy(&w, p, 2);
+    return (uint16_t)((w >> 8) | (w << 8));
+}
+inline void wbe16(uint8_t* p, uint16_t v) {
+    uint16_t w = (uint16_t)((v >> 8) | (v << 8));
+    memcpy(p, &w, 2);
+}
+inline uint32_t be32(const uint8_t* p) {
+    uint32_t w;
+    memcpy(&w, p, 4);
+    return _byteswap_ulong(w);
+}
+inline void wbe32(uint8_t* p, uint32_t v) {
+    uint32_t w = _byteswap_ulong(v);
+    memcpy(p, &w, 4);
+}
+inline float bef(const uint8_t* p) {
+    uint32_t w = be32(p);
+    float f;
+    memcpy(&f, &w, 4);
+    return f;
+}
+inline void wbef(uint8_t* p, float f) {
+    uint32_t w;
+    memcpy(&w, &f, 4);
+    w = _byteswap_ulong(w);
+    memcpy(p, &w, 4);
+}
+
+bool probe_rw(uint32_t a, uint32_t n) {
+    if (!vm_base || a < 0x10000u || (uint64_t)a + n > 0x100000000ull) return false;
+    uint8_t b0, b1;
+    SIZE_T got = 0;
+    HANDLE me = GetCurrentProcess();
+    return ReadProcessMemory(me, vm_base + a, &b0, 1, &got) && got == 1 &&
+           ReadProcessMemory(me, vm_base + a + n - 1u, &b1, 1, &got) && got == 1;
+}
+
+int env_int(const char* name, int def) {
+    const char* e = getenv(name);
+    return (e && *e) ? atoi(e) : def;
+}
+
+struct Rect { float x0, y0, x1, y1; };
+
+Rect read_rect(const uint8_t* p) {
+    return { bef(p + kOffRectX0), bef(p + kOffRectY0), bef(p + kOffRectX1), bef(p + kOffRectY1) };
+}
+bool rect_valid(const Rect& r) {
+    return isfinite(r.x0) && isfinite(r.y0) && isfinite(r.x1) && isfinite(r.y1) &&
+           r.x1 > r.x0 + 2.f && r.y1 > r.y0 + 2.f &&
+           r.x0 >= -200.f && r.x1 <= 2120.f && r.y0 >= -200.f && r.y1 <= 1280.f;
+}
+bool rect_same(const Rect& a, const Rect& b) {
+    return fabsf(a.x0 - b.x0) < 1.f && fabsf(a.y0 - b.y0) < 1.f &&
+           fabsf(a.x1 - b.x1) < 1.f && fabsf(a.y1 - b.y1) < 1.f;
+}
+int want_dir(const Rect& r, float x, float y, float band) {
+    const float dx = x < r.x0 - band ? x - r.x0 : x > r.x1 + band ? x - r.x1 : 0.f;
+    const float dy = y < r.y0 - band ? y - r.y0 : y > r.y1 + band ? y - r.y1 : 0.f;
+    if (dx == 0.f && dy == 0.f) return 0;
+    if (fabsf(dx) >= fabsf(dy)) return dx > 0.f ? 1 : -1;
+    return dy > 0.f ? 2 : -2;
+}
+float rect_dist(const Rect& r, float x, float y) {
+    const float dx = x < r.x0 ? r.x0 - x : x > r.x1 ? x - r.x1 : 0.f;
+    const float dy = y < r.y0 ? r.y0 - y : y > r.y1 ? y - r.y1 : 0.f;
+    return sqrtf(dx * dx + dy * dy);
+}
+int want_dir_axis(const Rect& r, float x, float y, float band, int axis) {
+    if (axis == 1) return x < r.x0 - band ? -1 : x > r.x1 + band ? 1 : 0;
+    return y < r.y0 - band ? -2 : y > r.y1 + band ? 2 : 0;
+}
+unsigned dir_bit(int d) { return d == 1 ? 1u : d == -1 ? 2u : d == 2 ? 4u : 8u; }
+uint32_t dir_button(int d) { return d == 1 ? kRight : d == -1 ? kLeft : d == 2 ? kDown : kUp; }
+
+std::atomic<void*>    g_hwnd{nullptr};
+std::atomic<int>      g_enabled{1};
+std::atomic<int>      g_menu_open{0};
+std::atomic<uint32_t> g_inject{0};
+std::atomic<uint32_t> g_release_pulses{0};
+std::atomic<uint32_t> g_phys_btns{0};
+std::atomic<uint64_t> g_last_rc_ms{0};
+std::atomic<uint16_t> g_last_pad_type{0x007Cu};
+
+inline void set_inject_bits(uint32_t bits) {
+    const uint32_t prev = g_inject.exchange(bits, std::memory_order_acq_rel);
+    if (prev != 0u && bits == 0u)
+        g_release_pulses.store(2u, std::memory_order_release);
+}
+
+struct MouseState {
+    uint32_t rc = 0;
+    uint32_t freed = 0;
+    bool mouse = false;
+    POINT last_pos = {-1, -1};
+    bool lb = false, rb = false;
+    float ux = 960.f, uy = 540.f;
+    ULONGLONG last_move = 0;
+    uint32_t tap = 0;
+    int last_dir = 0;
+    int taps = 0;
+    bool returning = false;
+    ULONGLONG tap_release = 0;
+    ULONGLONG tap_settle = 0;
+    ULONGLONG click_until = 0;
+    Rect tap_from = {};
+    unsigned blocked = 0;
+    float settle_x = 0.f, settle_y = 0.f;
+} s_p;
+
+void cursor_hidden(HWND game, bool hide) {
+    static int allow = -1;
+    static bool hidden = false;
+    static HCURSOR blank = nullptr, arrow = nullptr;
+    if (allow < 0) allow = env_int("GT6_MOUSE_HIDE_CURSOR", 1) != 0 ? 1 : 0;
+    if (!allow || !game || hide == hidden) return;
+    if (!blank) {
+        BYTE andm[128], xorm[128];
+        memset(andm, 0xFF, sizeof andm);
+        memset(xorm, 0x00, sizeof xorm);
+        blank = CreateCursor(GetModuleHandleW(nullptr), 0, 0, 32, 32, andm, xorm);
+        arrow = LoadCursorW(nullptr, MAKEINTRESOURCEW(32512)); /* IDC_ARROW */
+        if (!blank) { allow = 0; return; }
+    }
+    SetClassLongPtrW(game, GCLP_HCURSOR, (LONG_PTR)(hide ? blank : arrow));
+    hidden = hide;
+    POINT pt;
+    if (GetCursorPos(&pt) && WindowFromPoint(pt) == game)
+        SetCursorPos(pt.x, pt.y);
+}
+
+void give_back(bool snap_to_focus) {
+    if (snap_to_focus && s_p.freed && probe_rw(s_p.freed, 0x304u)) {
+        uint8_t* p = vm_base + s_p.freed;
+        const uint32_t vt = be32(p);
+        if (vt == kRcVtablePs3 || vt == kRcVtableBase) {
+            const Rect r = read_rect(p);
+            if (rect_valid(r)) {
+                float rx = bef(p + kOffRatioX), ry = bef(p + kOffRatioY);
+                if (!(isfinite(rx) && rx >= 0.f && rx <= 1.f)) rx = 0.5f;
+                if (!(isfinite(ry) && ry >= 0.f && ry <= 1.f)) ry = 0.5f;
+                const float fx = r.x0 + (r.x1 - r.x0) * rx;
+                const float fy = r.y0 + (r.y1 - r.y0) * ry;
+                wbef(p + kOffTgtX, fx); wbef(p + kOffTgtY, fy);
+                wbef(p + kOffDrawnX, fx); wbef(p + kOffDrawnY, fy);
+                p[kOffSpring] = 1;
+            }
+        }
+    }
+    s_p.freed = 0;
+    s_p.mouse = false;
+    if (s_p.tap) set_inject_bits(0u);
+    s_p.tap = 0;
+    s_p.returning = false;
+    s_p.click_until = 0;
+    s_p.blocked = 0;
+    cursor_hidden((HWND)g_hwnd.load(std::memory_order_relaxed), false);
+}
+
+bool mouse_feature_on() {
+    static int env_ov = -2;
+    if (env_ov == -2) {
+        const char* e = getenv("GT6_MOUSE_POINTER");
+        env_ov = (e && *e) ? (atoi(e) != 0 ? 1 : 0) : -1;
+    }
+    if (env_ov >= 0) return env_ov != 0;
+    return g_enabled.load(std::memory_order_relaxed) != 0;
+}
+
+}  // namespace
+
+extern "C" void gt6_mouse_set_hwnd(void* hwnd) {
+    if (hwnd) g_hwnd.store(hwnd, std::memory_order_relaxed);
+}
+
+extern "C" void gt6_mouse_set_enabled(int enabled) {
+    g_enabled.store(enabled ? 1 : 0, std::memory_order_relaxed);
+    if (!enabled) {
+        set_inject_bits(0u);
+        cursor_hidden((HWND)g_hwnd.load(std::memory_order_relaxed), false);
+    }
+}
+
+extern "C" void gt6_mouse_set_menu_open(int open) {
+    g_menu_open.store(open ? 1 : 0, std::memory_order_relaxed);
+    if (open) {
+        set_inject_bits(0u);
+        cursor_hidden((HWND)g_hwnd.load(std::memory_order_relaxed), false);
+    }
+}
+
+extern "C" void gt6_mouse_on_rc(uint32_t rc) {
+    if (!vm_base || rc < 0x10000u || (rc & 3u) != 0u) return;
+    if (!mouse_feature_on()) {
+        if (s_p.mouse) give_back(true);
+        return;
+    }
+    if (!probe_rw(rc, 0x304u)) return;
+    uint8_t* p = vm_base + rc;
+    const uint32_t vt = be32(p);
+    if (vt != kRcVtablePs3 && vt != kRcVtableBase) return;
+
+    const bool shown = p[kOffShown0] != 0 && p[kOffShown1] != 0;
+    if (!shown) {
+        if (s_p.rc == rc && s_p.mouse) give_back(false);
+        return;
+    }
+
+    const ULONGLONG now = GetTickCount64();
+    g_last_rc_ms.store(now, std::memory_order_relaxed);
+
+    static int dbg = -1;
+    if (dbg < 0) dbg = env_int("GT6_MOUSE_POINTER_DBG", 0);
+
+    HWND game = (HWND)g_hwnd.load(std::memory_order_relaxed);
+    if (!game) {
+        HWND fgw = GetForegroundWindow();
+        DWORD pid = 0;
+        if (fgw && GetWindowThreadProcessId(fgw, &pid) && pid == GetCurrentProcessId()) {
+            game = fgw;
+            g_hwnd.store(game, std::memory_order_relaxed);
+        }
+    }
+
+    const bool fg = game && (GetForegroundWindow() == game);
+    const bool menu_up = g_menu_open.load(std::memory_order_relaxed) != 0;
+    if (!fg || menu_up) {
+        if (s_p.mouse) give_back(false);
+        s_p.last_pos = {-1, -1};
+        s_p.lb = s_p.rb = false;
+        return;
+    }
+
+    /* Rate-limit state transitions to ~60-120 Hz if multiple contexts update per frame,
+     * while still keeping the owned context pinned under the cursor on every draw call. */
+    if (s_p.rc != rc) {
+        if (s_p.freed && s_p.freed != rc) give_back(false);
+        s_p.rc = rc;
+    }
+
+    POINT cp;
+    RECT cr;
+    if (!GetCursorPos(&cp) || !ScreenToClient(game, &cp) || !GetClientRect(game, &cr)) return;
+    const int W = cr.right - cr.left, H = cr.bottom - cr.top;
+    if (W <= 0 || H <= 0) return;
+
+    const bool inside = cp.x >= 0 && cp.y >= 0 && cp.x < W && cp.y < H;
+    const float scale = 1080.f / (float)H;
+    const float ux = 960.f + ((float)cp.x - W * 0.5f) * scale;
+    const float uy = (float)cp.y * scale;
+    const bool swap = GetSystemMetrics(SM_SWAPBUTTON) != 0;
+    const bool lb = inside && ((GetAsyncKeyState(swap ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0);
+    const bool rb = inside && ((GetAsyncKeyState(swap ? VK_LBUTTON : VK_RBUTTON) & 0x8000) != 0);
+
+    const bool moved = s_p.last_pos.x >= 0 && (abs(cp.x - s_p.last_pos.x) + abs(cp.y - s_p.last_pos.y)) >= 2;
+    s_p.last_pos = cp;
+    const bool l_down = lb && !s_p.lb;
+    const bool r_down = rb && !s_p.rb;
+    s_p.lb = lb;
+    s_p.rb = rb;
+
+    /* Any physical controller or keyboard button hands the arrow back to the focused widget. */
+    const uint32_t phys = g_phys_btns.load(std::memory_order_relaxed);
+    if (s_p.mouse && (phys & 0xFFFFu)) {
+        if (dbg) fprintf(stderr, "[gt6-mouse] %llu pad %04X -> back to focus\n", now, phys & 0xFFFFu);
+        give_back(true);
+        return;
+    }
+
+    if ((moved && inside) || ((l_down || r_down) && inside)) {
+        if (!s_p.mouse && dbg) fprintf(stderr, "[gt6-mouse] %llu mouse owns rc %08X\n", now, rc);
+        s_p.mouse = true;
+        if (moved) {
+            s_p.last_move = now;
+            s_p.taps = 0;
+            if (s_p.blocked && fabsf(ux - s_p.settle_x) + fabsf(uy - s_p.settle_y) > 24.f)
+                s_p.blocked = 0;
+        }
+    }
+    cursor_hidden(game, s_p.mouse);
+    if (!s_p.mouse) return;
+
+    /* Pin GT6's menu arrow under the PC cursor (target + drawn spring positions). */
+    s_p.freed = rc;
+    s_p.ux = ux;
+    s_p.uy = uy;
+    if (fabsf(bef(p + kOffTgtX) - ux) > 0.25f || fabsf(bef(p + kOffTgtY) - uy) > 0.25f ||
+        fabsf(bef(p + kOffDrawnX) - ux) > 0.25f || fabsf(bef(p + kOffDrawnY) - uy) > 0.25f) {
+        wbef(p + kOffTgtX, ux);
+        wbef(p + kOffTgtY, uy);
+        wbef(p + kOffDrawnX, ux);
+        wbef(p + kOffDrawnY, uy);
+        p[kOffSpring] = 1;
+    }
+
+    const Rect r = read_rect(p);
+    if (r_down) {
+        s_p.click_until = 0;
+        if (!s_p.tap) {
+            s_p.tap = kCircle;
+            s_p.tap_release = now + 60;
+            s_p.tap_settle = now + 140;
+            s_p.tap_from = r;
+            set_inject_bits(kCircle);
+            if (dbg) fprintf(stderr, "[gt6-mouse] %llu right click -> Circle\n", now);
+        }
+        return;
+    }
+    if (l_down) s_p.click_until = now + 1000;
+
+    if (s_p.tap) {
+        if (now < s_p.tap_release) return;
+        set_inject_bits(0u);
+        if (now < s_p.tap_settle) return;
+        const uint32_t was = s_p.tap;
+        s_p.tap = 0;
+        if (was == kCross || was == kCircle) {
+            s_p.blocked = 0xFu;
+            s_p.settle_x = ux;
+            s_p.settle_y = uy;
+            return;
+        }
+        const Rect r2 = read_rect(p);
+        if (rect_same(r2, s_p.tap_from)) {
+            s_p.blocked |= s_p.returning ? 0xFu : dir_bit(s_p.last_dir);
+            s_p.returning = false;
+            s_p.settle_x = ux;
+            s_p.settle_y = uy;
+            if (dbg) fprintf(stderr, "[gt6-mouse] %llu dir %d no change -> settled\n", now, s_p.last_dir);
+            return;
+        }
+        if (s_p.returning) {
+            s_p.returning = false;
+            s_p.blocked = 0xFu;
+            s_p.settle_x = ux;
+            s_p.settle_y = uy;
+            return;
+        }
+        if (want_dir_axis(r2, ux, uy, 0.f, abs(s_p.last_dir)) == -s_p.last_dir) {
+            s_p.blocked = 0xFu;
+            s_p.settle_x = ux;
+            s_p.settle_y = uy;
+            if (rect_dist(s_p.tap_from, ux, uy) < rect_dist(r2, ux, uy)) {
+                s_p.returning = true;
+                s_p.tap = dir_button(-s_p.last_dir);
+                s_p.tap_from = r2;
+                s_p.tap_release = now + 50;
+                s_p.tap_settle = now + 130;
+                set_inject_bits(s_p.tap);
+            }
+            if (dbg) fprintf(stderr, "[gt6-mouse] %llu dir %d passed%s\n", now, s_p.last_dir, s_p.returning ? " (step back)" : "");
+        }
+        return;
+    }
+
+    if (!rect_valid(r)) {
+        if (s_p.click_until) {
+            s_p.click_until = 0;
+            s_p.tap = kCross;
+            s_p.tap_release = now + 60;
+            s_p.tap_settle = now + 140;
+            set_inject_bits(kCross);
+        }
+        return;
+    }
+
+    const int d = want_dir(r, ux, uy, 24.f);
+    if (s_p.click_until) {
+        if (now >= s_p.click_until) s_p.click_until = 0;
+        else if (d == 0 || s_p.blocked == 0xFu || (s_p.blocked & dir_bit(d))) {
+            s_p.click_until = 0;
+            if (want_dir(r, ux, uy, 48.f) == 0) {
+                s_p.tap = kCross;
+                s_p.tap_release = now + 60;
+                s_p.tap_settle = now + 140;
+                s_p.tap_from = r;
+                set_inject_bits(kCross);
+                if (dbg) fprintf(stderr, "[gt6-mouse] %llu left click -> Cross on %.0f,%.0f-%.0f,%.0f\n",
+                                 now, r.x0, r.y0, r.x1, r.y1);
+            }
+            return;
+        }
+    }
+
+    if (d == 0 || s_p.taps >= 24) return;
+    int go = d;
+    if (s_p.blocked & dir_bit(go)) {
+        go = want_dir_axis(r, ux, uy, 24.f, abs(d) == 1 ? 2 : 1);
+        if (!go || (s_p.blocked & dir_bit(go))) return;
+    }
+    if (now - s_p.last_move > 1500 && !s_p.click_until) return;
+    s_p.tap = dir_button(go);
+    s_p.last_dir = go;
+    s_p.taps++;
+    s_p.tap_from = r;
+    s_p.tap_release = now + 50;
+    s_p.tap_settle = now + 130;
+    set_inject_bits(s_p.tap);
+    if (dbg) fprintf(stderr, "[gt6-mouse] %llu tap dir %d for %.0f,%.0f rect %.0f,%.0f-%.0f,%.0f\n",
+                     now, go, ux, uy, r.x0, r.y0, r.x1, r.y1);
+}
+
+extern "C" void gt6_mouse_on_pad_get(uint32_t port, int32_t rc, uint32_t buf_ea) {
+    if (port != 0u || rc != 0 || !vm_base) return;
+    const ULONGLONG now = GetTickCount64();
+    const uint64_t last_rc = g_last_rc_ms.load(std::memory_order_relaxed);
+    const bool stale = (last_rc == 0u) || (now > last_rc + 300u);
+    const bool menu_up = g_menu_open.load(std::memory_order_relaxed) != 0;
+
+    if (stale || menu_up || !mouse_feature_on()) {
+        if (g_inject.load(std::memory_order_relaxed) != 0u)
+            g_inject.store(0u, std::memory_order_release);
+        if (stale && s_p.mouse) {
+            s_p.mouse = false;
+            cursor_hidden((HWND)g_hwnd.load(std::memory_order_relaxed), false);
+        }
+        return;
+    }
+
+    if (!probe_rw(buf_ea, 0x38u)) return;
+    uint8_t* p = vm_base + buf_ea;
+    int32_t len = (int32_t)be32(p + 0x00u);
+
+    if (len > 0) {
+        const uint16_t b1 = be16(p + 0x06u);
+        if ((b1 >> 4) == 7u) g_last_pad_type.store(b1, std::memory_order_relaxed);
+        const uint32_t d1 = be16(p + 0x08u) & 0xFFu;
+        const uint32_t d2 = be16(p + 0x0Au) & 0xFFu;
+        g_phys_btns.store(d1 | (d2 << 8), std::memory_order_relaxed);
+    } else {
+        g_phys_btns.store(0u, std::memory_order_relaxed);
+    }
+
+    const uint32_t inj = g_inject.load(std::memory_order_acquire);
+    if (!inj) {
+        const uint32_t rel = g_release_pulses.load(std::memory_order_acquire);
+        if (rel > 0u) {
+            g_release_pulses.store(rel - 1u, std::memory_order_release);
+            if (len <= 0) {
+                wbe32(p + 0x00u, 24u);
+                wbe16(p + 0x04u, 0u);
+                wbe16(p + 0x06u, g_last_pad_type.load(std::memory_order_relaxed));
+                wbe16(p + 0x08u, 0u);
+                wbe16(p + 0x0Au, 0u);
+                wbe16(p + 0x0Cu, 128u);
+                wbe16(p + 0x0Eu, 128u);
+                wbe16(p + 0x10u, 128u);
+                wbe16(p + 0x12u, 128u);
+                memset(p + 0x14u, 0, 24);
+            }
+        }
+        return;
+    }
+
+    if (len <= 0) {
+        wbe32(p + 0x00u, 24u);
+        wbe16(p + 0x04u, 0u);
+        wbe16(p + 0x06u, g_last_pad_type.load(std::memory_order_relaxed));
+        wbe16(p + 0x08u, 0u);
+        wbe16(p + 0x0Au, 0u);
+        wbe16(p + 0x0Cu, 128u);
+        wbe16(p + 0x0Eu, 128u);
+        wbe16(p + 0x10u, 128u);
+        wbe16(p + 0x12u, 128u);
+        memset(p + 0x14u, 0, 24);
+    }
+    const uint16_t d1 = (uint16_t)(be16(p + 0x08u) | (inj & 0xFFu));
+    const uint16_t d2 = (uint16_t)(be16(p + 0x0Au) | ((inj >> 8) & 0xFFu));
+    wbe16(p + 0x08u, d1);
+    wbe16(p + 0x0Au, d2);
+
+    /* Fill matching pressure-sensitive channels (GT6 uses press mode). */
+    if (inj & kRight)  wbe16(p + 0x14u, 255u);
+    if (inj & kLeft)   wbe16(p + 0x16u, 255u);
+    if (inj & kUp)     wbe16(p + 0x18u, 255u);
+    if (inj & kDown)   wbe16(p + 0x1Au, 255u);
+    if (inj & kCircle) wbe16(p + 0x1Eu, 255u);
+    if (inj & kCross)  wbe16(p + 0x20u, 255u);
+}

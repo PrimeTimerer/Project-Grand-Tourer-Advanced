@@ -21,9 +21,13 @@
 #include <exception>
 #include "ppu_recomp.h"
 #include "gt6_trainer.h"
+#include "rsx_live_draw.h"
+#include "gt6_shds_scanner.h"
+#include "gt6_upscale_host.h"
 #define GT6_PERF_CTX_IMPLEMENTATION
 #include "gt6_perf_ctx.h"
 extern "C" void gt6_menu_install(void);
+extern "C" void gt6_menu_apply_boot_video_settings(void);
 
 #include "win32_compat.h"
 #include "ps3recomp/include/ps3emu/ps3_ftrace.h"
@@ -697,14 +701,75 @@ static DWORD WINAPI vblank_thread(LPVOID)
     return 0;
 }
 
+/* Inspired by Project Tourline 5 (mathewdouglas/Project-Tourline-5, MIT License)
+ * [GT6 0280 / 0281 / 0282 / Patch 0176] Host adapter wiring EMAIN.ELF SHDS catalog warmup,
+ * F2 live shadow scale hook, and optional external DLSS/DLAA/FG ABI v1 plugin on the renderer owner thread. */
+template<int (*get)(uint32_t, gt6_shds_program_view*)>
+static int gt6_shds_catalog76(uint32_t i, uint64_t* hash, const uint32_t** words,
+                              uint32_t* n, uint32_t* attr, uint32_t* out)
+{
+    gt6_shds_program_view v{};
+    if (!get(i, &v)) return 0;
+    *hash = v.hash64;
+    *words = v.words;
+    *n = v.word_count;
+    *attr = v.attr_mask;
+    *out = v.out_mask;
+    return 1;
+}
+
+static uint32_t gt6_shds_done76(void)
+{
+    gt6_shds_stats stats{};
+    gt6_shds_get_stats(&stats);
+    return stats.scan_done;
+}
+
+static void gt6_bind_video76(int* shds_bound, int* up_bound)
+{
+    const int want_shds = gt6_shds_get_enabled() ? 1 : 0;
+    if (want_shds) {
+        rsx_live_draw_register_shds_provider(gt6_shds_catalog76<gt6_shds_get_vp>,
+                                             gt6_shds_catalog76<gt6_shds_get_fp>,
+                                             gt6_shds_done76);
+    }
+    rsx_live_draw_shadow_scale_hook = gt6_detail_get_shadow_scale;
+    const int want_up = (gt6_upscale_host_effective_mode() != 0 &&
+                         gt6_upscale_host_plugin() != nullptr) ? 1 : 0;
+    rsx_live_draw_set_upscale_host(
+        want_up ? gt6_upscale_host_plugin() : nullptr,
+        gt6_upscale_host_effective_mode,
+        gt6_upscale_host_effective_fg,
+        gt6_upscale_host_halton_jitter);
+    if (shds_bound) *shds_bound = want_shds;
+    if (up_bound) *up_bound = want_up;
+}
+
+static void gt6_unbind_video76(int* shds_bound, int* up_bound)
+{
+    rsx_live_draw_register_shds_provider(nullptr, nullptr, nullptr);
+    rsx_live_draw_set_upscale_host(nullptr, nullptr, nullptr, nullptr);
+    rsx_live_draw_shadow_scale_hook = nullptr;
+    gt6_upscale_host_unload();
+    if (shds_bound) *shds_bound = 0;
+    if (up_bound) *up_bound = 0;
+}
+
+static char s_game_dir_for_shds[1024];
+
 static DWORD WINAPI frame_clock(LPVOID)
 {
     const char* title = getenv("PS3_TITLE");
     if (!title || !*title) title = "Gran Turismo 6";
 
     int rsx_ok;
+    int s_shds_bound = 0;
+    int s_up_bound = 0;
+    int s_shds_saw_active = 0;
+    int s_shds_logged_done = 0;
     const int win_w = g_gt6_res_1080 ? 1920 : WINDOW_WIDTH, win_h = g_gt6_res_1080 ? 1080 : WINDOW_HEIGHT;   /* GT6_RES */
     if (rsx_live_draw_enabled()) {
+        gt6_bind_video76(&s_shds_bound, &s_up_bound);
         rsx_ok = (rsx_null_backend_init(win_w, win_h, title) == 0);
         if (rsx_ok && rsx_live_draw_init(rsx_null_backend_get_hwnd(), win_w, win_h,
                                          rsx_live_guest_ptr, nullptr) == 0) {
@@ -712,6 +777,7 @@ static DWORD WINAPI frame_clock(LPVOID)
             rsx_null_backend_suppress_present(1);
             fprintf(stderr, "[rsx] live-draw engine up (D3D12)\n");
         } else {
+            gt6_unbind_video76(&s_shds_bound, &s_up_bound);
             fprintf(stderr, "[rsx] live-draw init FAILED -- falling back to the legacy D3D12 backend\n");
             rsx_ok = (rsx_d3d12_backend_init(win_w, win_h, title) == 0);
         }
@@ -752,6 +818,41 @@ static DWORD WINAPI frame_clock(LPVOID)
             if (movie_open != video_active) {
                 rsx_live_draw_set_video_active(movie_open);
                 video_active = movie_open;
+            }
+            /* [GT6 0281 / 0282 / Patch 0176] Renderer-owner between-frame dynamic re-binding:
+             * OFF keeps zero upscale engine callbacks; active->active mode switches do not re-register. */
+            const int want_shds = gt6_shds_get_enabled() ? 1 : 0;
+            if (want_shds != s_shds_bound) {
+                if (want_shds) {
+                    gt6_shds_start_async_scan(s_game_dir_for_shds[0] ? s_game_dir_for_shds : nullptr);
+                    rsx_live_draw_register_shds_provider(gt6_shds_catalog76<gt6_shds_get_vp>,
+                                                         gt6_shds_catalog76<gt6_shds_get_fp>,
+                                                         gt6_shds_done76);
+                } else {
+                    rsx_live_draw_register_shds_provider(nullptr, nullptr, nullptr);
+                }
+                s_shds_bound = want_shds;
+            }
+            const int want_up = (gt6_upscale_host_effective_mode() != 0 &&
+                                 gt6_upscale_host_plugin() != nullptr) ? 1 : 0;
+            if (want_up != s_up_bound) {
+                rsx_live_draw_set_upscale_host(
+                    want_up ? gt6_upscale_host_plugin() : nullptr,
+                    gt6_upscale_host_effective_mode,
+                    gt6_upscale_host_effective_fg,
+                    gt6_upscale_host_halton_jitter);
+                s_up_bound = want_up;
+            }
+            if (s_shds_bound && !s_shds_logged_done) {
+                uint32_t wvp = 0, wfp = 0, wskip = 0, wact = 0;
+                rsx_live_draw_shds_warmup_stats(&wvp, &wfp, &wskip, &wact);
+                if (wact) {
+                    s_shds_saw_active = 1;
+                } else if (s_shds_saw_active) {
+                    s_shds_logged_done = 1;
+                    fprintf(stderr, "[gt6-shds] warmup done: vp_compiled=%u fp_compiled=%u skipped_cached=%u\n",
+                            wvp, wfp, wskip);
+                }
             }
         }
         QueryPerformanceCounter(&qnow);
@@ -980,6 +1081,13 @@ static DWORD WINAPI frame_clock(LPVOID)
               } }
             if (pump_rc != 0) {
                 rsx_ok = 0;
+                if (s_rsx_live) {
+                    uint32_t wvp = 0, wfp = 0, wskip = 0, wact = 0;
+                    rsx_live_draw_shds_warmup_stats(&wvp, &wfp, &wskip, &wact);
+                    fprintf(stderr, "[gt6-shds] warmup summary: vp_compiled=%u fp_compiled=%u skipped_cached=%u active=%u\n",
+                            wvp, wfp, wskip, wact);
+                    gt6_unbind_video76(&s_shds_bound, &s_up_bound);
+                }
                 gt6_perf_ctx_dump_summary();
                 ps3_host_quit("window closed");
                 continue;
@@ -1564,6 +1672,11 @@ int main(int argc, char** argv)
     derive_vfs_root(elf);
     printf("[boot] game folder: %s\n", s_game_dir);
     printf("[boot] VFS root: %s\n", ppu_vfs_root);
+    snprintf(s_game_dir_for_shds, sizeof s_game_dir_for_shds, "%s", s_game_dir);
+    gt6_menu_apply_boot_video_settings();
+    gt6_upscale_host_probe();
+    if (gt6_shds_get_enabled())
+        gt6_shds_start_async_scan(s_game_dir_for_shds[0] ? s_game_dir_for_shds : nullptr);
 
     ppu_recomp_register();   /* lifted function table -> address map */
     ps3_load_prx_modules();  /* lifted system PRX (libsre) + cellGame patch boot */

@@ -34,19 +34,57 @@
 #include <cstdlib>
 #include <cstring>
 
+extern "C" int gt6_fps_mode_get(void);
+extern "C" int gt6_fps_mode_target_hz(int mode);
+
 namespace {
+/* [GT6 0281] Precision hybrid-sleep + spin host frame pacer for Render-Only Race FPS Unlock (>60 FPS).
+ * Inspired by Project Tourline 5 (github.com/mathewdouglas/Project-Tourline-5, MIT License).
+ * Keeps 90 / 120 / 144 Hz silky smooth without runaway CPU spin; 0 = uncapped. */
+void gt6_frame_pace_high_hz(int target_hz)
+{
+    if (target_hz <= 0) return;
+    static thread_local LARGE_INTEGER freq{}, last{};
+    LARGE_INTEGER now;
+    QueryPerformanceCounter(&now);
+    if (!freq.QuadPart) {
+        QueryPerformanceFrequency(&freq);
+        last = now;
+        return;
+    }
+    const LONGLONG period = freq.QuadPart / target_hz;
+    const LONGLONG deadline = last.QuadPart + period;
+    const LONGLONG spin_margin = (freq.QuadPart * 1500LL) / 1000000LL; /* 1.5 ms spin tail */
+    if (now.QuadPart < deadline) {
+        while (now.QuadPart + spin_margin < deadline) {
+            Sleep(1);
+            QueryPerformanceCounter(&now);
+        }
+        while (now.QuadPart < deadline) {
+            YieldProcessor();
+            QueryPerformanceCounter(&now);
+        }
+    }
+    /* Catch up if a single stall exceeded >2 frames so we don't burst-chase */
+    if (now.QuadPart - deadline > period * 2) last = now;
+    else last.QuadPart = deadline;
+}
+
 struct Gt6FrameTimingConfig {
     int interval;
     bool trace;
     bool own;   /* [GT6 0145] the game's own choice of 2 becomes 1 (gt6_scene_interval); off with =1, =0, =2 */
-    Gt6FrameTimingConfig() : interval(1), trace(false), own(true) {
+    bool env_override;
+    Gt6FrameTimingConfig() : interval(1), trace(false), own(true), env_override(false) {
         const char* value = getenv("GT6_RENDER_INTERVAL");
         if (value && (value[0] == '0' || value[0] == '1') && value[1] == 0) {
             interval = value[0] - '0';
             own = false;     /* =1: only the wait's target, as [GT6 0133] was */
+            env_override = true;
         } else if (value && value[0] == '2' && value[1] == 0) {
             interval = -1;   /* the game's own pace */
             own = false;
+            env_override = true;
         }
         const char* diagnostic = getenv("GT6_FRAME_TIMING_TRACE");
         trace = diagnostic && diagnostic[0] == '1';
@@ -142,10 +180,11 @@ extern "C" int gt6_scene_interval_game(void) { return (int)g_gt6_scene_interval_
  *
  * [GT6 0277] 4-way selector (live in F2 -> Display and synced with Launcher -> Display):
  *   - mode 3 ("coarse"/"perf"): Pre-#73 Max FPS mode. Keeps raw interval (17.56 ms
- *                          budget) and enforces a minimum divisor floor y>=10.0
- *                          (native [1,10] race ceiling, m=0.1) so SmoothMesh SPU
- *                          subdivision stays coarse (wheel arches may look angular)
- *                          for maximum FPS in 16-car traffic.
+ *                          budget) and enforces minimum divisor floors matching
+ *                          native pre-#73 ceilings: kind=0 (0x016D1340) y>=25.0
+ *                          and kind=1 (Q+0x344) y>=10.0 so SmoothMesh SPU
+ *                          subdivision stays at maximum coarseness (wheel arches
+ *                          may look angular) for maximum FPS in 16-car traffic.
  *   - mode 0 ("auto"):     Pre-#73 dynamic LOD (raw 17.56 ms budget, unclamped y).
  *   - mode 1 ("showroom"): Default. Showroom/Garage/non-race (!in_race, both kind=0
  *                          and kind=1) clamped to y<=1.0 with I=2 budget (#73);
@@ -238,14 +277,14 @@ extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
         if (env.custom_max_y >= 1.0f) {
             max_y = env.custom_max_y;
         } else if (env.mode == 3) {
-            min_y = 10.0f;
+            min_y = (kind == 0) ? 25.0f : 10.0f;
         } else if (env.mode == 2 || (env.mode == 1 && !in_race)) {
             max_y = 1.0f;
         }
     } else {
         const int mode = gt6_smooth_lod_get_mode();
         if (mode == 3)
-            min_y = 10.0f;
+            min_y = (kind == 0) ? 25.0f : 10.0f;
         else if (mode == 2 || (mode == 1 && !in_race))
             max_y = 1.0f;
     }
@@ -288,26 +327,38 @@ extern "C" void gt6_render_wait_target(ppu_context* ctx)
 {
     const Gt6FrameTimingConfig& config = gt6_frame_timing_config();
     gt6_watch_write_tick();   /* (test tool, once a frame; nothing unless GT6_WATCH_WRITE is set) */
-    if (config.interval < 0 || !ctx || ctx->lr != 0x008A8A48u || ctx->gpr[5] != 1)
+    if (!ctx || ctx->lr != 0x008A8A48u || ctx->gpr[5] != 1)
+        return;
+    /* [GT6 0281] Live F2 Render-Only FPS Mode (0=60Hz, 1=30Hz, 2=90Hz, 3=120Hz, 4=144Hz, 5=Uncapped).
+     * Explicit GT6_RENDER_INTERVAL env always wins as instant rollback. */
+    const int fps_mode = config.env_override ? 0 : gt6_fps_mode_get();
+    const int eff_interval = config.env_override ? config.interval
+                             : (fps_mode == 1 ? 2 : (fps_mode >= 2 ? 0 : config.interval));
+    if (eff_interval < 0)
         return;
     Gt6FrameTimingSample sample;
     if (!gt6_frame_timing_sample(sample) || ctx->gpr[3] != sample.graphics ||
         ctx->gpr[31] != sample.graphics || ctx->gpr[9] != sample.root ||
         ctx->gpr[0] != sample.previous_vblank || sample.interval < 1 ||
-        sample.interval > 2 || config.interval >= sample.interval ||
+        sample.interval > 2 ||
         sample.previous_vblank > UINT64_MAX - (uint32_t)sample.interval ||
         ctx->gpr[4] != sample.previous_vblank + (uint32_t)sample.interval)
         return;
-    /* The guest still executes its complete condvar / flip wait. Only its
-     * requested VBlank target changes; all other registers/data are intact. */
-    ctx->gpr[4] = sample.previous_vblank + (uint32_t)config.interval;
-    static thread_local bool reported = false;
-    if (!reported) {
-        fprintf(stderr, "[gt6-render-interval] the game asks for every %d. VBlank here (a replay, "
-                "the scene before or after a race): presented every %d. instead; its interval and "
-                "the VBlank clock unchanged (GT6_RENDER_INTERVAL=2 = the game's own pace)\n",
-                sample.interval, config.interval);
-        reported = true;
+    if (eff_interval != sample.interval) {
+        /* The guest still executes its complete condvar / flip wait. Only its
+         * requested VBlank target changes; all other registers/data are intact. */
+        ctx->gpr[4] = sample.previous_vblank + (uint32_t)eff_interval;
+        static thread_local int last_reported = -99;
+        if (last_reported != eff_interval) {
+            last_reported = eff_interval;
+            fprintf(stderr, "[gt6-render-interval] guest interval=%d -> effective=%d (fps_mode=%d, target_hz=%d; "
+                    "GT6_RENDER_INTERVAL=2 = game's own pace)\n",
+                    sample.interval, eff_interval, fps_mode, gt6_fps_mode_target_hz(fps_mode));
+        }
+    }
+    if (!config.env_override && fps_mode >= 2) {
+        const int hz = gt6_fps_mode_target_hz(fps_mode);
+        if (hz > 0) gt6_frame_pace_high_hz(hz);
     }
 }
 

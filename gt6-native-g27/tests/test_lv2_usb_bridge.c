@@ -145,10 +145,22 @@ static void test_gt6_feature_report_stall(void)
     const int32_t control = gt6_lv2_usb_open_pipe(&bridge, HANDLE, DEV, 0);
     assert(control > 0);
 
-    /* Observed GT6 G27 control request from RPCS3/rpcs3#15565:
-     * bmRequestType 0xA1, GET_REPORT 0x01, wValue 0x0300,
-     * wIndex 0, wLength 145. A STALL must NOT detach the wheel. */
+    /* The full shifter calibration is supported. Keep status words
+     * outside the 145-byte payload. Invalid report IDs must still stall. */
     usb_request(200, 0xa1, 0x01, 0x0300, 0, 0x0091);
+    memset(memory + 512, 0xcd, 146);
+    const int32_t calibration = gt6_lv2_usb_transfer_data(&bridge, HANDLE,
+                                      control, 512, 145, 200, 149);
+    assert(calibration > 0);
+    event(GT6_LV2_USB_TRANSFER_COMPLETE, (uint32_t)calibration);
+    assert(gt6_lv2_usb_get_transfer_status(&bridge, HANDLE, calibration,
+                                           400, 404) == GT6_LV2_OK);
+    assert(be32(400) == 0 && be32(404) == 145);
+    for (unsigned i = 0; i < 145; ++i)
+        assert(memory[512 + i] == (i == 0x11 || i == 0x1a ? 0xff : 0));
+    assert(memory[657] == 0xcd && bridge.attached);
+
+    usb_request(200, 0xa1, 0x01, 0x0301, 0, 0x0091);
     const int32_t rejected = gt6_lv2_usb_transfer_data(&bridge, HANDLE,
                                                         control, 300, 145,
                                                         200, 150);

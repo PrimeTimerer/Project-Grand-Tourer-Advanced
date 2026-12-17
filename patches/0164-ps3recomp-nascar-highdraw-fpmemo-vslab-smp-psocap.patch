@@ -1,0 +1,936 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -3184,6 +3184,16 @@
+  * referenced by an earlier draw, including inactive slots. */
+ static u16 g_smp_tab_hash[4096], g_smp_tab_next[SMP_RING_DESCRIPTORS];
+ static u32 g_smp_tab_last;
++/* Index the actual 16-slot window, including its inherited immutable suffix.
++ * Even a bucket collision must pass smp_matches. Links are one-based. */
++static u16 g_smp_unit[16][256], g_smp_link[SMP_RING_DESCRIPTORS][16];
++static u16 g_smp_alias[4096];
++static int ld_smp_alias_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_SMP_ALIAS"); on = !(e && *e == '0'); }
++    return on;
++}
+ static u32 smp_table_room(void)
+ {
+     return g.smp_ring_used ? g.smp_ring_base[g.smp_ring_used - 1u] : SMP_RING_DESCRIPTORS;
+@@ -3241,18 +3251,23 @@
+                 return (int)g_smp_tab_last;
+             }
+         }
+-        /* Nearby materials often reuse only a subset of a wider table.
+-         * A window may extend into an older table: compare the immutable
+-         * descriptor contents, never rewrite any part of either table. */
+         if (ld_smp_subset_on()) {
+-            const u32 limit = g.smp_ring_used > 16u ? g.smp_ring_used - 16u : 0u;
+-            for (u32 n = g.smp_ring_used; n > limit; --n) {
+-                const u32 i = n - 1u;
+-                if ((!memo || i != g_smp_tab_last) && smp_matches(i, slots, mask)) {
+-                    g_smp_tab_last = i;
+-                    return (int)i;
+-                }
++            /* A recent subset may never have allocated a table of its own.
++             * The hint never changes the slot chosen by the exact lookup. */
++            const int alias = ld_smp_alias_on();
++            const u32 recent = g_smp_alias[h];
++            if (alias && recent && smp_matches(recent - 1u, slots, mask)) {
++                g_smp_tab_last = recent - 1u;
++                return (int)g_smp_tab_last;
+             }
++            const u32 u = 31u - (u32)__builtin_clz(mask);
++            for (u32 link = g_smp_unit[u][slots[u] & 255u]; link; link = g_smp_link[link - 1u][u]) {
++                if (!smp_matches(link - 1u, slots, mask)) continue;
++                if (alias) g_smp_alias[h] = (u16)link;
++                g_smp_tab_last = link - 1u;
++                return (int)g_smp_tab_last;
++            }
++            return -1;
+         }
+         if (smp_table_room() >= smp_table_width(mask)) return -1;
+     }
+@@ -3280,10 +3295,21 @@
+     }
+     const u32 base = room - width;
+     const u32 i = g.smp_ring_used++;
+-    if (!i) memset(g_smp_tab_hash, 0, sizeof g_smp_tab_hash);
++    if (!i) {
++        memset(g_smp_tab_hash, 0, sizeof g_smp_tab_hash);
++        memset(g_smp_unit, 0, sizeof g_smp_unit);
++        memset(g_smp_alias, 0, sizeof g_smp_alias);
++    }
+     g.smp_ring_base[i] = (u16)base;
+     for (u32 u = 0; u < width; ++u)
+         g.smp_ring_slots[base + u] = (mask >> u & 1u) || !ld_smp_subset_on() ? slots[u] : 0u;
++    if (ld_smp_subset_on()) {
++        for (u32 u = 0; u < SMP_TABLE_SIZE; ++u) {
++            u16* head = &g_smp_unit[u][g.smp_ring_slots[base + u] & 255u];
++            g_smp_link[i][u] = *head;
++            *head = (u16)(i + 1u);
++        }
++    }
+     const u32 hash = smp_tab_hash_of(slots, mask);
+     g_smp_tab_next[i] = g_smp_tab_hash[hash];
+     g_smp_tab_hash[hash] = (u16)(i + 1u);
+@@ -5349,7 +5375,7 @@
+     }
+     return 1;
+ }
+-static u32 ld_ww_harvest_locked(const u8* p, u32 n)
++static u32 ld_ww_harvest_span_locked(const u8* p, u32 n, u32 gap_lo, u32 gap_hi)
+ {
+     static PVOID addrs[LD_WW_CHUNK];
+     if (!n || p < vm_base) return 0;
+@@ -5410,7 +5436,7 @@
+         hp1 = pg1;
+         mb = pg0 >> 10;
+         one_block = mb == ((pg1 - 1u) >> 10) && mb < 1100u;
+-        bp = ld_ww_block_pages();
++        bp = gap_hi ? 0u : ld_ww_block_pages();
+         if (bp && ld_new_paths_on()) {
+             const u32 b0 = pg0 / bp, b1 = (pg1 - 1u) / bp;
+             widened = b1 < sizeof g_ww_block_bad;
+@@ -5632,8 +5658,14 @@
+         }
+     }
+     if (batch)
+-        for (u32 pg = hp0; pg < hp1; pg++) __atomic_store_n(&g_ww_page_epoch[pg], ep, __ATOMIC_RELAXED);
++        for (u32 pg = hp0; pg < hp1; pg++)
++            if (pg < gap_lo || pg >= gap_hi)
++                __atomic_store_n(&g_ww_page_epoch[pg], ep, __ATOMIC_RELAXED);
+     return g_ww_gen;
++}
++static u32 ld_ww_harvest_locked(const u8* p, u32 n)
++{
++    return ld_ww_harvest_span_locked(p, n, 0, 0);
+ }
+ 
+ /* 1 when no page of [p, p+n) was written since generation `since`. */
+@@ -14678,7 +14710,7 @@
+ #define LD_FP_MEMO_N 4096u             /* LD_FP_MEMO_N / LD_FP_MEMO_WAYS sets, a power of two */
+ static ld_vp_memo g_vp_memo[LD_VP_MEMO_N];
+ static struct { u64 head[2]; u32 start, instrs; } g_vp_sig[LD_VP_MEMO_N];   /* what the search reads: 24 bytes an entry */
+-static ld_fp_memo g_fp_memo[LD_FP_MEMO_N];
++static ld_fp_memo* g_fp_memo;
+ static u8 g_vp_way_next[LD_VP_MEMO_N / LD_VP_MEMO_WAYS];
+ static u8 g_fp_way_next[LD_FP_MEMO_N / LD_FP_MEMO_WAYS];
+ unsigned g_ld_fp_miss_why[3];          /* fragment misses: not in the memo, its words changed, too large to keep */
+@@ -14786,17 +14818,41 @@
+  * fnv1a over the program with that seed), so every PSO and the shader and PSO disk caches keep their keys.
+  * LD_FP_MEMO_SEEDLESS=0 disables it; GT6_AB "fpmemo" (PS3_AB_FP_SEEDLESS) for an in-run
+  * A/B. The two memos are separate arrays, so a phase change never sees the other's entries. */
+-#define LD_FP_SEEDS 8u
+-#define LD_FP_MEMO2_WAYS 2u
+-#define LD_FP_MEMO2_N 1024u                /* LD_FP_MEMO2_N / LD_FP_MEMO2_WAYS sets, a power of two; 17 MB */
++#define LD_FP_SEEDS 16u
++#define LD_FP_MEMO2_WAYS 4u
++#define LD_FP_MEMO2_N 4096u
+ typedef struct {
+     ld_fp_memo m;                          /* the program and what get_pso reads (m.seed / m.key: the first asker) */
+     u64 seeds[LD_FP_SEEDS], keys[LD_FP_SEEDS];
+     u8 n_seeds, next_seed;
+     u8 hint[16];
+ } ld_fp_memo2;
+-static ld_fp_memo2 g_fp_memo2[LD_FP_MEMO2_N];
+-static u8 g_fp2_way_next[LD_FP_MEMO2_N / LD_FP_MEMO2_WAYS];
++/* The four tags share two cache lines. A tag can only reject a hit.
++ * Even a matching head needs the full structural comparison. */
++#define LD_FP_TAG_WAYS LD_FP_MEMO2_WAYS
++typedef struct { u64 stamp, head; u32 loc, off, size; int buffered; } ld_fp_tag;
++_Static_assert(sizeof(ld_fp_tag) == 32, "compact fragment tag");
++_Alignas(64) static ld_fp_tag g_fp_tags[LD_FP_MEMO2_N];
++static ld_fp_memo2* g_fp_memo2;
++static u64 g_fp_clock;
++static int g_fp_alloc_failed;
++static void ld_fp_release(void)
++{
++    g_fp_last = NULL;
++    free(g_fp_memo2); g_fp_memo2 = NULL;
++    free(g_fp_memo); g_fp_memo = NULL;
++    memset(g_fp_tags, 0, sizeof g_fp_tags);
++    memset(g_fp_way_next, 0, sizeof g_fp_way_next);
++    g_fp_clock = 0;
++    g_fp_alloc_failed = 0;
++}
++static u32 ld_fp_set(u32 off, u32 loc, int buffered)
++{
++    u32 h = off ^ (loc * 0x9e3779b9u) ^ ((u32)buffered * 0x85ebca6bu);
++    h ^= h >> 16; h *= 0x7feb352du;
++    h ^= h >> 15; h *= 0x846ca68bu;
++    return (h ^ (h >> 16)) & (LD_FP_MEMO2_N / LD_FP_MEMO2_WAYS - 1u);
++}
+ static unsigned long long g_ld_fp_seed_new;   /* a kept program asked with a seed it did not have: only the key hashed */
+ static int ld_fp_seedless_on(void)
+ {
+@@ -14807,19 +14863,32 @@
+ static u32 ld_fp_facts_seedless(u32 loc, u32 off, const u8* fp_uc, u64 seed, u64* key_out, int buffered)
+ {
+     g_fp_last = NULL;
+-    ld_fp_memo2* e = NULL;
++    if (!g_fp_memo2 && !g_fp_alloc_failed) {
++        if (g_fp_memo) ld_fp_release();
++        g_fp_memo2 = (ld_fp_memo2*)calloc(LD_FP_MEMO2_N, sizeof *g_fp_memo2);
++        g_fp_alloc_failed = !g_fp_memo2;
++    }
++    if (!g_fp_memo2) {
++        const u32 n = rsx_fp_program_size(fp_uc, 0x10000);
++        if (n) *key_out = buffered ? rsx_fp_structural_hash(fp_uc,n,seed) : fnv1a(fp_uc,n,seed);
++        return n;
++    }
+     int changed = 0;
+     /* A direct hint avoids the seed scan on repeat use, with a full
+      * key check even when two VP hashes select the same bucket. */
+     const u32 bucket = (u32)(seed ^ (seed >> 32)) & 15u;
+-    const u32 h = off * 0x9E3779B1u ^ loc * 0x85EBCA6Bu ^ (u32)buffered;
+-    const u32 set = (h ^ (h >> 15)) & (LD_FP_MEMO2_N / LD_FP_MEMO2_WAYS - 1u);
+-    ld_fp_memo2* free_way = NULL;
++    const u32 base = ld_fp_set(off, loc, buffered) * LD_FP_MEMO2_WAYS;
++    u32 slot_id = base;
++    u64 head;
++    memcpy(&head, fp_uc, sizeof head);
+     for (u32 way = 0; way < LD_FP_MEMO2_WAYS; way++) {
+-        ld_fp_memo2* c = &g_fp_memo2[set * LD_FP_MEMO2_WAYS + way];
+-        if (!c->m.size) { if (!free_way) free_way = c; continue; }
+-        if (c->m.loc != loc || c->m.off != off || c->m.buffered != buffered) continue;
+-        if (ld_fp_memo_same(&c->m, fp_uc)) {
++        const u32 i = base + way;
++        ld_fp_tag* tag = g_fp_tags + i;
++        if (tag->stamp < g_fp_tags[slot_id].stamp) slot_id = i;
++        if (!tag->size || tag->loc != loc || tag->off != off || tag->buffered != buffered) continue;
++        ld_fp_memo2* c = g_fp_memo2 + i;
++        if (tag->head == head && ld_fp_memo_same(&c->m, fp_uc)) {
++            tag->stamp = ++g_fp_clock;
+             g_ld_memo_stats[2]++;
+             g_fp_last = &c->m;
+             const u32 first = c->hint[bucket];
+@@ -14840,9 +14909,11 @@
+             *key_out = key;
+             return c->m.size;
+         }
+-        e = c; changed = 1;        /* an older state of this program: its entry is the one to replace */
+-    }
+-    if (!e) e = free_way ? free_way : &g_fp_memo2[set * LD_FP_MEMO2_WAYS + (g_fp2_way_next[set]++ % LD_FP_MEMO2_WAYS)];
++        slot_id = i;
++        changed = 1;
++        break;
++    }
++    ld_fp_memo2* e = g_fp_memo2 + slot_id;
+     g_ld_memo_stats[3]++;
+     const u32 size = rsx_fp_program_size(fp_uc, 0x10000);
+     if (!size) return 0;
+@@ -14861,6 +14932,7 @@
+         memcpy(m->bytes, fp_uc, size);
+         e->seeds[0] = seed; e->keys[0] = key; e->n_seeds = 1; e->next_seed = 1;
+         e->hint[bucket] = 0;
++        g_fp_tags[slot_id] = (ld_fp_tag){++g_fp_clock, head, loc, off, size, buffered};
+         m->size = size;
+         g_fp_last = m;
+     }
+@@ -14879,7 +14951,12 @@
+     ld_fp_memo* m = NULL;
+     g_fp_last = NULL;
+     int changed = 0;
+-    if (memo) {
++    if (memo && !g_fp_memo && !g_fp_alloc_failed) {
++        if (g_fp_memo2) ld_fp_release();
++        g_fp_memo = (ld_fp_memo*)calloc(LD_FP_MEMO_N, sizeof *g_fp_memo);
++        g_fp_alloc_failed = !g_fp_memo;
++    }
++    if (memo && g_fp_memo) {
+         u32 h = off * 0x9E3779B1u ^ (u32)seed ^ (u32)(seed >> 32) * 0x85EBCA6Bu ^ loc;
+         const u32 set = (h ^ (h >> 15)) & (LD_FP_MEMO_N / LD_FP_MEMO_WAYS - 1u);
+         ld_fp_memo* free_way = NULL;
+@@ -17569,6 +17646,11 @@
+ typedef struct { ld_vc_entry *head, *tail; } ld_vc_list;
+ 
+ static ld_vc_entry** g_vc_bucket;
++/* One exact presence bit per chain. A cold probe need not fetch a
++ * random pointer from the 2 MiB bucket array. No positive is a hit. */
++#define LD_VC_OCCUPANCY (LD_VC_BUCKETS / 32u)
++static u32 g_vc_occupied[LD_VC_OCCUPANCY];
++static u64 g_vc_cold_skips;
+ static ld_vc_list g_vc_keys, g_vc_data;
+ static size_t g_vc_bytes, g_vc_cap;
+ static u32 g_vc_entries, g_vc_lookup_iomap;
+@@ -17594,19 +17676,24 @@
+ static int ld_vc_admit(u64 key, u32 frame)
+ {
+     ld_vc_candidate* set = g_vc_recent[(u32)(key ^ (key >> 32)) & 1023u];
+-    u32 victim = 0, oldest = 0;
+-    for (u32 i = 0; i < 4; ++i) {
+-        const u32 age = frame - set[i].frame;
+-        if (set[i].valid && set[i].key == key) {
++    /* Compare all keys before aging. The cold path picks the last empty
++     * slot, then the oldest valid one (first on ties), as before. */
++    if (set[0].key == key || set[1].key == key || set[2].key == key || set[3].key == key) {
++        for (u32 i = 0; i < 4; ++i) if (set[i].valid && set[i].key == key) {
++            const u32 age = frame - set[i].frame;
+             if (!age) return 0;
+             if (age <= 16u) { set[i].valid = 0; return 1; }
+             set[i].frame = frame;
+             return 0;
+         }
+-        if (!set[i].valid || age > oldest) {
+-            oldest = set[i].valid ? age : UINT32_MAX;
+-            victim = i;
+-        }
++    }
++    u32 victim;
++    if (!(set[0].valid & set[1].valid & set[2].valid & set[3].valid)) {
++        victim = !set[3].valid ? 3u : !set[2].valid ? 2u : !set[1].valid ? 1u : 0u;
++    } else {
++        const u32 a = frame - set[0].frame, b = frame - set[1].frame;
++        const u32 c = frame - set[2].frame, d = frame - set[3].frame;
++        victim = (a > b ? a : b) >= (c > d ? c : d) ? (a >= b ? 0u : 1u) : (c >= d ? 2u : 3u);
+     }
+     set[victim] = (ld_vc_candidate){key, frame, 1u};
+     return 0;
+@@ -17679,6 +17766,8 @@
+     ld_vc_entry** pp = &g_vc_bucket[(u32)(e->key ^ (e->key >> 32)) & (LD_VC_BUCKETS - 1)];
+     while (*pp && *pp != e) pp = &(*pp)->next;
+     if (*pp) *pp = e->next;
++    const u32 bin = (u32)(e->key ^ (e->key >> 32)) & (LD_VC_BUCKETS - 1u);
++    if (!g_vc_bucket[bin]) g_vc_occupied[bin >> 5] &= ~(1u << (bin & 31u));
+     free(e);
+     g_vc_entries--;
+ }
+@@ -17879,8 +17968,12 @@
+     memset(&ia, 0, sizeof ia);
+     const u64 key = ld_vc_key(layout, prim, &ia);
+     ld_vc_age(frame);
+-    ld_vc_entry** bucket = &g_vc_bucket[(u32)(key ^ (key >> 32)) & (LD_VC_BUCKETS - 1)];
+-    ld_vc_entry* e = *bucket;
++    const u32 bin = (u32)(key ^ (key >> 32)) & (LD_VC_BUCKETS - 1u);
++    const u32 bit = 1u << (bin & 31u);
++    ld_vc_entry** bucket = &g_vc_bucket[bin];
++    ld_vc_entry* e = NULL;
++    if (g_vc_occupied[bin >> 5] & bit) e = *bucket;
++    else ++g_vc_cold_skips;
+     while (e && e->key != key) e = e->next;
+     ld_vc_entry* hit = NULL;
+     if (!e) {
+@@ -17890,6 +17983,7 @@
+             e->key = key;
+             e->next = *bucket;
+             *bucket = e;
++            g_vc_occupied[bin >> 5] |= bit;
+             e->frame_used = frame;
+             ld_vc_push(&g_vc_keys, e);
+             g_vc_entries++;
+@@ -18762,6 +18856,23 @@
+         const uintptr_t blk = ((uintptr_t)p - (uintptr_t)vm_base) >> 22;
+         const uintptr_t eblk = ((uintptr_t)(end - 1u) - (uintptr_t)vm_base) >> 22;
+         u32 j = i + 1u;
++        /* Close vertex streams on opposite sides of a sub-block used to
++         * issue two independent speculative block scans. Ask for the exact
++         * union plus a short gap in one RESET. Publish all observed writes,
++         * but do not credit the gap as a requested epoch. If the VM refuses
++         * the union, retry the individual spans below. */
++        if (j < n && r[j].n && r[j].p > end && (size_t)(r[j].p - end) > 4096u &&
++            (size_t)(r[j].p - p) + r[j].n <= 16u * 4096u &&
++            (((uintptr_t)(p - vm_base) ^ (uintptr_t)(r[j].p - vm_base)) >> 18)) {
++            static int tight = -1;
++            if (tight < 0) { const char* e = getenv("LD_WW_TIGHT"); tight = !(e && *e == '0'); }
++            if (tight && ld_ww_batch_on() && ld_new_paths_on()) {
++                const u32 lo = (u32)(((uintptr_t)(end - vm_base) + 4095u) >> 12);
++                const u32 hi = (u32)((uintptr_t)(r[j].p - vm_base) >> 12);
++                const u32 pair = ld_ww_harvest_span_locked(p, (u32)(r[j].p - p) + r[j].n, lo, hi);
++                if (pair) { gen = pair; i = j + 1u; continue; }
++            }
++        }
+         if (eblk == blk) {
+             while (j < n && r[j].n && r[j].p >= vm_base) {
+                 const u8* np = r[j].p;
+@@ -18892,11 +19003,19 @@
+ static int ld_vs_direct_count(u32 total, u32 rmin, u32 span)
+ {
+     static u64 bits[LD_VS_MAX_BLOCK / 64u];
++    /* The extrema were observed while decoding. For larger spans we need
++     * ceil(4 * (span - 16) / 5) distinct indices. A consecutive prefix
++     * proves that lower bound. Total alone cannot prove it (repeats). */
++    if (span <= 18u) return 1;
++    const u32 need = (4u * (span - 16u) + 4u) / 5u;
++    if (need > total) return 0;
++    if (g_vs_raw[need - 1u] == g_vs_raw[0] + need - 1u) {
++        u32 j = 1;
++        while (j < need && g_vs_raw[j] == g_vs_raw[0] + j) ++j;
++        if (j == need) return 1;
++    }
+     g_vss.counted++;
+-    /* Same density test for a single bitmap word. The range pass already
+-     * established that every index is in [rmin, rmin + span). */
+     if (span <= 64u) {
+-        if (span <= 16u) return 1;
+         u64 used = 0;
+         for (u32 i = 0; i < total; ++i) used |= 1ull << ((g_vs_raw[i] - rmin) & 63u);
+         const u32 named = (u32)__builtin_popcountll(used);
+@@ -22004,6 +22123,7 @@
+ }
+ static void ld_reset_draw_memos(void)
+ {
++    ld_fp_release();
+     ld_upload_reset();
+     ld_srv_forget_tables();
+     ++g_ld_pso_epoch;
+@@ -27102,6 +27222,7 @@
+         g_ld_mc_thread = NULL;
+     }
+     if (!g.ready) {
++        ld_fp_release();
+         rsx_live_draw_set_video_active(0);
+         return;
+     }
+diff --git a/libs/video/rsx_pso_warmup.h b/libs/video/rsx_pso_warmup.h
+--- a/libs/video/rsx_pso_warmup.h
++++ b/libs/video/rsx_pso_warmup.h
+@@ -474,7 +474,7 @@
+ static LONG g_ld_pw_tick_seen;              /* the sum of the counters the tick's last progress line showed */
+ static char g_ld_pw_cache_dir[MAX_PATH];
+ 
+-/* [GT6 0271, Phase 6B-0] Limits by installed memory. LD_PSO_TEST_RAM_MB (a number > 0) stands in for the installed
++/* [GT6 0271, Phase 6B-0] Limits by installed memory. LD_PSO_TEST_RAM_MB (zero simulates unknown RAM, a positive number) stands in for the installed
+  * memory (tests); otherwise the physical memory of the machine. */
+ static unsigned ld_pw_test_ram_env(void)
+ {
+@@ -487,18 +487,23 @@
+ {
+     const unsigned t = ld_pw_test_ram_env();
+     if (t) return t;
++    const char* test = getenv("LD_PSO_TEST_RAM_MB");
++    if (test && test[0] == '0' && !test[1]) return 0;
+     MEMORYSTATUSEX ms; memset(&ms, 0, sizeof(ms)); ms.dwLength = sizeof(ms);
+     if (!GlobalMemoryStatusEx(&ms)) return 0u;
+     return (unsigned)(ms.ullTotalPhys / 1048576ull);
+ }
+ 
+-/* The start-up recipe limit and the library cap by memory tier: up to 12 GB, up to 16 GB, more. A size of 0 (the
++/* The legacy recipe budget and the library cap are independent of the expanded prewarm index. A size of 0 (the
+  * memory could not be read) keeps the limits every machine had before the tiers existed. */
+ static void ld_pw_tier_for(unsigned ram_mb, unsigned* startup_limit, unsigned* lib_mb)
+ {
+     if (ram_mb && ram_mb <= 12288u) { *startup_limit = 8192u; *lib_mb = 256u; }
+     else if (ram_mb && ram_mb <= 16384u) { *startup_limit = 16384u; *lib_mb = 384u; }
+-    else { *startup_limit = 49152u; *lib_mb = 1024u; }
++    else {
++        *startup_limit = 49152u;
++        *lib_mb = ram_mb <= 24576u ? 1024u : ram_mb <= 32768u ? 2048u : 4096u;
++    }
+ }
+ 
+ /* LD_PSO_PREWARM_LIMIT (a number >= 1) wins over the tier; always clamped to the compile-time LD_PW_STARTUP_LIMIT. */
+@@ -553,7 +558,7 @@
+         long v;
+         if (e) v = atol(e);
+         else { unsigned limit = 0, tier_mb = 0; ld_pw_tier_for(ld_pw_ram_mb(), &limit, &tier_mb); v = (long)tier_mb; }
+-        if (e && v != 0) { if (v < 256) v = 256; if (v > 4096) v = 4096; }
++        if (e && v != 0) { if (v < 256) v = 256; if (v > 8192) v = 8192; }
+         mb = (int)v;
+     }
+     return (unsigned)mb;
+diff --git a/libs/video/tests/test_pso_lowmem.c b/libs/video/tests/test_pso_lowmem.c
+--- a/libs/video/tests/test_pso_lowmem.c
++++ b/libs/video/tests/test_pso_lowmem.c
+@@ -77,6 +77,12 @@
+ #define N 3u
+ int main(int argc, char** argv)
+ {
++    /* This standalone TU includes the entire header-only warmup service.
++     * Keep its production entry point declarations checked under /W4 /WX. */
++    (void)ld_prepare_set_paused; (void)ld_pw_remaining;
++    (void)ld_pw_lib_exclusive_enter; (void)ld_pw_lib_exclusive_leave;
++    (void)ld_pw_meta_load; (void)ld_pw_meta_same; (void)ld_pw_meta_write;
++    (void)ld_pw_load_recipe; (void)ld_pw_disk_tick; (void)ld_pw_disk_atexit; (void)ld_pw_submit;
+     check(argc == 2, "provide new fixture directory");
+     check(CreateDirectoryA(argv[1], NULL), "fixture destination must be new");
+     check(ld_pw_disk_cache_on(), "run with the disk cache switch on");
+@@ -129,7 +135,7 @@
+       ld_pw_tier_for(12289u, &lim, &mb);  check(lim == 16384u && mb == 384u, "tier 12289 MB");
+       ld_pw_tier_for(16384u, &lim, &mb);  check(lim == 16384u && mb == 384u, "tier 16384 MB (upper edge of the middle tier)");
+       ld_pw_tier_for(16385u, &lim, &mb);  check(lim == 49152u && mb == 1024u, "tier 16385 MB");
+-      ld_pw_tier_for(131072u, &lim, &mb); check(lim == 49152u && mb == 1024u, "tier 131072 MB");
++      ld_pw_tier_for(131072u, &lim, &mb); check(lim == 49152u && mb == 4096u, "tier 131072 MB");
+       ld_pw_tier_for(0u, &lim, &mb);      check(lim == 49152u && mb == 1024u, "unknown memory size keeps the old limits"); }
+ 
+     /* ---- build the fixture pipelines ---- */
+diff --git a/tests/test_draw_0164.c b/tests/test_draw_0164.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_draw_0164.c
+@@ -0,0 +1,247 @@
++/* Standalone. Compile with either renderer on the include path.
++ * Use a fresh process per mode (environment settings are latched). */
++#include "rsx_live_draw.c"
++#include "rsx_0151_host.h"
++#include "rsx_test_programs.h"
++
++enum { PROGRAMS = 768, SEEDS = 16, LOOKUPS = 200000 };
++static u8 code[PROGRAMS][1024];
++static u32 offs[PROGRAMS];
++static ld_fp_memo ref;
++static u64 golden[PROGRAMS][SEEDS];
++static u64 seed64(u32 j) { return 0x9e3779b97f4a7c15ull + 17ull * j; }
++static void reference(const u8* p, u32 n)
++{
++    ref.units = rsx_fp_texture_units(p, n);
++    rsx_live_texture_program_masks(p, n, &ref.gamma_units, &ref.expand_units);
++    ref.bx2_units = rsx_fp_texture_bx2_units(p, n);
++    ref.shadow_units = rsx_fp_shadow_texture_units(p, n);
++    const int k = rsx_fp_constant_places(p, n, ref.const_at, LD_FP_MEMO_CONSTS);
++    ref.n_const = k < 0 ? UINT32_MAX : (u32)k;
++}
++static void verify_fp(const u8* p, u32 off, u32 loc, int buffered, u64 seed)
++{
++    u64 key = 0;
++    const u32 n = rsx_fp_program_size(p, 65536);
++    const u64 want = buffered ? rsx_fp_structural_hash(p,n,seed) : fnv1a(p,n,seed);
++    CHECK151(ld_fp_facts_seedless(loc,off,p,seed,&key,buffered) == n && key == want);
++    const ld_fp_memo* m = g_fp_last;
++    if (n > 16384) { CHECK151(!m); return; }
++    reference(p,n);
++    CHECK151(m && m->size == n && m->units == ref.units && m->gamma_units == ref.gamma_units &&
++             m->expand_units == ref.expand_units && m->bx2_units == ref.bx2_units &&
++             m->shadow_units == ref.shadow_units && m->n_const == ref.n_const);
++    CHECK151(ref.n_const == UINT32_MAX || !memcmp(m->const_at,ref.const_at,2u*ref.n_const));
++}
++static int fp(void)
++{
++    u32 counts[192] = {0}, num = 0;
++    for (u32 a = 1; num < PROGRAMS; ++a) {
++        const u32 off = a * 1024u, loc = a & 1u;
++        const u32 h = off * 0x9E3779B1u ^ loc * 0x85EBCA6Bu ^ 1u;
++        const u32 set = (h ^ (h >> 15)) & 511u;
++        if (set >= 192 || counts[set] >= 4) continue;
++        const u32 k = set + counts[set]++ * 192u;
++        offs[k] = off;
++        ++num;
++        u8* p = code[k];
++        for (u32 j = 0; j < 63; ++j)
++            rsx_test_fp_instr(p+j*16u,RSX_TEST_FP_OPC(1)|RSX_TEST_FP_MASK_XYZW|RSX_TEST_FP_OUTREG((j+k)&31u),1);
++        rsx_test_fp_instr(p+32,RSX_TEST_FP_OPC(1)|RSX_TEST_FP_MASK_XYZW,2);
++        rsx_test_fp_tex_r0_tc0(p+1008,k%16);
++        CHECK151(rsx_fp_program_size(p,1024)==1024);
++        for (u32 s=0;s<SEEDS;++s) golden[k][s]=rsx_fp_structural_hash(p,1024,seed64(s));
++    }
++    for (u32 k=0;k<PROGRAMS;++k)
++        for (u32 s=0;s<SEEDS;++s) verify_fp(code[k],offs[k],(offs[k]>>10)&1,1,seed64(s));
++    const u32 misses=g_ld_memo_stats[3];
++    const double begin=time151();
++    for (u32 i=0;i<LOOKUPS;++i) {
++        const u32 k=i%PROGRAMS, s=(i/PROGRAMS)%SEEDS;
++        u64 key=0;
++        CHECK151(ld_fp_facts_seedless((offs[k]>>10)&1,offs[k],code[k],seed64(s),&key,1)==1024);
++        CHECK151(key==golden[k][s] && g_fp_last);
++    }
++    const double ms=time151()-begin;
++    const u32 cold=g_ld_memo_stats[3]-misses;
++    for (int b=0;b<2;++b) for (u32 k=0;k<PROGRAMS;++k) {
++        u8* p=code[k]; const u32 loc=(offs[k]>>10)&1;
++        verify_fp(p,offs[k],loc,b,seed64(2));
++        p[48]^=1; verify_fp(p,offs[k],loc,b,seed64(2));
++        p[0]^=2; verify_fp(p,offs[k],loc,b,seed64(2));
++        rsx_test_fp_tex_r0_tc0(p+1008,(k+1)%16);
++        verify_fp(p,offs[k],loc,b,seed64(2));
++        verify_fp(p,offs[k],loc,b,seed64(3)+15);
++    }
++    static u8 large[65536];
++    rsx_test_fp_tex_r0_tc0(large+16384,1);
++    verify_fp(large,offs[1],0,1,7);
++    CHECK151(!g_fp_last);
++#ifdef LD_FP_TAG_WAYS
++    ld_reset_draw_memos();
++    CHECK151(!g_fp_memo2 && !g_fp_memo && !g_fp_last);
++    u32 conflict[5], n=0;
++    for(u32 a=1;n<5;++a) if(ld_fp_set(a*16u,0,1)==0) conflict[n++]=a*16u;
++    for(u32 i=0;i<4;++i) verify_fp(code[0],conflict[i],0,1,1);
++    verify_fp(code[0],conflict[0],0,1,1);
++    verify_fp(code[0],conflict[4],0,1,1);
++    const u32 m=g_ld_memo_stats[3];
++    verify_fp(code[0],conflict[0],0,1,1);
++    CHECK151(g_ld_memo_stats[3]==m);
++    verify_fp(code[0],conflict[1],0,1,1);
++    CHECK151(g_ld_memo_stats[3]==m+1);
++    ld_reset_draw_memos();
++    u64 key=0;
++    g.fp_constant_mode='B';
++    CHECK151(ld_fp_facts(0,0,code[0],7,&key)==1024 && key==rsx_fp_structural_hash(code[0],1024,7));
++    CHECK151((!!g_fp_memo2+!!g_fp_memo)==1 && !!g_fp_memo2==!!ld_fp_seedless_on());
++    ld_reset_draw_memos();
++#endif
++    printf("FP ms=%.6f lookups=%d misses=%u mismatches=0 stale=0 oversized=1\n",ms,LOOKUPS,cold);
++    return cold>LOOKUPS/100;
++}
++static int spans(void)
++{
++    static u32 raw[512][1024], count[512], span[512], result[512];
++    u32 seed=9;
++    for (u32 i=0;i<512;++i) {
++        const u32 n=span[i]=i<384?3+i%29:32+i%208;
++        const u32 total=count[i]=n*(1+i%4);
++        u8 seen[256]={0};
++        u32 used=0;
++        for(u32 j=0;j<total;++j) {
++            seed=seed*1664525u+1013904223u;
++            u32 x=j%n;
++            if(i%5==0) x=(seed>>12)%n;
++            if(i%7==0) x=j&1 ? n-1 : 0;
++            if(j==0)x=0;
++            if(j==total-1)x=n-1;
++            used+=!seen[x];seen[x]=1;
++            raw[i][j]=x+17;
++        }
++        result[i]=n<=used+used/4+16;
++    }
++    u32 yes=0;
++    const double start=time151();
++    for (u32 f=0;f<500;++f) for(u32 i=0;i<512;++i) {
++        g_vs_raw=raw[i];
++        const u32 ok=ld_vs_direct_count(count[i],17,span[i]);
++        CHECK151(ok==result[i]);yes+=ok;
++    }
++    printf("DIRECT ms=%.6f total=256000 counted=%llu direct=%u mismatches=0\n",
++           time151()-start,(u64)g_vss.counted,yes);
++    return g_vss.counted>=128000;
++}
++static const u8* ptr64(void* u,u32 loc,u32 off,u32 n)
++{
++    (void)u;
++    return !loc && (u64)off+n<=8u<<20 ? vm_base+off : NULL;
++}
++static batch_t batch;
++static rsx_vertex_layout_plan layout;
++static int lookup64(u32 id)
++{
++    batch.first=id;
++    g_vs_plan_ready=1;
++    dc.fetch_plan.attr[0].desc.offset=(id&0xffffu)*64u;
++    ld_vc_entry* store=NULL;
++    int verify=0;
++    ld_vc_entry* hit=ld_vc_lookup(&layout,5,&store,&verify);
++    if (hit) {
++        u32 value;memcpy(&value,hit->verts,4);
++        CHECK151(value==id && !store && !verify);
++    } else if (store) ld_vc_store(store,verify,&layout,&id,4,0,1,1,NULL);
++    return !!hit;
++}
++static int cache(void)
++{
++    static rsx_vertex_ref ref64;
++    g.guest_ptr=ptr64;
++    g_vc_bucket=calloc(LD_VC_BUCKETS,sizeof *g_vc_bucket); CHECK151(g_vc_bucket);
++    g_vc_cap=64u<<20;rsx_vertex_layout_plan_init(&layout,1);
++    dc.n_arr=1;dc.arr=&batch;batch.count=1;dc.n_refs=1;dc.refs=&ref64;
++    dc.fetch_plan.attr[0].desc.type=1;dc.fetch_plan.attr[0].desc.size=1;
++    dc.fetch_plan.attr[0].elem_size=1;dc.fetch_plan.attr[0].stride=1;
++    for(u32 i=0;i<37254u;i+=128u) for(u32 f=0;f<2;++f) {
++        ++g_ld_frames;
++        for(u32 j=i;j<i+128 && j<37254;++j) CHECK151(!lookup64(j));
++    }
++    CHECK151(g_vc_entries==37254);
++    u32 hits=0;
++    const double start=time151();
++    for(u32 i=0;i<480000;++i) {
++        if(i%240==0) ++g_ld_frames;
++        const u32 id=i%12 ? 50000u+i : ((i/12)*199u)%37254u;
++        hits+=lookup64(id);
++    }
++    const double ms=time151()-start;
++    CHECK151(hits>39500 && !g_vcs.vmiss && !g_ww_fails);
++    const u32 off=43u*64u;
++    vm_base[off]++;rsx_ww_note_write(off,1);
++    CHECK151(!lookup64(43));
++    u64 fast=0;
++#ifdef LD_VC_OCCUPANCY
++    fast=g_vc_cold_skips;
++#endif
++    printf("VC ms=%.6f keys=%u hits=%u empty_skips=%llu vc_miss=%llu\n",ms,g_vc_entries,hits,fast,g_vcs.vmiss);
++    while(g_vc_data.head) ld_vc_remove(g_vc_data.head);
++    while(g_vc_keys.head) ld_vc_remove(g_vc_keys.head);
++    free(g_vc_bucket);
++    return fast<300000;
++}
++static int watch(void)
++{
++    u32 missed=0;
++    const double start=time151();
++    for(u32 i=0;i<3200;++i) {
++        if(!(i%3)) ++g_ld_frames;
++        ++g_gcm_ww_epoch;
++        const u32 off=(((i*7u)%15u+1u)*64u-3u)*4096u;
++        const ld_vc_range pair[]={{vm_base+off,128},{vm_base+off+5u*4096u,64}};
++        const u32 before=g_ww_gen;
++        vm_base[off]++;vm_base[off+5u*4096u]++;
++        CHECK151(ld_ww_harvest_ranges(pair,2,0));
++        for(u32 j=0;j<2;++j)missed+=ld_ww_clean_since(pair[j].p,1,before);
++        const u32 mid=g_ww_gen;
++        vm_base[off]++;rsx_ww_note_write(off,1);
++        missed+=ld_ww_clean_since(pair[0].p,1,mid);
++        CHECK151(ld_ww_harvest_ranges(pair,2,0));
++    }
++    printf("WW ms=%.6f calls=%llu pages=%llu missed=%u writes=9600\n",
++           time151()-start,g_ww_sys,g_ww_pages_asked,missed);
++    CHECK151(!missed && !g_ww_fails);
++    return g_ww_sys>3200 || g_ww_pages_asked>3200*6;
++}
++static int cap(int argc,char** argv)
++{
++    CHECK151(argc==5);
++    const unsigned ram=(unsigned)atoi(argv[2]),expect=(unsigned)atoi(argv[3]),limit=(unsigned)atoi(argv[4]);
++    unsigned startup=0,mb=0;
++    ld_pw_tier_for(ram,&startup,&mb);
++    const unsigned actual=ld_pw_lib_cap_mb();
++    g_ld_pw_lib_bytes=1072819052ll;
++    const int over=ld_pw_lib_over_cap(),rotate=ld_pw_lib_should_rotate(1072819052ull);
++    printf("CAP ram=%u startup=%u tier=%u cap=%u over=%d rotate=%d\n",ram,startup,mb,actual,over,rotate);
++    if(actual!=expect || startup!=limit || ld_pw_ram_mb()!=ram) return 1;
++    if(!ld_pw_lib_env_text() && mb!=expect) return 1;
++    if(ram>24576 && !ld_pw_lib_env_text()) CHECK151(!over && !rotate);
++    if (actual) {
++        const u64 end=(u64)actual<<20;
++        g_ld_pw_lib_bytes=(LONGLONG)end-1; CHECK151(!ld_pw_lib_over_cap() && ld_pw_lib_poll_mask()==31);
++        ++g_ld_pw_lib_bytes; CHECK151(ld_pw_lib_over_cap());
++        CHECK151(!ld_pw_lib_should_rotate(end+(64ull<<20)) && ld_pw_lib_should_rotate(end+(64ull<<20)+1));
++    } else CHECK151(!over && !rotate && ld_pw_lib_poll_mask()==255);
++    return 0;
++}
++int main(int argc,char** argv)
++{
++    CHECK151(argc>=2);
++    if(!strcmp(argv[1],"fp")) return fp();
++    if(!strcmp(argv[1],"direct")) return spans();
++    if(!strcmp(argv[1],"cap")) return cap(argc,argv);
++    vm_base=VirtualAlloc(NULL,8u<<20,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    const int rc=!strcmp(argv[1],"ww") ? watch() : cache();
++    free(g_ww_page_epoch);free(g_ww_page_gen);CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    return rc;
++}
+diff --git a/tests/test_vertex_0164.c b/tests/test_vertex_0164.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_vertex_0164.c
+@@ -0,0 +1,81 @@
++/* Vertex selection, cache admission and a cross-sub-block write are
++ * observed by a shader. No device outside the WARP fixture is used. */
++#include "rsx_0151_warp.h"
++static const u8* resolve64(void* user,u32 loc,u32 off,u32 bytes)
++{
++    (void)user;
++    return !loc && (u64)off+bytes<=8u<<20 ? vm_base+off : NULL;
++}
++int main(void)
++{
++    enum { N=256, LO=61*4096, HI=66*4096 };
++    init151(N,1);
++    vm_base=VirtualAlloc(NULL,8u<<20,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    g.guest_ptr=resolve64;
++    g_vc_bucket=calloc(LD_VC_BUCKETS,sizeof *g_vc_bucket);
++    CHECK151(g_vc_bucket); g_vc_cap=64u<<20;
++    rsx_vertex_layout_plan layout;rsx_vertex_layout_plan_init(&layout,3);
++    static batch_t batch;
++    static rsx_vertex_ref vertex;
++    dc.n_arr=1;dc.arr=&batch;batch.count=1;dc.n_refs=1;dc.refs=&vertex;
++    for(u32 j=0;j<2;++j) {
++        rsx_vertex_fetch_attr* a=&dc.fetch_plan.attr[j];
++        a->desc.type=1;a->desc.size=1;a->desc.offset=j?HI:LO;a->stride=4;a->elem_size=4;
++    }
++    D3D12_ROOT_PARAMETER arg={0};
++    arg.ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
++    ID3D12RootSignature* sig=root151(&arg,1);
++    ID3D12PipelineState* pipe=pipeline151(sig,
++        "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?3:-1,0,1);}",
++        "ByteAddressBuffer b:register(t0);float4 main():SV_Target{return asfloat(b.Load4(0));}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    u8* dst=NULL;ID3D12Resource* upload=upload151(N*16,&dst);
++    LDL_SetGraphicsRootSignature(sig);LDL_SetPipelineState(pipe);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    float got[N][4],want[N][4];
++    const ld_vc_range pair[]={{vm_base+LO,4},{vm_base+HI,4}};
++    u32 hits=0;
++    for(u32 i=0;i<N;++i) {
++        ++g_ld_frames;++g_gcm_ww_epoch;
++        const u32 gen=g_ww_gen;
++        if(!(i%8)) {
++            vm_base[LO]=(u8)(i+1);vm_base[HI]=(u8)(i+2);
++        }
++        CHECK151(ld_ww_harvest_ranges(pair,2,1));
++        if(!(i%8)) CHECK151(!ld_ww_clean_since(vm_base+HI,1,gen));
++        if(i%8==5) {
++            ++vm_base[LO];rsx_ww_note_write(LO,1);
++            CHECK151(!ld_ww_clean_since(vm_base+LO,1,gen));
++        }
++        u32 raw[30];for(u32 j=0;j<30;++j)raw[j]=i&1 ? j : j%2*29;
++        g_vs_raw=raw;
++        const int dense=ld_vs_direct_count(30,0,30);
++        g_vs_plan_ready=1;
++        ld_vc_entry* store=NULL;int verify=0;
++        ld_vc_entry* hit=ld_vc_lookup(&layout,5,&store,&verify);
++        const float value[2]={(float)vm_base[LO],(float)vm_base[HI]};
++        if(store)ld_vc_store(store,verify,&layout,value,sizeof value,0,1,1,NULL);
++        memcpy(dst+16*i,hit?(const void*)hit->verts:(const void*)value,8);
++        hits+=!!hit;
++        const float flags[2]={(float)dense,(float)i};
++        memcpy(dst+16*i+8,flags,8);
++        want[i][0]=(float)(1+(i&~7u)+(i%8>=5));want[i][1]=(float)(2+(i&~7u));
++        want[i][2]=(float)(i&1);want[i][3]=(float)i;
++        D3D12_RECT rect={(LONG)i,0,(LONG)i+1,1};LDL_RSSetScissorRects(1,&rect);
++        g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list,0,va151(upload)+16*i);
++        LDL_DrawInstanced(3,1,0,0);
++    }
++    pixels151(got);
++    printf("hits=%u map=%llu dirty=%llu store=%llu admit=%llu uncache=%llu new=%llu\n",hits,g_vcs.miss_map,g_vcs.miss_dirty,g_vcs.stores,g_vcs.miss_admit,g_vcs.uncacheable,g_vcs.miss_new);
++    /* Each dirty stream pair must be admitted again, then reused. */
++    CHECK151(!memcmp(got,want,sizeof got) && hits==125 && !g_vcs.vmiss);
++    CHECK151(g_vcs.stores==64 && g_vcs.miss_dirty==64 && !g_vcs.miss_map);
++    printf("vertex pixels=%u hits=%u vc_miss=0 missed=0 mismatches=0\n",N,hits);
++    while(g_vc_data.head)ld_vc_remove(g_vc_data.head);
++    while(g_vc_keys.head)ld_vc_remove(g_vc_keys.head);
++    free(g_vc_bucket); free(g_ww_page_epoch); free(g_ww_page_gen);
++    CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    upload->lpVtbl->Unmap(upload,0,NULL);DROP151(upload);DROP151(sig);DROP151(pipe);
++    finish151();return 0;
++}
+diff --git a/tests/test_warp_0164.c b/tests/test_warp_0164.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_warp_0164.c
+@@ -0,0 +1,136 @@
++#include "rsx_0151_warp.h"
++#define ROWS151 10000
++static float rgba[ROWS151][16][4];
++static u32 expected[ROWS151][16];
++static int collisions;
++static u32 masks[ROWS151];
++static void request(u32 y,u32* slots)
++{
++    const u32 phase=y/2500u, j=y%2500u;
++    const u32 material=j<18u ? phase*18u+j : (j*17u)%(18u*(phase+1u));
++    const u32 mask=j<18u ? 65535u : 0x8001u | ((y%307u)<<1);
++    if (collisions) {
++        const u32 k=y%72u;
++        masks[y]=y<72 ? 65535u : 0x8021u;
++        for(u32 u=0;u<16;++u)slots[u]=u==5 ? k+1 : 1;
++        return;
++    }
++    masks[y]=mask;
++    for (u32 u=0;u<16;++u) slots[u]=!(mask>>u&1u) ? 0 : u ? 1+(material+u*37u)%72u : 1;
++}
++static int bench(void)
++{
++    ID3D12DescriptorHeap* h=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,2048,1);
++    g.smp_heap=h;
++    u32 switches=0,calls=0,desc=0;
++    const double start=time151();
++    /* No command list refers to this heap in the isolated CPU timing. */
++    for(u32 k=0;k<24;++k) {
++        g.smp_ring_used=0;
++        for(u32 y=0;y<ROWS151;++y) {
++            u32 slots[16];request(y,slots);
++            if(sampler_table_needs_flush(slots,masks[y])) { ++switches;g.smp_ring_used=0; }
++            const u32 room=smp_table_room();
++            CHECK151(sampler_table(slots,masks[y]).ptr);
++            if(smp_table_room()!=room) { ++calls;desc+=room-smp_table_room(); }
++        }
++    }
++    const double ms=time151()-start;
++    printf("SMP ms=%.6f draws=240000 switches=%u copies=%u descriptors=%u\n",ms,switches,calls,desc);
++    DROP151(h); DROP151(g.smp_cpu_heap);finish151();
++    return switches!=0 || calls!=24*72;
++}
++static void create151(u32 i)
++{
++    D3D12_SAMPLER_DESC d={0};
++    d.Filter=i&1 ? D3D12_FILTER_MIN_MAG_MIP_LINEAR : D3D12_FILTER_MIN_MAG_MIP_POINT;
++    d.AddressU=i%3==0 ? D3D12_TEXTURE_ADDRESS_MODE_BORDER :
++        i%3==1 ? D3D12_TEXTURE_ADDRESS_MODE_WRAP : D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    d.AddressV=d.AddressW=D3D12_TEXTURE_ADDRESS_MODE_BORDER;
++    d.BorderColor[0]=(float)i/2048.0f; d.ComparisonFunc=D3D12_COMPARISON_FUNC_NEVER;
++    d.MaxAnisotropy=1; d.MaxLOD=1;
++    g.dev->lpVtbl->CreateSampler(g.dev,&d,smp_cpu(i));
++}
++int main(int argc,char** argv)
++{
++    collisions=argc>2;
++    init151(16,ROWS151);
++    g.n_samplers=72;
++    g.smp_step=g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
++    g.smp_cpu_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,1050,0);
++    for (u32 i=0;i<=72;++i) create151(i);
++    if(argc>1 && !strcmp(argv[1],"bench"))return bench();
++    ID3D12DescriptorHeap* heaps[64]={0};
++    ID3D12DescriptorHeap* views=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,1);
++    ID3D12Resource* tex=res151(D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST,0,2,1,0);
++    u8* mapped=NULL; ID3D12Resource* upload=upload151(256,&mapped);
++    const float colors[8]={0.25f,0,0,1,0.75f,0,0,1}; memcpy(mapped,colors,sizeof colors);
++    D3D12_TEXTURE_COPY_LOCATION to={0},from={0};
++    to.pResource=tex; to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    from.pResource=upload; from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    from.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){FORMAT151,2,1,1,256};
++    g.list->lpVtbl->CopyTextureRegion(g.list,&to,0,0,0,&from,NULL);
++    barrier151(tex,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    g.dev->lpVtbl->CreateShaderResourceView(g.dev,tex,NULL,cpu151(views));
++    D3D12_DESCRIPTOR_RANGE ranges[2]={{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0},
++                                      {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,16,0,0,0}};
++    D3D12_ROOT_PARAMETER args[3]={0};
++    for (u32 i=0;i<2;++i) {
++        args[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++        args[i].DescriptorTable.NumDescriptorRanges=1; args[i].DescriptorTable.pDescriptorRanges=ranges+i;
++    }
++    args[2].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    args[2].Constants.Num32BitValues=1;
++    ID3D12RootSignature* sig=root151(args,3);
++    ID3D12PipelineState* pso=pipeline151(sig,
++        "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?3:-1,0,1);}",
++        "Texture2D<float4> t:register(t0);SamplerState s[16]:register(s0);"
++        "cbuffer Mask:register(b0){uint mask;};"
++        "float4 main(float4 p:SV_Position):SV_Target{float4 r=0;[unroll] for(uint i=0;i<16;++i)"
++        "if((uint)p.x==i && (mask&(1u<<i))) r=float4(t.SampleLevel(s[i],float2(.5,.5),0).x,"
++        "t.SampleLevel(s[i],float2(-.25,.5),0).x,t.SampleLevel(s[i],float2(.25,-1.5),0).x,1);return r;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    LDL_SetGraphicsRootSignature(sig); LDL_SetPipelineState(pso);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    u32 switches=0,desc=0,calls=0,checks=0;
++    for (u32 y=0;y<ROWS151;++y) {
++        u32 slots[16];request(y,slots);
++        const u32 mask=masks[y];
++        memcpy(expected[y],slots,sizeof slots);
++        if (!y || sampler_table_needs_flush(slots,mask)) {
++            if (y) ++switches;
++            CHECK151(switches<64);
++            g.smp_heap=heaps[switches]=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,SMP_RING_DESCRIPTORS,1);
++            g.smp_ring_used=0;
++            ID3D12DescriptorHeap* active[]={views,g.smp_heap};
++            LDL_SetDescriptorHeaps(2,active);
++            LDL_SetGraphicsRootDescriptorTable(0,gpu151(views));
++        }
++        const u32 old=smp_table_room();
++        const D3D12_GPU_DESCRIPTOR_HANDLE handle=sampler_table(slots,mask);
++        CHECK151(handle.ptr);
++        g.list->lpVtbl->SetGraphicsRoot32BitConstant(g.list,2,mask,0);
++        if (old!=smp_table_room()) { ++calls; desc+=old-smp_table_room(); }
++        D3D12_VIEWPORT vp={0,(float)y,16,1,0,1};
++        LDL_RSSetViewports(1,&vp);
++        LDL_SetGraphicsRootDescriptorTable(1,handle);
++        LDL_DrawInstanced(3,1,0,0);
++    }
++    pixels151(rgba);
++    for (u32 y=0;y<ROWS151;++y) for (u32 j=0;j<16;++j) if ((masks[y]>>j)&1u) {
++        const u32 i=expected[y][j];
++        const float border=(float)i/2048.0f;
++        const float want[4]={i&1?0.5f:0.75f,i%3==0?border:i%3==1?0.75f:0.25f,border,1};
++        if (memcmp(want,rgba[y][j],sizeof want))
++            fprintf(stderr,"row=%u u=%u slot=%u expected=%.6f/%.6f/%.6f got=%.6f/%.6f/%.6f\n",
++                y,j,i,want[0],want[1],want[2],rgba[y][j][0],rgba[y][j][1],rgba[y][j][2]);
++        CHECK151(!memcmp(want,rgba[y][j],sizeof want)); ++checks;
++    }
++    printf("SMP draws=%u checks=%u switches=%u desc=%u CopyDescriptors=%u mismatches=0\n",
++           ROWS151,checks,switches,desc,calls);
++    for (u32 j=0;j<=switches;++j) DROP151(heaps[j]);
++    DROP151(g.smp_cpu_heap); DROP151(views); DROP151(tex); DROP151(pso); DROP151(sig);
++    upload->lpVtbl->Unmap(upload,0,NULL); DROP151(upload);
++    finish151();
++    return switches!=0 || calls!=72 || desc!=72*16;
++}

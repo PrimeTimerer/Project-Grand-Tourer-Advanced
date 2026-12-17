@@ -3,6 +3,9 @@
 // Guest memory outside the bridge's control pages is read and written through the kernel's copy (Read/Write-
 // ProcessMemory on this process), so a page that is not there fails instead of faulting.
 #include "gt6_menu.h"
+#include "gt6_mouse.h"
+#include "gt6_upscale_host.h"
+#include "gt6_shds_scanner.h"
 #include "gt6_trainer.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
@@ -923,6 +926,7 @@ std::string settingsToJson(const Settings& s)
     w.kv("CreditsLockValue", s.creditsLockValue);
     w.kv("CreditsLock", s.creditsLock);
     w.kv("UnlockCareer", s.unlockCareer);
+    w.kv("NoBodyDeform", s.noBodyDeform);
     w.key("PPProfiles");
     w.open('[');
     for (const PPProfile& p : s.ppProfiles) {
@@ -940,11 +944,17 @@ std::string settingsToJson(const Settings& s)
     w.close(']');
     w.kv("MenuMaster", s.master);
     w.kv("MenuPadBlock", s.padBlock);
+    w.kv("MousePointer", s.mousePointer);
     w.kv("MenuUiScale", (double)s.uiScale);
     w.kv("MenuFullHd", s.fullHd);
     w.kv("ScreenRealRes", s.realRes);
     w.kv("ScreenMirrorHalf", s.mirrorHalf);
     w.kv("ScreenSmoothLod", s.smoothLod);
+    w.kv("ScreenShadowScale", s.shadowScale);
+    w.kv("ScreenFpsMode", s.fpsMode);
+    w.kv("ScreenUpscaleMode", s.upscaleMode);
+    w.kv("ScreenUpscaleFg", s.upscaleFg);
+    w.kv("ScreenShdsPrecompile", s.shdsPrecompile);
     w.kv("ScreenBright", s.screenBright);
     w.kv("CameraLooseChase", s.camLoose);
     w.kv("CameraChaseSpring", s.camSpring);
@@ -990,6 +1000,7 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         s.creditsLockValue = std::llround(x->n);
     B("CreditsLock", s.creditsLock);
     B("UnlockCareer", s.unlockCareer);
+    B("NoBodyDeform", s.noBodyDeform);
     if (const J* x = j.get("PPProfiles"); x && x->t == J::Arr) {
         s.ppProfiles.clear();
         for (const J& e : x->a) {
@@ -1016,6 +1027,7 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
     if (menuKeys) {
         B("MenuMaster", s.master);
         B("MenuPadBlock", s.padBlock);
+        B("MousePointer", s.mousePointer);
         double sc = s.uiScale;
         D("MenuUiScale", sc);
         s.uiScale = (float)std::clamp(sc, 0.6, 2.0);
@@ -1025,6 +1037,14 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         B("ScreenMirrorHalf", s.mirrorHalf);
         I("ScreenSmoothLod", s.smoothLod);
         s.smoothLod = std::clamp(s.smoothLod, 0, 3);
+        I("ScreenShadowScale", s.shadowScale);
+        s.shadowScale = (s.shadowScale == 3) ? 3 : 0;
+        I("ScreenFpsMode", s.fpsMode);
+        s.fpsMode = std::clamp(s.fpsMode, 0, 5);
+        I("ScreenUpscaleMode", s.upscaleMode);
+        s.upscaleMode = std::clamp(s.upscaleMode, 0, 5);
+        B("ScreenUpscaleFg", s.upscaleFg);
+        B("ScreenShdsPrecompile", s.shdsPrecompile);
         D("ScreenBright", s.screenBright);
         B("CameraLooseChase", s.camLoose);
         D("CameraChaseSpring", s.camSpring);
@@ -1131,6 +1151,34 @@ extern "C" int gt6_menu_setting_smooth_lod(void)
         return v >= 0 && v <= 3 ? v : 1;
     } catch (...) {
         return 1;
+    }
+}
+
+// [GT6 0280 / 0281 / 0282] Seed saved shadow scale, render FPS mode, upscale plugin mode/FG and SHDS warmup
+// flag before rsx_live_draw_init() runs (even when GT6_TRAINER_MENU=0).
+extern "C" void gt6_menu_apply_boot_video_settings(void)
+{
+    try {
+        std::string text;
+        J j;
+        if (!readFile(settingsPath(), text) || !jsonParse(text, j) || j.t != J::Obj)
+            return;
+        auto readInt = [&](const char* k, int lo, int hi, int def) {
+            const J* x = j.get(k);
+            if (!x || x->t != J::Num) return def;
+            return std::clamp((int)x->n, lo, hi);
+        };
+        auto readBool = [&](const char* k, bool def) {
+            const J* x = j.get(k);
+            if (!x || x->t != J::Bool) return def;
+            return x->b;
+        };
+        gt6_detail_set_shadow_scale(readInt("ScreenShadowScale", 0, 3, 0));
+        gt6_fps_mode_set(readInt("ScreenFpsMode", 0, 5, 0));
+        gt6_upscale_host_set_mode(readInt("ScreenUpscaleMode", 0, 5, 0));
+        gt6_upscale_host_set_fg(readBool("ScreenUpscaleFg", false) ? 1 : 0);
+        gt6_shds_set_enabled(readBool("ScreenShdsPrecompile", true) ? 1 : 0);
+    } catch (...) {
     }
 }
 
@@ -1478,12 +1526,125 @@ struct Recent {
     uint64_t seen;
 };
 
+// [GT6 0278] Lightweight own-car resolver for Public builds (active only when NoBodyDeform is ON).
+// Zero scanning in menus/garage: wakes on the bridge's live-race hint (P + 0x88) and validates in 2 reads/tick in race.
+struct PublicOwnCar {
+    static constexpr uint32_t DcsVt = 0x015953C8, SimOff = 0x14, EngOff = 0x0C;
+    static constexpr uint32_t CtlVt = 0x015920B8, CtlSlotOff = 0x04, CtlAiFlagOff = 0x24;
+    static constexpr uint32_t HumanVt = 0x01591DD8, EntryVt = 0x015982A0;
+    static constexpr uint32_t EntrySlotCarOff = 0x28, EntrySlotIdxOff = 0x10;
+    static constexpr uint32_t SlotToDcs = 0x20, SlotToPartsMgr = 0x4D0;
+
+    uint32_t ownSlot = 0, ownDcs = 0, ownMgr = 0, ownEng = 0;
+    uint64_t nextScan = 0;
+
+    void reset()
+    {
+        ownSlot = ownDcs = ownMgr = ownEng = 0;
+        nextScan = 0;
+    }
+
+    bool valid() const
+    {
+        if (!ownSlot || !ownDcs || u32(ownDcs) != DcsVt)
+            return false;
+        const uint32_t sim = u32z(ownDcs + SimOff);
+        return sim >= HeapMin && (!ownEng || u32z(sim + EngOff) == ownEng);
+    }
+
+    void tick(bool want)
+    {
+        if (!want) {
+            if (ownSlot || nextScan)
+                reset();
+            return;
+        }
+        if (valid())
+            return;
+        ownSlot = ownDcs = ownMgr = ownEng = 0;
+        const uint64_t now = GetTickCount64();
+        const bool hinted = p32(P + 0x88u) != 0u;
+        if (now < nextScan)
+            return;
+        if (!hinted && nextScan != 0)
+            return;
+        nextScan = now + 1500;
+        if (hinted)
+            wp32(P + 0x88u, 0u);
+
+        std::vector<uint32_t> objs, ctls, humans, entries;
+        const uint32_t words[4] = {DcsVt, CtlVt, HumanVt, EntryVt};
+        std::vector<uint32_t>* const lists[4] = {&objs, &ctls, &humans, &entries};
+        scanWords(words, 4, HeapMin, [&](int k, uint32_t a, const uint8_t*, size_t) { lists[k]->push_back(a); });
+
+        auto entryIndex = [&](uint32_t slot) -> int {
+            int best = -1;
+            for (uint32_t e : entries)
+                if (u32(e) == EntryVt && u32(e + EntrySlotCarOff) == slot) {
+                    const int i = (int)(u32z(e + EntrySlotIdxOff) & 0x1Fu);
+                    if (best < 0 || i < best)
+                        best = i;
+                }
+            return best;
+        };
+
+        auto acceptSlot = [&](uint32_t slot) -> bool {
+            if (slot < HeapMin)
+                return false;
+            const uint32_t dcs = slot + SlotToDcs;
+            if (u32(dcs) != DcsVt)
+                return false;
+            const uint32_t sim = u32z(dcs + SimOff);
+            if (sim < HeapMin)
+                return false;
+            ownSlot = slot;
+            ownDcs = dcs;
+            ownMgr = slot + SlotToPartsMgr;
+            ownEng = u32z(sim + EngOff);
+            return true;
+        };
+
+        uint32_t pickSlot = 0;
+        int pickRank = 1 << 30;
+        for (uint32_t h : humans) {
+            const auto hs = u32(h + CtlSlotOff);
+            if (u32(h) != HumanVt || !hs || *hs < HeapMin)
+                continue;
+            const int i = entryIndex(*hs);
+            const int rank = i < 0 ? (1 << 29) : i;
+            if (!pickSlot || rank < pickRank) {
+                pickSlot = *hs;
+                pickRank = rank;
+            }
+        }
+        if (pickSlot && acceptSlot(pickSlot))
+            return;
+
+        std::vector<uint32_t> nonAi;
+        for (uint32_t c : ctls) {
+            const auto slot = u32(c + CtlSlotOff);
+            if (u32(c) == CtlVt && u32(c + CtlAiFlagOff) == 0u && slot && *slot >= HeapMin)
+                nonAi.push_back(*slot);
+        }
+        if (nonAi.size() == 1 && acceptSlot(nonAi[0]))
+            return;
+
+        std::vector<uint32_t> liveDcs;
+        for (uint32_t obj : objs)
+            if (u32(obj) == DcsVt && u32z(obj + SimOff) >= HeapMin && obj >= HeapMin + SlotToDcs)
+                liveDcs.push_back(obj);
+        if (liveDcs.size() == 1)
+            acceptSlot(liveDcs[0] - SlotToDcs);
+    }
+};
+
 struct Engine {
     enum Mode { Idle, Running, Stopping, Yield } mode = Idle;
     uint32_t mine = 0, lastForeign = 0;   // the heartbeat this engine wrote last / the other trainer's
     uint64_t foreignAt = 0, stopAt = 0;
     Status st;
     int inRace = -1;
+    PublicOwnCar pubOwn;
     uint32_t cashObj = 0;
     uint64_t nextCashSearch = 0, nextNote = 0, lastSave = 0;
     std::map<int, Recent> recent;
@@ -1521,6 +1682,7 @@ struct Engine {
             std::lock_guard<std::mutex> lk(g_mx);
             g_set = s;
         }
+        gt6_mouse_set_enabled(s.mousePointer ? 1 : 0);
         logf("settings: %s, menu %s", have ? "read" : "defaults", s.master ? "on" : "off");
     }
 
@@ -1547,6 +1709,13 @@ struct Engine {
         inRace = -1;
         cashObj = 0;
         recent.clear();
+        pubOwn.reset();
+        if (bridgeReady()) {
+            wp32(P + 0x74u, 0u);
+            wp32(P + 0x78u, 0u);
+            wp32(P + 0x7Cu, 0u);
+            wp32(P + 0x88u, 0u);
+        }
     }
 
     // The values in my car go back (the features' own Restore), through the race gate while this engine's
@@ -1759,9 +1928,20 @@ struct Engine {
             else if (s.creditsLock && *cur != s.creditsLockValue)
                 cash::write(cashObj, std::clamp(s.creditsLockValue, 0LL, cash::Max));
         }
-        const uint32_t flags = s.unlockCareer ? 8u : 0u;
+        const uint32_t flags = (s.unlockCareer ? 8u : 0u) | (s.noBodyDeform ? 0x40u : 0u);
+        pubOwn.tick(s.noBodyDeform);
+        const uint32_t ownMgrB = s.noBodyDeform ? pubOwn.ownMgr : 0u;
+        const uint32_t ownDcsB = s.noBodyDeform ? pubOwn.ownDcs : 0u;
+        const uint32_t ownEngB = s.noBodyDeform ? pubOwn.ownEng : 0u;
+        if (p32(P + 0x74u) != ownMgrB)
+            wp32(P + 0x74u, ownMgrB);
+        if (p32(P + 0x78u) != ownDcsB)
+            wp32(P + 0x78u, ownDcsB);
+        if (p32(P + 0x7Cu) != ownEngB)
+            wp32(P + 0x7Cu, ownEngB);
         if (p32(P) != flags)
             wp32(P, flags);
+        gt6_mouse_set_enabled(s.mousePointer ? 1 : 0);
         {
             const auto rules = desiredSqlRules(s);
             if (p32(P2) != (uint32_t)rules.size() || g_rulesDirty.exchange(false)) {
@@ -1802,6 +1982,24 @@ struct Engine {
         loadFileRules();
         writePPTable(s);
         fillNames(false);
+        // [GT6 0278] My-car visual body deformation protection (shared Private & Public)
+        {
+            const bool ownReady = p32(P + 0x74u) != 0u || p32(P + 0x7Cu) != 0u;
+            const uint32_t blocked = p32(P + 0x80u);
+            const uint32_t repaired = p32(P + 0x84u);
+            if (!s.noBodyDeform) {
+                st.bodyDeform = T_("내 차 외형 무손상: 꺼짐 (충돌 시 차체 찌그러짐·긁힘·범퍼 이탈 정상 작동).");
+            } else if (ownReady) {
+                if (repaired)
+                    st.bodyDeform = fmt(T_("내 차 보호 중 — 외형 손상 %u프레임 차단, 기존 찌그러짐·긁힘 %u회 즉시 복구."), blocked, repaired);
+                else if (blocked)
+                    st.bodyDeform = fmt(T_("내 차 보호 중 — 외형 손상 %u프레임 차단 (다른 차는 정상 손상)."), blocked);
+                else
+                    st.bodyDeform = T_("내 차 감지됨 — 충돌해도 내 차는 찌그러지지 않습니다 (다른 차는 정상 손상).");
+            } else {
+                st.bodyDeform = T_("켜짐 — 레이스에 들어가면 내 차를 자동으로 감지해 외형 손상을 막습니다.");
+            }
+        }
     }
 
     void publish(const Settings& s)
@@ -1884,6 +2082,20 @@ struct Engine {
             rsx_live_draw_present_gamma = (float)(1.0 / std::clamp(std::isfinite(s.screenBright) ? s.screenBright : 1.0, 0.5, 2.0));
             // [GT6 0277] Car tessellation (SmoothMesh LOD, Settings -> Display), live
             gt6_smooth_lod_set_mode(std::clamp(s.smoothLod, 0, 3));
+            // [GT6 0280 / 0281 / 0282] Live Detail, Render FPS Unlock, External DLSS/FG Plugin & Local SHDS Scanner
+            gt6_detail_set_shadow_scale(std::clamp(s.shadowScale, 0, 3));
+            gt6_fps_mode_set(std::clamp(s.fpsMode, 0, 5));
+            gt6_upscale_host_set_mode(std::clamp(s.upscaleMode, 0, 5));
+            gt6_upscale_host_set_fg(s.upscaleFg ? 1 : 0);
+            gt6_shds_set_enabled(s.shdsPrecompile ? 1 : 0);
+            {
+                static bool s_booted_s_tier = false;
+                if (!s_booted_s_tier) {
+                    s_booted_s_tier = true;
+                    gt6_upscale_host_probe();
+                    if (s.shdsPrecompile) gt6_shds_start_async_scan(nullptr);
+                }
+            }
             cameraTick(s);
             patchTick(s);
             control(now, s);

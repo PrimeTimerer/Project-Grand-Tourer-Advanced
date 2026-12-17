@@ -21,6 +21,9 @@
 #include "backends/imgui_impl_dx12.h"
 
 #include "gt6_menu.h"
+#include "gt6_mouse.h"
+#include "gt6_upscale_host.h"
+#include "gt6_shds_scanner.h"
 
 #include <algorithm>
 #include <atomic>
@@ -81,11 +84,13 @@ void setOpen(bool open)
     if (!open)
         g_bind = -1;
     menuCaptures(open && g_padBlock);
+    gt6_mouse_set_menu_open(open ? 1 : 0);
 }
 
 
 int windowHook(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp)
 {
+    gt6_mouse_set_hwnd(hwnd);
     const bool down = msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN, up = msg == WM_KEYUP || msg == WM_SYSKEYUP;
     const bool repeat = (lp & (1 << 30)) != 0;
     if (down && wp == VK_F2) {
@@ -498,7 +503,7 @@ struct PageDef {
 };
 const PageDef kPages[] = {
     {T_("PP 고정"), T_("차고의 차마다 표시 PP를 원하는 값으로 고정합니다."), T_("차고"), 4},
-    {T_("게임 · 해제"), T_("언제든 쓰는 기능: 크레딧, 커리어·라이선스 해제."), T_("언제든"), 5},
+    {T_("게임 · 해제"), T_("언제든 쓰는 기능: 크레딧, 커리어·라이선스 해제, 내 차 외형 무손상."), T_("언제든"), 5},
     {T_("설정"), T_("메뉴 조작과 글자 크기."), nullptr, 6},
 };
 constexpr int kPageCount = (int)(sizeof kPages / sizeof kPages[0]);
@@ -762,6 +767,16 @@ void pageGame(Settings& s)
     note(T_("게임이 '클리어'로 보고 엔딩 영상 · 보너스 음악 · 선물 차량 · 트로피를 한 번 줄 수 있습니다."), kFaint);
     endCard();
 
+    beginCard("body_deform", T_("차체 외형 보호"), T_("실시간"), kGood);
+    if (beginRows("r")) {
+        U.dirty |= rowToggle(T_("내 차 외형 무손상 (안 찌그러짐)"),
+                             T_("벽이나 다른 차에 부딪혀도 내 차는 찌그러지지 않고 긁힘·범퍼 이탈도 막습니다 (다른 차는 정상 손상, 충돌 물리는 유지). 이미 찌그러진 차체도 켜는 순간 복구됩니다."),
+                             &s.noBodyDeform);
+        endRows();
+    }
+    infoBox("bdef", {st.bodyDeform});
+    endCard();
+
 }
 
 void pageSettings(Settings& s)
@@ -777,6 +792,9 @@ void pageSettings(Settings& s)
         if (rowToggle(T_("메뉴가 열려 있는 동안 게임 패드 입력 차단"), T_("켜면 패드로 메뉴를 조작합니다 (십자키 이동 · × 선택 · ○ 닫기 · L1/R1 페이지). "
                                                                  "끄면 패드는 계속 게임을 조작하고 메뉴는 마우스·키보드로만 씁니다."),
                       &s.padBlock))
+            U.dirty = true;
+        if (rowToggle(T_("메뉴에서 PC 마우스 포인터 사용"), T_("게임 메뉴의 화살표를 PC 마우스로 움직이고 좌클릭(×)·우클릭(○)으로 선택·취소합니다. 패드나 키보드를 누르면 원래 포커스로 돌아갑니다."),
+                      &s.mousePointer))
             U.dirty = true;
         /* [GT6 0087] the menu's language */
         rowLabel("언어 · Language", T_("다음에 게임을 켤 때부터 적용됩니다."));
@@ -855,6 +873,78 @@ void pageSettings(Settings& s)
                 }
                 ImGui::PopID();
             }
+        }
+        // [GT6 0280] Live shadow quality switch (Project Tourline 5 F1 > DETAIL inspired, MIT attribution)
+        // Modes 1 (50%) and 2 (25%) are hidden/guarded because GT6 shadow samplers read fixed full-atlas UVs.
+        rowLabel(T_("그림자 품질 (실시간)"), T_("기본 (100%)은 원본 그림자를 유지하고, 끄기는 실시간 그림자 패스를 건너뛰어 16대 혼잡·Vision GT 구간 부담을 낮춥니다. 바로 적용됩니다."));
+        {
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f;
+            const int modes[2] = {0, 3};
+            const char* names[2] = {T_("기본 (100%)"), T_("끄기")};
+            const int cur = (s.shadowScale == 3) ? 3 : 0;
+            for (int i = 0; i < 2; i++) {
+                if (i)
+                    ImGui::SameLine();
+                ImGui::PushID(1025 + i);
+                if (button(names[i], cur == modes[i] ? 1 : 2, std::floor(w))) {
+                    s.shadowScale = modes[i];
+                    U.dirty = true;
+                }
+                ImGui::PopID();
+            }
+        }
+        // [GT6 0281] Render-only FPS unlock (Project Tourline 5 inspired, MIT attribution)
+        rowLabel(T_("프레임 레이트 (렌더 언락)"), T_("화면 출력 주기를 바꿉니다. 60 FPS가 기본이며, 90~144 FPS / 무제한은 VBlank 대기를 풀고 정밀 호스트 페이서로 고주사율 출력합니다. 바로 적용됩니다."));
+        {
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 5) / 6.0f;
+            const char* names[6] = {"60", "30", "90", "120", "144", T_("무제한")};
+            for (int i = 0; i < 6; i++) {
+                if (i)
+                    ImGui::SameLine();
+                ImGui::PushID(1035 + i);
+                if (button(names[i], s.fpsMode == i ? 1 : 2, std::floor(w))) {
+                    s.fpsMode = i;
+                    U.dirty = true;
+                }
+                ImGui::PopID();
+            }
+        }
+        // [GT6 0281] External NVIDIA DLSS / DLAA / Frame Generation plugin bridge (MIT ABI v1, Project Tourline 5 inspired)
+        rowLabel(T_("업스케일러 (DLSS / DLAA 플러그인)"), T_("외부 gt6_upscale_dlss.dll 플러그인이 게임 폴더(또는 plugins/)에 있으면 활성화됩니다. 플러그인이 없으면 안전하게 꺼진 상태로 유지됩니다."));
+        {
+            const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 5) / 6.0f;
+            const char* names[6] = {T_("끄기"), "DLAA", T_("품질"), T_("균형"), T_("성능"), T_("초고성능")};
+            for (int i = 0; i < 6; i++) {
+                if (i)
+                    ImGui::SameLine();
+                ImGui::PushID(1045 + i);
+                if (button(names[i], s.upscaleMode == i ? 1 : 2, std::floor(w))) {
+                    s.upscaleMode = i;
+                    U.dirty = true;
+                }
+                ImGui::PopID();
+            }
+        }
+        if (rowToggle(T_("프레임 생성 (DLSS Frame Generation)"), T_("외부 업스케일러 플러그인이 Frame Generation을 지원할 때 켭니다. 지원 플러그인이 없으면 자동으로 비활성화됩니다."),
+                      &s.upscaleFg))
+            U.dirty = true;
+        {
+            const char* pname = gt6_upscale_host_plugin_name();
+            const uint32_t caps = gt6_upscale_host_caps();
+            if (pname && *pname)
+                note(sfmt(T_("감지된 업스케일러 플러그인: %s (기능 0x%X)"), pname, caps).c_str(), kGood);
+            else
+                note(T_("외부 플러그인 미감지 — gt6_upscale_dlss.dll을 실행 파일 옆에 두면 자동 연동됩니다."), kFaint);
+        }
+        // [GT6 0282] Local EMAIN.ELF SHDS background shader warmup feeder (Project Tourline 5 inspired)
+        if (rowToggle(T_("디스크 셰이더 사전 준비 (SHDS 워밍업)"), T_("로컬 EMAIN.ELF의 내장 SHDS 셰이더를 시작 시 백그라운드로 미리 스캔해 첫 주행 셰이더 끊김을 줄입니다."),
+                      &s.shdsPrecompile))
+            U.dirty = true;
+        {
+            gt6_shds_stats sh{};
+            gt6_shds_get_stats(&sh);
+            if (sh.bundles_parsed > 0u)
+                note(sfmt(T_("SHDS 스캔 완료: 번들 %u개 (고유 VP %u개 · 고유 FP %u개 준비됨)"), sh.bundles_parsed, sh.vp_unique, sh.fp_unique).c_str(), kGood);
         }
         // [GT6 0101] Brightness (2026-11-24, a player's report: "image is very dim"): applied at the present, live
         if (rowSlider(T_("밝기"), T_("화면이 어둡거나 밝게 보일 때 조절합니다. 1.00이 게임이 그린 그대로이고, 올리면 중간 밝기가 "

@@ -1,0 +1,1394 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2822,6 +2822,18 @@
+     }
+     return value;
+ }
++/* Only extend a fresh targeted HALT in a stream of recent publishes.
++ * Preserve an explicit tuning override, including zero. Never poll
++ * idle, semaphore or repeated waits for the same parked jump. */
++static int gcm_halt_feed(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("GCM_HALT_FEED");
++        enabled = !(e && *e == '0') && !getenv("GCM_HALT_YIELD_US") && !getenv("GCM_HALT_SPIN_US");
++    }
++    return enabled;
++}
+ static int gcm_halt_yield_us(void)
+ {
+     static int value = -1;
+@@ -2950,6 +2962,8 @@
+     int early = 0, hit = 0;
+     DWORD result = WAIT_TIMEOUT;
+     QueryPerformanceCounter(&start);
++    static LONGLONG recent_halt;
++    if (!targeted) recent_halt = 0;
+     if (spin_us && s_ref_qhead == s_ref_qtail && s_wait_seq != s_wait_seq_early) {
+         if (gcm_walker_has_work()) {
+             early = 1;
+@@ -2969,7 +2983,8 @@
+              * park, once, sharing time with ready producers. Keep the
+              * original deadline origin even after a scheduling delay. */
+             if (!hit && targeted) {
+-                const int us = gcm_halt_yield_us();
++                const int active = recent_halt && start.QuadPart - recent_halt < freq.QuadPart / 200;
++                const int us = gcm_halt_yield_us() + (active && gcm_halt_feed() ? 500 : 0);
+                 if (us) {
+                     const LONGLONG budget = freq.QuadPart * (spin_us + us) / 1000000;
+                     for (;;) {
+@@ -2993,6 +3008,7 @@
+     QueryPerformanceCounter(&end);
+     const uint64_t us = (uint64_t)(end.QuadPart - start.QuadPart) * 1000000u / (uint64_t)freq.QuadPart;
+     AcquireSRWLockExclusive(&s_kick_lock);
++    if (targeted && (hit || early || result == WAIT_OBJECT_0)) recent_halt = end.QuadPart;
+     cellGcm_kick_stats_t* st = &s_kick_stats;
+     if (kind == CELL_GCM_WAIT_IDLE) st->idle_us += us;
+     else if (kind == CELL_GCM_WAIT_SEMA) st->sema_us += us;
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -824,8 +824,8 @@
+ }
+ static void ldr_special(u32 op, const void* body);
+ #include "rsx_live_rec.inc"
+-/* The recording thread reconstructs the inactive tail from zeros.
+- * No guest pointers, descriptors or uncommitted upload work cross the ring. */
++/* Legacy short packets zero the inactive tail. Packed packets decode
++ * only active fields. No guest pointers cross the ring. */
+ #define LD_BLITZ_167 1
+ #define LD_OPT_167(fn, name) static int fn(void) { \
+     static int state = -1; \
+@@ -839,8 +839,14 @@
+ 
+ LD_OPT_167(ld_alpha_exact, "LD_ALPHA_EXACT")
+ LD_OPT_167(ld_literal_simd, "LD_LITERAL_SIMD")
++#define LD_BLITZ_168 1
++LD_OPT_167(ld_vs_epoch_fast, "LD_VS_EPOCH_FAST")
++LD_OPT_167(ld_vs_ring_fast, "LD_VS_RING_FAST")
++LD_OPT_167(ld_packed_packet, "LD_PACKED_PACKET")
++LD_OPT_167(ld_tex_tiles, "LD_TEX_TILES")
++LD_OPT_167(ld_linear_argb, "LD_LINEAR_ARGB")
+ #undef LD_OPT_167
+-enum { LDR_DRAW_PACKET = LDR_OPS, LDR_EXEC_OVERLAY, LDR_DRAW_SHORT, LDR_DRAW_TABLE };
++enum { LDR_DRAW_PACKET = LDR_OPS, LDR_EXEC_OVERLAY, LDR_DRAW_SHORT, LDR_DRAW_TABLE, LDR_DRAW_PACKED };
+ typedef struct {
+     ID3D12GraphicsCommandList* list;
+     u64 ticket;
+@@ -875,10 +881,9 @@
+     if (on < 0) { const char* e = getenv("LD_DRAW_PACKET"); on = !(e && *e == '0'); }
+     return on;
+ }
+-static void ld_exec_draw_packet(const ldr_draw_packet* p)
++static __forceinline void ld_exec_fields(const ldr_draw_packet* p, u32 f)
+ {
+     ID3D12GraphicsCommandList* l = g.list;
+-    const u32 f = p->flags;
+     if (f & LDR_DP_PSO) l->lpVtbl->SetPipelineState(l, p->pso);
+     if (f & LDR_DP_BIAS) g.list9->lpVtbl->RSSetDepthBias(g.list9, p->units, 0.0f, p->slope);
+     if (f & LDR_DP_RS) l->lpVtbl->SetGraphicsRootSignature(l, p->rs);
+@@ -897,12 +902,99 @@
+     if (f & LDR_DP_INDEXED) l->lpVtbl->DrawIndexedInstanced(l, p->count, 1, 0, 0, 0);
+     else l->lpVtbl->DrawInstanced(l, p->count, 1, 0, 0);
+ }
++static void ld_exec_draw_packet(const ldr_draw_packet* p)
++{
++    ld_exec_fields(p, p->flags);
++}
++/* The flags are the wire schema. No native struct padding after count.
++ * The dense prefix and the common index-only variants have fixed offsets.
++ * Inactive fields are never consumed by ld_exec_draw_packet. */
++#define LD_FIELDS_168(X) \
++    X(CBV0,cbv0) X(CBV4,cbv4) X(IB,ibv) X(TBL1,table[0]) X(TBL2,table[1]) X(TBL3,table[2]) \
++    X(PSO,pso) X(RS,rs) X(VB,vbv) X(TOPO,topo) X(BIAS,units) X(BIAS,slope) \
++    X(VP,vp) X(SC,sc) X(SREF,sref) X(BF,bf)
++enum { LD_DENSE_168 = LDR_DP_CBV0 | LDR_DP_CBV4 | LDR_DP_IB | LDR_DP_TBL1 |
++                      LDR_DP_PSO | LDR_DP_VB | LDR_DP_INDEXED };
++_Static_assert(offsetof(ldr_draw_packet, table[1]) == 48 && sizeof(void*) == 8, "dense prefix");
++static void ld_pack_draw(const ldr_draw_packet* p)
++{
++    const u32 f = p->flags;
++    if (f == (LDR_DP_CBV0 | LDR_DP_IB | LDR_DP_INDEXED)) {
++        u8* out = ldr_begin(LDR_DRAW_PACKED, 32);
++        memcpy(out, p, 16);
++        memcpy(out+16, &p->ibv, 16);
++        return;
++    }
++    if (f == LD_DENSE_168) {
++        u8* out = ldr_begin(LDR_DRAW_PACKED, 72);
++        memcpy(out, p, 48);
++        memcpy(out + 48, &p->pso, 8);
++        memcpy(out + 56, &p->vbv, 16);
++        return;
++    }
++    u8 bytes[sizeof(*p)];
++    memcpy(bytes, p, 8);
++    u32 n = 8;
++#define LD_ENCODE_168(bit,field) if (f & LDR_DP_##bit) { \
++    memcpy(bytes+n, &p->field, sizeof(p->field)); n += sizeof(p->field); }
++    LD_FIELDS_168(LD_ENCODE_168)
++#undef LD_ENCODE_168
++    memcpy(ldr_begin(LDR_DRAW_PACKED, n), bytes, n);
++}
++static __forceinline void ld_unpack_fields(ldr_draw_packet* p, const u8* src, u32 f)
++{
++    if (f == (LDR_DP_CBV0 | LDR_DP_IB | LDR_DP_INDEXED)) {
++        memcpy(p, src, 16);
++        memcpy(&p->ibv, src+16, 16);
++        return;
++    }
++    if (f == LD_DENSE_168) {
++        memcpy(p, src, 48);
++        memcpy(&p->pso, src + 48, 8);
++        memcpy(&p->vbv, src + 56, 16);
++        return;
++    }
++    memcpy(p, src, 8);
++    u32 n = 8;
++#define LD_DECODE_168(bit,field) if (f & LDR_DP_##bit) { \
++    memcpy(&p->field, src+n, sizeof(p->field)); n += sizeof(p->field); }
++    LD_FIELDS_168(LD_DECODE_168)
++#undef LD_DECODE_168
++}
++#undef LD_FIELDS_168
++static void ld_unpack_draw(ldr_draw_packet* p, const u8* src)
++{
++    u32 f;
++    memcpy(&f, src, sizeof f);
++    ld_unpack_fields(p, src, f);
++}
++/* Constant masks let the reader issue the common calls without retesting
++ * each state bit. Fields still flow through the same schema and executor. */
++static void ld_exec_packed(const u8* src)
++{
++    ldr_draw_packet packet;
++    u32 f;
++    memcpy(&f, src, sizeof f);
++    if (f == LD_DENSE_168) {
++        ld_unpack_fields(&packet, src, LD_DENSE_168);
++        ld_exec_fields(&packet, LD_DENSE_168);
++    } else if (f == (LDR_DP_CBV0 | LDR_DP_IB | LDR_DP_INDEXED)) {
++        const u32 index = LDR_DP_CBV0 | LDR_DP_IB | LDR_DP_INDEXED;
++        ld_unpack_fields(&packet, src, index);
++        ld_exec_fields(&packet, index);
++    } else {
++        ld_unpack_draw(&packet, src);
++        ld_exec_draw_packet(&packet);
++    }
++}
+ static void ld_send_draw_packet(const ldr_draw_packet* p)
+ {
+     if (!g_ld_rec_on) { ld_exec_draw_packet(p); return; }
+     const u32 tables = LDR_DP_TBL1 | LDR_DP_TBL2 | LDR_DP_TBL3;
+     const u32 compact_flags = LDR_DP_CBV0 | LDR_DP_CBV4 | LDR_DP_INDEXED | LDR_DP_IB | LDR_DP_VB_NULL;
+-    if (ld_short_packet() && !(p->flags & ~(compact_flags | tables))) {
++    if (ld_short_packet() && ld_packed_packet()) {
++        ld_pack_draw(p);
++    } else if (ld_short_packet() && !(p->flags & ~(compact_flags | tables))) {
+         if (p->flags & tables) {
+             const u32 n = offsetof(ldr_draw_packet, pso);
+             memcpy(ldr_begin(LDR_DRAW_TABLE, n), p, n);
+@@ -1013,7 +1105,9 @@
+ typedef struct { ID3D12Resource* dst; ID3D12Resource* src; rsx_present_copy_plan plan; } ldr_present_copy_rec;
+ static void ldr_special(u32 op, const void* body)
+ {
+-    if (op == LDR_DRAW_PACKET) {
++    if (op == LDR_DRAW_PACKED) {
++        ld_exec_packed(body);
++    } else if (op == LDR_DRAW_PACKET) {
+         ld_exec_draw_packet((const ldr_draw_packet*)body);
+     } else if (op == LDR_DRAW_SHORT || op == LDR_DRAW_TABLE) {
+         ldr_draw_packet packet = {0};
+@@ -5426,6 +5520,15 @@
+     __atomic_fetch_add(&g_ww_fast_calls, 1, __ATOMIC_RELAXED);
+     return gen;
+ }
++static int ld_hot_coalesce(void)
++{
++    static int state = -1;
++    if (state < 0) {
++        const char* opt = getenv("LD_WW_HOT_COALESCE");
++        state = !(opt && *opt == '0');
++    }
++    return state;
++}
+ /* Only actual dirt, never a speculative request, trains the heat map.
+  * A burst of pages in one frame counts once. The WW lock serializes it. */
+ static int ld_hot_skip(void)
+@@ -5448,6 +5551,34 @@
+         const u32 sub = c0 * 16u + k;
+         if (want[k] && !(sub / 16u == mb && (ask >> (sub & 15u) & 1u)) &&
+             ld_recent_dirty(sub, fr)) want[k] = 0;
++    }
++}
++/* Dense writers are expensive even in a one-tile gap. Remember their
++ * last physical observation under g_ww_lock. Do not read their pages or
++ * give them epoch credit simply to refresh this hint. */
++static u32 g_hot_dense[LD_WW_SUB_COUNT];
++static _Atomic u32 g_ww_physical[LD_WW_SUB_COUNT];
++static void ld_ww_bridge_hot(u8* want, u32 c0, u32 nsub, u32 mb, u16 ask, u32 fr)
++{
++    /* A moderate island costs a 64-page scan plus the next first stores.
++     * Split on a pair, or on a single heavy writer. An edge is free.
++     * Never re-add a gap which was absent before this pass. */
++    for (u32 k = 0; k < nsub;) {
++        if (!want[k]) { ++k; continue; }
++        const u32 start = k;
++        int dense = 0;
++        while (k < nsub && want[k]) {
++            const u32 sub = c0 * 16u + k;
++            if (sub / 16u == mb && ((ask >> (sub & 15u)) & 1u)) break;
++            const int heavy = g_hot_dense[sub] && fr - g_hot_dense[sub] <= 90u;
++            if (!heavy && !ld_recent_dirty(sub, fr)) break;
++            dense |= heavy;
++            ++k;
++        }
++        if (k == start) { ++k; continue; }
++        if (dense || k - start >= 2u || !start || !want[start-1] || k == nsub || !want[k])
++            memset(want + start, 0, k - start);
++        else want[start] = 3; /* non-reset bridge */
+     }
+ }
+ static void ld_ww_record_reset(u32 pg)
+@@ -5462,9 +5593,14 @@
+     /* Four distinct pages, not four writes to a single semaphore. */
+     if (g_hot_mask[sub] != UINT64_MAX) {
+         g_hot_mask[sub] |= 1ull << (pg & 63u);
+-        if (__builtin_popcountll(g_hot_mask[sub]) >= 4) {
++        const unsigned heat = __builtin_popcountll(g_hot_mask[sub]);
++        if (heat >= 4) {
+             atomic_store_explicit(&g_hot_stamp[sub], fr, memory_order_relaxed);
+-            g_hot_mask[sub] = UINT64_MAX;
++            if (!ld_hot_coalesce()) g_hot_mask[sub] = UINT64_MAX;
++            else if (heat >= 8) {
++                g_hot_dense[sub] = fr;
++                g_hot_mask[sub] = UINT64_MAX;
++            }
+         }
+     }
+     ld_ww_sub_dirty(pg / LD_WW_SUB_PAGES);
+@@ -5480,7 +5616,7 @@
+     while (a < hend) {
+         uintptr_t len = hend - a;
+         if (len > (uintptr_t)LD_WW_CHUNK * 4096u) len = (uintptr_t)LD_WW_CHUNK * 4096u;
+-        ULONG_PTR count = LD_WW_CHUNK; DWORD gran = 0;
++        ULONG_PTR count = len >> 12; DWORD gran = 0;
+         g_ww_sys++;
+         if (GetWriteWatch(WRITE_WATCH_FLAG_RESET, (PVOID)a, (SIZE_T)len, addrs, &count, &gran) != 0) return 0;
+         g_ww_pages_asked += (unsigned long long)(len >> 12);
+@@ -5490,6 +5626,36 @@
+         for (ULONG_PTR i = 0; i < count; i++)
+             ld_ww_record_reset((u32)(((uintptr_t)addrs[i] - (uintptr_t)vm_base) >> 12));
+         a += len;
++    }
++    return 1;
++}
++/* With hot holes, observe the entire run without resetting it. Only
++ * reset dirty non-hole tiles, never the busy producer in the gap.
++ * At most 16 blocks (16384 pages). The lock covers both queries. */
++static int ld_ww_probe_run(u32 h0, u32 h1, int* found, unsigned long long* written,
++                           PVOID* addrs, const u8* want)
++{
++    ULONG_PTR count = h1 - h0;
++    DWORD gran = 0;
++    const u32 tiles = (h1 - h0) / LD_WW_SUB_PAGES;
++    if (!tiles || count > LD_WW_CHUNK || h1 - h0 != tiles * LD_WW_SUB_PAGES) return 0;
++    g_ww_sys++;
++    if (GetWriteWatch(0, vm_base + ((size_t)h0 << 12), (SIZE_T)(h1 - h0) << 12,
++                      addrs, &count, &gran) || gran != 4096u) return 0;
++    g_ww_pages_asked += h1 - h0;
++    u8 dirty[256] = {0};
++    for (ULONG_PTR j = 0; j < count; j++) {
++        const u32 pg = (u32)(((uintptr_t)addrs[j] - (uintptr_t)vm_base) >> 12);
++        if (pg < h0 || pg >= h1) return 0;
++        const u32 i = (pg - h0) / LD_WW_SUB_PAGES;
++        if (want[i] != 3) dirty[i] = 1;
++    }
++    for (u32 i = 0; i < tiles; ) {
++        if (!dirty[i]) { ++i; continue; }
++        const u32 begin = i;
++        while (i < tiles && dirty[i]) ++i;
++        if (!ld_ww_scan_run(h0 + begin * LD_WW_SUB_PAGES, h0 + i * LD_WW_SUB_PAGES,
++                            found, written, addrs)) return 0;
+     }
+     return 1;
+ }
+@@ -5564,8 +5730,10 @@
+                 memset(g_ww_block_clean_frame, 0, sizeof g_ww_block_clean_frame);
+                 memset(g_ww_block_clean_run, 0, sizeof g_ww_block_clean_run);
+                 g_ww_sub_mature = 0;
+-                for (u32 k = 0; k < LD_WW_SUB_COUNT; ++k)
++                for (u32 k = 0; k < LD_WW_SUB_COUNT; ++k) {
+                     __atomic_store_n(&g_ww_sub_clean_run[k], 0, __ATOMIC_RELAXED);
++                    atomic_store_explicit(&g_ww_physical[k], 0, memory_order_relaxed);
++                }
+                 __atomic_store_n(&g_ww_block_epoch_pages, bp, __ATOMIC_RELAXED);
+             }
+             if (g_ww_sub_mature && widened && pg1 <= LD_WW_SUB_COUNT * LD_WW_SUB_PAGES && g_ld_wwsub_ab && bp == 1024u && ld_ww_sub_static_on()) {
+@@ -5650,7 +5818,10 @@
+                          * not chain wide gaps across sparse mature islands. */
+                         const int bridge = quarantine && c0 == c1 &&
+                             __builtin_popcount((u32)ld_ww_block_predicted(mb, fr)) <= 3;
+-                        { const u32 gap = c0 == c1 ? (bridge ? 2u : 1u) : mode >= 3 ? 15u : 3u;
++                        { /* At 10 ns/page the cold 700-page budget fits ten tiles.
++                           * Preserve the longer bridge once clean streaks mature. */
++                        const u32 gap = c0 == c1 ? (bridge ? 2u : 1u) : mode >= 3 ?
++                            (quarantine && ld_hot_coalesce() && !g_ww_sub_mature ? 10u : 15u) : 3u;
+                           int last = -1;
+                           for (u32 i = 0; i < nsub; i++)
+                               if (want[i]) {
+@@ -5664,13 +5835,16 @@
+                               } }
+                         /* Apply after gap filling. Do not mark excluded pages
+                          * harvested. Explicit consumers always win. */
+-                        if (quarantine) ld_skip_hot(want, c0, nsub, mb, ask, fr);
++                        if (quarantine) {
++                            if (ld_hot_coalesce()) ld_ww_bridge_hot(want, c0, nsub, mb, ask, fr);
++                            else ld_skip_hot(want, c0, nsub, mb, ask, fr);
++                        }
+                         /* A 2 marks a skippable member of this run only.
+                          * Never bridge separate runs or skip an explicit request. */
+                         if (g_ww_sub_mature && ld_ww_sub_static_on()) {
+                             for (u32 k = 0; k < nsub; ++k) {
+                                 const u32 sub = c0 * 16u + k;
+-                                if (!want[k] || (sub / 16u == mb && (ask >> (sub & 15u) & 1u)) ||
++                                if (want[k] != 1 || (sub / 16u == mb && (ask >> (sub & 15u) & 1u)) ||
+                                     !ld_ww_sub_static(sub, fr)) continue;
+                                 u32 q = sub * LD_WW_SUB_PAGES, end_sub = q + LD_WW_SUB_PAGES;
+                                 if (end_sub > LD_WW_PAGES) continue;
+@@ -5693,11 +5867,21 @@
+                             while (e2 < nsub && want[e2]) e2++;
+                             u32 h0 = (c0 << 10) + i * LD_WW_SUB_PAGES, h1 = (c0 << 10) + e2 * LD_WW_SUB_PAGES;
+                             if (h1 > LD_WW_PAGES) h1 = LD_WW_PAGES;
+-                            ok = h0 < h1 && ld_ww_scan_run(h0, h1, &found_sub, &written_total, addrs);
++                            const int probe = quarantine && ld_hot_coalesce() && memchr(want + i, 3, e2 - i) != NULL;
++                            ok = h0 < h1 && (probe ? ld_ww_probe_run(h0, h1, &found_sub, &written_total, addrs, want + i)
++                                                   : ld_ww_scan_run(h0, h1, &found_sub, &written_total, addrs));
+                             if (ok) {
+-                                if (ld_ww_sub_static_on()) ld_ww_sub_scanned(h0, h1, fr);
+-                                for (u32 q = h0; q < h1; q++) __atomic_store_n(&g_ww_page_epoch[q], ep, __ATOMIC_RELAXED);
+-                                for (u32 k = i; k < e2; k++) g_ww_sub_epoch[c0 * 16u + k] = ep;
++                                for (u32 k = i; k < e2; ++k) {
++                                    if (want[k] == 3) continue;
++                                    const u32 sub = c0 * 16u + k;
++                                    const u32 lo = sub * LD_WW_SUB_PAGES;
++                                    const u32 hi = lo + LD_WW_SUB_PAGES < h1 ? lo + LD_WW_SUB_PAGES : h1;
++                                    if (ld_ww_sub_static_on()) ld_ww_sub_scanned(lo, hi, fr);
++                                    for (u32 q = lo; q < hi; ++q) __atomic_store_n(&g_ww_page_epoch[q], ep, __ATOMIC_RELAXED);
++                                    g_ww_sub_epoch[sub] = ep;
++                                    if (hi - lo == LD_WW_SUB_PAGES)
++                                        atomic_store_explicit(&g_ww_physical[sub], ep, memory_order_relaxed);
++                                }
+                                 runs++; scanned += h1 - h0;
+                             }
+                             i = e2;
+@@ -6358,6 +6542,61 @@
+     return tex;
+ }
+ 
++/* Within a 4x4 Morton tile the four consecutive vectors are 2x2 quads.
++ * Larger rectangular dimensions affect only the tile base. Fold the
++ * A,R,G,B -> R,G,B,A byte rotation into the loads (also for linear rows). */
++#if defined(__SSE2__) || defined(_M_X64)
++static __m128i ld_rgba4(const u8* src)
++{
++    __m128i v;
++    memcpy(&v, src, 16);
++    return _mm_or_si128(_mm_srli_epi32(v, 8), _mm_slli_epi32(v, 24));
++}
++#endif
++static void ld_tex_decode_level(u8* dst, const u8* src, u32 w, u32 h, u32 pitch, int linear,
++                                u32 lw, u32 lh, u32 border, const rsx_typed_texture* fmt)
++{
++    const int argb = fmt->dxgi == DXGI_FORMAT_R8G8B8A8_UNORM;
++#if defined(__SSE2__) || defined(_M_X64)
++    if (argb && fmt->bytes == 4 && fmt->component_bytes == 1) {
++        if (!linear && !((w | h | border) & 3u) && lw >= 2 && lh >= 2 && ld_tex_tiles()) {
++            for (u32 y = 0; y < h; y += 4) {
++                for (u32 x = 0; x < w; x += 4) {
++                    const u8* tile = src + 4u * morton_index(x + border, y + border, lw, lh);
++                    for (u32 q = 0; q < 2; ++q) {
++                        __m128i a = ld_rgba4(tile + 32*q), b = ld_rgba4(tile + 32*q + 16);
++                        __m128i lo = _mm_unpacklo_epi64(a,b), hi = _mm_unpackhi_epi64(a,b);
++                        u8* row = dst + 4u * ((y + 2*q) * w + x);
++                        memcpy(row, &lo, 16);
++                        memcpy(row + 4u*w, &hi, 16);
++                    }
++                }
++            }
++            return;
++        }
++        if (linear && ld_linear_argb()) {
++            for (u32 y = 0; y < h; ++y) {
++                u8* row = dst + (size_t)y*w*4;
++                const u8* in = src + (size_t)y*pitch;
++                u32 x = 0;
++                for (; x+4 <= w; x += 4) {
++                    __m128i val = ld_rgba4(in + 4*x);
++                    memcpy(row + 4*x, &val, 16);
++                }
++                for (; x < w; ++x) {
++                    u32 val;
++                    memcpy(&val, in + 4*x, 4);
++                    val = (val >> 8) | (val << 24);
++                    memcpy(row + 4*x, &val, 4);
++                }
++            }
++            return;
++        }
++    }
++#endif
++    rsx_typed_texture_decode(dst, src, w, h, pitch, linear, lw, lh, border, fmt);
++    if (argb) rsx_color_argb_to_rgba(dst, (size_t)w*h);
++}
+ /* Preserve guest component precision and let the GPU's typed SRV interpret
+  * channels. This replaces float-to-RGBA8 clamping and avoids expanding the
+  * 8/16-bit font/mask planes to four CPU-generated bytes per pixel. */
+@@ -6403,11 +6642,8 @@
+             const u8* input = src + (size_t)face * face_span + offset;
+             if (bordered && linear) input += pitch + format->bytes;
+             const LONGLONG tds_t0 = ld_tds_t0();
+-            rsx_typed_texture_decode(payload[count], input, mw, mh, pitch, linear,
++            ld_tex_decode_level(payload[count], input, mw, mh, pitch, linear,
+                 log2_u32(pw), log2_u32(ph), bordered && !linear ? 4u : 0u, format);
+-            if (format->dxgi == DXGI_FORMAT_R8G8B8A8_UNORM)
+-                rsx_color_argb_to_rgba(payload[count], (size_t)mw * mh);
+-            /* rsx_typed_texture_decode: 8-bit linear rows = memcpy (C), everything else a per-texel loop (G) */
+             ld_tds_conv((linear && format->component_bytes == 1) ? 'C' : 'G', tds_t0);
+             levels[count].w = mw; levels[count].h = mh;
+             levels[count].data = payload[count];
+@@ -19144,16 +19380,61 @@
+     s->reset_gen = s->ww_gen;
+     s->published = g_ld_2d_done == writes && g_ld_2d_write_gen == writes;
+ }
++/* A mature texture's same-frame shortcut is not a physical vertex
++ * harvest. Require actual coverage. An epoch may start with a new
++ * CPU store even when no RSX method has touched the slab. */
++static int ld_vs_epoch_range(const ld_vc_range* q, u32 ep)
++{
++    const uintptr_t off = (uintptr_t)q->p - (uintptr_t)vm_base;
++    if (!q->n || off > UINT32_MAX || q->n - 1u > UINT32_MAX - off) return 0;
++    const u32 lo = (u32)(off >> 12), hi = (u32)((off + q->n - 1u) >> 12);
++    for (u32 sb = lo >> 6; sb <= (hi >> 6); ++sb) {
++        if (atomic_load_explicit(&g_ww_physical[sb], memory_order_relaxed) == ep) continue;
++        const u32 start = sb * LD_WW_SUB_PAGES;
++        const u32 first = lo > start ? lo : start;
++        const u32 last = hi < start + 63u ? hi : start + 63u;
++        const u8* ptr = vm_base + ((size_t)first << 12);
++        if (!ld_ww_harvest(ptr, (last - first + 1u) << 12)) return 0;
++        if (atomic_load_explicit(&g_ww_physical[sb], memory_order_relaxed) != ep) {
++            /* A static shortcut or partial harvest. Complete only a
++             * known-good 256 KiB tile. A failed query stays uncredited. */
++            ld_ww_begin();
++            int ok = 1;
++            if (atomic_load_explicit(&g_ww_physical[sb], memory_order_relaxed) != ep) {
++                int found = 0;
++                unsigned long long written = 0;
++                PVOID pages[64];
++                ok = !g_ww_block_bad[sb / 16u] &&
++                    __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE) + 1u == ep &&
++                    ld_ww_scan_run(start, start + 64u, &found, &written, pages);
++                if (ok) atomic_store_explicit(&g_ww_physical[sb], ep, memory_order_relaxed);
++            }
++            ld_ww_end();
++            if (!ok) return 0;
++        }
++    }
++    return 1;
++}
+ static int ld_vs_due(ld_vs_slab* s, const rsx_vertex_fetch_plan* pl, const rsx_vertex_layout_plan* layout, u32 ep)
+ {
+-    if (s->epoch_ok != ep) return 1;
++    const int advance = s->epoch_ok != ep;
++    if (advance) {
++        if (!ep || !ld_vs_epoch_fast() || !ld_vslab_fast() || !ld_vs_spatial() ||
++            !s->published || !s->n_conv || !s->source_n || s->source_first != s->conv_first ||
++            s->source_last != s->conv_last || s->source_map != cellGcm_iomap_generation() ||
++            !__atomic_load_n(&g_ww_fast_ready, __ATOMIC_ACQUIRE) ||
++            !__atomic_load_n(&g_ld_wwsub_ab, __ATOMIC_RELAXED) ||
++            __atomic_load_n(&g_ww_block_epoch_pages, __ATOMIC_RELAXED) != 1024u) return 1;
++        for (u32 i = 0; i < s->source_n; ++i)
++            if (!ld_vs_epoch_range(s->source + i, ep)) return 1;
++    }
+     if (!ld_vslab_fast()) return 0;
+     const u64 seq = __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE);
+     const u32 gen = g_ww_gen;
+     if (!ld_vs_spatial()) return s->ww_gen != gen;
+     const u32 writes = g_ld_2d_write_gen;
+     if ((seq & 1u) || !s->published || writes != g_ld_2d_done) return 1;
+-    if (s->self_2d_gen == writes && s->reset_gen == gen) return 0;
++    if (!advance && s->self_2d_gen == writes && s->reset_gen == gen) return 0;
+     if ((writes - s->self_2d_gen) >> 31 || (gen - s->reset_gen) >> 31) return 1;
+     if (s->n_conv) {
+         if (!s->source_n || s->source_first != s->conv_first || s->source_last != s->conv_last) {
+@@ -19179,6 +19460,12 @@
+     }
+     if (writes != g_ld_2d_write_gen || gen != g_ww_gen || writes != g_ld_2d_done ||
+         seq != __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE)) return 1;
++    if (advance) {
++        if (s->source_map != cellGcm_iomap_generation() ||
++            ep != __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE) + 1u) return 1;
++        s->epoch_ok = ep;
++        s->ww_gen = gen;
++    }
+     s->self_2d_gen = writes;
+     s->reset_gen = gen;
+     return 0;
+@@ -19207,6 +19494,14 @@
+                 s->source_last = s->conv_last;
+                 s->source_n = n;
+             }
++        }
++        /* A failed epoch probe must never fall back to a speculative
++         * clean stamp. Recheck after a range rebuild, or decline reuse. */
++        if (fast && ep && ep != s->epoch_ok && ld_vs_epoch_fast() && ld_vs_spatial() &&
++            __atomic_load_n(&g_ld_wwsub_ab, __ATOMIC_RELAXED) &&
++            __atomic_load_n(&g_ww_block_epoch_pages, __ATOMIC_RELAXED) == 1024u) {
++            for (u32 i = 0; i < n; ++i)
++                if (!ld_vs_epoch_range(r+i, ep)) return 0;
+         }
+         const u32 gen = ld_ww_harvest_ranges(r, n, __LINE__);
+         if (!gen) return 0;
+@@ -19625,6 +19920,34 @@
+     const u32 ep = __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE) + 1u;
+     ld_vs_slab* grow = NULL;
+     int any = 0;
++    /* An empty bucket proves no resident slab can be lost here. Hot
++     * rotating addresses should not age unrelated signature state.
++     * The normal direct and pull code still checks range and format. */
++    if (!g_vs_bucket[(u32)(sig ^ (sig >> 32)) & (LD_VS_BUCKETS - 1u)] &&
++        ld_vs_ring_fast() && ld_dynamic_pull() && ld_vertex_pull_on() &&
++        out->span >= 32u && out->span <= total + total / 4u) {
++        const rsx_vertex_fetch_attr* f = &pl->attr[layout->attrs[0]];
++        if (f->desc.type && f->desc.size) {
++            const u64 start = (u64)rsx_dsp_resolve_vertex_offset(pl->base_offset, f->desc.offset) +
++                              (u64)vmin * f->stride;
++            const u8* ptr = start <= UINT32_MAX ? guest_ptr(f->desc.location, (u32)start, 1) : NULL;
++            const uintptr_t ea = (uintptr_t)ptr - (uintptr_t)vm_base;
++            if (ptr && ea <= UINT32_MAX && ld_recent_dirty((u32)(ea >> 18), frame + 1u)) {
++                /* A bulk load of adjacent static meshes also heats a
++                 * tile. Require moving starts in the same 64 KiB area,
++                 * within a frame. Collisions only lose a prediction. */
++                static struct { u32 ea, when; } last[256];
++                const u32 key = (u32)(ea >> 16) & 255u;
++                const u32 prev = last[key].ea, when = last[key].when;
++                last[key].ea = (u32)ea;
++                last[key].when = frame + 1u;
++                if (when && frame + 1u - when <= 1u && prev != ea && !((prev ^ ea) >> 16)) {
++                    g_vss.f_volatile++;
++                    return LD_VS_DIRECT();
++                }
++            }
++        }
++    }
+     ld_vs_slab* s = ld_vs_find(sig, vmin, vmax, &grow, &any);
+     if (!s) {
+         ld_vs_sigstate* st = ld_vs_sig_get(sig, frame, !any);
+@@ -20513,6 +20836,120 @@
+ }
+ #endif
+ 
++/* Opt-in, single producer. Only retain the first 80 accepted draws. A
++ * large frame is discarded, never mistaken for a truncated small frame.
++ * Defer text formatting and file I/O until the final count is known. */
++typedef struct {
++    u32 ea, offset, loc, fmt, w, h, remap, gamma, slot, cube;
++} ld_flag_image;
++typedef struct {
++    u32 prim, count, vp, fp, loc, off, fmt, srgb, output, mask, views;
++    u32 blend, eq, src, dst, bf, bf2, depth, write, func, alpha, compare, ref, color, mrt;
++    ld_flag_image tex[16];
++} ld_flag_row;
++typedef struct {
++    char dir[MAX_PATH];
++    u32 n, buckets;
++    int srgb;
++    ld_flag_row rows[80];
++} ld_flag_capture;
++static ld_flag_capture* g_flag_capture;
++static u32 ld_flag_ea(u32 loc, u32 offset)
++{
++    const u8* p = guest_ptr(loc, offset, 1);
++    const uintptr_t ea = (uintptr_t)p - (uintptr_t)vm_base;
++    return p && vm_base && ea <= UINT32_MAX ? (u32)ea : UINT32_MAX;
++}
++static __declspec(noinline) void ld_flag_record(u32 prim, u32 count, u32 fmt, u32 mask,
++                                               const u32* slots, u32 views)
++{
++    ld_flag_capture* c = g_flag_capture;
++    if (c->n > 80) return;
++    if (c->n == 80) { ++c->n; return; }
++    ld_flag_row* d = c->rows + c->n++;
++    d->prim = prim; d->count = count;
++    d->vp = 16u * g_ld_current_pso.vp_start;
++    d->loc = g_ld_current_pso.fp_location; d->off = g_ld_current_pso.fp_offset;
++    d->fp = ld_flag_ea(d->loc, d->off);
++    d->fmt = fmt; d->mask = mask; d->views = views;
++#define LD_FLAG_REG(m) rsx_dsp_reg(&g.rsx, (m))
++    d->srgb = LD_FLAG_REG(0x1FECu);
++    d->output = c->srgb && rsx_fp_srgb_output_enabled(d->srgb, rsx_dsp_shader_control(&g.rsx),
++                                                       LD_FLAG_REG(0x0208u) & 31u);
++    d->blend = LD_FLAG_REG(M_BLEND_ENABLE); d->eq = LD_FLAG_REG(M_BLEND_EQUATION);
++    d->src = LD_FLAG_REG(M_BLEND_SFACTOR); d->dst = LD_FLAG_REG(M_BLEND_DFACTOR);
++    d->bf = LD_FLAG_REG(0x031C); d->bf2 = LD_FLAG_REG(0x037C);
++    d->depth = LD_FLAG_REG(M_DEPTH_TEST_ENABLE); d->write = LD_FLAG_REG(M_DEPTH_WRITE);
++    d->func = LD_FLAG_REG(M_DEPTH_FUNC); d->alpha = LD_FLAG_REG(M_ALPHA_TEST_ENABLE);
++    d->compare = LD_FLAG_REG(M_ALPHA_FUNC); d->ref = LD_FLAG_REG(M_ALPHA_REF);
++    d->color = LD_FLAG_REG(M_COLOR_MASK); d->mrt = LD_FLAG_REG(M_BLEND_ENABLE_MRT);
++#undef LD_FLAG_REG
++    for (u32 u = 0; u < 16; ++u) if (mask & (1u<<u)) {
++        rsx_dsp_texture t;
++        rsx_dsp_get_texture(&g.rsx, u, &t);
++        u8 gamma, expand;
++        rsx_live_texture_color_masks(t.format, t.remap, t.filter, t.wrap,
++            ld_typed_textures_on() && t.dimension != 3, &gamma, &expand);
++        d->tex[u] = (ld_flag_image){ld_flag_ea(t.location, t.offset), t.offset, t.location,
++            t.format, t.width, t.height, t.remap, gamma, slots[u], t.cubemap};
++    }
++}
++static void ld_flag_write(FILE* f, const ld_flag_capture* c, u32 frame)
++{
++    fprintf(f,"frame=%u draws=%u vp_ea=VP-bank-bytes unmapped=FFFFFFFF\n",frame,c->n);
++    for (u32 i = 0; i < c->n; ++i) {
++        const ld_flag_row* d = c->rows+i;
++        fprintf(f,"idx=%u prim=%u count=%u vp_ea=%08X fp_ea=%08X fp=%u:%08X rt_fmt=%X rt_srgb=%X output=%u "
++            "blend(en=%X eq=%X src=%X dst=%X bf=%08X/%08X mrt=%X) depth=%X/%X/%X "
++            "alpha_test=%X/%X/%X color_mask=%X\n",i,d->prim,d->count,d->vp,d->fp,d->loc,d->off,
++            d->fmt,d->srgb,d->output,d->blend,d->eq,d->src,d->dst,d->bf,d->bf2,d->mrt,
++            d->depth,d->write,d->func,d->alpha,d->compare,d->ref,d->color);
++        for (u32 u = 0; u < 16; ++u) if (d->mask & (1u<<u)) {
++            const ld_flag_image* a = d->tex+u;
++            const u32 k = a->slot;
++            const int surf = (k >= SRV_SURFACE_BASE && k < SRV_TEXTURE_BASE) ||
++                             (k >= SRV_FEEDBACK_BASE && k < SRV_VERTEX_PULL);
++            fprintf(f," unit=%u ea=%08X raw=%u:%08X fmt=%02X w=%u h=%u remap=%08X gamma=%X srgb_srv=%u "
++                "is_surf=%d is_cube=%u white_fallback=%d black_cube=%d slot=%u\n",
++                u,a->ea,a->loc,a->offset,a->fmt,a->w,a->h,a->remap,a->gamma,(d->views>>u)&1u,
++                surf,a->cube,k==SRV_WHITE,k==SRV_BLACK_CUBE,k);
++        }
++    }
++}
++static void ld_flag_end(u32 frame)
++{
++    static int checked;
++    if (frame == 299 && !checked) {
++        checked = 1;
++        const char* dir = getenv("LD_FLAG_DUMP");
++        if (!dir || !*dir || strlen(dir) >= MAX_PATH - 32) return;
++        ld_flag_capture* c = calloc(1,sizeof(*c));
++        if (!c) return;
++        memcpy(c->dir,dir,strlen(dir)+1);
++        const char* env = getenv("LD_FRAMEBUFFER_SRGB");
++        c->srgb = !(env && *env == '0');
++        g_flag_capture = c;
++        return;
++    }
++    ld_flag_capture* c = g_flag_capture;
++    if (!c) return;
++    if (frame >= 300 && c->n >= 15 && c->n <= 80) {
++        const u32 bit = c->n < 32 ? 1 : c->n < 64 ? 2 : 4;
++        if (!(c->buckets & bit)) {
++            char path[MAX_PATH];
++            snprintf(path,sizeof path,"%s\\flag_frame_%u.txt",c->dir,frame);
++            FILE* f = fopen(path,"wx");
++            if (f) {
++                ld_flag_write(f,c,frame);
++                const int failed = ferror(f);
++                if (fclose(f) || failed) fprintf(stderr,"[flag] incomplete frame %u\n",frame);
++            } else fprintf(stderr,"[flag] cannot create frame %u (use an empty directory)\n",frame);
++            c->buckets |= bit;
++            if (c->buckets == 7) { free(c); g_flag_capture = NULL; return; }
++        }
++    }
++    c->n = 0;
++}
+ static int ld_movie_composite_ui_enabled(void)
+ {
+     if (g_ld_movie_composite_ui < 0)
+@@ -20753,6 +21190,7 @@
+ 
+     /* A guest flip still marks a new texture-generation boundary even though
+      * the guest surface is not sent to the swap chain. */
++    if (g_flag_capture || g_ld_frames == 299) ld_flag_end(g_ld_frames);
+     __atomic_add_fetch(&g_ld_frames, 1u, __ATOMIC_RELAXED);
+     ld_movie_reset_rings();
+ }
+@@ -24207,6 +24645,7 @@
+                     : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+     packet.topo = topology;
+     ld_draw_inputs(&packet, ls_ok, vertex_pull, fused);
++    if (g_flag_capture) ld_flag_record(prim, packet.count, sf.color_format, texture_mask, slots, gamma_views);
+     g_ls.valid = ld_ls_on();   /* every cached field now holds what the list has */
+     if (record_draw) {
+         const u64 serial = ++g_ld_recent_draw_total;
+@@ -26922,6 +27361,7 @@
+                   g_ld_ap.skipped_draws - g_ld_sr.skipped_at, z0 ? z0[0] : 0, z0 ? z0[1] : 0, z0 ? z0[2] : 0, z0 ? z0[3] : 0);
+       }
+       g_ld_sr.n = 0; g_ld_sr.skipped_at = g_ld_ap.skipped_draws; }
++    if (g_flag_capture || g_ld_frames == 299) ld_flag_end(g_ld_frames);
+     __atomic_add_fetch(&g_ld_frames, 1u, __ATOMIC_RELAXED);
+     ld_pso_disk_frame();   /* [GT6 0269, Phase 6A-2] disk-cache tick + library save check, once a frame */
+     ld_ap_pump();
+@@ -27751,6 +28191,7 @@
+         CloseHandle(g_ld_mc_thread);
+         g_ld_mc_thread = NULL;
+     }
++    free(g_flag_capture); g_flag_capture = NULL;
+     if (!g.ready) {
+         ld_fp_release();
+         rsx_live_draw_set_video_active(0);
+diff --git a/tests/test_draw_0168.c b/tests/test_draw_0168.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_draw_0168.c
+@@ -0,0 +1,353 @@
++/* Run modes p/r/t/l/w in separate processes with the same settings as
++ * test_ww_0168. Set LD_FLAG_DUMP to an empty existing directory for w. */
++#include <windows.h>
++static HANDLE exit68;
++static DWORD WINAPI wait68(HANDLE h,DWORD ms)
++{
++    if(exit68 && h==exit68)ExitThread(0);
++    return WaitForSingleObject(h,ms);
++}
++#define WaitForSingleObject wait68
++#define main priorDraw166
++#include "test_draw_0166.c"
++#undef main
++#undef WaitForSingleObject
++
++enum { DENSE68=LDR_DP_PSO|LDR_DP_VB|LDR_DP_IB|LDR_DP_CBV0|LDR_DP_CBV4|
++               LDR_DP_TBL1|LDR_DP_INDEXED };
++static void begin68(void)
++{
++    g_ldr_wlocal=g_ldr_wpub=g_ldr_wpos=g_ldr_rpos=0;
++    g_ld_rec_on=1;
++}
++static __declspec(noinline) u64 consume68(u64 len)
++{
++    u64 hash=0;
++    for(u64 i=0;i<len;) {
++        const ldr_hdr* h=(const ldr_hdr*)(g_ldr_ring+i);
++        const ldr_draw_packet* p=(const ldr_draw_packet*)(h+1);
++#ifdef LD_BLITZ_168
++        ldr_draw_packet temp;
++        if(h->op==LDR_DRAW_PACKED) {
++            ld_unpack_draw(&temp,(const u8*)(h+1));
++            p=&temp;
++        }
++#endif
++        CHECK151(p->flags==DENSE68);
++        hash+=p->count+p->cbv0+p->cbv4+p->table[0].ptr+(uintptr_t)p->pso+
++            p->ibv.BufferLocation+p->vbv.BufferLocation+p->vbv.SizeInBytes+
++            p->vbv.StrideInBytes+p->ibv.SizeInBytes+p->ibv.Format;
++        i+=h->size;
++    }
++    return hash;
++}
++static __declspec(noinline) void emit68(u32 n,int mixed)
++{
++    ldr_draw_packet p={0};
++    p.vbv.StrideInBytes=32;p.ibv.Format=DXGI_FORMAT_R16_UINT;
++    for(u32 i=0;i<n;++i) {
++        const u32 car=i%16;
++        p.flags=DENSE68;
++        if(mixed && i%5) p.flags=(i%5==1)?LDR_DP_CBV0:LDR_DP_IB|LDR_DP_CBV0|LDR_DP_INDEXED;
++        p.count=(8+car)*3;
++        p.cbv0=(u64)i*4096;p.cbv4=p.cbv0+2048;
++        p.ibv.BufferLocation=(u64)i*256;p.ibv.SizeInBytes=p.count*2;
++        p.vbv.BufferLocation=(u64)i*8192;p.vbv.SizeInBytes=p.count*32;
++        p.pso=(ID3D12PipelineState*)(uintptr_t)(0x8000+car*16);
++        p.table[0].ptr=(u64)i*512;
++        ld_send_draw_packet(&p);
++    }
++}
++/* Exercise the production consumer with a counting command list. The
++ * dedicated reader exits at its first idle event after the finite batch. */
++static u64 calls68,commands68;
++static void STDMETHODCALLTYPE set68(ID3D12GraphicsCommandList* l,ID3D12PipelineState* p)
++{ (void)l;commands68+=(uintptr_t)p; }
++static void STDMETHODCALLTYPE cb68(ID3D12GraphicsCommandList* l,UINT i,D3D12_GPU_VIRTUAL_ADDRESS a)
++{ (void)l;commands68+=i+a; }
++static void STDMETHODCALLTYPE tab68(ID3D12GraphicsCommandList* l,UINT i,D3D12_GPU_DESCRIPTOR_HANDLE a)
++{ (void)l;commands68+=i+a.ptr; }
++static void STDMETHODCALLTYPE vb68(ID3D12GraphicsCommandList* l,UINT i,UINT n,const D3D12_VERTEX_BUFFER_VIEW* b)
++{ (void)l;commands68+=i+n+b->BufferLocation+b->SizeInBytes+b->StrideInBytes; }
++static void STDMETHODCALLTYPE ib68(ID3D12GraphicsCommandList* l,const D3D12_INDEX_BUFFER_VIEW* b)
++{ (void)l;commands68+=b->BufferLocation+b->SizeInBytes+b->Format; }
++static void STDMETHODCALLTYPE draw68(ID3D12GraphicsCommandList* l,UINT n,UINT m,UINT i,INT b,UINT j)
++{ (void)l;commands68+=n+m+i+b+j;++calls68; }
++static void reader68(void)
++{
++    ID3D12GraphicsCommandListVtbl vt={0};
++    vt.SetPipelineState=set68;vt.SetGraphicsRootConstantBufferView=cb68;
++    vt.SetGraphicsRootDescriptorTable=tab68;vt.IASetVertexBuffers=vb68;
++    vt.IASetIndexBuffer=ib68;vt.DrawIndexedInstanced=draw68;
++    ID3D12GraphicsCommandList cl={&vt};g.list=&cl;
++    g_ldr_ring=malloc(LDR_RING_BYTES);CHECK151(g_ldr_ring);
++    memset(g_ldr_ring,0x55,LDR_RING_BYTES);
++    exit68=g_ldr_event=CreateEventW(NULL,FALSE,FALSE,NULL);CHECK151(exit68);
++    double elapsed=0;
++    for(int k=0;k<6;k++) {
++        g_ldr_sleeping=0;
++        begin68();emit68(240000,0);ldr_publish();
++        const double start=time151();
++        HANDLE h=CreateThread(NULL,0,ldr_thread,NULL,0,NULL);
++        CHECK151(h && WaitForSingleObject(h,10000)==WAIT_OBJECT_0);
++        elapsed+=time151()-start;
++        CloseHandle(h);
++        CHECK151(g_ldr_rpos==g_ldr_wpos && calls68==240000ull*(k+1));
++    }
++    printf("R ms=%.6f calls=%llu hash=%llu\n",elapsed,calls68,commands68);
++    CloseHandle(exit68);free(g_ldr_ring);
++}
++static void packets68(void)
++{
++    enum { N=10000*24, PASSES=5 };
++    g_ldr_ring=malloc(LDR_RING_BYTES);CHECK151(g_ldr_ring);
++    memset(g_ldr_ring,0xa9,LDR_RING_BYTES);
++    double prod=0,cons=0;
++    u64 sum=0,bytes=0;
++    for(int k=0;k<PASSES;k++) {
++        begin68();double b=time151();
++        emit68(N,0);ldr_publish();
++        prod+=time151()-b;
++        bytes=g_ldr_wpos;
++        b=time151();
++        sum+=consume68(bytes);
++        cons+=time151()-b;
++    }
++    begin68();emit68(10000,1);
++    printf("P prod=%.6f cons=%.6f bytes=%llu mixed=%.4f hash=%llu size=%zu\n",
++        prod,cons,bytes/N,g_ldr_wlocal/10000.,sum,sizeof(ldr_draw_packet));
++    CHECK151(bytes<=96ull*N && g_ldr_wlocal<=550000);
++#ifdef LD_BLITZ_168
++    for(u32 flags=0;flags<(1u<<17);++flags) {
++        begin68();
++        ldr_draw_packet p,d;
++        for(u32 j=0;j<sizeof p;++j)((u8*)&p)[j]=(u8)(j*61+flags);
++        p.flags=flags;ld_send_draw_packet(&p);
++        const ldr_hdr* h=(const ldr_hdr*)g_ldr_ring;
++        CHECK151(h->op==LDR_DRAW_PACKED);
++        ld_unpack_draw(&d,(const u8*)(h+1));
++        CHECK151(d.flags==flags && p.count==d.count);
++        u32 bytes68=16;
++#define EQ68(bit,x) if(flags&LDR_DP_##bit){CHECK151(!memcmp(&p.x,&d.x,sizeof d.x));bytes68+=sizeof d.x;}
++        EQ68(PSO,pso) EQ68(RS,rs) EQ68(IB,ibv) EQ68(VB,vbv) EQ68(BIAS,units) EQ68(BIAS,slope)
++        EQ68(CBV0,cbv0) EQ68(CBV4,cbv4) EQ68(TBL1,table[0]) EQ68(TBL2,table[1]) EQ68(TBL3,table[2])
++        EQ68(TOPO,topo) EQ68(VP,vp) EQ68(SC,sc) EQ68(BF,bf) EQ68(SREF,sref)
++#undef EQ68
++        CHECK151(h->size==((bytes68+15u)&~15u));
++    }
++    printf("schemas=131072\n");
++#endif
++    free(g_ldr_ring);
++}
++static __declspec(noinline) void decode68(u8* dst,const u8* src,u32 w,u32 h,u32 pitch,
++    int linear,u32 border,int ref)
++{
++    rsx_typed_texture fmt;
++    CHECK151(rsx_typed_texture_format(0x85,&fmt));
++    u32 lw=log2_u32(ld_next_pow2(w+2*border)),lh=log2_u32(ld_next_pow2(h+2*border));
++#ifdef LD_BLITZ_168
++    if(!ref) {
++        ld_tex_decode_level(dst,src,w,h,pitch,linear,lw,lh,border,&fmt);
++        return;
++    }
++#endif
++    (void)ref;
++    rsx_typed_texture_decode(dst,src,w,h,pitch,linear,lw,lh,border,&fmt);
++    rsx_color_argb_to_rgba(dst,(size_t)w*h);
++}
++static u8 texsrc[1024*1024+16], actual68[512*512*4], expect68[512*512*4];
++static void inittex68(void)
++{
++    u32 s=125;
++    for(u32 i=0;i<sizeof(texsrc);++i){s=s*1664525u+1013904223u;texsrc[i]=(u8)(s>>24);}
++}
++static void textures68(int linear)
++{
++    inittex68();
++    u32 sum=0,levels=0,cubes=0,bc=0;
++    u64 total=0;
++    double start=0;
++    for(int pass=0;pass<2;++pass) {
++        start=time151();
++        for(u32 i=0;i<1600;++i) {
++            const u32 fmt=linear?3:i%5;
++            const u32 faces=(!linear && i%23<2)?6:1;
++            cubes+=pass && faces==6;bc+=pass && fmt<3;
++            for(u32 face=0;face<faces;++face) {
++                u32 w=64u<<(i%3),h=faces==6?w:w>>(i%2);
++                u32 border=faces==6?4:0;
++                if(linear) w-=i%4;
++                for(;;) {
++                    const u8* src=texsrc+face+1;
++                    u32 row=fmt<3?((w+3)/4)*(fmt?16:8):w*4;
++                    u32 rows=fmt<3?(h+3)/4:h;
++                    const u32 pitch=row+(linear?(i%3)*32:0);
++                    if(fmt<3) {
++                        /* BC1/2/3 already arrive compressed. Only row staging. */
++                        for(u32 y=0;y<rows;++y)
++                            memcpy(actual68+y*row,src+y*row,row);
++                    } else {
++                        decode68(actual68,src,w,h,pitch,linear,border,0);
++                    }
++                    if(!pass) {
++                        if(fmt>=3)decode68(expect68,src,w,h,pitch,linear,border,1);
++                        CHECK151(!memcmp(actual68,fmt<3?src:expect68,row*rows));
++                    } else {
++                        total+=row*rows;++levels;sum=sum*31+actual68[(face+i)%(row*rows)];
++                    }
++                    if((w==1 && h==1)||linear)break;
++                    w=w>1?w/2:1;h=h>1?h/2:1;
++                }
++            }
++        }
++    }
++    printf("%c ms=%.6f textures=1600 levels=%u bc=%u cube=%u bytes=%llu hash=%u BYTE_DIFFS=0\n",
++        linear?'L':'T',time151()-start,levels,bc,cubes,total,sum);
++}
++
++static void flags68(void)
++{
++    const int enabled=getenv("LD_FLAG_DUMP")!=NULL;
++    CHECK151(ld_vs_on() && ld_arrays_pull_on());
++#ifdef LD_BLITZ_168
++    const u32 ns[]={34,55,81,14,15,80,60};
++    u32 slots[16]={SRV_GAMMA_BASE,SRV_SURFACE_BASE,SRV_WHITE,SRV_BLACK_CUBE};
++    g.rsx.regs[0x1a04/4]=0x8500;g.rsx.regs[0x1a10/4]=0xaae4;
++    g.rsx.regs[0x1a08/4]=7<<20;
++    g.rsx.regs[0x1a18/4]=(64<<16)|32;
++    g.rsx.regs[M_BLEND_ENABLE/4]=1;
++    CHECK151(!g_flag_capture);
++    ld_flag_end(299);
++    for(u32 f=0;f<sizeof(ns)/sizeof(*ns);++f) {
++        CHECK151(!!g_flag_capture==(enabled && f<6));
++        for(u32 i=0;i<ns[f];++i)if(g_flag_capture)
++            ld_flag_record(PRIM_TRIANGLES,3+i,8,15,slots,1);
++        ld_flag_end(300+f);
++        if(!f && enabled)CHECK151(g_flag_capture && g_flag_capture->buckets==2);
++    }
++    CHECK151(!g_flag_capture);
++#else
++    (void)enabled;
++#endif
++    if(enabled) {
++        char path[MAX_PATH];
++        snprintf(path,sizeof path,"%s\\flag_frame_300.txt",getenv("LD_FLAG_DUMP"));
++        FILE* report=fopen(path,"rb");
++        CHECK151(report);
++        char row[512];unsigned draws=0,units=0;
++        while(fgets(row,sizeof row,report)) {
++            if(!strncmp(row,"idx=",4))++draws;
++            if(strstr(row," unit="))++units;
++        }
++        CHECK151(!fclose(report) && draws==34 && units==136);
++    }
++    CHECK151(ld_vs_on() && ld_arrays_pull_on());
++    printf("FLAG enabled=%d slab=1 arrays=1\n",enabled);
++}
++static void warp68(void)
++{
++    vm_base=VirtualAlloc(NULL,8*HALF,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    init151(32,4);setup();inittex68();
++    D3D12_ROOT_PARAMETER params[5]={0};
++    for(u32 i=0;i<5;++i) {
++        params[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
++        params[i].Descriptor.ShaderRegister=i;
++    }
++    D3D12_DESCRIPTOR_RANGE range={D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,19,0,0};
++    params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    params[1].DescriptorTable.NumDescriptorRanges=1;
++    params[1].DescriptorTable.pDescriptorRanges=&range;
++    ID3D12RootSignature* root=root151(params,5);
++    D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
++    ID3D12DescriptorHeap* heap=NULL;
++    OK151(g.dev->lpVtbl->CreateDescriptorHeap(g.dev,&hd,&IID_ID3D12DescriptorHeap,(void**)&heap));
++    const char* vs="float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?3:-1,0,1);}";
++    ID3D12PipelineState* vert=pipeline151(root,vs,
++        "ByteAddressBuffer b:register(t19);float4 main(float4 p:SV_Position):SV_Target{return asfloat(b.Load4((uint)p.x*64+(uint)p.y*16));}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    ID3D12PipelineState* tex=pipeline151(root,vs,
++        "ByteAddressBuffer b:register(t19);float4 main(float4 p:SV_Position):SV_Target{uint x=b.Load(((uint)p.y*32+(uint)p.x)*4);"
++        "return float4(x&255,(x>>8)&255,(x>>16)&255,x>>24);}",D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    g.vb=upload151(4096,&g.vb_mapped);
++    D3D12_SHADER_RESOURCE_VIEW_DESC srv={0};
++    srv.ViewDimension=D3D12_SRV_DIMENSION_BUFFER;srv.Format=DXGI_FORMAT_R32_TYPELESS;
++    srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    srv.Buffer.NumElements=512;srv.Buffer.Flags=D3D12_BUFFER_SRV_FLAG_RAW;
++    g.dev->lpVtbl->CreateShaderResourceView(g.dev,g.vb,&srv,cpu151(heap));
++    u32 ids[3]={0,1,2};memcpy(g.vb_mapped+3072,ids,12);
++    g_ldr_ring=malloc(LDR_RING_BYTES);CHECK151(g_ldr_ring);
++    g_vs_chunk[0].cpu=converted;
++    ld_vs_slab* live=calloc(1,sizeof(*live)+16);CHECK151(live);
++    live->size=256;live->stride=64;live->source_map=cellGcm_iomap_generation();
++    for(u32 pass=0;pass<5;++pass) {
++        float got[4][32][4],want[4][32][4];
++        if(pass<3) {
++            g_ld_frames=100+pass;
++            ++g_gcm_ww_epoch;
++            const u32 pos=HALF+16*11+1;
++            if(pass){vm_base[pos]^=4;if(pass==2)rsx_ww_note_write(pos,1);}
++            reset166(32,0);cpu166(PRIM_QUADS);
++            for(u32 i=0;i<32;++i)for(u32 j=0;j<4;++j)
++                memcpy(want[j][dc.refs[i].vertex_id-7],dc.compact_verts+64*i+16*j,16);
++            const u32 ep=g_gcm_ww_epoch+1;
++            if(pass) {
++                CHECK151(ld_vs_due(live,&dc.fetch_plan,&layout,ep));
++                CHECK151(ld_vs_validate(live,&dc.fetch_plan,&layout,ep,g_ld_frames));
++                CHECK151(!live->n_conv && live->wait[0]);live->wait[0]=0;
++            }
++            CHECK151(ld_vs_convert(live,&dc.fetch_plan,&layout,0)==1);
++            live->ww_gen=g_ww_gen;
++            CHECK151(ld_vs_validate(live,&dc.fetch_plan,&layout,ep,g_ld_frames));
++            memcpy(g.vb_mapped,converted+7*64,32*64);
++        } else {
++            for(u32 ref=0;ref<2;++ref)
++                decode68(ref?expect68:g.vb_mapped,texsrc+1,32,4,144,pass==4,pass==3?4:0,ref);
++            for(u32 j=0;j<512;++j)want[j/128][j/4%32][j%4]=expect68[j];
++        }
++        attach151();LDL_SetGraphicsRootSignature(root);
++        g.list->lpVtbl->SetDescriptorHeaps(g.list,1,&heap);
++        g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list,1,gpu151(heap));
++        ldr_draw_packet p={0};
++        p.flags=LDR_DP_PSO|LDR_DP_IB|LDR_DP_INDEXED|LDR_DP_VB|LDR_DP_TOPO|LDR_DP_SC|LDR_DP_BF;
++        p.pso=pass<3?vert:tex;p.count=3;p.topo=D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
++        p.sc=(D3D12_RECT){0,0,32,4};
++        p.vbv=(D3D12_VERTEX_BUFFER_VIEW){va151(g.vb),2048,64};
++        p.ibv=(D3D12_INDEX_BUFFER_VIEW){va151(g.vb)+3072,12,DXGI_FORMAT_R32_UINT};
++        if(pass) {
++            p.flags=DENSE68;
++            p.cbv0=va151(g.vb)+2048;p.cbv4=va151(g.vb)+2304;p.table[0]=gpu151(heap);
++            LDL_IASetPrimitiveTopology(p.topo);
++            p.sc.right=16; LDL_RSSetScissorRects(1,&p.sc);
++        }
++        begin68();ld_send_draw_packet(&p);g_ld_rec_on=0;
++        ldr_hdr* h=(ldr_hdr*)g_ldr_ring;
++        ldr_special(h->op,h+1);
++        if(pass) {
++            p.sc.left=16;p.sc.right=32;LDL_RSSetScissorRects(1,&p.sc);
++            p.flags=LDR_DP_CBV0|LDR_DP_IB|LDR_DP_INDEXED;
++            begin68();ld_send_draw_packet(&p);g_ld_rec_on=0;
++            ldr_special(h->op,h+1);
++        }
++        pixels151(got);CHECK151(!memcmp(got,want,sizeof got));
++    }
++    flags68();
++    free(g_ldr_ring);g_ldr_ring=NULL;
++    free(live);g.vb->lpVtbl->Unmap(g.vb,0,NULL);
++    DROP151(heap);DROP151(g.vb);DROP151(vert);DROP151(tex);DROP151(root);finish151();
++    free(g_ww_page_epoch);free(g_ww_page_gen);CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    printf("PIXEL_DIFFS=0\n");
++}
++int main(int argc,char** argv)
++{
++    CHECK151(argc==2);
++    switch(argv[1][0]){
++    case 'r':reader68();break;
++    case 'p':packets68();break;
++    case 't':textures68(0);break;
++    case 'l':textures68(1);break;
++    case 'w':warp68();break;
++    default:return 2;
++    }
++    return 0;
++}
+diff --git a/tests/test_halt_0168.c b/tests/test_halt_0168.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_halt_0168.c
+@@ -0,0 +1,81 @@
++/* Targeted waits with five concurrent jobs and a PPU publisher.
++ * Link with the MFC producer TU from test_halt_0166 (FIXTURE_PUT). */
++#define main old_halt_166
++#include "test_halt_0166.c"
++#undef main
++enum { WORKERS=6, ROUNDS=240 };
++static HANDLE issue[WORKERS],finish[WORKERS];
++static int publisher;
++static unsigned taskUs;
++static DWORD WINAPI job168(void* arg)
++{
++    const int n=(int)(uintptr_t)arg;
++    for(int i=0;i<ROUNDS;i++) {
++        if(WaitForSingleObject(issue[n],2000)!=WAIT_OBJECT_0)abort();
++        /* Workers prepare independent slices. Only the tail commits
++         * the release word, exactly one writer per published list. */
++        unsigned delta=n==publisher?taskUs:80u+19u*(unsigned)n;
++        const LONGLONG deadline=begin+hz*delta/1000000;
++        while(now166()<deadline) YieldProcessor();
++        if(n==publisher) {
++            store_at=now166();
++            if(n==5) *(volatile uint32_t*)(vm_base+EA)=0;
++            else if(put166(EA))abort();
++        }
++        SetEvent(finish[n]);
++    }
++    return 0;
++}
++int main(void)
++{
++    LARGE_INTEGER f;QueryPerformanceFrequency(&f);hz=f.QuadPart;
++    vm_base=init166(signal166);
++    HANDLE ev=cellGcm_fifo_kick_event(),workers[WORKERS];
++    if(!ev)return 2;
++    timeBeginPeriod(1);
++    ULONGLONG tick=cpu166();
++    for(int i=0;i<40;i++){
++        atomic_store(&s_kick_reason,CELL_GCM_WAIT_IDLE);
++        gcm_kick_wait_impl(1,1,0);
++    }
++    ULONGLONG idle=cpu166()-tick;
++    for(int n=0;n<WORKERS;n++){
++        issue[n]=CreateEvent(NULL,FALSE,FALSE,NULL);
++        finish[n]=CreateEvent(NULL,FALSE,FALSE,NULL);
++        workers[n]=CreateThread(NULL,0,job168,(void*)(uintptr_t)n,0,NULL);
++        if(!issue[n]||!finish[n]||!workers[n])abort();
++    }
++    u32 lost=0,late=0;
++    LONGLONG durations[ROUNDS],lags[ROUNDS],sum=0;
++    for(int i=0;i<ROUNDS;i++){
++        ResetEvent(ev);
++        u32 be=_byteswap_ulong(HALT166);memcpy(vm_base+EA,&be,4);
++        s_wait_spun=0;++s_wait_seq;s_wait_kind=2;s_wait_ea=EA;s_wait_word=HALT166;
++        gcm_blocked_write_arm(EA,HALT166,2);
++        unsigned before=(unsigned)s_kick_stats.halt_timeouts;
++        publisher=i%2?5:(i/2)%5;
++        static const unsigned delays[6]={120,205,300,625,780,915};
++        taskUs=delays[(i/2)%6];
++        begin=now166();
++        for(int n=0;n<WORKERS;n++)SetEvent(issue[n]);
++        do {
++            atomic_store(&s_kick_reason,CELL_GCM_WAIT_HALT);
++            gcm_kick_wait_impl(1,1,0);
++        }while(vm_read32(EA)==HALT166);
++        LONGLONG end=now166();
++        if(WaitForMultipleObjects(WORKERS,finish,TRUE,3000)!=WAIT_OBJECT_0)abort();
++        lost+=vm_read32(EA)!=0 || end<store_at;
++        late+=before!=(unsigned)s_kick_stats.halt_timeouts;
++        gcm_blocked_write_clear();
++        sum+=durations[i]=end-begin;lags[i]=end-store_at;
++    }
++    for(int i=0;i<ROUNDS;i++)printf("%d %.3f %.3f\n",i,durations[i]*1e6/hz,lags[i]*1e6/hz);
++    for(int n=0;n<WORKERS;n++) {
++        WaitForSingleObject(workers[n],INFINITE);
++        CloseHandle(workers[n]);CloseHandle(issue[n]);CloseHandle(finish[n]);
++    }
++    timeEndPeriod(1);CloseHandle(ev);
++    printf("D ms=%.6f idle=%llu puts=%u lost=%u late=%u timeouts=%u\n",
++           sum*1000./hz,idle,puts166,lost,late,(unsigned)s_kick_stats.halt_timeouts);
++    return lost || puts166!=ROUNDS/2 || late>ROUNDS/10;
++}
+diff --git a/tests/test_ww_0168.c b/tests/test_ww_0168.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ww_0168.c
+@@ -0,0 +1,204 @@
++/* Standalone CPU/WriteWatch tests. LD_GPU_VERTEX_PULL=1, LD_WW_SUB=3. */
++#include <windows.h>
++static LONGLONG apiTicks;
++static UINT WINAPI apiWatch(DWORD f,PVOID p,SIZE_T n,PVOID* pages,PULONG_PTR count,PULONG gran)
++{
++    LARGE_INTEGER b,c;
++    QueryPerformanceCounter(&b);
++    UINT rc=GetWriteWatch(f,p,n,pages,count,gran);
++    QueryPerformanceCounter(&c);
++    apiTicks+=c.QuadPart-b.QuadPart;
++    return rc;
++}
++#define GetWriteWatch apiWatch
++#define main previous166
++#include "test_draw_0166.c"
++#undef main
++#undef GetWriteWatch
++
++enum { PAGE68=4096, SUB68=64*PAGE68, BASE68=32*HALF, CAR68=16, NF68=72 };
++static volatile LONG work68,end68;
++static ULONG64 cycles68;
++static u8* tile68(u32 i) {return vm_base+BASE68+i*SUB68;}
++static DWORD WINAPI write68(void *p)
++{
++    (void)p;
++    for (LONG it=1;it<=NF68;++it) {
++        while(InterlockedCompareExchange(&work68,0,0)!=it) YieldProcessor();
++        ULONG64 a0,a1;
++        CHECK151(QueryThreadCycleTime(GetCurrentThread(),&a0));
++        for(u32 i=0;i<256;i++) {
++            if(i&1) for(u32 j=0;j<(i%32==31?64u:4u);++j) ++tile68(i)[j*PAGE68];
++            else if(i%16==0) ++tile68(i)[0];
++        }
++        CHECK151(QueryThreadCycleTime(GetCurrentThread(),&a1));
++        if(it>1)cycles68+=a1-a0;
++        InterlockedExchange(&end68,it);
++    }
++    return 0;
++}
++static void cold68(void)
++{
++    for(u32 i=0;i<16;++i) {
++        CHECK151(ld_ww_harvest(tile68(i*16+1),PAGE68));
++        CHECK151(ld_ww_harvest(tile68(i*16+14),PAGE68));
++    }
++    u64 c=g_ww_sys,p=g_ww_pages_asked;
++    u32 missed=0;
++    apiTicks=0;
++    for(u32 k=0;k<12;++k) {
++        ++g_gcm_ww_epoch;++g_ld_frames;
++        u32 prev=g_ww_gen;
++        ++tile68(k*16+14)[1];
++        for(u32 i=0;i<16;++i) {
++            CHECK151(ld_ww_harvest(tile68(i*16+1),PAGE68));
++            CHECK151(ld_ww_harvest(tile68(i*16+14),PAGE68));
++        }
++        missed+=!!ld_ww_clean_since(tile68(k*16+14),PAGE68,prev);
++    }
++    LARGE_INTEGER fq;QueryPerformanceFrequency(&fq);
++    printf("S pages=%llu calls=%llu kernel=%.6f missed=%u\n",
++        g_ww_pages_asked-p,g_ww_sys-c,1000.*apiTicks/fq.QuadPart,missed);
++    CHECK151(!missed && g_ww_pages_asked-p<90000);
++}
++static void islands68(void)
++{
++    LARGE_INTEGER fq;QueryPerformanceFrequency(&fq);
++    for(u32 i=0;i<256;i+=2)CHECK151(ld_ww_harvest(tile68(i),PAGE68));
++    HANDLE thread=CreateThread(NULL,0,write68,NULL,0,NULL); CHECK151(thread);
++    u32 miss=0,extra=0,explicit68=0;
++    unsigned long long initial=g_ww_sys, start_pages=g_ww_pages_asked;
++    apiTicks=0;
++    const double start=time151();
++    for (LONG it=1;it<=NF68;it++) {
++        ++g_ld_frames;
++        ++g_gcm_ww_epoch;
++        u32 saved=g_ww_gen;
++        InterlockedExchange(&work68,it);
++        while(InterlockedCompareExchange(&end68,0,0)!=it) YieldProcessor();
++        for(u32 i=0;i<256;i+=2) {
++            CHECK151(ld_ww_harvest(tile68(i),PAGE68));
++            if(!(i&15u))miss+=!!ld_ww_clean_since(tile68(i),PAGE68,saved);
++        }
++        /* Some small islands also hold active streaming meshes. */
++        for (u32 i=1;i<256;i+=8) {
++            CHECK151(ld_ww_harvest(tile68(i),PAGE68));
++            miss+=!!ld_ww_clean_since(tile68(i),PAGE68,saved);
++            ++explicit68;
++        }
++        for(u32 i=31;i<256;i+=32) {
++            PVOID pages[64];ULONG_PTR count=64;ULONG gran=0;
++            CHECK151(!GetWriteWatch(0,tile68(i),SUB68,pages,&count,&gran));
++            if(it>1)extra+=64u-(u32)count;
++        }
++        /* Speculative passes must not credit skipped sub-blocks. */
++        for (u32 epoch=0;epoch<2;++epoch) {
++            ++g_gcm_ww_epoch;
++            for(u32 i=0;i<256;i+=2)CHECK151(ld_ww_harvest(tile68(i),PAGE68));
++        }
++    }
++    CHECK151(WaitForSingleObject(thread,5000)==WAIT_OBJECT_0);CloseHandle(thread);
++    unsigned long long calls=g_ww_sys-initial;
++    printf("A ms=%.6f calls=%llu kernel=%.6f pages=%llu cycles=%llu missed=%u extra=%u explicit=%u\n",
++           time151()-start,calls,1000.*apiTicks/fq.QuadPart,g_ww_pages_asked-start_pages,cycles68,miss,extra,explicit68);
++    CHECK151(!miss && !extra && calls<8000);
++}
++static const u8* resolve68(void *p,u32 loc,u32 off,u32 n)
++{
++    (void)p;return !loc && (u64)off+n<128u*HALF?vm_base+off:NULL;
++}
++static void check68(ld_vs_slab* s)
++{
++    const u32 ep=g_gcm_ww_epoch+1u;
++    if(ld_vs_due(s,&dc.fetch_plan,&layout,ep))
++        CHECK151(ld_vs_validate(s,&dc.fetch_plan,&layout,ep,g_ld_frames));
++    CHECK151(s->epoch_ok==ep);
++}
++static void slabs68(void)
++{
++    setup();g.guest_ptr=resolve68;
++    rsx_vertex_layout_plan_init(&layout,1);
++    g_vs_chunk[0].cpu=converted;
++    g_vs_bucket=calloc(LD_VS_BUCKETS,sizeof *g_vs_bucket);
++    g_vs_sig=calloc(LD_VS_SIG_SETS*LD_VS_SIG_WAYS,sizeof *g_vs_sig);
++    CHECK151(g_vs_bucket && g_vs_sig);
++    enum { RES=4047, EPOCHS=600 };
++    /* Populate first. Windows charges first touches of demand-zero
++     * pages to WriteWatch even on a read in the conversion pass. */
++    memset(vm_base+HALF,0x3d,RES*PAGE68);
++    ld_vs_slab **sl=calloc(RES,sizeof *sl);CHECK151(sl);
++    for(u32 j=0;j<RES;j++) {
++        ld_vs_slab* s=sl[j]=calloc(1,sizeof(ld_vs_slab)+32);CHECK151(s);
++        s->stride=layout.stride;s->size=256;s->sig=j+1;s->source_map=cellGcm_iomap_generation();
++        g.rsx.regs[0x1680/4]=HALF+j*PAGE68;
++        rsx_vertex_fetch_plan_init(&dc.fetch_plan,&g.rsx,&layout,(rsx_vertex_guest_ptr_fn)g.guest_ptr,g.guest_user);
++        CHECK151(ld_vs_convert(s,&dc.fetch_plan,&layout,0)==1);
++        s->ww_gen=g_ww_gen;
++        CHECK151(ld_vs_validate(s,&dc.fetch_plan,&layout,g_gcm_ww_epoch+1,g_ld_frames));
++    }
++    u64 prior=g_vss.checks;
++    const double t0=time151();
++    for(u32 k=0;k<EPOCHS;++k) {
++        ++g_gcm_ww_epoch;
++        if(!(k%3))++g_ld_frames;
++        ++vm_base[0x1800000u+k];rsx_ww_note_write(0x1800000u+k,1);
++        for(u32 i=0;i<288;++i)check68(sl[(288*k+i)%RES]);
++    }
++    double ms=time151()-t0;
++    u64 checks=g_vss.checks-prior;
++    u32 stale=0;
++    for(u32 j=0;j<3;++j) {
++        u32 at=HALF+j*PAGE68;
++        g.rsx.regs[0x1680/4]=at;
++        rsx_vertex_fetch_plan_init(&dc.fetch_plan,&g.rsx,&layout,(rsx_vertex_guest_ptr_fn)g.guest_ptr,g.guest_user);
++        if(j==2) {
++            sl[j]->source_map++;
++            ++g_gcm_ww_epoch;
++            stale+=!ld_vs_due(sl[j],&dc.fetch_plan,&layout,g_gcm_ww_epoch+1);
++            stale+=!!ld_vs_validate(sl[j],&dc.fetch_plan,&layout,g_gcm_ww_epoch+1,g_ld_frames);
++        } else {
++            check68(sl[j]);
++            ++vm_base[at+7];
++            if(j)rsx_ww_note_write(at+7,1);else ++g_gcm_ww_epoch;
++            check68(sl[j]);stale+=sl[j]->n_conv || !sl[j]->wait[0];
++        }
++    }
++    batch_t idx={0};idx.count=192;dc.idx=&idx;dc.n_idx=1;dc.n_arr=0;
++    g.rsx.regs[0x181c/4]=70000;g.rsx.regs[0x1820/4]=16;
++    for(u32 k=0;k<192;++k)vm_base[70001+2*k]=(u8)(k%64);
++    const u64 new0=g_vss.f_new;
++    u32 direct=0,pull=0;
++    const double rt=time151();
++    for(u32 k=0;k<128;k++) {
++        ++g_ld_frames;++g_gcm_ww_epoch;
++        const u32 off=BASE68+k*SUB68;
++        for(u32 j=0;j<8;j++)++vm_base[off+j*PAGE68];
++        CHECK151(ld_ww_harvest(vm_base+off,SUB68));
++        for(u32 j=0;j<256;j++) {
++            g.rsx.regs[0x1680/4]=off+j*1024;
++            ld_vs_draw d={0};
++            if(ld_vs_prepare(&layout,PRIM_TRIANGLES,&d)==2) {
++                ++direct;
++                rsx_vertex_pull_plan plan;
++                pull+=!!ld_vertex_pull_prepare(&plan,&d);
++            }
++        }
++    }
++    const u64 created=g_vss.f_new-new0;
++    printf("B ms=%.6f resident=%d epochs=%d checks=%llu stale=%u direct=%u pull=%u new=%llu ring=%.6f\n",
++           ms,RES,EPOCHS,checks,stale,direct,pull,created,time151()-rt);
++    CHECK151(!checks && !stale && created<=1024 && direct==32768 && pull==32768);
++    for(u32 j=0;j<RES;j++)free(sl[j]);
++    free(sl);free(g_vs_bucket);free(g_vs_sig);free(g_vs_raw);
++}
++int main(int argc,char **argv)
++{
++    CHECK151(argc==2);
++    vm_base=VirtualAlloc(NULL,128*HALF,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    g_ld_frames=100;g_gcm_ww_epoch=1;
++    if(argv[1][0]=='a')islands68();else if(argv[1][0]=='s')cold68();else slabs68();
++    free(g_ww_page_epoch);free(g_ww_page_gen);
++    CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    return 0;
++}

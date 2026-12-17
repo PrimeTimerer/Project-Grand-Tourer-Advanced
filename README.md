@@ -39,7 +39,7 @@ Gran Turismo 6 uses SPU-driven adaptive tessellation (**SmoothMesh**) for car bo
   - installs and checks everything (SHA-256 against the files the port was built from) and finishes the update merge the game itself does on its first start.
 
   RPCS3 is used only as a tool during the setup and is deleted afterwards. Everything happens out of sight; only a progress bar is shown. If the setup stops, starting it again continues where it stopped.
-- **In-game menu (F2):** credit lock, career and licence unlock, PP lock, and settings, in English or Korean.
+- **In-game menu (F2):** credit lock, career and licence unlock, PP lock, **My Car Visual No-Dent** (`F2 → Game · Unlock`), **PC mouse pointer in menus** (`F2 → Settings`), live SmoothMesh / shadow / FPS unlock / SHDS / external upscaler settings, in English or Korean.
 - **LAN mode** (F2 menu, Network): race other PCs on the same network with the game's own hidden LAN mode, no PSN needed. **Looser chase camera** (F2 menu, Display), with its two values.
 - **Launcher:** settings (Full HD and more), mods, save backups, logs, and automatic updates of the port.
 - **Mods:** the GT6 Career Mod with the Spec II mod is imported in one step. Mods never change the game data: the game reads them first, so switching them off gives the original game at once.
@@ -74,7 +74,18 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-14 – 2026-12-16, Patches 0154–0163)
+## Recent Updates (2026-12-16 – 2026-12-18, Patches 0164–0176)
+
+- **16-Car 60 FPS RSX / D3D12 / SPU Breakthrough (Patches `0164`–`0176`):**
+  - **DXC Shader Model 6 (`RSX_DXC_FAST`, default ON)** with automatic FXC fallback — compiles RSX shaders cleanly to SM6 DXIL (`~1.78×` faster cold shader compiles) and pairs with **Local Disk Shader Warmup (`SHDS`, default ON)** to pre-scan embedded `EMAIN.ELF` shader bundles in the background at startup and cut first-drive shader stutter.
+  - **Dynamic `b6` Fragment State (`LD_FP_DYN_B6`, default ON):** packs volatile RSX fragment state (alpha test, fog, gamma/sRGB, write-masks, viewport flags) into dynamic root constants, cutting HLSL shader permutations by up to **12×** and sharply reducing mid-race PSO churn.
+  - **Active-Register Vertex Cache (`0176`), `O(sub)` Write-Watch & Spatial Texture/VP/PSO Caching (`0164`–`0172`):** tracks only active RSX vertex attributes, coalesces Write-Watch queries, caches VP/texture/sampler bindings spatially across frames, reduces draw-ring packet size, and eliminates GCM HALT wakeup stalls (`busy ~5.9 ms/f`, `59.5+ FPS` measured in 16-car Indianapolis/Spa tests at real 1080p with fresh multi-track PGO).
+  - **SPU SIMD & Codegen Acceleration (`0176` + `tools/spu_tour5_codegen.py`):** SSE4.1 SPU integer helpers (`spu_codegen_helpers.h`) and in-TU indirect-branch dispatch + pure basic-block merging inspired by **Project Tourline 5** (MIT License).
+- **My Car Visual No-Dent (`F2 → Game · Unlock → Body Visual Protection`):** Prevents visual body dents, paint scratches, and bumper detachment on **your own car only** (AI cars still dent normally; collision physics stays untouched), and repairs existing visual dents live when toggled ON.
+- **PC Mouse Pointer in Menus (`F2 → Settings → PC mouse pointer in menus`):** Navigate GT6 menus directly with the Windows mouse cursor (left-click = Cross/select, right-click = Circle/cancel; any gamepad/keyboard press seamlessly restores focus).
+- **Live F2 Display Controls & Open Upscaler ABI v1:** Live Shadow Quality (`Default 100%` / `Off`), Render-Only FPS Unlock (`60` / `30` / `90` / `120` / `144` / `Uncapped`), Disk Shader Warmup (`SHDS`), and an open pure-C external upscaler / NVIDIA DLSS / DLAA / Frame Generation plugin ABI (`include/rsx_upscale_plugin.h` + `plugins/dlss_plugin_abi_example/`).
+
+## Earlier Updates (2026-12-14 – 2026-12-16, Patches 0154–0163)
 
 - **Launcher Home SmoothMesh Picker & #73/#81 balance:** Added a 4-way **Car curves (SmoothMesh)** selector (`Max FPS` / `Auto` / `Showroom Full (default)` / `Always Full`) directly on the Launcher Home screen below Play, synced two-way with Launcher Settings and in-game `F2 → Settings → Display`.
 - **RSX & SPU 60 FPS overhaul (Patches `0154`–`0163`):** Re-enabled sRGB framebuffer mirror caching, expanded UMA vertex-slab reuse and GPU vertex-pull fast paths (eliminating redundant write-combined uploads and dirty-buffer hashing), removed per-draw write-watch locking, raised startup PSO prewarm indexing (`98,304` recipes) with async read-only stencil deferral and hot-key persistence, accelerated GCM HALT wake-on-PUT and adaptive SPU wake spinning, and expanded bit-exact AVX2/FMA native SmoothMesh SPU acceleration to **9 hooks** (`0x11590`, `0x11698`, `0x11298`, `0x11548`, `0x11C38`, `0x0BE38`, `0x14480`, `0x0C250`, `0x11B30`).
@@ -116,6 +127,7 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 - **[RPCS3](https://github.com/RPCS3/rpcs3)**, the PlayStation 3 emulator. The launcher uses its official build during the setup to decrypt the game's executable and one firmware module, and deletes it afterwards. The build turns its community patches for GT6 1.22 (AlexHaust, illusion and others) into the port's switches, and RPCS3's work on how the PS3 runs Gran Turismo 6 was the reference for this port.
 - **[ps3recomp](https://github.com/sp00nznet/ps3recomp)** by sp00nznet: the static recompiler and runtime the port is built on.
+- **[Project Tourline 5](https://github.com/mathewdouglas/Project-Tourline-5)** (Gran Turismo 5 static-recompilation PC port, MIT License): inspired several GT6-native engineering improvements, including SSE4.1 SPU integer helpers (`spu_codegen_helpers.h`), in-TU SPU indirect-branch dispatch & pure basic-block merging (`tools/spu_tour5_codegen.py`), topology-aware thread placement, inline small-DMA / striped lockline techniques, PC mouse menu pointer design, local `SHDS` shader warmup / dynamic shader direction, live F2 detail & render-only FPS pacing controls, and the open pure-C external upscaler / DLSS / Frame Generation plugin ABI (`include/rsx_upscale_plugin.h`). All GT6 implementations are adapted natively under the MIT License with gratitude.
 - **[MABEC](https://github.com/Mabec-games/Gran-Turismo-6-PC)** (Gran Turismo 6 PC, a GT6 build for RPCS3): its LAN play without PSN - the hidden "lanmode" boot argument with the "LAN Room Sync Without PSN" patch by abowen and RPCS3's "Develop Settings" - is the base of the port's LAN mode; its notes also pointed to the "Looser Chase Camera" patch by Edo (the port's looser chase camera) and to the game's own way of setting credits. No code of it is used; the facts are, with thanks.
 - **[Dear ImGui](https://github.com/ocornut/imgui)**: the in-game menu.
 - **[Google Gemini](https://deepmind.google/technologies/gemini/) (Antigravity)**: reverse-engineering analysis, RSX/D3D12/SPU/FFB debugging, and patch engineering.
@@ -164,7 +176,7 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 ### 기능
 
 - **원클릭 설치**(런처의 **설치** 페이지): 디스크 이미지나 디스크 폴더를 스스로 찾고(또는 직접 고르고) 디스크의 파일을 꺼냅니다. 게임의 공식 업데이트 1.01~1.22(약 12.5 GB)와 PS3 시스템 소프트웨어를 소니 서버에서, 공식 RPCS3 빌드를 RPCS3의 GitHub 릴리스에서 받습니다. 모두 설치하고 검사한 뒤(포트를 만든 원본 파일과 SHA-256 비교), 게임이 첫 실행 때 하는 업데이트 합치기까지 끝냅니다. RPCS3는 설치하는 동안 도구로만 쓰고 끝나면 지웁니다. 모든 과정은 보이지 않는 곳에서 진행되고 진행 바만 보입니다. 중간에 멈춰도 다시 시작하면 멈춘 곳부터 이어집니다.
-- **게임 안 메뉴(F2):** 크레딧 고정, 커리어·라이선스 해제, PP 고정과 설정, 영어 또는 한국어.
+- **게임 안 메뉴(F2):** 크레딧 고정, 커리어·라이선스 해제, PP 고정, **내 차 외형 무손상(안 찌그러짐)**(`F2 → 게임 · 해제`), **메뉴 PC 마우스 포인터**(`F2 → 설정`), 실시간 SmoothMesh·그림자·렌더 FPS 언락·SHDS·외부 업스케일러 설정(한국어·영어).
 - **LAN 모드**(F2 메뉴의 네트워크): 게임 자체의 숨은 LAN 모드로 같은 네트워크의 PC끼리 대전합니다(PSN 필요 없음). **느슨한 추적 카메라**(F2 메뉴의 화면)와 그 두 값.
 - **런처:** 설정(Full HD 등), 모드, 세이브 백업, 로그, 포트 자동 업데이트.
 - **모드:** GT6 커리어 모드와 Spec II 모드를 한 번에 가져옵니다. 모드는 게임 데이터를 바꾸지 않고 게임이 먼저 읽게만 하므로, 끄면 바로 원래 게임입니다.
@@ -199,7 +211,18 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-14 ~ 2026-12-16, 패치 0154~0163)
+### 최근 업데이트 (2026-12-16 ~ 2026-12-18, 패치 0164~0176)
+
+- **16대 혼잡 구간 60 FPS RSX · D3D12 · SPU 대폭 개선 (패치 `0164`~`0176`):**
+  - **DXC Shader Model 6 (`RSX_DXC_FAST`, 기본 켜짐)** 및 FXC 자동 폴백을 도입해 RSX 셰이더를 SM6 DXIL로 컴파일하고(콜드 컴파일 약 1.78배 단축), 시작 시 로컬 `EMAIN.ELF`의 내장 `SHDS` 셰이더 번들을 백그라운드 스캔하는 **디스크 셰이더 사전 준비 (`SHDS`, 기본 켜짐)**로 첫 주행 끊김을 줄였습니다.
+  - **`b6` 동적 프래그먼트 상수 (`LD_FP_DYN_B6`, 기본 켜짐):** 알파 테스트·포그·감마·마스크 등 가변 상태를 동적 상수로 넘겨 HLSL 셰이더 변형 수를 최대 **12배** 줄이고 레이스 중 PSO 생성 스파이크를 대폭 완화했습니다.
+  - **활성 레지스터 정점 캐시(`0176`), `O(sub)` Write-Watch 및 공간 바인딩/VP/PSO 캐시(`0164`~`0172`):** 실제 활성 정점 슬롯만 검증하고 Write-Watch·텍스처/샘플러·드로우 링·GCM HALT 지연을 줄여 실제 1080p 16대 혼잡(인디애나폴리스·스파) 기준 신선한 멀티트랙 PGO로 평균 `59.5+ FPS` 수준까지 끌어올렸습니다.
+  - **SPU SIMD 및 코드젠 가속 (`0176` + `tools/spu_tour5_codegen.py`):** **Project Tourline 5**(MIT 라이선스)에서 영감을 받아 SSE4.1 SPU 정수 헬퍼와 TU 내 간접분기 디스패치·베이직블록 병합을 GT6 전용으로 적용했습니다.
+- **내 차 외형 무손상 (`F2 → 게임 · 해제 → 차체 외형 보호`):** 벽이나 다른 차와 부딪혀도 **내 차만** 찌그러짐·도장 긁힘·범퍼 이탈을 막아 줍니다(AI 차량은 정상 손상, 충돌 물리 유지; 켜는 순간 기존 외형 손상도 실시간 복구).
+- **메뉴 PC 마우스 포인터 (`F2 → 설정 → 메뉴에서 PC 마우스 포인터 사용`):** GT6 메뉴에서 PC 마우스 커서로 직접 이동하고 좌클릭(× 선택)·우클릭(○ 취소)할 수 있습니다(패드·키보드 입력 시 즉시 원래 포커스 복귀).
+- **F2 실시간 화면 제어 및 오픈 업스케일러 ABI v1:** 실시간 그림자 품질(`기본 100%` / `끄기`), 렌더 전용 프레임 언락(`60`/`30`/`90`/`120`/`144`/`무제한`), 디스크 셰이더 워밍업(`SHDS`), 그리고 오픈 순수 C 외부 업스케일러(NVIDIA DLSS/DLAA/Frame Generation) 플러그인 ABI(`include/rsx_upscale_plugin.h`)를 제공합니다.
+
+### 이전 업데이트 (2026-12-14 ~ 2026-12-16, 패치 0154~0163)
 
 - **런처 홈 화면 SmoothMesh 선택기 및 #73/#81 균형 조정:** 런처 홈 화면 플레이 버튼 바로 아래에 **차량 곡면 (SmoothMesh)** 4단계 선택기(`최대 프레임` / `자동` / `쇼룸 최고 (기본)` / `항상 최고`)를 추가했고, 런처 설정 및 게임 안 `F2 → 설정 → 화면`과 양방향 동기화됩니다.
 - **RSX·SPU 60 FPS 대규모 최적화 (패치 `0154`~`0163`):** sRGB 프레임버퍼 미러 캐시 재활성화, UMA 정점 슬랩 재사용 확대 및 GPU Vertex-Pull 고속화(불필요한 WC 업로드·반복 해시 제거), 드로우별 Write-Watch 잠금 제거, 기동 시 PSO 선행 준비 확대(`98,304`개)·읽기 전용 스텐실 비동기 처리·핫키 재시작 보존, GCM HALT 즉시 기상 및 적응형 SPU 대기 스핀 개선, 그리고 SmoothMesh SPU AVX2/FMA 비트 완전 일치 네이티브 가속을 **9종 훅**(`0x11590`, `0x11698`, `0x11298`, `0x11548`, `0x11C38`, `0x0BE38`, `0x14480`, `0x0C250`, `0x11B30`)으로 확대했습니다.
@@ -219,6 +242,7 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 - **[RPCS3](https://github.com/RPCS3/rpcs3)**: PlayStation 3 에뮬레이터입니다. 런처는 설치하는 동안 RPCS3 공식 빌드로 게임의 실행 파일과 펌웨어 모듈 하나를 복호화하고, 끝나면 지웁니다. 빌드는 RPCS3의 GT6 1.22용 커뮤니티 패치(AlexHaust, illusion 외)를 포트의 스위치로 만들며, PS3가 그란 투리스모 6를 어떻게 돌리는지에 대한 RPCS3의 작업이 이 포트의 기준이 되었습니다.
 - **[ps3recomp](https://github.com/sp00nznet/ps3recomp)**(sp00nznet): 이 포트의 바탕인 정적 리컴파일러와 런타임입니다.
+- **[Project Tourline 5](https://github.com/mathewdouglas/Project-Tourline-5)**(Gran Turismo 5 정적 리컴파일 PC 포트, MIT License): SSE4.1 SPU 정수 헬퍼(`spu_codegen_helpers.h`), TU 내 SPU 간접분기 디스패치 및 베이직블록 병합(`tools/spu_tour5_codegen.py`), 토폴로지 코어 배치, 소형 DMA·128B 스트라이프 락라인 기법, PC 마우스 메뉴 포인터 구조, 로컬 `SHDS` 셰이더 워밍업 및 동적 셰이더 방향, F2 실시간 디테일·렌더 전용 FPS 페이싱 제어, 오픈 순수 C 외부 업스케일러(NVIDIA DLSS/DLAA/Frame Generation) 플러그인 ABI(`include/rsx_upscale_plugin.h`) 설계에 영감을 주었으며 MIT 라이선스에 따라 GT6 전용으로 재구현했습니다. 감사합니다.
 - **[MABEC](https://github.com/Mabec-games/Gran-Turismo-6-PC)**(Gran Turismo 6 PC, RPCS3용 GT6 빌드): PSN 없는 LAN 플레이 - 숨은 부팅 인자 "lanmode"와 abowen의 "LAN Room Sync Without PSN" 패치, RPCS3의 "Develop Settings" - 가 포트 LAN 모드의 바탕이고, Edo의 "Looser Chase Camera" 패치(포트의 느슨한 추적 카메라)와 게임 자체의 크레딧 설정 방법도 그 기록에서 알았습니다. 그 코드는 쓰지 않았고 사실만 썼습니다. 감사합니다.
 - **[Dear ImGui](https://github.com/ocornut/imgui)**: 게임 안 메뉴입니다.
 - **[Google Gemini](https://deepmind.google/technologies/gemini/) (Antigravity)**: 리버스 엔지니어링 분석, RSX/D3D12/SPU/FFB 디버깅 및 패치 엔지니어링에 기여했습니다.

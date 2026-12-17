@@ -315,6 +315,9 @@ add_executable(${PROJECT_NAME}
     "${GT6_SRC_DIR}/gt6_trainer.cpp"
     "${GT6_SRC_DIR}/gt6_wall_sense.cpp"
     "${GT6_SRC_DIR}/gt6_ai_lights.cpp"
+    "${GT6_SRC_DIR}/gt6_mouse.cpp"
+    "${GT6_SRC_DIR}/gt6_upscale_host.cpp"
+    "${GT6_SRC_DIR}/gt6_shds_scanner.cpp"
     "${GT6_SRC_DIR}/gt6_patch_caves.cpp"
     "${GT6_SRC_DIR}/gt6_menu_engine.cpp"
     ${GT6_MENU_SOURCES}
@@ -412,7 +415,7 @@ if(SPU_SOURCES)
     # sampling a drive found 30% of the five PDI SPU threads' time in one pixel loop of the post-process job
     # (module 93bac52467cc, LS 0x6F20). OFF = that old build. AVX2 needs a CPU from 2013 (Intel) / 2015 (AMD) on.
     set(GT6_SPU_SIMD "AVX2" CACHE STRING "Instruction set for the lifted SPU code: AVX2, SSE41 or OFF")
-    set(_gt6_spu_opts "-O2")
+    set(_gt6_spu_opts "-O2" "-Wno-unsafe-buffer-usage")
     # -mfma since 2026-11-16: the SPU_FLOAT_RZ forms of fa/fs/fm/fma in spu_helpers.h use one native op a vector
     # and need FMA3 for the fused multiply-add (every AVX2 CPU of Intel and AMD has it). -ffp-contract=off stays,
     # so the compiler itself never fuses anything.
@@ -674,7 +677,12 @@ elseif(GT6_PGO STREQUAL "USE" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     if(NOT EXISTS "${GT6_PGO_DATA}")
         message(FATAL_ERROR "GT6_PGO=USE needs GT6_PGO_DATA=<file.profdata>")
     endif()
-    foreach(_t ${_gt6_tuned_targets})
+    set(_gt6_pgo_use_targets ${_gt6_tuned_targets})
+    if(EXISTS "${PS3RECOMP_DIR}/libs/video/rsx_live_draw.c" AND "${PS3RECOMP_DIR}/libs/video/rsx_live_draw.c" IS_NEWER_THAN "${GT6_PGO_DATA}")
+        message(STATUS "PGO: ${GT6_PGO_DATA} is older than rsx_live_draw.c; skipping stale IR-PGO on ps3recomp_runtime (re-run GT6_PGO=GEN to refresh)")
+        set(_gt6_pgo_use_targets ${PROJECT_NAME})
+    endif()
+    foreach(_t ${_gt6_pgo_use_targets})
         target_compile_options(${_t} PRIVATE "/clang:-fprofile-use=${GT6_PGO_DATA}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
     endforeach()
 endif()

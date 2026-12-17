@@ -40,16 +40,23 @@ struct Settings {
     long long creditsLockValue = 48144100;
     bool creditsLock = false;
     bool unlockCareer = false;
+    bool noBodyDeform = false;     // [GT6 0278] My-car visual body deformation / scratch / bumper protection (shared Private & Public; flag 0x40 at P)
     std::vector<PPProfile> ppProfiles;
     // the menu's own
     bool master = true;            // the built-in trainer as a whole (off = the game runs as without a trainer)
     bool padBlock = true;          // while the menu is open the game gets a neutral pad
+    bool mousePointer = true;      // [GT6 0279] PC mouse drives GT6's menu arrow (Private & Public, live)
     float uiScale = 1.0f;
     bool fullHd = false;           // the game's own 1080p mode from the next start on (main.cpp reads the file before the game boots)
     int realRes = 0;               // [GT6 0102] with fullHd: the game's 1440x1080 buffers drawn on the host at 0 = 1440x1080 (stretched,
                                    // as before), 1 = 1920x1080, 2 = 2560x1440, 3 = 3840x2160 - a real resolution (from the next start)
     bool mirrorHalf = false;       // [GT6 0265] the bumper view's rear-view mirror scene drawn every other frame (from the next start; main.cpp -> GT6_MIRROR_HALF)
     int smoothLod = 1;             // [GT6 0277] Car tessellation (SmoothMesh LOD): 3 = Max FPS (Coarse / pre-#73 fast), 0 = Auto (FPS), 1 = Showroom Full (default), 2 = Always Full (live)
+    int shadowScale = 0;           // [GT6 0280] Live shadow quality scale (GT5 F1 > DETAIL inspired): 0 = 100%, 1 = 50%, 2 = 25%, 3 = Off
+    int fpsMode = 0;               // [GT6 0281] Render-only FPS mode: 0 = 60 FPS, 1 = 30 FPS, 2 = 90 FPS, 3 = 120 FPS, 4 = 144 FPS, 5 = Uncapped (live)
+    int upscaleMode = 0;           // [GT6 0281] External upscaler plugin (DLSS/DLAA): 0 = Off, 1 = DLAA, 2 = Quality, 3 = Balanced, 4 = Perf, 5 = UltraPerf
+    bool upscaleFg = false;        // [GT6 0281] External upscaler Frame Generation (requires DLL with RSX_UPSCALE_CAP_FG)
+    bool shdsPrecompile = true;    // [GT6 0282] Background scan & warmup of local EMAIN.ELF SHDS shaders (MIT Project Tourline 5 inspired)
     bool camLoose = false;         // [GT6 0113] Looser Chase Camera (public issue #7; the RPCS3 patch by Edo for 1.22): the chase
     double camSpring = 90.0;       // camera's spring damper (the game's 300) and its largest angle (the game's 30) - gt6_trainer.cpp
     double camAngle = 35.0;        // chase_cam, live
@@ -90,6 +97,7 @@ struct Status {
     int inRace = -1;               // -1 not known, 0 menus / garage, 1 a race is loaded
     bool cashFound = false;
     long long cash = 0;
+    std::string bodyDeform;        // [GT6 0278] My-car visual body deformation protection status (Private & Public)
     int rulesOverflow = 0, rulesCount = 0;
     std::vector<RecentCar> recent;
     // scans (diagnostic)

@@ -1,0 +1,1181 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1740,6 +1740,14 @@
+         if (raw) raw += n * step;
+     }
+     if (bytes) rsx_ww_note_write(span, bytes);
++}
++/* The copy steps from the resolved EA, not from a translated IO address
++ * for each row. A valid low IO translation alone does not prove coverage. */
++static int gcm_m2m_covered(u32 dst, u32 low, int64_t first, int64_t end,
++                           u32 offset, u32 span)
++{
++    return low && span && first >= 0 && end <= UINT32_MAX &&
++        (u64)low + offset - (u64)first == dst && (u64)low + span <= 0x100000000ull;
+ }
+ 
+ static void gcm_2d_method(u32 subch, u32 method, u32 data)
+@@ -1860,11 +1868,10 @@
+                 const int64_t hi64 = (int64_t)m2m.off_out + (int64_t)m2m.len * (int64_t)out_b;
+                 const u32 hi = (hi64 > (int64_t)0xFFFFFFFFu) ? 0xFFFFFFFFu : (u32)hi64;
+                 const u32 span = (hi > lo) ? (hi - lo) : 0u;
+-                __atomic_add_fetch(&g_gcm_ww_epoch, 1u, __ATOMIC_RELEASE);
+-                if (span) {
+-                    const u32 dst_lo = cellGcmResolveLocated(m2m.dma_out != 0xFEED0001u, lo);
+-                    if (dst_lo) rsx_ww_note_write(dst_lo, span);
+-                }
++                const u32 dst_lo = span ? cellGcmResolveLocated(m2m.dma_out != 0xFEED0001u, lo) : 0u;
++                if (!gcm_m2m_covered(dst, dst_lo, first_off, hi64, m2m.off_out, span))
++                    __atomic_add_fetch(&g_gcm_ww_epoch, 1u, __ATOMIC_RELEASE);
++                if (dst_lo) rsx_ww_note_write(dst_lo, span);
+                 if (g_gcm_guest_write_note && m2m.dma_out != 0xFEED0001u)
+                     g_gcm_guest_write_note(0u, lo, span);
+             }
+@@ -2815,6 +2822,17 @@
+     }
+     return value;
+ }
++static int gcm_halt_yield_us(void)
++{
++    static int value = -1;
++    if (value < 0) {
++        const char* e = getenv("GCM_HALT_YIELD_US");
++        char* end = NULL;
++        const long n = e ? strtol(e, &end, 10) : 500;
++        value = !e || end == e || *end ? 500 : n < 0 ? 0 : n > 2000 ? 2000 : (int)n;
++    }
++    return value;
++}
+ static void gcm_wait_note_pass(LONGLONG q0, LONGLONG q1)
+ {
+     static LARGE_INTEGER freq;
+@@ -2945,6 +2963,22 @@
+                     LARGE_INTEGER t;
+                     QueryPerformanceCounter(&t);
+                     if (t.QuadPart - start.QuadPart >= lim) break;
++                }
++            }
++            /* A PPU can replace the jump with a plain store. Poll only this
++             * park, once, sharing time with ready producers. Keep the
++             * original deadline origin even after a scheduling delay. */
++            if (!hit && targeted) {
++                const int us = gcm_halt_yield_us();
++                if (us) {
++                    const LONGLONG budget = freq.QuadPart * (spin_us + us) / 1000000;
++                    for (;;) {
++                        LARGE_INTEGER t;
++                        QueryPerformanceCounter(&t);
++                        if (gcm_walker_has_work()) { hit = 1; break; }
++                        if (t.QuadPart - start.QuadPart >= budget) break;
++                        SwitchToThread();
++                    }
+                 }
+             }
+         }
+@@ -4364,7 +4398,16 @@
+     /* [GT6 0056] for cellGcm_fifo_kick_wait: how this pass ended, and whether it got anywhere */
+     s_wait_kind = (u32)g_gcm_last_pass_blocked;
+     s_wait_progress = s_fifo_getoff != start_off && budget > 0;
+-    if (s_fifo_getoff != start_off) s_wait_spun = 0;
++    /* A retry at the same stalled GET also publishes a new sequence.
++     * Grant another budget only after progress or a different park. */
++    {
++        static u32 park_ea, park_word;
++        const u32 next = s_wait_kind == 2u ? s_wait_ea : 0u;
++        if (s_fifo_getoff != start_off || (next && (next != park_ea || s_wait_word != park_word)))
++            s_wait_spun = 0;
++        park_ea = next;
++        park_word = s_wait_word;
++    }
+     s_wait_seq++;
+     { static u32 last = 0xFFFFFFFFu; static int stuck = 0;
+       if (s_sema_blocked_pass || s_park_pass) {
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5095,7 +5095,7 @@
+ #define LD_WW_SUB_PAGES 64u
+ #define LD_WW_SUB_COUNT (1100u * 16u)
+ static u32 g_ww_sub_clean_frame[LD_WW_SUB_COUNT], g_ww_sub_seen_frame[LD_WW_SUB_COUNT];
+-static int g_ww_sub_mature;
++static _Atomic int g_ww_sub_mature;
+ static u8 g_ww_sub_clean_run[LD_WW_SUB_COUNT];
+ static unsigned long long g_ww_sub_static_skips;
+ static int ld_ww_sub_static_on(void)
+@@ -5104,10 +5104,29 @@
+     if (on < 0) { const char* e = getenv("LD_WW_SUB_STATIC"); on = !(e && *e == '0'); }
+     return on;
+ }
++static u32 ld_ww_sub_frames(void)
++{
++    static u32 frames;
++    u32 v = __atomic_load_n(&frames, __ATOMIC_RELAXED);
++    if (!v) {
++        const char* e = getenv("LD_WW_SUB_STATIC_FRAMES");
++        char* end = NULL;
++        const long n = e ? strtol(e, &end, 10) : 30;
++        v = !e || end == e || *end ? 30u : n < 8 ? 8u : n > 255 ? 255u : (u32)n;
++        __atomic_store_n(&frames, v, __ATOMIC_RELAXED);
++    }
++    return v;
++}
++static int ld_ww_cluster_gap(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_WW_CLUSTER_GAP"); on = !(e && *e == '0'); }
++    return on;
++}
+ static void ld_ww_sub_dirty(u32 sb)
+ {
+-    g_ww_sub_clean_run[sb] = 0;
+-    g_ww_sub_clean_frame[sb] = 0;
++    __atomic_store_n(&g_ww_sub_clean_run[sb], 0, __ATOMIC_RELAXED);
++    __atomic_store_n(&g_ww_sub_clean_frame[sb], 0, __ATOMIC_RELAXED);
+     g_ww_sub_seen_frame[sb] = __atomic_load_n(&g_ld_frames, __ATOMIC_RELAXED) + 1u;
+ }
+ static void ld_ww_sub_scanned(u32 lo, u32 hi, u32 fr)
+@@ -5116,14 +5135,20 @@
+      * cleared their streaks. Only complete sub-blocks earn a clean frame. */
+     for (u32 sb = (lo + LD_WW_SUB_PAGES - 1u) / LD_WW_SUB_PAGES; sb < hi / LD_WW_SUB_PAGES; ++sb) {
+         if (g_ww_sub_seen_frame[sb] == fr) continue;
+-        if (g_ww_sub_clean_run[sb] < LD_WW_STATIC_FRAMES &&
+-            ++g_ww_sub_clean_run[sb] == LD_WW_STATIC_FRAMES) g_ww_sub_mature = 1;
+-        g_ww_sub_clean_frame[sb] = g_ww_sub_seen_frame[sb] = fr;
++        const u32 threshold = ld_ww_sub_frames();
++        const u8 n = __atomic_load_n(&g_ww_sub_clean_run[sb], __ATOMIC_RELAXED);
++        if (n < threshold) {
++            __atomic_store_n(&g_ww_sub_clean_run[sb], (u8)(n + 1u), __ATOMIC_RELAXED);
++            if (n + 1u == threshold) g_ww_sub_mature = 1;
++        }
++        __atomic_store_n(&g_ww_sub_clean_frame[sb], fr, __ATOMIC_RELAXED);
++        g_ww_sub_seen_frame[sb] = fr;
+     }
+ }
+ static int ld_ww_sub_static(u32 sb, u32 fr)
+ {
+-    return fr && g_ww_sub_clean_frame[sb] == fr && g_ww_sub_clean_run[sb] >= LD_WW_STATIC_FRAMES;
++    return fr && __atomic_load_n(&g_ww_sub_clean_frame[sb], __ATOMIC_RELAXED) == fr &&
++        __atomic_load_n(&g_ww_sub_clean_run[sb], __ATOMIC_RELAXED) >= ld_ww_sub_frames();
+ }
+ /* About 700 pages per extra syscall. Trim both ends unconditionally,
+  * split the interior only when the saved scan pays for the extra call.
+@@ -5337,8 +5362,22 @@
+         if (__atomic_load_n(&g_ww_mask_frame[mb], __ATOMIC_RELAXED) != fr ||
+             (__atomic_load_n(&g_ww_mask_cur[mb], __ATOMIC_RELAXED) & mask) != mask) return 0;
+     }
+-    for (u32 pg = lo; pg < hi; ++pg)
+-        if (__atomic_load_n(&g_ww_page_epoch[pg], __ATOMIC_RELAXED) != ep || !ld_ww_watched(pg)) return 0;
++    u32 good_sub = UINT32_MAX;
++    for (u32 pg = lo; pg < hi; ++pg) {
++        const u32 seen = __atomic_load_n(&g_ww_page_epoch[pg], __ATOMIC_RELAXED);
++        if (!seen || !ld_ww_watched(pg)) return 0;
++        if (seen == ep) continue;
++        /* Evidence must come from this frame, under the same even sequence
++         * as the generation below. Never bless the rest of a partial span. */
++        const u32 sub = pg / LD_WW_SUB_PAGES;
++        if (g_ww_self_dirty[pg]) return 0;
++        if (sub == good_sub) continue;
++        if (sub >= LD_WW_SUB_COUNT || !g_ww_sub_mature ||
++            !__atomic_load_n(&g_ld_wwsub_ab, __ATOMIC_RELAXED) ||
++            __atomic_load_n(&g_ww_block_epoch_pages, __ATOMIC_RELAXED) != 1024u ||
++            !ld_ww_sub_static_on() || !ld_ww_sub_static(sub, fr)) return 0;
++        good_sub = sub;
++    }
+     const u32 gen = g_ww_gen;
+     __atomic_thread_fence(__ATOMIC_ACQUIRE);
+     if (__atomic_load_n(&g_ww_seq, __ATOMIC_RELAXED) != seq ||
+@@ -5446,16 +5485,17 @@
+                 memset(g_ww_block_clean_frame, 0, sizeof g_ww_block_clean_frame);
+                 memset(g_ww_block_clean_run, 0, sizeof g_ww_block_clean_run);
+                 g_ww_sub_mature = 0;
+-                memset(g_ww_sub_clean_run, 0, sizeof g_ww_sub_clean_run);
+-                g_ww_block_epoch_pages = bp;
++                for (u32 k = 0; k < LD_WW_SUB_COUNT; ++k)
++                    __atomic_store_n(&g_ww_sub_clean_run[k], 0, __ATOMIC_RELAXED);
++                __atomic_store_n(&g_ww_block_epoch_pages, bp, __ATOMIC_RELAXED);
+             }
+-            if (g_ww_sub_mature && widened && one_block && g_ld_wwsub_ab && bp == 1024u && ld_ww_sub_static_on()) {
++            if (g_ww_sub_mature && widened && pg1 <= LD_WW_SUB_COUNT * LD_WW_SUB_PAGES && g_ld_wwsub_ab && bp == 1024u && ld_ww_sub_static_on()) {
+                 const u32 fr = __atomic_load_n(&g_ld_frames, __ATOMIC_RELAXED) + 1u;
+                 int skip = 1;
+                 for (u32 sb = pg0 / LD_WW_SUB_PAGES; skip && sb <= (pg1 - 1u) / LD_WW_SUB_PAGES; ++sb)
+                     skip = ld_ww_sub_static(sb, fr);
+                 for (u32 q = pg0; skip && q < pg1; ++q)
+-                    skip = !g_ww_self_dirty[q] && g_ww_page_epoch[q] != 0u;
++                    skip = ld_ww_watched(q) && !g_ww_self_dirty[q] && g_ww_page_epoch[q] != 0u;
+                 if (skip) {
+                     /* Never promote a partial request to a completed sibling. */
+                     for (u32 q = pg0; q < pg1; ++q) __atomic_store_n(&g_ww_page_epoch[q], ep, __ATOMIC_RELAXED);
+@@ -5508,7 +5548,13 @@
+                         u32 c0 = mb, c1 = mb;
+                         if (mode >= 2 && !g_ww_cluster_off && attempt == 0) {
+                             while (c0 > 0u && mb - (c0 - 1u) < 8u && !g_ww_block_bad[c0 - 1u] && ld_ww_block_predicted(c0 - 1u, fr)) c0--;
+-                            while (c1 + 1u < 1100u && (c1 + 1u) - c0 < 16u && !g_ww_block_bad[c1 + 1u] && ld_ww_block_predicted(c1 + 1u, fr)) c1++;
++                        while (c1 + 1u < 1100u && c1 + 1u - c0 < 16u && !g_ww_block_bad[c1 + 1u]) {
++                            if (ld_ww_block_predicted(c1 + 1u, fr)) { ++c1; continue; }
++                            if (mode < 3 || !ld_ww_cluster_gap() || c1 + 2u >= 1100u ||
++                                c1 + 2u - c0 >= 16u || g_ww_block_bad[c1 + 2u] ||
++                                !ld_ww_block_predicted(c1 + 2u, fr)) break;
++                            c1 += 2u;
++                        }
+                         }
+                         const u32 nsub = (c1 - c0 + 1u) * 16u;
+                         u8 want[256];
+@@ -5523,7 +5569,11 @@
+                           int last = -1;
+                           for (u32 i = 0; i < nsub; i++)
+                               if (want[i]) {
+-                                  if (last >= 0 && i - (u32)last - 1u <= gap)
++                            /* Exactly sixteen only when crossing the empty block.
++                             * A long mature interior is still split below. */
++                            if (last >= 0 && (i - (u32)last - 1u <= gap ||
++                                (gap == 15u && ld_ww_cluster_gap() && i == (u32)last + 17u &&
++                                 !(i & 15u) && !ld_ww_block_predicted(c0 + i / 16u - 1u, fr))))
+                                       for (u32 k = (u32)last + 1u; k < i; k++) want[k] = 1;
+                                   last = (int)i;
+                               } }
+@@ -5598,6 +5648,7 @@
+     }
+     int found = 0;
+     LARGE_INTEGER q0; QueryPerformanceCounter(&q0);
++    int refused = 0;
+     if (widened)
+         for (u32 b = hp0 / bp; b <= (hp1 - 1u) / bp; b++) g_ww_block_dirty_now[b] = 0;
+ again:
+@@ -5613,7 +5664,7 @@
+                 for (u32 b = pg0 / bp; b <= (pg1 - 1u) / bp; b++) g_ww_block_bad[b] = 1;
+                 static u32 said;
+                 if (said++ < 8) fprintf(stderr, "[ww] block harvest refused for pages 0x%X-0x%X: asked by span from now on\n", hp0, hp1);
+-                widened = 0; hp0 = pg0; hp1 = pg1;
++                refused = 1; widened = 0; hp0 = pg0; hp1 = pg1;
+                 goto again;
+             }
+             g_ww_fails++;
+@@ -5644,6 +5695,9 @@
+           if (!written_total) g_ww_bs_zero++;
+           ld_ww_bs_note(g_ww_ask_line, 1, dt);
+       } }
++    if (!widened && !refused && batch && !gap_hi && hp1 <= LD_WW_SUB_COUNT * LD_WW_SUB_PAGES &&
++        hp1 - hp0 >= LD_WW_SUB_PAGES && ld_ww_sub_static_on())
++        ld_ww_sub_scanned(hp0, hp1, __atomic_load_n(&g_ld_frames, __ATOMIC_RELAXED) + 1u);
+     if (widened) {
+         const u32 fr = __atomic_load_n(&g_ld_frames, __ATOMIC_RELAXED) + 1u;
+         if (ld_ww_sub_static_on()) ld_ww_sub_scanned(hp0, hp1, fr);
+@@ -18273,6 +18327,8 @@
+     u64 wait_fence;                                 /* the GPU has to be past it before a waiting sub-block is written again */
+     u64 conv[LD_VS_WORDS];                          /* which sub-blocks hold vertices */
+     u64 refuse[LD_VS_WORDS];                        /* which never will: reading them whole would leave the RSX's memory */
++    ld_vc_range source[LD_VS_RANGES];
++    u32 source_n, source_first, source_last, source_map;
+     u64 wait[LD_VS_WORDS];                          /* which changed and wait to be converted again */
+     u32 hash[1];                                    /* per sub-block: its source bytes' hash; then LD_VS_WHEN, LD_VS_MISS */
+ } ld_vs_slab;
+@@ -18943,15 +18999,36 @@
+ 
+ /* The block's first use in this epoch. 1: what its converted sub-blocks hold is what their sources say (those
+  * that it was not true of hold vertices no more and wait). 0: its sources cannot be read. */
++static int ld_vslab_fast(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_VSLAB_FAST"); on = !(e && *e == '0'); }
++    return on;
++}
+ static int ld_vs_validate(ld_vs_slab* s, const rsx_vertex_fetch_plan* pl, const rsx_vertex_layout_plan* layout,
+                           u32 ep, u32 frame)
+ {
+     g_vss.checks++;
+     if (s->n_conv) {
+-        ld_vc_range r[LD_VS_RANGES];
+-        const u32 n = ld_vs_ranges(r, pl, layout, s->lo + s->conv_first * LD_VS_SUB,
+-                                   s->lo + (s->conv_last + 1u) * LD_VS_SUB);
+-        if (n == UINT32_MAX) return 0;
++        /* Cache address translation only. Always harvest and compare actual
++         * write generations, and reject a remap even with unchanged bytes. */
++        ld_vc_range local[LD_VS_RANGES];
++        const int fast = ld_vslab_fast();
++        ld_vc_range* r = fast ? s->source : local;
++        const u32 map = fast ? cellGcm_iomap_generation() : 0u;
++        if (fast && map != s->source_map) return 0;
++        u32 n = fast ? s->source_n : 0u;
++        if (!n || s->conv_first != s->source_first || s->conv_last != s->source_last) {
++            n = ld_vs_ranges(r, pl, layout, s->lo + s->conv_first * LD_VS_SUB,
++                             s->lo + (s->conv_last + 1u) * LD_VS_SUB);
++            if (n == UINT32_MAX) return 0;
++            if (fast) {
++                if (map != cellGcm_iomap_generation()) return 0;
++                s->source_first = s->conv_first;
++                s->source_last = s->conv_last;
++                s->source_n = n;
++            }
++        }
+         const u32 gen = ld_ww_harvest_ranges(r, n, __LINE__);
+         if (!gen) return 0;
+         int clean = 1;
+@@ -18999,6 +19076,7 @@
+  * group right, so an answer that has gone stale (indices rewritten in place with the same lowest and span) can
+  * cost time and nothing else. */
+ static struct { int on; u32 total, rmin, span; } g_vs_uncounted;      /* [GT6 0051]: the answer 2 given without the count */
++static u64 g_vs_deferred_where;
+ /* The count itself (g_vs_raw still holds the group's indices): 1 when nearly every element of the span is named. */
+ static int ld_vs_direct_count(u32 total, u32 rmin, u32 span)
+ {
+@@ -19032,6 +19110,28 @@
+     for (u32 w = 0; w < words; w++) named += (u32)__builtin_popcountll(bits[w]);
+     return span <= named + named / 4u + 16u;
+ }
++static int ld_vs_deferred_count(u32 total, u32 rmin, u32 span)
++{
++    /* The same guest address can be rewritten even within a frame. A hash
++     * selects a slot, but only a byte-exact comparison can reuse its answer.
++     * Keep the check off the successful GPU path. */
++    typedef struct { u32 span, count, raw[96]; int yes; } decision;
++    static decision cache[512];
++    if (span <= 18u) return 1;
++    if (total > 96u || !ld_vslab_fast()) return ld_vs_direct_count(total, rmin, span);
++    const u32 slot = (u32)(g_vs_deferred_where ^ (g_vs_deferred_where >> 32)) & 511u;
++    decision* d = &cache[slot];
++    const size_t bytes = (size_t)total * sizeof(u32);
++    if (d->count == total && d->span == span && !memcmp(d->raw, g_vs_raw, bytes)) {
++        ++g_vss.memo_hit;
++        return d->yes;
++    }
++    d->yes = ld_vs_direct_count(total, rmin, span);
++    d->count = total;
++    d->span = span;
++    memcpy(d->raw, g_vs_raw, bytes);
++    return d->yes;
++}
+ static int ld_vs_direct_ok(u32 total, u32 rmin, u32 span, u64 where)
+ {
+     static u64 memo[LD_VS_MEMO];
+@@ -19044,6 +19144,7 @@
+      * answer is given at once and marked; a draw whose pull is refused counts then (the draw function). */
+     if (g_ld_fast_ab && ld_vertex_pull_on()) {
+         g_vs_uncounted.on = 1; g_vs_uncounted.total = total; g_vs_uncounted.rmin = rmin; g_vs_uncounted.span = span;
++        g_vs_deferred_where = where;
+         return 2;
+     }
+     const u64 key = ld_vr_mix(where, ((u64)total << 40) ^ ((u64)rmin << 20) ^ span) | 1ull;
+@@ -19356,10 +19457,14 @@
+         if (grown) g_vss.grown++;
+         s->ww_gen = g_ww_gen;
+         s->epoch_ok = ep;
++        if (ld_vslab_fast()) s->source_map = cellGcm_iomap_generation();
++    } else if (ld_vslab_fast() && s->source_map != cellGcm_iomap_generation()) {
++        ld_vs_give_up(s, frame);
++        return LD_VS_DIRECT();
+     } else if (s->epoch_ok != ep && ld_vs_pending(s, vmin, vmax, frame)) {
+         g_vss.f_volatile++;
+         return LD_VS_DIRECT();
+-    } else if (s->epoch_ok != ep && !ld_vs_validate(s, pl, layout, ep, frame)) {
++    } else if ((s->epoch_ok != ep || (ld_vslab_fast() && s->ww_gen != g_ww_gen)) && !ld_vs_validate(s, pl, layout, ep, frame)) {
+         ld_vs_give_up(s, frame);
+         return LD_VS_DIRECT();
+     }
+@@ -19487,44 +19592,139 @@
+     g_vs_plan_ready = !yes && plan_made;
+     return yes;
+ }
++/* DRAW_ARRAYS has no restart cuts. Like fetch_batches_hoisted, concatenate
++ * even incomplete batches before expanding topology. Keep arrays out of
++ * signature admission, and never allocate raw indices for a single run. */
++#define LD_ARRAYS_PATH_166 1
++static int ld_arrays_pull_on(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* e = getenv("LD_ARRAYS_PULL"); on = !(e && *e == '0') && !getenv("LD_DRAW_DUMP"); }
++    return on;
++}
++static int ld_arrays_prepare(const rsx_vertex_layout_plan* layout, u32 prim, ld_vs_draw* out)
++{
++    if (dc.n_idx || !dc.n_arr || g.video_active || dc.inl || g.vertex_diag_dir[0] ||
++        (dc.n_arr == 1u && dc.arr[0].count < 32u) ||
++        !layout->stride || !layout->count || ld_vs_arrays_on() ||
++        !ld_vertex_pull_on() || !ld_arrays_pull_on()) return 0;
++    if (prim != PRIM_TRIANGLES && prim != PRIM_TRIANGLE_STRIP &&
++        prim != PRIM_TRIANGLE_FAN && prim != PRIM_QUADS) return 0;
++    u64 count64 = 0;
++    u32 lo = UINT32_MAX, hi = 0;
++    for (u32 b = 0; b < dc.n_arr; ++b) {
++        const u32 first = dc.arr[b].first, n = dc.arr[b].count;
++        if (!n) continue;
++        if ((u64)first + n > 0x100000ull) return 0;
++        if (first < lo) lo = first;
++        if (first + n > hi) hi = first + n;
++        count64 += n;
++    }
++    if (count64 < 32u || count64 > (1u << 22) ||
++        hi - lo > LD_VS_MAX_BLOCK || hi - lo > count64 * 4u + 64u) return 0;
++    const u32 total = (u32)count64;
++    u32 n_index = 0;
++    switch (prim) {
++    case PRIM_TRIANGLES:      n_index = total - total % 3u; break;
++    case PRIM_TRIANGLE_STRIP:
++    case PRIM_TRIANGLE_FAN:   n_index = (total - 2u) * 3u; break;
++    case PRIM_QUADS:          n_index = (total / 4u) * 6u; break;
++    }
++
++    if ((u64)n_index * sizeof(u32) > g_ld_ib_bytes) return 0;
++    rsx_vertex_fetch_plan* pl = &dc.fetch_plan;
++    rsx_vertex_fetch_plan_init(pl, &g.rsx, layout, (rsx_vertex_guest_ptr_fn)g.guest_ptr, g.guest_user);
++    u32 active = 0;
++    for (u32 i = 0; i < layout->count; ++i) {
++        const u32 a = layout->attrs[i];
++        const rsx_vertex_fetch_attr* f = &pl->attr[a];
++        if (!f->desc.type || !f->desc.size) continue;
++        if (!f->stride || !f->elem_size ||
++            !rsx_vertex_freq_plain(f->desc.frequency, (pl->divider_mask >> a) & 1u)) return 0;
++        ++active;
++    }
++    if (!active) return 0;
++    if (dc.n_arr > 1u) {
++        if (total > g_vs_raw_cap) {
++            u32 cap = g_vs_raw_cap ? g_vs_raw_cap : 65536u;
++            while (cap < total) cap *= 2u;
++            u32* p = (u32*)realloc(g_vs_raw, (size_t)cap * sizeof(u32));
++            if (!p) return 0;
++            g_vs_raw = p; g_vs_raw_cap = cap;
++        }
++        u32 pos = 0;
++        for (u32 b = 0; b < dc.n_arr; ++b)
++            for (u32 i = 0; i < dc.arr[b].count; ++i)
++                g_vs_raw[pos++] = dc.arr[b].first + i;
++    }
++    *out = (ld_vs_draw){ NULL, n_index, total, 0u - lo, lo, hi - lo };
++    return 1;
++}
+ 
+ /* The group's triangle list over the slab: what write_topology_indices makes of an unbroken run of vertices, with
+  * each index's element (less the block's first) in place of the compacted vertex number. */
+-static void ld_vs_write_indices(const ld_vs_draw* d, u32 prim, u32* out)
+-{
+-    const u32* const raw = g_vs_raw;
++static inline void ld_vs_emit_indices(const ld_vs_draw* d, u32 prim, u32* out, const u32* raw)
++{
+     const u32 bias = d->bias, total = d->total;
++#define LD_VS_INDEX(i) (raw ? raw[(i)] + bias : (i))
+     u32 w = 0;
+     switch (prim) {
+     case PRIM_TRIANGLES:
+-        for (u32 i = 0; i < d->n_index; i++) out[i] = raw[i] + bias;
++        for (u32 i = 0; i < d->n_index; i++) out[i] = LD_VS_INDEX(i);
+         break;
+     case PRIM_TRIANGLE_STRIP:
+         for (u32 i = 0; i + 2u < total; i++) {
+-            out[w++] = raw[i + (i & 1u)] + bias;
+-            out[w++] = raw[i + 1u - (i & 1u)] + bias;
+-            out[w++] = raw[i + 2u] + bias;
++            out[w++] = LD_VS_INDEX(i + (i & 1u));
++            out[w++] = LD_VS_INDEX(i + 1u - (i & 1u));
++            out[w++] = LD_VS_INDEX(i + 2u);
+         }
+         break;
+     case PRIM_TRIANGLE_FAN:
+         for (u32 i = 1; i + 1u < total; i++) {
+-            out[w++] = raw[0] + bias;
+-            out[w++] = raw[i] + bias;
+-            out[w++] = raw[i + 1u] + bias;
++            out[w++] = LD_VS_INDEX(0);
++            out[w++] = LD_VS_INDEX(i);
++            out[w++] = LD_VS_INDEX(i + 1u);
+         }
+         break;
+     case PRIM_QUADS:
+         for (u32 q = 0; q < total / 4u; q++) {
+             const u32 b = q * 4u;
+-            out[w++] = raw[b] + bias;
+-            out[w++] = raw[b + 1u] + bias;
+-            out[w++] = raw[b + 2u] + bias;
+-            out[w++] = raw[b + 2u] + bias;
+-            out[w++] = raw[b + 3u] + bias;
+-            out[w++] = raw[b] + bias;
++            out[w++] = LD_VS_INDEX(b);
++            out[w++] = LD_VS_INDEX(b + 1u);
++            out[w++] = LD_VS_INDEX(b + 2u);
++            out[w++] = LD_VS_INDEX(b + 2u);
++            out[w++] = LD_VS_INDEX(b + 3u);
++            out[w++] = LD_VS_INDEX(b);
+         }
+         break;
+     }
++#undef LD_VS_INDEX
++}
++static void ld_vs_write_indices(const ld_vs_draw* d, u32 prim, u32* out)
++{
++    ld_vs_emit_indices(d, prim, out, g_vs_raw);
++}
++static void ld_arrays_write_single(const ld_vs_draw* d, u32 prim, u32* out)
++{
++    /* One draw-thread owner, just like g_vs_raw. A prefix of the same
++     * 0-based quad expansion also handles non-multiples of four. */
++    static u32 quads[1536];
++    static int enabled = -1;
++    if (prim == PRIM_QUADS && d->total >= 128u && d->total <= 1024u) {
++        if (enabled < 0) {
++            const char* e = getenv("LD_ARRAYS_QUAD_IB");
++            enabled = !(e && *e == '0');
++            if (enabled) {
++                const ld_vs_draw full = { NULL, 1536u, 1024u, 0u, 0u, 1024u };
++                ld_vs_emit_indices(&full, PRIM_QUADS, quads, NULL);
++            }
++        }
++        if (enabled) {
++            memcpy(out, quads, (size_t)d->n_index * sizeof(u32));
++            return;
++        }
++    }
++    ld_vs_emit_indices(d, prim, out, NULL);
+ }
+ 
+ /* Live-draw activity counters (verification: is real geometry flowing, or only
+@@ -22223,9 +22423,20 @@
+     int reused = 0;
+     rsx_vertex_pull_plan pull_plan;
+     ID3D12PipelineState* pull_pso = NULL;
++    int array_pull = 0;
+     memset(&vs, 0, sizeof vs);
+-    if (ld_vertex_compact_payload() && !dc.inl && ld_vs_on()) {
+-        vs_on = ld_vs_prepare(&used_layout, prim, &vs);
++    const int compact_batch = ld_vertex_compact_payload() && !dc.inl;
++    if (compact_batch && !dc.n_idx)
++        array_pull = ld_arrays_prepare(&used_layout, prim, &vs);
++    if (compact_batch && (array_pull || ld_vs_on())) {
++        if (array_pull) {
++            /* The slab switch has lazy allocation side effects. Keep a
++             * successful array candidate independent of that switch. */
++            g_vs_plan_ready = 0;
++            g_vs_uncounted.on = 0;
++            g_vs_why = 1u;
++            vs_on = 2;
++        } else vs_on = ld_vs_prepare(&used_layout, prim, &vs);
+         int sparse_pull = 0;                                 /* [GT6 0048], see g_vsp */
+         if (!vs_on && g_vs_why == 7u && vs.span >= 32u && vs.total && ld_vertex_pull_on() && ld_vs_sparse_pull_on() && g_ld_vspr_ab &&
+             (u64)vs.span <= (u64)vs.total * 4u + 64u) {
+@@ -22270,7 +22481,11 @@
+                 }
+                 if (!pull_pso) { vertex_pull = 0; g_vpull.pso++; }
+             }
+-            if (sparse_pull) {
++            if (array_pull) {
++                /* Only indexed draws may proceed into ld_vs_direct_fetch.
++                 * A rejected array candidate has a valid plan for the VC. */
++                if (!vertex_pull) { vs_on = 0; g_vs_plan_ready = 1; }
++            } else if (sparse_pull) {
+                 if (vertex_pull) { g_vsp.draws++; g_vsp.bytes += pull_plan.bytes; g_vsp.span += vs.span; g_vsp.total += vs.total; }
+                 else { vs_on = 0; g_vsp.back++; }             /* the old way, which compacts */
+             } else
+@@ -22278,7 +22493,7 @@
+                 /* [GT6 0051] an answer given without counting, for the pull - and the pull has said no: the count
+                  * now decides between converting the span as a run and the old way, as it always did */
+                 if (g_vs_uncounted.on &&
+-                    !ld_vs_direct_count(g_vs_uncounted.total, g_vs_uncounted.rmin, g_vs_uncounted.span)) vs_on = 0;
++                    !ld_vs_deferred_count(g_vs_uncounted.total, g_vs_uncounted.rmin, g_vs_uncounted.span)) vs_on = 0;
+                 else if (!ld_vs_direct_fetch(&used_layout, &vs)) vs_on = 0;
+             }
+         }
+@@ -22407,7 +22622,9 @@
+     const u32* vc_ix = NULL;         /* this group's indices, kept for ld_vc_store */
+     if (indexed) {
+         u32* ib = (u32*)((u8*)g.ib_mapped + g.ib_used);
+-        if (vs_on)
++        if (array_pull && vertex_pull && dc.n_arr == 1u)
++            ld_arrays_write_single(&vs, prim, ib);
++        else if (vs_on)
+             ld_vs_write_indices(&vs, prim, ib);
+         else if (vc)
+             memcpy(ib, vc->idx, (size_t)n_tri * sizeof(u32));
+diff --git a/tests/test_draw_0166.c b/tests/test_draw_0166.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_draw_0166.c
+@@ -0,0 +1,334 @@
++/* CPU hot-path and WARP comparisons. LD_GPU_VERTEX_PULL=1. */
++#include "rsx_0151_warp.h"
++enum { W=816, F=128, HALF=1<<20 };
++static rsx_vertex_layout_plan layout;
++static batch_t a[4];
++static u32 ib[4096],oldib[4096],raw[16][64];
++static u8 buf[W*128], converted[512*64];
++static volatile u32 digest;
++static unsigned long long probes;
++static const u8* resolve166(void* p,u32 loc,u32 off,u32 n)
++{
++    (void)p;++probes;
++    return !loc && (u64)off+n<=8u<<20 ? vm_base+off : NULL;
++}
++static void setup(void)
++{
++    rsx_dispatch_init(&g.rsx,NULL);
++    g.guest_ptr=resolve166; dc.arr=a;
++    rsx_vertex_layout_plan_init(&layout,15);
++    const u32 type[]={2,3,1,4},stride[]={16,8,8,4};
++    for (u32 k=0;k<4;++k) {
++        g.rsx.regs[0x1740/4+k]=type[k]|64|(stride[k]<<8);
++        g.rsx.regs[0x1680/4+k]=HALF+k*16384;
++        for (u32 i=0;i<1024;++i) for (u32 j=0;j<4;++j) {
++            u8* p=vm_base+HALF+k*16384+i*stride[k]+j*stride[k]/4;
++            if (!k) {float f=(float)(i+2*j)*0.5f;u32 b;memcpy(&b,&f,4);b=__builtin_bswap32(b);memcpy(p,&b,4);}
++            if (k==1) {p[0]=0x3c;p[1]=(u8)(i+j);}
++            if (k==2) {p[0]=(u8)(i*37);p[1]=(u8)(i+j);}
++            if (k==3) p[0]=(u8)(((i+j)&1)*255u);
++        }
++    }
++}
++static void reset166(u32 n,int multi)
++{
++    dc.fetch_ok=1;dc.refs_remapped=0;dc.n_refs=dc.n_verts=dc.n_cuts=dc.n_source_refs=0;
++    dc.n_arr=multi?3:1;
++    a[0].first=7;a[0].count=multi?13:n;
++    a[1].first=39;a[1].count=n-32;
++    a[2].first=20;a[2].count=19;
++}
++static void cpu166(u32 prim)
++{
++    fetch_batches_hoisted(&layout,1);
++    CHECK151(dc.fetch_ok && !dc.refs_remapped);
++    write_topology_indices(prim,oldib);
++}
++static int select166(ld_vs_draw* d,u32 prim,rsx_vertex_pull_plan* plan)
++{
++#ifdef LD_ARRAYS_PATH_166
++    if (ld_arrays_prepare(&layout,prim,d)) return ld_vertex_pull_prepare(plan,d);
++#else
++    (void)plan;
++#endif
++    CHECK151(!ld_vs_prepare(&layout,prim,d));
++    return 0;
++}
++static void emit166(ld_vs_draw* d,u32 prim)
++{
++#ifdef LD_ARRAYS_PATH_166
++    if (dc.n_arr==1) { ld_arrays_write_single(d,prim,ib); return; }
++#endif
++    ld_vs_write_indices(d,prim,ib);
++}
++static __declspec(noinline) void quad166(ld_vs_draw* d)
++{
++    emit166(d,PRIM_QUADS);
++}
++static int quads(void)
++{
++    rsx_vertex_pull_plan plan;
++    ld_vs_draw d={0};
++    for (u32 n=125;n<=1000;++n) {
++        reset166(n,0);
++        cpu166(PRIM_QUADS);
++        CHECK151(select166(&d,PRIM_QUADS,&plan));
++        quad166(&d);CHECK151(!memcmp(ib,oldib,d.n_index*4));
++    }
++    reset166(W,0);
++    CHECK151(select166(&d,PRIM_QUADS,&plan));
++    const double start=time151();
++    for (unsigned i=0;i<400000;++i) {
++        quad166(&d);
++        digest+=ib[i%1224u];
++    }
++    printf("QUAD ms=%.6f groups=400000 vertices=%u hash=%u\n",time151()-start,W,digest);
++    return 0;
++}
++static int draws(void)
++{
++    static const u32 prims[]={PRIM_TRIANGLES,PRIM_TRIANGLE_STRIP,PRIM_TRIANGLE_FAN,PRIM_QUADS};
++    rsx_vertex_pull_plan plan;ld_vs_draw d={0};
++    int on=0;reset166(W,0);
++    on=select166(&d,PRIM_QUADS,&plan);
++    CHECK151(!g_vs_raw);
++    if (on) {
++        for (unsigned p=0;p<4;++p) for (u32 n=32;n<48;++n) for(int m=0;m<2;++m) {
++            reset166(n,m);cpu166(prims[p]);
++            CHECK151(select166(&d,prims[p],&plan));
++            emit166(&d,prims[p]);
++            for(u32 k=0;k<d.n_index;++k) CHECK151(dc.refs[oldib[k]].vertex_id==ib[k]+d.vmin);
++        }
++        reset166(64,1);a[1].first=0xfffff;CHECK151(!select166(&d,PRIM_QUADS,&plan));
++        a[1].first=900;CHECK151(!select166(&d,PRIM_QUADS,&plan));
++        reset166(64,0);g.video_active=1; CHECK151(!select166(&d,PRIM_QUADS,&plan));g.video_active=0;
++        g.rsx.regs[0x1740/4]|=2u<<16;CHECK151(!select166(&d,PRIM_QUADS,&plan));g.rsx.regs[0x1740/4]&=65535u;
++        g.rsx.regs[0x964/4]=0x20|(RSX_TEX_FMT_W16Z16Y16X16_FLOAT<<8);
++        g.rsx.regs[0x96c/4]=0x80000000u;CHECK151(!select166(&d,PRIM_QUADS,&plan));g.rsx.regs[0x96c/4]=0;
++        a[0].first=0xf0000;CHECK151(!select166(&d,PRIM_QUADS,&plan));
++        reset166(64,0);CHECK151(select166(&d,PRIM_QUADS,&plan) && !ld_pull_snapshot_direct(&plan,d.n_index,NULL));
++        cpu166(PRIM_QUADS);CHECK151(dc.n_refs==64 && !g_vs_plan_ready);
++    }
++    u32 gpu=0,cpu=0,fans=0;
++    const int frames=F;
++    const double start=time151();
++    for (int f=0;f<frames;++f) for (int i=0;i<128;++i) {
++        const u32 n=i<29?W:6,prim=i<29?PRIM_QUADS:PRIM_TRIANGLE_FAN;
++        reset166(n,i<29 && (i&1));
++        if (select166(&d,prim,&plan)) {
++            CHECK151(n==W && plan.bytes<=sizeof buf);
++            rsx_vertex_pull_snapshot(&plan,buf);
++            emit166(&d,prim);
++            ld_vertex_pull_note(&plan,&d); ++gpu;
++            digest+=ib[20]+buf[plan.bytes-5];
++        } else {
++            cpu166(prim);
++            CHECK151(dc.n_refs==n);
++            if (n==6) ++fans; else cpu+=n;
++            digest+=oldib[2]+dc.compact_verts[n*64-5];
++        }
++    }
++    printf("DRAW ms=%.6f frames=%d gpu=%u cpu=%u fans=%u asked=%llu made=%llu new=%llu hash=%u\n",
++        time151()-start,frames,gpu/frames,cpu/frames,fans/frames,(u64)g_vss.asked,(u64)g_vss.made,(u64)g_vss.f_new,digest);
++    CHECK151(!g_vss.asked && !g_vss.made && !g_vss.f_new && fans==99u*frames && !g_vs_sig && !g_vs_bucket);
++    return gpu!=29u*frames;
++}
++static int deferred(u32 n,u32 span,u64 where)
++{
++    CHECK151(ld_vs_direct_ok(n,0,span,where)==2 && g_vs_uncounted.on);
++#ifdef LD_ARRAYS_PATH_166
++    return ld_vs_deferred_count(n,0,span);
++#else
++    return ld_vs_direct_count(n,0,span);
++#endif
++}
++static int slabs(void)
++{
++    reset166(64,0);cpu166(PRIM_QUADS);
++    ld_vs_slab* slab[16];
++    g_vs_chunk[0].cpu=converted;
++    g_vs_sig=calloc(LD_VS_SIG_SETS*LD_VS_SIG_WAYS,sizeof *g_vs_sig);CHECK151(g_vs_sig);
++    for (u32 i=0;i<16;++i) {
++        slab[i]=calloc(1,sizeof(ld_vs_slab)+32);CHECK151(slab[i]);
++        slab[i]->size=512;slab[i]->stride=64;slab[i]->sig=i+1;
++#ifdef LD_ARRAYS_PATH_166
++        slab[i]->source_map=cellGcm_iomap_generation();
++#endif
++        CHECK151(ld_vs_convert(slab[i],&dc.fetch_plan,&layout,0)==1);
++        slab[i]->ww_gen=g_ww_gen;
++        for(u32 j=0;j<64;++j)raw[i][j]=(j*17)%(19+i%13);
++        raw[i][1]=18+i%13;
++    }
++    u64 counted=g_vss.counted;
++    unsigned ring=0,rotated=0;
++    const double start=time151();
++    double val=0,dec=0;
++    probes=0;
++    for (u32 f=0;f<700;++f) {
++        ++g_ld_frames;
++        double begin=time151();
++        for (u32 j=0;j<3+(f%5<3);++j) {
++            ++g_gcm_ww_epoch;
++            for(u32 x=j;x<245;x+=3+(f%5<3))
++                CHECK151(ld_vs_validate(slab[x%16],&dc.fetch_plan,&layout,g_gcm_ww_epoch+1,f));
++        }
++        val+=time151()-begin;
++        begin=time151();
++        for(u32 x=0;x<256;++x) {
++            const u32 i=x%16, span=19+i%13;
++            g_vs_raw=raw[i];
++            CHECK151(deferred(64,span,i));
++        }
++        dec+=time151()-begin;
++        for(u32 x=0;x<816;++x) {
++            u64 sig=ld_vr_mix((x%16)+1,((u64)(f%100)<<32)+x);
++            ld_vs_sigstate* s=ld_vs_sig_get(sig,f,1);
++            if(s) {ring+=!s->state;s->state=1;s->frame=f;}
++            else ++rotated;
++        }
++    }
++    const u64 checks=g_vss.counted-counted;
++    printf("SLAB ms=%.6f validate=%.6f decide=%.6f counted=%llu known=%llu probes=%llu ring=%u refused=%u\n",
++        time151()-start,val,dec,checks,(u64)g_vss.memo_hit,probes,ring,rotated);
++    g_vs_raw=raw[0];for(u32 k=0;k<64;++k)raw[0][k]=(k%2)*18;
++    CHECK151(!deferred(64,19,0));
++    g_vs_raw=NULL;
++    ld_vs_slab* s=slab[0];
++    CHECK151(ld_vs_convert(s,&dc.fetch_plan,&layout,1)==1);
++    CHECK151(ld_vs_validate(s,&dc.fetch_plan,&layout,g_gcm_ww_epoch+1,g_ld_frames));
++    const u32 off=HALF+16*256+1;
++    ++vm_base[off];rsx_ww_note_write(off,1);
++    CHECK151(ld_vs_validate(s,&dc.fetch_plan,&layout,g_gcm_ww_epoch+1,g_ld_frames) && s->conv[0]==1);
++    ++g_ld_frames;++g_gcm_ww_epoch;++vm_base[HALF+3];
++    CHECK151(ld_vs_validate(s,&dc.fetch_plan,&layout,g_gcm_ww_epoch+1,g_ld_frames) && !s->n_conv);
++#ifdef LD_ARRAYS_PATH_166
++    if(ld_vslab_fast()) {
++        ++slab[1]->source_map;
++        CHECK151(!ld_vs_validate(slab[1],&dc.fetch_plan,&layout,g_gcm_ww_epoch+1,g_ld_frames));
++    }
++#endif
++    for (u32 i=0;i<16;++i)free(slab[i]);
++    free(g_vs_sig);g_vs_sig=NULL;
++    printf("mutation=2 stale=0 changed=%llu\n",(u64)g_vss.sub_changed);
++    return checks>1000;
++}
++static void warp166(void)
++{
++    init151(W,4);setup();
++    D3D12_ROOT_PARAMETER p={0};
++    p.ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;p.Descriptor.ShaderRegister=19;
++    ID3D12RootSignature* root=root151(&p,1);
++    const char* vs="float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?3:-1,0,1);}";
++    char code[8192];
++    snprintf(code,sizeof code,"%s\nfloat4 main(float4 p:SV_Position):SV_Target{return vp_pull((uint)p.y,(uint)p.x);}",rsx_vertex_pull_hlsl);
++    ID3D12PipelineState* pull=pipeline151(root,vs,code,D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    ID3D12PipelineState* packed=pipeline151(root,vs,
++        "ByteAddressBuffer b:register(t19);float4 main(float4 p:SV_Position):SV_Target{return asfloat(b.Load4((uint)p.x*64+(uint)p.y*16));}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    g_ld_vb_bytes=sizeof buf;
++    g.vb=upload151(g_ld_vb_bytes,&g.vb_mapped);
++    static float got[4][W][4],want[4][W][4];
++    ld_vs_slab* live=calloc(1,sizeof(ld_vs_slab)+16);CHECK151(live);
++    live->size=256;live->stride=64;
++#ifdef LD_ARRAYS_PATH_166
++    live->source_map=cellGcm_iomap_generation();
++#endif
++    for(unsigned k=0;k<8;++k) {
++        if(k>=5) {
++            const u32 byte=HALF+16*10;
++            ++g_gcm_ww_epoch;
++            if(k>5) {
++                vm_base[byte+1]^=2;
++                if(k==6)rsx_ww_note_write(byte,4);
++                else ++g_ld_frames;
++            }
++        }
++        const u32 n=k==2?6:k>=3?24:W;
++        reset166(n,k==1);
++        cpu166(PRIM_QUADS);
++        memset(want,0,sizeof want);
++        for (u32 i=0;i<n;++i) for(u32 j=0;j<4;++j)
++            memcpy(want[j][dc.refs[i].vertex_id-7],dc.compact_verts+64*i+16*j,16);
++        const int rawmode=k<2 || k==4;
++        rsx_vertex_pull_plan pl;ld_vs_draw d={0};
++        if (k<2) {
++            CHECK151(select166(&d,PRIM_QUADS,&pl));emit166(&d,PRIM_QUADS);
++            CHECK151(ld_pull_snapshot_direct(&pl,d.n_index,pull));
++            for (u32 i=0;i<d.n_index;++i) CHECK151(ib[i]+7==dc.refs[oldib[i]].vertex_id);
++        } else if (k==4) {
++            CHECK151(rsx_vertex_pull_plan_init(&pl,&dc.fetch_plan,7,n));
++            CHECK151(ld_pull_snapshot_direct(&pl,36,pull));
++        } else {
++            if(k==3) {
++                CHECK151(!slabs());
++                reset166(n,0);cpu166(PRIM_QUADS);
++            }
++            if(k>=5) {
++                g_vs_chunk[0].cpu=converted;
++                if(k>5) {
++                    CHECK151(ld_vs_validate(live,&dc.fetch_plan,&layout,g_gcm_ww_epoch+1,g_ld_frames));
++                    CHECK151(!live->n_conv && live->wait[0]);
++                    /* The fixture has synchronously read back the prior draw. */
++                    live->wait[0]=0;
++                }
++                CHECK151(ld_vs_convert(live,&dc.fetch_plan,&layout,0)==1);
++                live->ww_gen=g_ww_gen;
++                memcpy(g.vb_mapped,converted+7*64,64*n);
++            } else memcpy(g.vb_mapped,dc.compact_verts,64*n);
++        }
++        attach151();
++        float clear[4]={0};
++        g.list->lpVtbl->ClearRenderTargetView(g.list,cpu151(rtv151),clear,0,NULL);
++        LDL_SetGraphicsRootSignature(root);LDL_SetPipelineState(rawmode?pull:packed);
++        LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        D3D12_RECT rect={0,0,(LONG)n,4};LDL_RSSetScissorRects(1,&rect);
++        g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list,0,va151(g.vb));
++        const double start=time151();
++        for(int draw=0;draw<(k>=3?500:1);++draw)LDL_DrawInstanced(3,1,0,0);
++        pixels151(got);
++        printf("pass=%u width=%u ms=%.6f\n",k,n,time151()-start);
++        CHECK151(!memcmp(got,want,sizeof got));
++    }
++    free(live);
++    printf("PIXEL_DIFFS=0\n");
++    g.vb->lpVtbl->Unmap(g.vb,0,NULL);DROP151(g.vb);DROP151(pull);DROP151(packed);DROP151(root);finish151();
++}
++static void small166(void)
++{
++    rsx_vertex_pull_plan pl;
++    for(u32 n=16;n<=31;n+=3) {
++        reset166(n,0);cpu166(PRIM_TRIANGLES);
++        CHECK151(rsx_vertex_pull_plan_init(&pl,&dc.fetch_plan,7,n));
++        const double b=time151();
++        for (int i=0;i<20000;++i) {
++            CHECK151(rsx_vertex_pull_plan_init(&pl,&dc.fetch_plan,7,n));
++            rsx_vertex_pull_snapshot(&pl,buf);
++            digest+=buf[pl.bytes-3];
++        }
++        const double c=time151();
++        for (int i=0;i<20000;++i) {
++            CHECK151(ld_vs_fetch(&dc.fetch_plan,7,n,buf));
++            digest+=buf[64*n-3];
++        }
++        printf("small=%u pull=%.5f cpu=%.5f bytes=%u\n",n,c-b,time151()-c,pl.bytes);
++    }
++}
++int main(int argc,char** argv)
++{
++    CHECK151(argc==2);
++    vm_base=VirtualAlloc(NULL,8u<<20,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    setup();
++    int rc=0;
++    switch(argv[1][0]) {
++    case 'a':rc=draws();break;
++    case 'e':rc=quads();break;
++    case 'b':rc=slabs();break;
++    case 'w':warp166();break;
++    case 's':small166();break;
++    default:rc=2;
++    }
++    rsx_vertex_remap_destroy(&dc.ref_remap);free(dc.refs);free(dc.compact_verts);free(g_vs_raw);
++    free(g_ww_page_epoch); free(g_ww_page_gen); CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    return rc;
++}
+diff --git a/tests/test_watch_0166.c b/tests/test_watch_0166.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_watch_0166.c
+@@ -0,0 +1,133 @@
++/* The wrapper times actual kernel calls separately from sub-block planning. */
++#include <windows.h>
++static LONGLONG kernel;
++static int refuse;
++static UINT WINAPI watch166(DWORD flags,PVOID base,SIZE_T bytes,PVOID* pages,PULONG_PTR count,PULONG step)
++{
++    if (refuse && bytes>(4u<<20)) { refuse=0; return ERROR_INVALID_ADDRESS; }
++    LARGE_INTEGER a,b; QueryPerformanceCounter(&a);
++    UINT rc=GetWriteWatch(flags,base,bytes,pages,count,step);
++    QueryPerformanceCounter(&b); kernel+=b.QuadPart-a.QuadPart;
++    return rc;
++}
++#define GetWriteWatch watch166
++#include "rsx_live_draw.c"
++#undef GetWriteWatch
++#include "rsx_0151_host.h"
++enum { B=4<<20, S=64<<12, R=48*B, LOOP=40000 };
++static volatile LONG go, ack;
++static DWORD WINAPI note166(void* p)
++{
++    (void)p;
++    for (int i=1;i<=LOOP;++i) {
++        while (InterlockedCompareExchange(&go,0,0)<i) YieldProcessor();
++        ++vm_base[R]; rsx_ww_note_write(R,1);
++        InterlockedExchange(&ack,i);
++    }
++    return 0;
++}
++static void stress(void)
++{
++    HANDLE worker=CreateThread(NULL,0,note166,NULL,0,NULL);
++    CHECK151(worker);
++    unsigned stale=0,torn=0,probes=0;
++    for (int i=1;i<=LOOP;++i) {
++        ++g_ld_frames; ++g_gcm_ww_epoch;
++        CHECK151(ld_ww_harvest(vm_base+R,1));
++        /* Re-seed only this block after a real scan for the next race. */
++        ld_ww_begin();
++        g_ww_sub_clean_run[R/S]=255;
++        g_ww_sub_clean_frame[R/S]=g_ld_frames+1;
++        ld_ww_end();
++        ++g_gcm_ww_epoch;
++        const u32 before=g_ww_gen;
++        InterlockedExchange(&go,i);
++        do {
++            const u32 a=ld_ww_try_hit(vm_base+R,1);
++            ++probes; torn+=a && a!=before;
++        } while (InterlockedCompareExchange(&ack,0,0)<i);
++        stale+=!!ld_ww_try_hit(vm_base+R,1) || ld_ww_clean_since(vm_base+R,1,before);
++    }
++    CHECK151(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0); CloseHandle(worker);
++    printf("stress=%d probes=%u stale=%u torn=%u\n",LOOP,probes,stale,torn);
++    CHECK151(!stale && !torn);
++}
++int main(int argc,char** argv)
++{
++    (void)argv;
++    vm_base=VirtualAlloc(NULL,52u*B,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    LARGE_INTEGER freq; QueryPerformanceFrequency(&freq);
++    const double start=time151();
++    unsigned misses=0,epochs=0,hits=0,asks=0,locks=0,writer=0;
++    const u32 cross=46*B-4096;
++    for (unsigned f=0;f<105;++f) {
++        ++g_ld_frames;
++        for (unsigned j=0;j<3u+(f%5u<3u);++j) {
++            ++epochs; ++g_gcm_ww_epoch;
++            const u32 gen=g_ww_gen;
++            for (unsigned k=0;k<8;++k) ++vm_base[(32+k)*B+4096];
++            /* Scatter at opposite edges of predicted pairs, with one empty block. */
++            for (unsigned k=0;k<16;++k) {
++                u8* p=vm_base+4*(k/2)*B+(k%2?2*B:B-S);
++                const u64 seq=g_ww_seq, calls=g_ww_calls;
++                CHECK151(ld_ww_harvest(p,16384));
++                if (j && f>=30) {
++                    ++asks;hits+=g_ww_seq==seq;locks+=g_ww_calls!=calls;
++                }
++            }
++            for (unsigned k=0;k<8;++k) {
++                u8* p=vm_base+(32+k)*B+4096;
++                CHECK151(ld_ww_harvest(p,1)); ++writer;
++                misses+=ld_ww_clean_since(p,1,gen);
++            }
++            CHECK151(ld_ww_harvest(vm_base+cross,8192));
++        }
++    }
++    printf("WW ms=%.6f kernel=%.6f calls=%llu pages=%llu epochs=%u writes=%u misses=%u mid=%u fast=%u locks=%u skip=%llu\n",
++        time151()-start,kernel*1000.0/freq.QuadPart,g_ww_sys,g_ww_pages_asked,epochs,writer,misses,asks,hits,locks,g_ww_sub_static_skips);
++    CHECK151(!misses && !g_ww_fails && !g_ww_cluster_off);
++    const u32 stamp=g_ww_gen;
++    ++vm_base[cross]; ++g_gcm_ww_epoch;
++    CHECK151(ld_ww_harvest(vm_base+cross,8192));
++    ++g_ld_frames; ++g_gcm_ww_epoch;
++    CHECK151(ld_ww_harvest(vm_base+cross,8192) && !ld_ww_clean_since(vm_base+cross,1,stamp));
++    const u32 stamp2=g_ww_gen;
++    ++vm_base[cross+4096];rsx_ww_note_write(cross+4096,1);
++    CHECK151(!ld_ww_clean_since(vm_base+cross+4096,1,stamp2));
++    ++g_gcm_ww_epoch;
++    CHECK151(!ld_ww_try_hit(vm_base+cross,8192));
++    if (argc>1) {
++        /* Across the block edge, require both a fast and a locked hit.
++         * A dirty or partial sub-block alone must never qualify. */
++        ++g_ld_frames; ++g_gcm_ww_epoch;
++        u8* edge=vm_base+44*B-4096;
++        for (int i=0;i<32;++i) {
++            ++g_ld_frames; ++g_gcm_ww_epoch;
++            CHECK151(ld_ww_harvest(edge,8192));
++        }
++        ++g_gcm_ww_epoch;
++        CHECK151(ld_ww_try_hit(edge,8192));
++        const u64 sys=g_ww_sys, skip=g_ww_sub_static_skips;
++        ld_ww_begin();
++        u32 gen=ld_ww_harvest_locked(edge,8192);
++        ld_ww_end();
++        CHECK151(gen && g_ww_sys==sys && g_ww_sub_static_skips==skip+1);
++        printf("cross=1 cross_locked=1\n");
++        stress();
++        ++g_ld_frames; ++g_gcm_ww_epoch;
++        u32 stamp3=g_ww_gen;
++        ++vm_base[41*B-S];++vm_base[42*B];
++        for (unsigned k=0;k<2;++k) {
++            CHECK151(ld_ww_harvest(vm_base+41*B-S,1) && ld_ww_harvest(vm_base+42*B,1));
++            ++g_gcm_ww_epoch;
++        }
++        CHECK151(!ld_ww_clean_since(vm_base+42*B,1,stamp3));
++        refuse=1;
++        CHECK151(ld_ww_harvest(vm_base+41*B-S,1));
++        CHECK151(g_ww_cluster_off && !refuse);
++    }
++    free(g_ww_page_epoch); free(g_ww_page_gen);
++    CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    return hits<asks*99u/100u;
++}
+diff --git a/tests/test_halt_0166.c b/tests/test_halt_0166.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_halt_0166.c
+@@ -0,0 +1,112 @@
++/* Build twice. Define FIXTURE_PUT for the real MFC producer translation unit.
++ * Keep only init166/put166 and main as external roots in the fixture link. */
++#ifdef FIXTURE_PUT
++#include <windows.h>
++#define main sdcrz166
++#include "tests/test_spu_sdcrz.c"
++#undef main
++uint8_t* init166(void (*hook)(uint32_t,uint32_t))
++{
++    ppu_vm_size = sizeof guest;
++    spu_context_init(&writer, 0);
++    writer.image_id = -1;
++    g_spu_put_hook = hook;
++    memset(writer.ls + 0x8000, 0, 4);
++    return guest;
++}
++int put166(uint32_t ea) { return mfc_do_transfer(&writer, 0x8000, ea, 4, 0x20); }
++#else
++#include "cellGcmSys.c"
++#include <mmsystem.h>
++extern uint8_t* vm_base;
++volatile unsigned g_ps3_ab_mask, g_ps3_ab_on_bits, g_ps3_ab_gen;
++volatile int g_ps3_ab_phase;
++uint8_t* init166(void (*hook)(uint32_t,uint32_t));
++int put166(uint32_t ea);
++static atomic_int fire, done;
++static LONGLONG hz, begin, store_at;
++static LONGLONG now166(void) { LARGE_INTEGER x; QueryPerformanceCounter(&x); return x.QuadPart; }
++enum { EA=0x20000, N=64, HALT166=EA+1 };
++static const int delay[] = {120,250,450};
++static unsigned puts166;
++static void signal166(uint32_t ea, uint32_t bytes)
++{
++    if (ea != EA || bytes != 4 || vm_read32(ea)) abort();
++    ++puts166;
++    gcm_note_spu_put(ea, bytes);
++}
++static DWORD WINAPI release166(void* p)
++{
++    (void)p;
++    for (int i=0; i<6*N; ++i) {
++        while (atomic_load(&fire)!=i+1) YieldProcessor();
++        LONGLONG target=begin+hz*delay[(i/N)%3]/1000000;
++        while (now166()<target) YieldProcessor();
++        store_at=now166();
++        if (i<3*N) *(volatile uint32_t*)(vm_base+EA)=0;
++        else if (put166(EA)) abort();
++        atomic_store(&done,i+1);
++    }
++    return 0;
++}
++static ULONGLONG cpu166(void)
++{
++    FILETIME a,b,c,d; ULARGE_INTEGER k,u;
++    if (!GetThreadTimes(GetCurrentThread(),&a,&b,&c,&d)) abort();
++    k.LowPart=c.dwLowDateTime; k.HighPart=c.dwHighDateTime;
++    u.LowPart=d.dwLowDateTime; u.HighPart=d.dwHighDateTime;
++    return k.QuadPart+u.QuadPart;
++}
++int main(void)
++{
++    if (!gcm_m2m_covered(4112,4096,16,36,32,20) ||
++         gcm_m2m_covered(4112,0,16,36,32,20) ||
++         gcm_m2m_covered(4112,4096,16,36,32,0) ||
++         gcm_m2m_covered(4112,8192,16,36,32,20) ||
++         gcm_m2m_covered(4112,4096,-16,36,32,36) ||
++         gcm_m2m_covered(4112,4096,16,0x100000004ll,32,20) ||
++         gcm_m2m_covered(0xfffffffcu,0xffffffecu,16,52,32,36)) return 2;
++    LARGE_INTEGER f; QueryPerformanceFrequency(&f); hz=f.QuadPart;
++    vm_base=init166(signal166);
++    HANDLE ev=cellGcm_fifo_kick_event();
++    if (!ev) return 2;
++    timeBeginPeriod(1);
++    ULONGLONG t=cpu166();
++    for (int i=0;i<20;++i) {
++        atomic_store(&s_kick_reason,CELL_GCM_WAIT_IDLE);
++        gcm_kick_wait_impl(1,1,0);
++    }
++    ULONGLONG idle=cpu166()-t;
++    HANDLE thread=CreateThread(NULL,0,release166,NULL,0,NULL);
++    if (!thread) return 2;
++    unsigned lost=0, late=0;
++    for (int i=0;i<6*N;++i) {
++        ResetEvent(ev);
++        { const u32 be=_byteswap_ulong(HALT166); memcpy(vm_base+EA,&be,4); }
++        s_wait_spun=0; ++s_wait_seq; s_wait_kind=2; s_wait_ea=EA; s_wait_word=HALT166;
++        gcm_blocked_write_arm(EA,HALT166,2);
++        atomic_store(&s_kick_reason,CELL_GCM_WAIT_HALT);
++        unsigned before=(unsigned)s_kick_stats.halt_timeouts;
++        begin=now166(); atomic_store(&fire,i+1);
++        /* A short timer tick may expire even before the producer runs. */
++        do {
++            atomic_store(&s_kick_reason,CELL_GCM_WAIT_HALT);
++            gcm_kick_wait_impl(1,1,0);
++        } while (vm_read32(EA)==HALT166);
++        LONGLONG end=now166();
++        while (atomic_load(&done)!=i+1) YieldProcessor();
++        int timeout=before!=(unsigned)s_kick_stats.halt_timeouts;
++        lost+=vm_read32(EA)!=0 || end<store_at;
++        late+=i<3*N && timeout;
++        printf("%s %d %.3f %.3f %d\n",i<3*N?"PPU":"MFC",delay[i/N%3],
++            (store_at-begin)*1e6/hz,(end-store_at)*1e6/hz,timeout);
++        gcm_blocked_write_clear();
++    }
++    WaitForSingleObject(thread,INFINITE); CloseHandle(thread); CloseHandle(ev);
++    timeEndPeriod(1);
++    printf("idle=%llu puts=%u lost=%u ppuTimeout=%u spinHits=%u timeouts=%u\n",idle,puts166,lost,late,
++        (unsigned)s_kick_stats.halt_spin_hits,(unsigned)s_kick_stats.halt_timeouts);
++    if (lost || puts166!=3*N) return 2;
++    return late>3*N/10;
++}
++#endif

@@ -4,6 +4,7 @@
 #include "recompiled/ppu_recomp.h"
 #include "gt6_trainer.h"
 #include "gt6_headlight_ctrl.h"
+#include "gt6_mouse.h"
 #include "gt6_perf_ctx.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -176,7 +177,7 @@ extern "C" int gt6_trainer_init(void) {
         {0x000EDDFCu,0x7FA4EB78u},
         {0x002F6B84u,0xD1890004u},{0x002F71BCu,0xD00B0020u},
         {0x00A0BDACu,0x7C63F038u},{0x00A0BF50u,0x7C63F038u},{0x0081715Cu,0x4807972Du},{0x00B69768u,0x807F0024u},
-        {0x009E66B0u,0x5463063Eu},
+        {0x009E66B0u,0x5463063Eu},{0x003C25CCu,0x7D800026u},{0x0068A334u,0x7D800026u},{0x00AFA9F0u,0x2F830000u},
     };
     for (const auto& s : signatures) if (!range(s[0], 4) || r32(s[0]) != s[1]) {
         fprintf(stderr, "[trainer] disabled: unsupported EMAIN instruction at %08X\n", s[0]); return 0;
@@ -612,13 +613,103 @@ static void headlight_dusk_tunnel_site(ppu_context* c) {
 }
 
 
+/* ---- [GT6 0278] my-car visual no-dent / no body deformation (shared Private & Public) ---------------------------
+ * Site 0x003C25CC: GTVehicle::CarPartsPhysicsManager::update(r3=mgr, r4=ICarStatus*, r5=isLiveRace,
+ * r6=enableVisualDamage, r7=courseCol, r8=world, r10=replayRestore, f1=dt).
+ * Flag 0x40 at P. Bridge slots: P+0x74 ownPartsMgr (slot+0x4D0), P+0x78 ownDcs (slot+0x20), P+0x7C ownEng,
+ * P+0x80 blocked frame counter, P+0x84 live repair counter, P+0x88 live-race scan hint for PublicOwnCar.
+ * Only my car is matched: AI cars still dent, scratch, or detach bumpers normally, and collision physics is untouched. */
+static void body_deform_site(ppu_context* c) {
+    if (!active() || !(r32(P) & 0x40u)) return;
+    const uint32_t mgr = (uint32_t)c->gpr[3];
+    const uint32_t dcs = (uint32_t)c->gpr[4];
+    const uint32_t live = (uint32_t)c->gpr[5];
+    if (mgr < 0x10000u || (mgr & 3u) != 0u) return;
+
+    const uint32_t ownMgr = r32(P + 0x74u);
+    const uint32_t ownDcs = r32(P + 0x78u);
+    uint32_t ownEng = r32(P + 0x7Cu);
+    if (live != 0u && !ownMgr && !ownDcs && !ownEng) {
+        if (r32(P + 0x88u) == 0u) w32(P + 0x88u, 1u);
+        return;
+    }
+
+    bool mine = (ownMgr != 0u && mgr == ownMgr) || (ownDcs != 0u && dcs == ownDcs);
+    if (!mine && ownEng != 0u && dcs >= 0x10000u && (dcs & 3u) == 0u &&
+        range((uint64_t)dcs, 0x18u) && r32(dcs) == 0x015953C8u) {
+        const uint32_t sim = r32(dcs + 0x14u);
+        if (sim >= 0x10000u && (sim & 3u) == 0u && range((uint64_t)sim + 0x0Cu, 4u) && r32(sim + 0x0Cu) == ownEng)
+            mine = true;
+    }
+    if (!mine && ownEng != 0u && mgr >= 0x104B0u &&
+        range((uint64_t)(mgr - 0x4B0u), 0x18u) && r32(mgr - 0x4B0u) == 0x015953C8u) {
+        const uint32_t sim = r32(mgr - 0x4B0u + 0x14u);
+        if (sim >= 0x10000u && (sim & 3u) == 0u && range((uint64_t)sim + 0x0Cu, 4u) && r32(sim + 0x0Cu) == ownEng)
+            mine = true;
+    }
+    if (!mine) return;
+
+    if (c->gpr[6] != 0u) {
+        c->gpr[6] = 0u;
+        w32(P + 0x80u, r32(P + 0x80u) + 1u);
+    }
+    if (c->gpr[10] != 0u) c->gpr[10] = 0u;
+
+    /* Live mid-race repair (matches game reset loops at 0x003BFBC0 / 0x003BFC14 and 0x003BFC54):
+     * zeroes 3D body dent displacement (zone +0x20..+0x2F), paint scratch (+0x30..+0x33), and 4 bumper warps (mgr+0xB0..+0x12F). */
+    bool repaired = false;
+    if (range((uint64_t)mgr + 0x9Cu, 8u)) {
+        const uint32_t zBeg = r32(mgr + 0x9Cu);
+        const uint32_t zEnd = r32(mgr + 0xA0u);
+        if (zBeg >= 0x10000u && zEnd > zBeg && ((zEnd - zBeg) & 0x3Fu) == 0u) {
+            const uint32_t span = zEnd - zBeg;
+            if (span <= 64u * 0x40u && range((uint64_t)zBeg, span, true)) {
+                for (uint32_t z = zBeg; z < zEnd; z += 0x40u) {
+                    uint8_t* const p = vm_base + z + 0x20u;
+                    bool nz = false;
+                    for (int k = 0; k < 20; ++k) if (p[k]) { nz = true; break; }
+                    if (nz) { memset(p, 0, 20); repaired = true; }
+                }
+            }
+        }
+    }
+    if (range((uint64_t)mgr + 0xB0u, 0x80u, true)) {
+        uint8_t* const b = vm_base + mgr + 0xB0u;
+        bool nz = false;
+        for (int k = 0; k < 0x80; ++k) if (b[k]) { nz = true; break; }
+        if (nz) { memset(b, 0, 0x80); repaired = true; }
+    }
+    if (repaired) w32(P + 0x84u, r32(P + 0x84u) + 1u);
+}
+
 extern "C" int gt6_patch_caves_site(ppu_context* c, uint32_t site);   /* gt6_patch_caves.cpp ([GT6 0213] AlexHaust's patches with code caves) */
 
 extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
     if (gt6_patch_caves_site(c, site)) return;   /* [GT6 0213] the glare / smoke scale fixes, the steering wheel, the aspect ratio */
     if (site == 0x003A3E0C) { graph_search_leave(); return; }
     if (c) graph_search_selftest(c);
-    if (!c || !ready()) return;
+    if (!c) return;
+    if (site == 0x005AC80C) {
+        /* [GT6 0274] Issue #89: Free Run sets MCarDriverParameter.competition_flags = 0x07
+         * (bit 1 = 0x02 forces func_005D2E38 to pin drive+0x70A = 0, locking out both
+         * H-shifter and clutch while paddles/pedals/steer/FFB keep working).
+         * Clear only bit 1 unless GT6_KEEP_COMPETITION_CLUTCH_LOCK=1. Runs in Private
+         * and Public even when all mods/trainer features are OFF. */
+        static const bool keep_lock = [] {
+            const char* e = getenv("GT6_KEEP_COMPETITION_CLUTCH_LOCK");
+            return e && *e == '1';
+        }();
+        const uint32_t raw = (uint32_t)(c->gpr[0] & 0xFFu);
+        if (!keep_lock && (raw & 0x02u) != 0u) {
+            c->gpr[0] = (uint64_t)(raw & ~0x02u);
+            static std::atomic<uint32_t> logged{0};
+            if (logged.fetch_add(1u, std::memory_order_relaxed) < 8u)
+                fprintf(stderr, "[gt6-wheel] competition_flags 0x%02X -> 0x%02X (unlocked H-shifter/clutch bit 1 for #89; GT6_KEEP_COMPETITION_CLUTCH_LOCK=1 restores)\n",
+                        raw, raw & ~0x02u);
+        }
+        return;
+    }
+    if (!ready()) return;
     if (site == 0x002F6B84 || site == 0x002F71BC) { chase_cam(site); return; }   /* [GT6 0113] */
     if (site == 0x009E66B0) {                                                    /* [GT6 0120] */
         if ((c->gpr[3] & 0xFF) && range((uint64_t)(uint32_t)c->gpr[28], 0x30)) gt6_menu_bank_book((uint32_t)c->gpr[28], (uint32_t)c->gpr[29]);
@@ -631,6 +722,8 @@ extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
     if (site == 0x002D0630) cam0_capture(c);                 /* [GT6 0230] the first camera's data (no return: later steps on this site follow) */
     if (site == 0x0039AD90) { headlight_l3_site(c); return; }          /* [GT6 0273] L3 beam cycle (Auto -> Low -> High -> Off) */
     if (site == 0x003EF738) { headlight_dusk_tunnel_site(c); return; } /* [GT6 0273] ~17:00 dusk CPU auto-headlights & unlit tunnels (#34) */
+    if (site == 0x0068A334) { gt6_mouse_on_rc((uint32_t)c->gpr[3]); return; } /* [GT6 0279] PC mouse pointer in menus (Private & Public) */
+    if (site == 0x00AFA9F0) { gt6_mouse_on_pad_get((uint32_t)c->gpr[29], (int32_t)c->gpr[3], (uint32_t)c->gpr[22]); return; } /* [GT6 0279] mouse menu pad injection */
     if (site == 0x003EF304) {
         headlight_probe_capture(c);                          /* [GT6 0273] capture S->vtbl[0x20] brightness probe v for 0x003EF738 */
         return;
@@ -688,6 +781,7 @@ extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
     if (!active()) return;
     switch (site) {
     case 0x00C063D4: try { sql_prepare(c); } catch (...) {} break;
+    case 0x003C25CC: body_deform_site(c); break;   /* [GT6 0278] my-car visual no-dent / no body deformation (Private & Public) */
     default: break;
     }
 }
