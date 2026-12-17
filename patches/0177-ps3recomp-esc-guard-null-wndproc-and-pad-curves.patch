@@ -1,0 +1,532 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index e53a338..248fd47 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -107,6 +107,22 @@ typedef struct {
+ } PadHostState;
+ 
+ int (*cellPad_overlay_hook)(unsigned port, unsigned buttons) = NULL;   /* see cellPadGetData */
++
++/* Optional pad response curves (PR #90 by not-brz); off by default (1:1 bypass). */
++CellPadInputConfig cellPad_input_config = {
++    0,      /* enabled: 0 = Stock bypass until menu settings load */
++    0.03f,  /* brake_deadzone */
++    2.20f,  /* brake_gamma */
++    1.00f,  /* brake_max */
++    0.78f,  /* brake_ceiling */
++    0.02f,  /* throttle_deadzone */
++    1.60f,  /* throttle_gamma */
++    1.00f,  /* throttle_max */
++    0.04f,  /* steer_deadzone */
++    1.55f,  /* steer_gamma */
++    24.0f   /* steer_damp_ms */
++};
++CellPadInputTelemetry cellPad_input_telemetry[PAD_MAX_HOST_PORTS];
+ 
+ static int           s_pad_initialized = 0;
+ static u32           s_max_connect = 0;
+@@ -2537,6 +2553,89 @@ static void pad_poll_ds3(ULONGLONG now)
+ }
+ #endif
+ 
++/* ---------------------------------------------------------------------------
++ * Optional pad input shaping (triggers L2/R2 and left stick X; PR #90 by not-brz)
++ * -----------------------------------------------------------------------*/
++
++static float pad_clampf(float v, float lo, float hi)
++{
++    if (!(v == v)) return lo; /* NaN guard */
++    return v < lo ? lo : (v > hi ? hi : v);
++}
++
++static u8 pad_shape_trigger(u8 raw, float dz, float gamma, float sat, float ceiling)
++{
++    dz      = pad_clampf(dz, 0.0f, 0.40f);
++    sat     = pad_clampf(sat, dz + 0.05f, 1.0f);
++    gamma   = pad_clampf(gamma, 0.40f, 3.50f);
++    ceiling = pad_clampf(ceiling, 0.40f, 1.00f);
++
++    const float x = (float)raw / 255.0f;
++    if (x <= dz) return 0;
++
++    float t = (x - dz) / (sat - dz);
++    if (t > 1.0f) t = 1.0f;
++    const float y = powf(t, gamma) * ceiling;
++    int out = (int)lroundf(y * 255.0f);
++    if (out < 1) out = 1;       /* stay > 0 past deadzone so pm[] won't snap to 255 */
++    if (out > 255) out = 255;
++    return (u8)out;
++}
++
++static float s_steer_filt[PAD_MAX_HOST_PORTS];
++static unsigned long long s_steer_last_ms[PAD_MAX_HOST_PORTS];
++
++static void pad_reset_steer_filter(u32 port, u8 raw)
++{
++    if (port >= PAD_MAX_HOST_PORTS) return;
++    s_steer_filt[port] = (raw <= 128) ? ((float)((int)raw - 128) / 128.0f)
++                                      : ((float)((int)raw - 128) / 127.0f);
++    s_steer_last_ms[port] = 0;
++}
++
++static u8 pad_shape_stick_x(u32 port, u8 raw, float dz, float gamma, float damp_ms, int advance_dt)
++{
++    dz      = pad_clampf(dz, 0.0f, 0.40f);
++    gamma   = pad_clampf(gamma, 0.40f, 3.00f);
++    damp_ms = pad_clampf(damp_ms, 0.0f, 200.0f);
++
++    const float nx = (raw <= 128) ? ((float)((int)raw - 128) / 128.0f)
++                                  : ((float)((int)raw - 128) / 127.0f);
++    const float mag = fabsf(nx);
++    float target = 0.0f;
++    if (mag > dz) {
++        float t = (mag - dz) / (1.0f - dz);
++        if (t > 1.0f) t = 1.0f;
++        target = (nx < 0.0f ? -1.0f : 1.0f) * powf(t, gamma);
++    }
++
++    float cur = target;
++    if (port < PAD_MAX_HOST_PORTS) {
++        if (damp_ms <= 0.5f) {
++            s_steer_filt[port] = target;
++            s_steer_last_ms[port] = 0;
++        } else if (advance_dt) {
++            const unsigned long long now = pad_now_ms();
++            float dt = s_steer_last_ms[port] ? (float)(now - s_steer_last_ms[port]) : 4.0f;
++            s_steer_last_ms[port] = now;
++            dt = pad_clampf(dt, 0.5f, 100.0f);
++            const float alpha = 1.0f - expf(-dt / damp_ms);
++            float f = s_steer_filt[port] + (target - s_steer_filt[port]) * alpha;
++            if (target == 0.0f && fabsf(f) < 0.004f) f = 0.0f;
++            s_steer_filt[port] = f;
++            cur = f;
++        } else {
++            cur = s_steer_filt[port];
++        }
++    }
++
++    int out = (cur <= 0.0f) ? 128 + (int)lroundf(cur * 128.0f)
++                            : 128 + (int)lroundf(cur * 127.0f);
++    if (out < 0) out = 0;
++    if (out > 255) out = 255;
++    return (u8)out;
++}
++
+ static void pad_poll_backend(void)
+ {
+     static unsigned long long s_last_ms = 0;
+@@ -3086,6 +3185,42 @@ skip_inject: ;
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X]  = hs->analog_lx;
+     data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_Y]  = hs->analog_ly;
+ 
++    const u8 raw_lx = (u8)data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X];
++    const u8 raw_l2 = hs->trigger_l2;
++    const u8 raw_r2 = hs->trigger_r2;
++    u8 shaped_lx = raw_lx;
++    u8 shaped_l2 = raw_l2;
++    u8 shaped_r2 = raw_r2;
++#if defined(__clang__) || defined(__GNUC__)
++    const int curves_on = __atomic_load_n(&cellPad_input_config.enabled, __ATOMIC_ACQUIRE);
++#else
++    const int curves_on = cellPad_input_config.enabled;
++#endif
++    CellPadInputConfig cfg;
++    cfg.enabled = curves_on;
++    if (curves_on) {
++        cfg = cellPad_input_config;
++        cfg.enabled = 1;
++    }
++    if (port_no < PAD_MAX_HOST_PORTS) {
++        if (cfg.enabled) {
++            shaped_lx = pad_shape_stick_x(port_no, raw_lx, cfg.steer_deadzone, cfg.steer_gamma, cfg.steer_damp_ms, data->len > 0);
++            shaped_l2 = pad_shape_trigger(raw_l2, cfg.brake_deadzone, cfg.brake_gamma, cfg.brake_max, cfg.brake_ceiling);
++            shaped_r2 = pad_shape_trigger(raw_r2, cfg.throttle_deadzone, cfg.throttle_gamma, cfg.throttle_max, 1.0f);
++            data->button[CELL_PAD_BTN_OFFSET_ANALOG_LEFT_X] = shaped_lx;
++        } else {
++            pad_reset_steer_filter(port_no, raw_lx);
++        }
++        if (data->len > 0) {
++            cellPad_input_telemetry[port_no].raw_l2    = raw_l2;
++            cellPad_input_telemetry[port_no].shaped_l2 = shaped_l2;
++            cellPad_input_telemetry[port_no].raw_r2    = raw_r2;
++            cellPad_input_telemetry[port_no].shaped_r2 = shaped_r2;
++            cellPad_input_telemetry[port_no].raw_lx    = raw_lx;
++            cellPad_input_telemetry[port_no].shaped_lx = shaped_lx;
++        }
++    }
++
+     /* Pressure-sensitive buttons (only meaningful if PRESS_ON) */
+     if (setting & CELL_PAD_SETTING_PRESS_ON) {
+         data->button[CELL_PAD_BTN_OFFSET_PRESS_RIGHT]    = hs->press_right;
+@@ -3098,8 +3233,18 @@ skip_inject: ;
+         data->button[CELL_PAD_BTN_OFFSET_PRESS_SQUARE]   = hs->press_square;
+         data->button[CELL_PAD_BTN_OFFSET_PRESS_L1]       = hs->press_l1;
+         data->button[CELL_PAD_BTN_OFFSET_PRESS_R1]       = hs->press_r1;
+-        data->button[CELL_PAD_BTN_OFFSET_PRESS_L2]       = hs->trigger_l2;
+-        data->button[CELL_PAD_BTN_OFFSET_PRESS_R2]       = hs->trigger_r2;
++        data->button[CELL_PAD_BTN_OFFSET_PRESS_L2]       = shaped_l2;
++        data->button[CELL_PAD_BTN_OFFSET_PRESS_R2]       = shaped_r2;
++        if (port_no < PAD_MAX_HOST_PORTS && cfg.enabled) {
++            if (raw_l2 > 0) {
++                if (shaped_l2 == 0)       data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~0x01u;
++                else if (shaped_l2 >= 20) data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= 0x01u;
++            }
++            if (raw_r2 > 0) {
++                if (shaped_r2 == 0)       data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] &= (u16)~0x02u;
++                else if (shaped_r2 >= 20) data->button[CELL_PAD_BTN_OFFSET_DIGITAL2] |= 0x02u;
++            }
++        }
+         /* A digital-only press reads full pressure. Injected
+          * input (PAD_FILE/PAD_SCRIPT/PAD_AUTOPRESS, keyboard) only sets the
+          * digital bits, and the host values above zeroed any pressure it had
+diff --git a/libs/input/cellPad.h b/libs/input/cellPad.h
+index 285301c..c42f06a 100644
+--- a/libs/input/cellPad.h
++++ b/libs/input/cellPad.h
+@@ -207,6 +207,31 @@ s32 cellPadClearBuf(u32 port_no);
+ /* Internal: call once per frame to update pad state from host input */
+ void cellPad_poll(void);
+ 
++/* Runtime input shaping (optional response curves for L2/R2 triggers and left stick X; PR #90 by not-brz).
++ * Updated live by the host menu; read lock-free in cellPadGetData. enabled=0 is a 1:1 bypass. */
++typedef struct CellPadInputConfig {
++    int   enabled;           /* 0 = Stock bypass 1:1, 1 = Custom curves active */
++    float brake_deadzone;    /* L2 deadzone (0.00 - 0.25) */
++    float brake_gamma;       /* L2 power curve (0.40 - 3.50) */
++    float brake_max;         /* L2 full-scale point (0.75 - 1.00) */
++    float brake_ceiling;     /* L2 max output ceiling (0.40 - 1.00) */
++    float throttle_deadzone; /* R2 deadzone (0.00 - 0.25) */
++    float throttle_gamma;    /* R2 power curve (0.40 - 3.50) */
++    float throttle_max;      /* R2 full-scale point (0.75 - 1.00) */
++    float steer_deadzone;    /* LX deadzone (0.00 - 0.25) */
++    float steer_gamma;       /* LX linearity/exponent (0.50 - 3.00) */
++    float steer_damp_ms;     /* LX rate damping time constant ms (0 - 120) */
++} CellPadInputConfig;
++
++typedef struct CellPadInputTelemetry {
++    u8 raw_l2, shaped_l2;
++    u8 raw_r2, shaped_r2;
++    u8 raw_lx, shaped_lx;
++} CellPadInputTelemetry;
++
++extern CellPadInputConfig    cellPad_input_config;
++extern CellPadInputTelemetry cellPad_input_telemetry[4];
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/video/rsx_null_backend.c b/libs/video/rsx_null_backend.c
+index a9c6a7c..880c4cf 100644
+--- a/libs/video/rsx_null_backend.c
++++ b/libs/video/rsx_null_backend.c
+@@ -233,8 +233,25 @@ static void keep_shape(HWND hwnd, UINT edge, RECT* r)
+     }
+ }
+ 
++enum { NULL_ESC_IGNORE, NULL_ESC_CONFIRM, NULL_ESC_INSTANT };
++
++/* An explicit PS3_ESC_QUIT policy takes precedence over the legacy flag.
++ * Fail closed on typos and on MessageBox errors (matches rsx_d3d12_backend.c, issue #86). */
++static int rsx_null_esc_action(const char* mode, const char* legacy, LPARAM flags, int showing)
++{
++    if (showing || (flags & (1L << 30))) return NULL_ESC_IGNORE;
++    if (!mode || !*mode)
++        return legacy && !strcmp(legacy, "0") ? NULL_ESC_INSTANT : NULL_ESC_CONFIRM;
++    if (!strcmp(mode, "0") || !_stricmp(mode, "off") || !_stricmp(mode, "ignore"))
++        return NULL_ESC_IGNORE;
++    if (!_stricmp(mode, "instant") || !_stricmp(mode, "immediate"))
++        return NULL_ESC_INSTANT;
++    return NULL_ESC_CONFIRM;
++}
++
+ static LRESULT CALLBACK null_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+ {
++    static int showing;
+     /* Alt+Enter is the window's own, before the in-game menu: it works with the menu open too. [public issues 2 and 3] */
+     if (msg == WM_SYSKEYDOWN && wp == VK_RETURN) {
+         if (!(lp & (1 << 30)))      /* once, not for the key's repeats */
+@@ -317,7 +334,21 @@ static LRESULT CALLBACK null_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp)
+     }
+ 
+     case WM_KEYDOWN:
+-        if (wp == VK_ESCAPE) {
++        if (wp == VK_ESCAPE && !s_state.window_closed) {
++            const int action = rsx_null_esc_action(getenv("PS3_ESC_QUIT"),
++                                                   getenv("PS3_ESC_CONFIRM"), lp, showing);
++            if (action == NULL_ESC_IGNORE) return 0;
++            if (action == NULL_ESC_CONFIRM) {
++                showing = 1;
++                const int answer = MessageBoxW(hwnd, L"Are you sure you want to quit?", L"Quit Game",
++                                               MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND);
++                showing = 0;
++                /* The modal message pump can dispatch WM_CLOSE itself. */
++                if (answer != IDYES || s_state.window_closed) {
++                    if (s_full && !s_state.window_closed) full_top(hwnd);
++                    return 0;
++                }
++            }
+             s_state.window_closed = 1;
+             DestroyWindow(hwnd);
+         }
+diff --git a/tests/test_cellpad_input_curves.c b/tests/test_cellpad_input_curves.c
+new file mode 100644
+index 0000000..505e330
+--- /dev/null
++++ b/tests/test_cellpad_input_curves.c
+@@ -0,0 +1,101 @@
++/* test_cellpad_input_curves.c — Patch 0177 unit test for PR #90 (not-brz) optional pad response curves. */
++#ifndef _CRT_SECURE_NO_WARNINGS
++#define _CRT_SECURE_NO_WARNINGS
++#endif
++#include <math.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include <windows.h>
++#include "../include/ps3emu/ps3types.h"
++u32 cellGcm_flip_request_count(void) { return 0; }
++u8* vm_base = NULL;
++u32 g_ww_lo = 0, g_ww_hi = 0;
++int g_resv_store_active = 0;
++void ps3_ww_report_inline(uint32_t a, uint64_t v, int w) { (void)a; (void)v; (void)w; }
++void spu_lockline_lock(void) {}
++void spu_lockline_unlock(void) {}
++void spu_coh_notify_write(uint32_t a) { (void)a; }
++void ppu_resv_break_store(uint64_t ea) { (void)ea; }
++
++static ULONGLONG g_mock_ms = 1000;
++static ULONGLONG mock_tick64(void) { return g_mock_ms; }
++#define GetTickCount64 mock_tick64
++
++/* Include real cellPad.c directly (no SDL2/XInput needed for shaping math) */
++#ifdef PS3RECOMP_PAD_USE_SDL2
++#undef PS3RECOMP_PAD_USE_SDL2
++#endif
++#include "../libs/input/cellPad.c"
++#undef GetTickCount64
++
++static int g_checks = 0;
++static int g_errors = 0;
++
++#define CHECK(expr) do { \
++    ++g_checks; \
++    if (!(expr)) { \
++        ++g_errors; \
++        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); \
++    } \
++} while (0)
++
++int main(void)
++{
++    /* 1. Default config is disabled (1:1 bypass) */
++    CHECK(cellPad_input_config.enabled == 0);
++
++    /* 2. Trigger deadzone, endpoints, ceiling, and gamma shaping */
++    CHECK(pad_shape_trigger(0, 0.05f, 2.0f, 1.0f, 1.0f) == 0);
++    CHECK(pad_shape_trigger(12, 0.05f, 2.0f, 1.0f, 1.0f) == 0);   /* 12/255 = 0.047 <= 0.05 */
++    CHECK(pad_shape_trigger(13, 0.05f, 2.0f, 1.0f, 1.0f) >= 1);   /* > dz stays >= 1 */
++    CHECK(pad_shape_trigger(255, 0.05f, 2.0f, 1.0f, 1.0f) == 255);
++    CHECK(pad_shape_trigger(255, 0.02f, 1.7f, 1.0f, 0.90f) == 230); /* round(0.9*255)=230 */
++    CHECK(pad_shape_trigger(204, 0.0f, 1.0f, 0.80f, 1.0f) == 255);  /* saturation at 80% */
++    {
++        /* Gamma > 1.0 softens low travel compared to linear */
++        u8 lin = pad_shape_trigger(64, 0.0f, 1.0f, 1.0f, 1.0f);
++        u8 g2  = pad_shape_trigger(64, 0.0f, 2.0f, 1.0f, 1.0f);
++        CHECK(lin == 64);
++        CHECK(g2 > 0 && g2 < lin);
++    }
++
++    /* 3. NaN and out-of-range parameters clamp safely */
++    {
++        float nan_v = strtof("NAN", NULL);
++        u8 out = pad_shape_trigger(128, nan_v, nan_v, nan_v, nan_v);
++        CHECK(out <= 255);
++        u8 sx = pad_shape_stick_x(0, 128, nan_v, nan_v, nan_v, 1);
++        CHECK(sx == 128);
++    }
++
++    /* 4. Left stick X center, deadzone, endpoints, and symmetry */
++    pad_reset_steer_filter(0, 128);
++    CHECK(pad_shape_stick_x(0, 128, 0.05f, 1.55f, 0.0f, 1) == 128);
++    CHECK(pad_shape_stick_x(0, 134, 0.05f, 1.55f, 0.0f, 1) == 128); /* inside 5% deadzone */
++    CHECK(pad_shape_stick_x(0, 122, 0.05f, 1.55f, 0.0f, 1) == 128);
++    CHECK(pad_shape_stick_x(0, 0,   0.05f, 1.55f, 0.0f, 1) == 0);
++    CHECK(pad_shape_stick_x(0, 255, 0.05f, 1.55f, 0.0f, 1) == 255);
++
++    /* 5. Rate damping converges smoothly and snaps cleanly back to 128 */
++    pad_reset_steer_filter(0, 128);
++    g_mock_ms = 1000;
++    u8 s1 = pad_shape_stick_x(0, 255, 0.04f, 1.55f, 24.0f, 1);
++    CHECK(s1 > 128 && s1 < 255);
++    g_mock_ms = 1016;
++    u8 s2 = pad_shape_stick_x(0, 255, 0.04f, 1.55f, 24.0f, 1);
++    CHECK(s2 > s1 && s2 <= 255);
++    /* advance_dt == 0 holds filtered state */
++    g_mock_ms = 1050;
++    CHECK(pad_shape_stick_x(0, 255, 0.04f, 1.55f, 24.0f, 0) == s2);
++    /* Release to center converges back to exact 128 */
++    for (int k = 0; k < 20; ++k) {
++        g_mock_ms += 16;
++        (void)pad_shape_stick_x(0, 128, 0.04f, 1.55f, 24.0f, 1);
++    }
++    CHECK(pad_shape_stick_x(0, 128, 0.04f, 1.55f, 24.0f, 1) == 128);
++
++    printf("test_cellpad_input_curves: checks=%d errors=%d\n", g_checks, g_errors);
++    return g_errors ? 1 : 0;
++}
+diff --git a/tests/test_rsx_null_esc_guard.c b/tests/test_rsx_null_esc_guard.c
+new file mode 100644
+index 0000000..553448a
+--- /dev/null
++++ b/tests/test_rsx_null_esc_guard.c
+@@ -0,0 +1,149 @@
++/* test_rsx_null_esc_guard.c — Patch 0177 unit test for issue #86 ESC quit confirmation in rsx_null_backend.c. */
++#ifndef _CRT_SECURE_NO_WARNINGS
++#define _CRT_SECURE_NO_WARNINGS
++#endif
++#include <windows.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int g_boxes = 0;
++static int g_destroys = 0;
++static int g_quits = 0;
++static int g_reply = IDNO;
++static int g_recurse = 0;
++static int g_setpos = 0;
++static int g_checks = 0;
++static int g_errors = 0;
++static const char* g_policy = NULL;
++static const char* g_legacy = NULL;
++
++#define CHECK(expr) do { \
++    ++g_checks; \
++    if (!(expr)) { \
++        ++g_errors; \
++        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #expr); \
++    } \
++} while (0)
++
++static LRESULT CALLBACK null_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
++
++static const char* mock_getenv(const char* key)
++{
++    if (!key) return NULL;
++    if (!strcmp(key, "PS3_ESC_QUIT")) return g_policy;
++    if (!strcmp(key, "PS3_ESC_CONFIRM")) return g_legacy;
++    return NULL;
++}
++
++static int mock_msgbox(HWND h, LPCWSTR text, LPCWSTR title, UINT flags)
++{
++    ++g_boxes;
++    CHECK(text && !wcscmp(text, L"Are you sure you want to quit?"));
++    CHECK(title && !wcscmp(title, L"Quit Game"));
++    CHECK(flags == (MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2 | MB_SETFOREGROUND));
++    if (g_recurse) {
++        int r = g_recurse;
++        g_recurse = 0;
++        null_wndproc(h, r == 1 ? WM_KEYDOWN : WM_CLOSE, VK_ESCAPE, 0);
++    }
++    return g_reply;
++}
++
++static BOOL mock_destroy(HWND h)
++{
++    (void)h;
++    ++g_destroys;
++    return TRUE;
++}
++
++static void mock_postquit(int code)
++{
++    (void)code;
++    ++g_quits;
++}
++
++static BOOL mock_setwindowpos(HWND h, HWND ins, int x, int y, int cx, int cy, UINT fl)
++{
++    (void)h; (void)ins; (void)x; (void)y; (void)cx; (void)cy; (void)fl;
++    ++g_setpos;
++    return TRUE;
++}
++
++#define MessageBoxW mock_msgbox
++#define DestroyWindow mock_destroy
++#define PostQuitMessage mock_postquit
++#define SetWindowPos mock_setwindowpos
++#define getenv mock_getenv
++
++#include "../libs/video/rsx_null_backend.c"
++
++void rsx_set_backend(rsx_backend* b) { (void)b; }
++double rsx_live_draw_get_present_fps(void) { return 0.0; }
++u32 rsx_live_draw_get_last_draws(void) { return 0; }
++
++#undef MessageBoxW
++#undef DestroyWindow
++#undef PostQuitMessage
++#undef SetWindowPos
++#undef getenv
++
++static void run_case(const char* pol, const char* leg, int repeat, int nested,
++                     int full, int answer, int expect_box, int expect_close)
++{
++    g_policy = pol;
++    g_legacy = leg;
++    g_recurse = nested;
++    g_reply = answer;
++    g_boxes = 0;
++    g_destroys = 0;
++    g_setpos = 0;
++    s_state.window_closed = 0;
++    s_full = full;
++    s_back = NULL;
++    rsx_window_message_hook = NULL;
++
++    CHECK(null_wndproc(NULL, WM_KEYDOWN, VK_ESCAPE, repeat ? (LPARAM)(1L << 30) : 0) == 0);
++    CHECK(g_boxes == expect_box);
++    CHECK(g_destroys == expect_close);
++    CHECK(s_state.window_closed == expect_close);
++    if (full && expect_box && !expect_close) {
++        CHECK(g_setpos > 0);
++    }
++}
++
++int main(void)
++{
++    const char* modes[] = {
++        NULL, "", "confirm", "1", "typo_fail_closed",
++        "0", "off", "IGNORE",
++        "instant", "IMMEDIATE"
++    };
++    for (size_t i = 0; i < sizeof(modes) / sizeof(modes[0]); ++i) {
++        const int ask = (i < 5);
++        const int instant = (i >= 8);
++        /* Repeat key must always be ignored */
++        run_case(modes[i], NULL, 1, 0, 0, IDYES, 0, 0);
++        /* Default No keeps game open unless instant */
++        run_case(modes[i], NULL, 0, 0, 0, IDNO, ask, instant);
++        /* Yes closes unless disabled */
++        run_case(modes[i], NULL, 0, 0, 0, IDYES, ask, ask || instant);
++    }
++    /* Legacy PS3_ESC_CONFIRM fallback + explicit PS3_ESC_QUIT precedence */
++    run_case(NULL, "0", 0, 0, 0, IDNO, 0, 1);
++    run_case(NULL, "1", 0, 0, 0, IDNO, 1, 0);
++    run_case("0", "0", 0, 0, 0, IDYES, 0, 0);
++    run_case("confirm", "0", 0, 0, 0, IDNO, 1, 0);
++    /* Nested ESC during modal dialog must not open a second dialog */
++    run_case(NULL, NULL, 0, 1, 0, IDNO, 1, 0);
++    run_case(NULL, NULL, 0, 1, 0, IDYES, 1, 1);
++    /* WM_CLOSE dispatched during modal dialog closes cleanly once */
++    run_case(NULL, NULL, 0, 2, 0, IDYES, 1, 1);
++    /* Borderless fullscreen cancel restores topmost ordering */
++    run_case(NULL, NULL, 0, 0, 1, IDNO, 1, 0);
++    /* MessageBox failure (0) fails closed */
++    run_case(NULL, NULL, 0, 0, 0, 0, 1, 0);
++
++    printf("test_rsx_null_esc_guard: checks=%d errors=%d\n", g_checks, g_errors);
++    return g_errors ? 1 : 0;
++}

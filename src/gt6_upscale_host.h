@@ -28,6 +28,12 @@ uint32_t gt6_upscale_host_caps(void);
 /* Human-readable plugin name (e.g. "NVIDIA DLSS / Streamline") or "" if none loaded. */
 const char* gt6_upscale_host_plugin_name(void);
 
+/* Diagnostic rejection reason from last probe:
+ *   0 = no plugin DLL found (normal when unused)
+ *   1 = DLL found, but missing rsx_upscale_plugin_query_v1 export (e.g. raw nvngx_dlss.dll renamed)
+ *   2 = DLL found, but incompatible ABI version/table */
+int gt6_upscale_host_reject_reason(void);
+
 /* Live F2 desired mode (rsx_upscale_mode 0..5) and Frame Generation toggle (0/1). */
 void gt6_upscale_host_set_mode(int mode);
 int  gt6_upscale_host_get_mode(void);

@@ -74,8 +74,12 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-16 – 2026-12-18, Patches 0164–0176)
+## Recent Updates (2026-12-16 – 2026-12-18, Patches 0164–0177)
 
+- **ESC Quit Confirmation Fix (#86) & Optional Pad Input Response Curves (#71 / PR #90, Patch `0177`):**
+  - Fixed the ESC quit confirmation dialog in GT6's live window backend (`rsx_null_backend.c`), matching `PS3_ESC_QUIT` (`confirm` default / `off` / `instant`) and restoring borderless fullscreen cleanly on Cancel.
+  - Added an optional **Input** tab in the F2 menu (`F2 → Input`, contributed by **not-brz** in PR #90): deadzone, gamma, saturation, ceiling for L2/R2 triggers, and deadzone, gamma, and optional rate damping for left-stick steering with a live raw-vs-shaped telemetry & curve graph. **OFF by default (1:1 stock bypass; native wheel LDD path unaffected).**
+  - Clarified external upscaler plugin detection (`#92`): `gt6_upscale_dlss.dll` must be an ABI v1 bridge DLL exporting `rsx_upscale_plugin_query_v1` (`include/rsx_upscale_plugin.h`), not a directly renamed `nvngx_dlss.dll`.
 - **16-Car 60 FPS RSX / D3D12 / SPU Breakthrough (Patches `0164`–`0176`):**
   - **DXC Shader Model 6 (`RSX_DXC_FAST`, default ON)** with automatic FXC fallback — compiles RSX shaders cleanly to SM6 DXIL (`~1.78×` faster cold shader compiles) and pairs with **Local Disk Shader Warmup (`SHDS`, default ON)** to pre-scan embedded `EMAIN.ELF` shader bundles in the background at startup and cut first-drive shader stutter.
   - **Dynamic `b6` Fragment State (`LD_FP_DYN_B6`, default ON):** packs volatile RSX fragment state (alpha test, fog, gamma/sRGB, write-masks, viewport flags) into dynamic root constants, cutting HLSL shader permutations by up to **12×** and sharply reducing mid-race PSO churn.
@@ -211,8 +215,12 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-16 ~ 2026-12-18, 패치 0164~0176)
+### 최근 업데이트 (2026-12-16 ~ 2026-12-18, 패치 0164~0177)
 
+- **ESC 종료 확인창 수정(#86) 및 선택형 패드 입력 커브(#71 / PR #90, 패치 `0177`):**
+  - GT6 실제 게임 창 백엔드(`rsx_null_backend.c`)에 ESC 종료 확인창과 `PS3_ESC_QUIT`(`confirm` 기본 / `off` / `instant`) 정책을 반영해 전체 화면·창 모드 모두에서 실수로 바로 꺼지는 문제를 수정했습니다.
+  - F2 메뉴에 **입력 (`F2 → 입력`)** 탭을 추가했습니다(**not-brz** 님의 PR #90 반영): L2/R2 트리거 데드존·감마·최대 지점·브레이크 상한, 좌스틱 조향 데드존·감마·스무딩과 실시간 입력/커브 그래프를 제공합니다. **기본 꺼짐(순정 GT6 1:1 패스스루, 네이티브 휠 LDD 미영향).**
+  - 외부 업스케일러 플러그인 진단 강화(#92): `nvngx_dlss.dll`의 이름만 바꾼 경우 F2 화면과 로그에서 ABI v1 브리지 DLL(`rsx_upscale_plugin_query_v1`) 필요 안내를 명확히 표시합니다.
 - **16대 혼잡 구간 60 FPS RSX · D3D12 · SPU 대폭 개선 (패치 `0164`~`0176`):**
   - **DXC Shader Model 6 (`RSX_DXC_FAST`, 기본 켜짐)** 및 FXC 자동 폴백을 도입해 RSX 셰이더를 SM6 DXIL로 컴파일하고(콜드 컴파일 약 1.78배 단축), 시작 시 로컬 `EMAIN.ELF`의 내장 `SHDS` 셰이더 번들을 백그라운드 스캔하는 **디스크 셰이더 사전 준비 (`SHDS`, 기본 켜짐)**로 첫 주행 끊김을 줄였습니다.
   - **`b6` 동적 프래그먼트 상수 (`LD_FP_DYN_B6`, 기본 켜짐):** 알파 테스트·포그·감마·마스크 등 가변 상태를 동적 상수로 넘겨 HLSL 셰이더 변형 수를 최대 **12배** 줄이고 레이스 중 PSO 생성 스파이크를 대폭 완화했습니다.

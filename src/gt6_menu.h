@@ -76,6 +76,18 @@ struct Settings {
     int menuLang = 0;              // [GT6 0087] 0 = by Windows' display language, 1 = Korean, 2 = English (from the next start)
     std::string gameLang;          // [GT6 0141] the game's own language: "" = by Windows' display language, else a code of the runtime's (en, en-gb, fr ...; main.cpp gt6_menu_setting_game_language)
     int lastPage = 0;
+    // [GT6 0284] Optional pad input response curves (L2, R2, left stick X; PR #90 by not-brz), applied live in cellPad.c
+    bool padCurves = false;        // false = stock GT6 (1:1 bypass), true = custom curves below
+    double brakeDeadzone = 1.1;    // % (0..25)
+    double brakeGamma = 1.70;      // exponent (0.4..3.5)
+    double brakeMax = 100.0;       // % (75..100)
+    double brakeCeiling = 90.0;    // % (40..100) max brake output sent to GT6
+    double throttleDeadzone = 2.0; // % (0..25)
+    double throttleGamma = 1.60;   // exponent (0.4..3.5)
+    double throttleMax = 100.0;    // % (75..100)
+    double steerDeadzone = 4.0;    // % (0..25)
+    double steerGamma = 1.55;      // exponent (0.5..3.0)
+    double steerDampMs = 24.0;     // ms (0..120, smooths abrupt snap turn-in)
 };
 
 unsigned toastSeq();               // counts the engine's / menu's messages (cheap: for the closed menu's notice)
@@ -132,6 +144,7 @@ std::string carName(int code);     // "" = the game has not shown it yet
 void toast(const std::string& text, bool warn = false);
 
 void engineStart();                // gt6_menu_install
+void applyPadInput(const Settings& s);             // [GT6 0284] push input curve settings live to cellPad.c
 void padSample(unsigned port, unsigned buttons);   // cellPad hook: what the game would get
 void menuCaptures(bool on);        // the menu takes the pad: the hot keys (R1+X, L1) see nothing
 

@@ -29,6 +29,7 @@ HMODULE g_dll = nullptr;
 rsx_upscale_plugin_v1 g_plugin{};
 std::atomic<bool> g_probed{false};
 std::atomic<bool> g_loaded{false};
+std::atomic<int>  g_reject_reason{0};
 std::string g_plugin_name;
 
 std::atomic<int> g_want_mode{0};
@@ -70,6 +71,11 @@ bool try_load_dll_path(const std::wstring& path) {
     void* rawSym = reinterpret_cast<void*>(GetProcAddress(mod, RSX_UPSCALE_QUERY_EXPORT));
     auto query = reinterpret_cast<rsx_upscale_plugin_query_v1_fn>(rawSym);
     if (!query) {
+        g_reject_reason.store(1, std::memory_order_release);
+        std::fprintf(stderr,
+                     "[gt6-upscale] found DLL, but it does not export '%s' "
+                     "(do not rename raw nvngx_dlss.dll directly; an ABI v1 bridge DLL is required — see include/rsx_upscale_plugin.h)\n",
+                     RSX_UPSCALE_QUERY_EXPORT);
         FreeLibrary(mod);
         return false;
     }
@@ -80,10 +86,12 @@ bool try_load_dll_path(const std::wstring& path) {
         tbl.abi_version != RSX_UPSCALE_ABI_VERSION ||
         tbl.struct_size < sizeof(rsx_upscale_plugin_v1) ||
         !tbl.init || !tbl.shutdown || !tbl.configure || !tbl.evaluate) {
+        g_reject_reason.store(2, std::memory_order_release);
         std::fprintf(stderr, "[gt6-upscale] rejected incompatible plugin ABI from DLL\n");
         FreeLibrary(mod);
         return false;
     }
+    g_reject_reason.store(0, std::memory_order_release);
     g_dll = mod;
     g_plugin = tbl;
     g_plugin_name = tbl.name ? tbl.name : "External Upscaler Plugin";
@@ -154,6 +162,7 @@ extern "C" void gt6_upscale_host_unload(void) {
     std::lock_guard<std::mutex> lk(g_upscale_mtx);
     g_loaded.store(false, std::memory_order_release);
     g_probed.store(false, std::memory_order_release);
+    g_reject_reason.store(0, std::memory_order_release);
     if (g_dll) {
         FreeLibrary(g_dll);
         g_dll = nullptr;
@@ -175,6 +184,11 @@ extern "C" uint32_t gt6_upscale_host_caps(void) {
 extern "C" const char* gt6_upscale_host_plugin_name(void) {
     if (!g_probed.load(std::memory_order_acquire)) gt6_upscale_host_probe();
     return g_loaded.load(std::memory_order_acquire) ? g_plugin_name.c_str() : "";
+}
+
+extern "C" int gt6_upscale_host_reject_reason(void) {
+    if (!g_probed.load(std::memory_order_acquire)) gt6_upscale_host_probe();
+    return g_loaded.load(std::memory_order_acquire) ? 0 : g_reject_reason.load(std::memory_order_acquire);
 }
 
 extern "C" void gt6_upscale_host_set_mode(int mode) {

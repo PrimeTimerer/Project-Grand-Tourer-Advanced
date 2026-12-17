@@ -24,6 +24,7 @@
 #include "gt6_mouse.h"
 #include "gt6_upscale_host.h"
 #include "gt6_shds_scanner.h"
+#include "ps3recomp/libs/input/cellPad.h"
 
 #include <algorithm>
 #include <atomic>
@@ -505,6 +506,7 @@ const PageDef kPages[] = {
     {T_("PP 고정"), T_("차고의 차마다 표시 PP를 원하는 값으로 고정합니다."), T_("차고"), 4},
     {T_("게임 · 해제"), T_("언제든 쓰는 기능: 크레딧, 커리어·라이선스 해제, 내 차 외형 무손상."), T_("언제든"), 5},
     {T_("설정"), T_("메뉴 조작과 글자 크기."), nullptr, 6},
+    {T_("입력"), T_("브레이크·가속·조향 패드 응답 커브를 실시간으로 조절합니다 (기본 끄기 = 순정 GT6 1:1)."), T_("실시간"), 0},
 };
 constexpr int kPageCount = (int)(sizeof kPages / sizeof kPages[0]);
 
@@ -910,7 +912,7 @@ void pageSettings(Settings& s)
             }
         }
         // [GT6 0281] External NVIDIA DLSS / DLAA / Frame Generation plugin bridge (MIT ABI v1, Project Tourline 5 inspired)
-        rowLabel(T_("업스케일러 (DLSS / DLAA 플러그인)"), T_("외부 gt6_upscale_dlss.dll 플러그인이 게임 폴더(또는 plugins/)에 있으면 활성화됩니다. 플러그인이 없으면 안전하게 꺼진 상태로 유지됩니다."));
+        rowLabel(T_("업스케일러 (DLSS / DLAA 플러그인)"), T_("ABI v1 브리지 DLL(gt6_upscale_dlss.dll, include/rsx_upscale_plugin.h)이 게임 폴더나 plugins/에 있으면 활성화됩니다. NVIDIA 원본 nvngx_dlss.dll의 이름만 바꾸면 동작하지 않으며, 플러그인이 없으면 안전하게 꺼집니다."));
         {
             const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 5) / 6.0f;
             const char* names[6] = {T_("끄기"), "DLAA", T_("품질"), T_("균형"), T_("성능"), T_("초고성능")};
@@ -931,10 +933,15 @@ void pageSettings(Settings& s)
         {
             const char* pname = gt6_upscale_host_plugin_name();
             const uint32_t caps = gt6_upscale_host_caps();
+            const int rej = gt6_upscale_host_reject_reason();
             if (pname && *pname)
                 note(sfmt(T_("감지된 업스케일러 플러그인: %s (기능 0x%X)"), pname, caps).c_str(), kGood);
+            else if (rej == 1)
+                note(T_("DLL은 감지됐으나 rsx_upscale_plugin_query_v1 내보내기가 없습니다 — nvngx_dlss.dll 이름만 바꾸면 동작하지 않으며 ABI v1 브리지 DLL이 필요합니다."), kWarn);
+            else if (rej == 2)
+                note(T_("업스케일러 DLL의 ABI 버전이 호환되지 않습니다 (ABI v1 필요)."), kWarn);
             else
-                note(T_("외부 플러그인 미감지 — gt6_upscale_dlss.dll을 실행 파일 옆에 두면 자동 연동됩니다."), kFaint);
+                note(T_("외부 플러그인 미감지 — ABI v1 브리지 DLL(gt6_upscale_dlss.dll)이 있을 때만 자동 연동됩니다."), kFaint);
         }
         // [GT6 0282] Local EMAIN.ELF SHDS background shader warmup feeder (Project Tourline 5 inspired)
         if (rowToggle(T_("디스크 셰이더 사전 준비 (SHDS 워밍업)"), T_("로컬 EMAIN.ELF의 내장 SHDS 셰이더를 시작 시 백그라운드로 미리 스캔해 첫 주행 셰이더 끊김을 줄입니다."),
@@ -1046,6 +1053,147 @@ void pageSettings(Settings& s)
          "패드: 십자키 이동 · × 선택 / 슬라이더 잡기 · ○ 닫기 · L1 / R1 페이지 이동"));
     endCard();
 
+}
+
+// [GT6 0284] Optional pad input response curves (PR #90 by not-brz; Issue #71), shared Private & Public
+void pageInput(Settings& s)
+{
+    auto evalTrig = [](float x, double dzPct, double gamma, double maxPct, double ceilPct) -> float {
+        const float dz = std::clamp((float)dzPct / 100.0f, 0.0f, 0.40f);
+        const float sat = std::clamp((float)maxPct / 100.0f, dz + 0.05f, 1.0f);
+        const float g = std::clamp((float)gamma, 0.40f, 3.50f);
+        const float c = std::clamp((float)ceilPct / 100.0f, 0.40f, 1.0f);
+        if (x <= dz) return 0.0f;
+        const float t = std::clamp((x - dz) / (sat - dz), 0.0f, 1.0f);
+        return std::pow(t, g) * c;
+    };
+    auto evalSteer = [](float x, double dzPct, double gamma) -> float {
+        const float dz = std::clamp((float)dzPct / 100.0f, 0.0f, 0.40f);
+        const float g = std::clamp((float)gamma, 0.50f, 3.00f);
+        if (x <= dz) return 0.0f;
+        const float t = std::clamp((x - dz) / (1.0f - dz), 0.0f, 1.0f);
+        return std::pow(t, g);
+    };
+
+    beginCard("padmode", T_("모드 · A/B 프리셋"), s.padCurves ? T_("GT7 감각") : T_("순정 GT6"), s.padCurves ? kGood : kMuted);
+    if (beginRows("pm")) {
+        U.dirty |= rowToggle(T_("패드 응답 커브 사용 (끄기 = 순정 GT6)"),
+                             T_("재시작 없이 즉시 A/B 전환합니다. 끄면 순정 GT6 1:1 입력으로 그대로 통과합니다 (네이티브 휠에는 영향 없음)."), &s.padCurves);
+        rowLabel(T_("프리셋"), T_("GT7 감각 프리셋은 5~30% 트레일 브레이킹 및 탈출 가속 구간을 넓혀 주면서 0과 255 끝점을 정확히 유지합니다."));
+        {
+            const float w = std::floor((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f);
+            if (button(T_("GT7 감각 (기본 프리셋)"), s.padCurves ? 1 : 2, w)) {
+                s.padCurves = true;
+                s.brakeDeadzone = 1.1;    s.brakeGamma = 1.70;    s.brakeMax = 100.0; s.brakeCeiling = 90.0;
+                s.throttleDeadzone = 2.0; s.throttleGamma = 1.60; s.throttleMax = 100.0;
+                s.steerDeadzone = 4.0;    s.steerGamma = 1.55;    s.steerDampMs = 24.0;
+                U.dirty = true;
+                toast(T_("GT7 감각 패드 커브를 적용했습니다"));
+            }
+            ImGui::SameLine();
+            if (button(T_("순정 GT6 (1:1 바이패스)"), !s.padCurves ? 1 : 2, w)) {
+                s.padCurves = false;
+                U.dirty = true;
+                toast(T_("순정 GT6 1:1 입력으로 전환했습니다"));
+            }
+        }
+        endRows();
+    }
+    endCard();
+
+    beginCard("padlive", T_("실시간 입력 미리보기 (포트 0: 원본 → 보정)"), s.padCurves ? T_("활성") : T_("바이패스"), s.padCurves ? kAccent : kMuted);
+    {
+        const CellPadInputTelemetry t = cellPad_input_telemetry[0];
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float graphSz = px(152);
+        const float leftW = std::max(px(260), availW - graphSz - px(18));
+
+        ImGui::BeginChild("##padbars", ImVec2(leftW, graphSz), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+        auto drawAxisBar = [&](const char* name, u8 raw, u8 shaped, const ImVec4& barCol, bool centered) {
+            ImGui::AlignTextToFramePadding();
+            textCol(kText, name);
+            ImGui::SameLine(px(108));
+            if (centered) {
+                const float rPct = ((int)raw - 128) / (raw <= 128 ? 128.0f : 127.0f) * 100.0f;
+                const float sPct = ((int)shaped - 128) / (shaped <= 128 ? 128.0f : 127.0f) * 100.0f;
+                textCol(kMuted, sfmt("Raw %3u (%+5.1f%%) -> Out %3u (%+5.1f%%)", raw, rPct, shaped, sPct).c_str());
+            } else {
+                textCol(kMuted, sfmt("Raw %3u (%5.1f%%) -> Out %3u (%5.1f%%)", raw, raw / 2.55f, shaped, shaped / 2.55f).c_str());
+            }
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float bw = ImGui::GetContentRegionAvail().x, bh = px(12);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, ImVec2(p.x + bw, p.y + bh), col(kInset), px(4));
+            if (centered) {
+                const float mid = p.x + bw * 0.5f;
+                const float rn = (raw <= 128) ? ((int)raw - 128) / 128.0f : ((int)raw - 128) / 127.0f;
+                const float sn = (shaped <= 128) ? ((int)shaped - 128) / 128.0f : ((int)shaped - 128) / 127.0f;
+                const float rx = mid + rn * (bw * 0.5f), sx = mid + sn * (bw * 0.5f);
+                dl->AddRectFilled(ImVec2(std::min(mid, rx), p.y + px(2)), ImVec2(std::max(mid, rx), p.y + bh - px(2)), col(kMuted, 0.35f), px(2));
+                dl->AddRectFilled(ImVec2(std::min(mid, sx), p.y + px(3)), ImVec2(std::max(mid, sx), p.y + bh - px(3)), col(barCol), px(2));
+                dl->AddLine(ImVec2(mid, p.y), ImVec2(mid, p.y + bh), col(kLine, 2.0f), 1.0f);
+            } else {
+                const float rf = raw / 255.0f, sf = shaped / 255.0f;
+                dl->AddRectFilled(p, ImVec2(p.x + bw * rf, p.y + bh), col(kMuted, 0.32f), px(4));
+                dl->AddRectFilled(ImVec2(p.x, p.y + px(2)), ImVec2(p.x + bw * sf, p.y + bh - px(2)), col(barCol), px(3));
+            }
+            ImGui::Dummy(ImVec2(bw, bh + px(4)));
+        };
+        drawAxisBar(T_("L2 브레이크"), t.raw_l2, t.shaped_l2, kBad, false);
+        drawAxisBar(T_("R2 가속"), t.raw_r2, t.shaped_r2, kGood, false);
+        drawAxisBar(T_("LX 조향"), t.raw_lx, t.shaped_lx, kAccent, true);
+        ImGui::EndChild();
+
+        ImGui::SameLine(0, px(16));
+        const ImVec2 gp = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(gp, ImVec2(gp.x + graphSz, gp.y + graphSz), col(kInset), px(8));
+        dl->AddRect(gp, ImVec2(gp.x + graphSz, gp.y + graphSz), col(kLine), px(8));
+        const float pad = px(10), inner = graphSz - pad * 2;
+        auto pt = [&](float x, float y) { return ImVec2(gp.x + pad + x * inner, gp.y + pad + (1.0f - y) * inner); };
+        dl->AddLine(pt(0.0f, 0.0f), pt(1.0f, 1.0f), col(kFaint, 0.45f), 1.0f);
+        auto plotCurve = [&](const ImVec4& c, auto fn, float curX) {
+            ImVec2 prev = pt(0.0f, s.padCurves ? fn(0.0f) : 0.0f);
+            for (int i = 1; i <= 32; i++) {
+                const float x = (float)i / 32.0f;
+                const float y = s.padCurves ? fn(x) : x;
+                const ImVec2 cur = pt(x, y);
+                dl->AddLine(prev, cur, col(c, 0.85f), px(1.6f));
+                prev = cur;
+            }
+            const float cy = s.padCurves ? fn(curX) : curX;
+            dl->AddCircleFilled(pt(curX, cy), px(3.5f), col(c), 12);
+        };
+        plotCurve(kAccent, [&](float x) { return evalSteer(x, s.steerDeadzone, s.steerGamma); },
+                  std::fabs(((int)t.raw_lx - 128) / (t.raw_lx <= 128 ? 128.0f : 127.0f)));
+        plotCurve(kGood, [&](float x) { return evalTrig(x, s.throttleDeadzone, s.throttleGamma, s.throttleMax, 100.0); }, t.raw_r2 / 255.0f);
+        plotCurve(kBad, [&](float x) { return evalTrig(x, s.brakeDeadzone, s.brakeGamma, s.brakeMax, s.brakeCeiling); }, t.raw_l2 / 255.0f);
+        ImGui::Dummy(ImVec2(graphSz, graphSz));
+        note(T_("F2 메뉴를 연 채로 L2/R2를 당기거나 좌스틱을 움직여 데드존·트레일 브레이킹 커브·0/128/255 끝점을 확인하세요."), kFaint);
+    }
+    endCard();
+
+    beginCard("padtrig", T_("트리거 (L2 브레이크 / R2 가속)"));
+    if (beginRows("pt")) {
+        U.dirty |= rowSlider(T_("L2 브레이크 데드존"), T_("트리거를 놓았을 때의 미세 노이즈를 무시합니다."), nullptr, &s.brakeDeadzone, 0.0, 15.0, 0.0, 25.0, "%.1f %%");
+        U.dirty |= rowSlider(T_("L2 브레이크 감마"), T_("1.0보다 높일수록 5~40% 트레일 브레이킹 구간이 세밀해집니다."), nullptr, &s.brakeGamma, 0.5, 3.2, 0.4, 3.5, "%.2f");
+        U.dirty |= rowSlider(T_("L2 브레이크 최대 지점"), T_("브레이크 상한에 도달하는 트리거 깊이(%)입니다."), nullptr, &s.brakeMax, 80.0, 100.0, 75.0, 100.0, "%.0f %%");
+        U.dirty |= rowSlider(T_("L2 브레이크 상한"), T_("게임에 전달하는 최대 제동 압력 상한입니다 (낮출수록 과도한 락업 완화)."), nullptr, &s.brakeCeiling, 50.0, 100.0, 40.0, 100.0, "%.0f %%");
+        U.dirty |= rowSlider(T_("R2 가속 데드존"), T_("가속 트리거의 초기 데드존입니다."), nullptr, &s.throttleDeadzone, 0.0, 15.0, 0.0, 25.0, "%.1f %%");
+        U.dirty |= rowSlider(T_("R2 가속 감마"), T_("1.0보다 높일수록 코너 탈출 시 TCS 없이도 미세 스로틀 조절이 쉬워집니다."), nullptr, &s.throttleGamma, 0.5, 3.2, 0.4, 3.5, "%.2f");
+        U.dirty |= rowSlider(T_("R2 가속 최대 지점"), T_("100% 풀스로틀(255)에 도달하는 트리거 깊이(%)입니다."), nullptr, &s.throttleMax, 80.0, 100.0, 75.0, 100.0, "%.0f %%");
+        endRows();
+    }
+    endCard();
+
+    beginCard("padsteer", T_("좌스틱 조향 (LX)"));
+    if (beginRows("ps")) {
+        U.dirty |= rowSlider(T_("LX 조향 데드존"), T_("중앙(128) 부근 스틱 쏠림을 제거하고 부드럽게 0에서 시작합니다."), nullptr, &s.steerDeadzone, 0.0, 15.0, 0.0, 25.0, "%.1f %%");
+        U.dirty |= rowSlider(T_("LX 조향 선형도 (감마)"), T_("1.0보다 높일수록 중앙 부근 미세 수정이 정교해지고 끝점 최대 조향은 유지됩니다."), nullptr, &s.steerGamma, 0.7, 2.2, 0.5, 3.0, "%.2f");
+        U.dirty |= rowSlider(T_("LX 조향 감쇠 (스무딩)"), T_("선택적 조향 스무딩 시간 상수입니다 (0 ms = 입력 지연 없음; GT6 자체 필터 별도)."), nullptr, &s.steerDampMs, 0.0, 80.0, 0.0, 120.0, "%.0f ms");
+        endRows();
+    }
+    endCard();
 }
 
 // ---- the frame ----------------------------------------------------------------------------------------------------
@@ -1288,7 +1436,8 @@ void drawMenu(unsigned w, unsigned h)
         switch (U.page) {
         case 0: pagePP(s); break;
         case 1: pageGame(s); break;
-        default: pageSettings(s); break;
+        case 2: pageSettings(s); break;
+        default: pageInput(s); break;
         }
         ImGui::EndChild();
         ImGui::PopStyleVar();
@@ -1318,6 +1467,7 @@ void drawMenu(unsigned w, unsigned h)
         menuCaptures(g_open && g_padBlock);
     }
     if (U.dirty) {
+        applyPadInput(s);
         markDirty();
         rulesDirty();
     }
