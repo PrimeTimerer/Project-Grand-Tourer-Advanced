@@ -21,6 +21,7 @@
 #include "backends/imgui_impl_dx12.h"
 
 #include "gt6_menu.h"
+#include "ps3recomp/libs/input/cellPad.h"
 
 #include <algorithm>
 #include <atomic>
@@ -500,6 +501,7 @@ const PageDef kPages[] = {
     {T_("PP 고정"), T_("차고의 차마다 표시 PP를 원하는 값으로 고정합니다."), T_("차고"), 4},
     {T_("게임 · 해제"), T_("언제든 쓰는 기능: 크레딧, 커리어·라이선스 해제."), T_("언제든"), 5},
     {T_("설정"), T_("메뉴 조작과 글자 크기."), nullptr, 6},
+    {"Input", "Pad response curves for brake, throttle and steering (stock GT6 or curves), live.", "Live", 0},
 };
 constexpr int kPageCount = (int)(sizeof kPages / sizeof kPages[0]);
 
@@ -958,6 +960,148 @@ void pageSettings(Settings& s)
 
 }
 
+void pageInput(Settings& s)
+{
+    auto evalTrig = [](float x, double dzPct, double gamma, double maxPct, double ceilPct) -> float {
+        const float dz = std::clamp((float)dzPct / 100.0f, 0.0f, 0.40f);
+        const float sat = std::clamp((float)maxPct / 100.0f, dz + 0.05f, 1.0f);
+        const float g = std::clamp((float)gamma, 0.40f, 3.50f);
+        const float c = std::clamp((float)ceilPct / 100.0f, 0.40f, 1.00f);
+        if (x <= dz) return 0.0f;
+        const float t = std::clamp((x - dz) / (sat - dz), 0.0f, 1.0f);
+        return std::pow(t, g) * c;
+    };
+    auto evalSteer = [](float x, double dzPct, double gamma) -> float {
+        const float dz = std::clamp((float)dzPct / 100.0f, 0.0f, 0.40f);
+        const float g = std::clamp((float)gamma, 0.50f, 3.00f);
+        if (x <= dz) return 0.0f;
+        const float t = std::clamp((x - dz) / (1.0f - dz), 0.0f, 1.0f);
+        return std::pow(t, g);
+    };
+
+    beginCard("padmode", "Mode & A/B Presets", s.padCurves ? "GT7 Feel" : "Stock GT6", s.padCurves ? kGood : kMuted);
+    if (beginRows("pm")) {
+        U.dirty |= rowToggle("GT7 Input Curves (OFF = Stock GT6)",
+                             "Instant A/B toggle without restarting. Turn OFF for 1:1 raw GT6 bypass.", &s.padCurves);
+        rowLabel("Presets", "Baseline GT7 Feel stretches the 5-30% trail-brake and corner-exit zone while reaching exact 0 and 255.");
+        {
+            const float w = std::floor((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) / 2.0f);
+            if (button("GT7 Feel (Baseline)", s.padCurves ? 1 : 2, w)) {
+                s.padCurves = true;
+                s.brakeDeadzone = 1.1;    s.brakeGamma = 1.70;    s.brakeMax = 100.0; s.brakeCeiling = 90.0;
+                s.throttleDeadzone = 2.0; s.throttleGamma = 1.60; s.throttleMax = 100.0;
+                s.steerDeadzone = 4.0;    s.steerGamma = 1.55;    s.steerDampMs = 24.0;
+                U.dirty = true;
+                toast("Applied GT7 Feel curves");
+            }
+            ImGui::SameLine();
+            if (button("Stock GT6 (1:1 Bypass)", !s.padCurves ? 1 : 2, w)) {
+                s.padCurves = false;
+                U.dirty = true;
+                toast("Switched to Stock GT6 (1:1 bypass)");
+            }
+        }
+        endRows();
+    }
+    endCard();
+
+    // Live telemetry + response curve preview (port 0)
+    beginCard("padlive", "Live Telemetry (Port 0: Raw -> Shaped)", s.padCurves ? "Active" : "Bypass", s.padCurves ? kAccent : kMuted);
+    {
+        const CellPadInputTelemetry t = cellPad_input_telemetry[0];
+        const float availW = ImGui::GetContentRegionAvail().x;
+        const float graphSz = px(152);
+        const float leftW = std::max(px(260), availW - graphSz - px(18));
+
+        ImGui::BeginChild("##padbars", ImVec2(leftW, graphSz), ImGuiChildFlags_None, ImGuiWindowFlags_NoScrollbar);
+        auto drawAxisBar = [&](const char* name, u8 raw, u8 shaped, const ImVec4& barCol, bool centered) {
+            ImGui::AlignTextToFramePadding();
+            textCol(kText, name);
+            ImGui::SameLine(px(108));
+            if (centered) {
+                const float rPct = ((int)raw - 128) / (raw <= 128 ? 128.0f : 127.0f) * 100.0f;
+                const float sPct = ((int)shaped - 128) / (shaped <= 128 ? 128.0f : 127.0f) * 100.0f;
+                textCol(kMuted, sfmt("Raw %3u (%+5.1f%%) -> Out %3u (%+5.1f%%)", raw, rPct, shaped, sPct).c_str());
+            } else {
+                textCol(kMuted, sfmt("Raw %3u (%5.1f%%) -> Out %3u (%5.1f%%)", raw, raw / 2.55f, shaped, shaped / 2.55f).c_str());
+            }
+            const ImVec2 p = ImGui::GetCursorScreenPos();
+            const float bw = ImGui::GetContentRegionAvail().x, bh = px(12);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            dl->AddRectFilled(p, ImVec2(p.x + bw, p.y + bh), col(kInset), px(4));
+            if (centered) {
+                const float mid = p.x + bw * 0.5f;
+                const float rn = (raw <= 128) ? ((int)raw - 128) / 128.0f : ((int)raw - 128) / 127.0f;
+                const float sn = (shaped <= 128) ? ((int)shaped - 128) / 128.0f : ((int)shaped - 128) / 127.0f;
+                const float rx = mid + rn * (bw * 0.5f), sx = mid + sn * (bw * 0.5f);
+                dl->AddRectFilled(ImVec2(std::min(mid, rx), p.y + px(2)), ImVec2(std::max(mid, rx), p.y + bh - px(2)), col(kMuted, 0.35f), px(2));
+                dl->AddRectFilled(ImVec2(std::min(mid, sx), p.y + px(3)), ImVec2(std::max(mid, sx), p.y + bh - px(3)), col(barCol), px(2));
+                dl->AddLine(ImVec2(mid, p.y), ImVec2(mid, p.y + bh), col(kLine, 2.0f), 1.0f);
+            } else {
+                const float rf = raw / 255.0f, sf = shaped / 255.0f;
+                dl->AddRectFilled(p, ImVec2(p.x + bw * rf, p.y + bh), col(kMuted, 0.32f), px(4));
+                dl->AddRectFilled(ImVec2(p.x, p.y + px(2)), ImVec2(p.x + bw * sf, p.y + bh - px(2)), col(barCol), px(3));
+            }
+            ImGui::Dummy(ImVec2(bw, bh + px(4)));
+        };
+        drawAxisBar("L2 Brake", t.raw_l2, t.shaped_l2, kBad, false);
+        drawAxisBar("R2 Gas", t.raw_r2, t.shaped_r2, kGood, false);
+        drawAxisBar("LX Steer", t.raw_lx, t.shaped_lx, kAccent, true);
+        ImGui::EndChild();
+
+        ImGui::SameLine(0, px(16));
+        const ImVec2 gp = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddRectFilled(gp, ImVec2(gp.x + graphSz, gp.y + graphSz), col(kInset), px(8));
+        dl->AddRect(gp, ImVec2(gp.x + graphSz, gp.y + graphSz), col(kLine), px(8));
+        const float pad = px(10), inner = graphSz - pad * 2;
+        auto pt = [&](float x, float y) { return ImVec2(gp.x + pad + x * inner, gp.y + pad + (1.0f - y) * inner); };
+        // Diagonal 1:1 reference
+        dl->AddLine(pt(0.0f, 0.0f), pt(1.0f, 1.0f), col(kFaint, 0.45f), 1.0f);
+        auto plotCurve = [&](const ImVec4& c, auto fn, float curX) {
+            ImVec2 prev = pt(0.0f, s.padCurves ? fn(0.0f) : 0.0f);
+            for (int i = 1; i <= 32; i++) {
+                const float x = (float)i / 32.0f;
+                const float y = s.padCurves ? fn(x) : x;
+                const ImVec2 cur = pt(x, y);
+                dl->AddLine(prev, cur, col(c, 0.85f), px(1.6f));
+                prev = cur;
+            }
+            const float cy = s.padCurves ? fn(curX) : curX;
+            dl->AddCircleFilled(pt(curX, cy), px(3.5f), col(c), 12);
+        };
+        plotCurve(kAccent, [&](float x) { return evalSteer(x, s.steerDeadzone, s.steerGamma); },
+                  std::fabs(((int)t.raw_lx - 128) / (t.raw_lx <= 128 ? 128.0f : 127.0f)));
+        plotCurve(kGood, [&](float x) { return evalTrig(x, s.throttleDeadzone, s.throttleGamma, s.throttleMax, 100.0); }, t.raw_r2 / 255.0f);
+        plotCurve(kBad, [&](float x) { return evalTrig(x, s.brakeDeadzone, s.brakeGamma, s.brakeMax, s.brakeCeiling); }, t.raw_l2 / 255.0f);
+        ImGui::Dummy(ImVec2(graphSz, graphSz));
+        note("Pull L2/R2 or move LX while F2 is open to verify deadzone, 5-30% trail-brake curve, and exact 0 / 128 / 255 endpoints.", kFaint);
+    }
+    endCard();
+
+    beginCard("padtrig", "Triggers (L2 Brake / R2 Throttle)");
+    if (beginRows("pt")) {
+        U.dirty |= rowSlider("L2 Brake Deadzone", "Ignores resting trigger noise before brake engages.", nullptr, &s.brakeDeadzone, 0.0, 15.0, 0.0, 25.0, "%.1f %%");
+        U.dirty |= rowSlider("L2 Brake Gamma", "Higher (>1.0) stretches the 5-40% trail-braking zone to let the car carry speed.", nullptr, &s.brakeGamma, 0.5, 3.2, 0.4, 3.5, "%.2f");
+        U.dirty |= rowSlider("L2 Brake Full-Scale", "Trigger travel % that reaches full brake ceiling.", nullptr, &s.brakeMax, 80.0, 100.0, 75.0, 100.0, "%.0f %%");
+        U.dirty |= rowSlider("L2 Brake Ceiling", "Caps max brake pressure sent to GT6 (lower = less aggressive braking, lets car roll more).", nullptr, &s.brakeCeiling, 50.0, 100.0, 40.0, 100.0, "%.0f %%");
+        U.dirty |= rowSlider("R2 Throttle Deadzone", "Initial deadzone on throttle trigger.", nullptr, &s.throttleDeadzone, 0.0, 15.0, 0.0, 25.0, "%.1f %%");
+        U.dirty |= rowSlider("R2 Throttle Gamma", "Higher (>1.0) gives finer throttle modulation exiting corners without TCS.", nullptr, &s.throttleGamma, 0.5, 3.2, 0.4, 3.5, "%.2f");
+        U.dirty |= rowSlider("R2 Throttle Full-Scale", "Trigger travel % that reaches 100% (255).", nullptr, &s.throttleMax, 80.0, 100.0, 75.0, 100.0, "%.0f %%");
+        endRows();
+    }
+    endCard();
+
+    beginCard("padsteer", "Left Stick Steering (LX)");
+    if (beginRows("ps")) {
+        U.dirty |= rowSlider("LX Steering Deadzone", "Removes stick drift around center (128) with smooth zero-origin remap.", nullptr, &s.steerDeadzone, 0.0, 15.0, 0.0, 25.0, "%.1f %%");
+        U.dirty |= rowSlider("LX Linearity (Gamma)", "Higher (>1.0) gives finer micro-corrections near center while keeping full lock at edges.", nullptr, &s.steerGamma, 0.7, 2.2, 0.5, 3.0, "%.2f");
+        U.dirty |= rowSlider("LX Rate Damping", "Optional smoothing time constant (0 ms = zero input lag; GT6 already filters internally).", nullptr, &s.steerDampMs, 0.0, 80.0, 0.0, 120.0, "%.0f ms");
+        endRows();
+    }
+    endCard();
+}
+
 // ---- the frame ----------------------------------------------------------------------------------------------------
 void icon(ImDrawList* dl, int kind, ImVec2 c, float r, ImU32 color)
 {
@@ -1198,7 +1342,8 @@ void drawMenu(unsigned w, unsigned h)
         switch (U.page) {
         case 0: pagePP(s); break;
         case 1: pageGame(s); break;
-        default: pageSettings(s); break;
+        case 2: pageSettings(s); break;
+        default: pageInput(s); break;
         }
         ImGui::EndChild();
         ImGui::PopStyleVar();
@@ -1228,6 +1373,7 @@ void drawMenu(unsigned w, unsigned h)
         menuCaptures(g_open && g_padBlock);
     }
     if (U.dirty) {
+        applyPadInput(s);
         markDirty();
         rulesDirty();
     }
