@@ -88,6 +88,13 @@ struct Settings {
     double steerDeadzone = 4.0;    // % (0..25)
     double steerGamma = 1.55;      // exponent (0.5..3.0)
     double steerDampMs = 24.0;     // ms (0..120, smooths abrupt snap turn-in)
+    // [GT6 0285] Optional live suspension & tyre scaling (PR #91 by not-brz), off by default and forced off in LAN mode
+    bool physEnabled = false;      // false = stock GT6 (original rates), true = scaled below
+    double physSpring = 81.0;      // % (35..150) lower = softer springs & more body roll/pitch
+    double physArb = 65.0;         // % (20..150) lower = softer anti-roll bars & more roll oscillation
+    double physDamper = 72.0;      // % (30..150) lower = looser damping / longer chassis oscillation
+    double physGrip = 90.0;        // % (60..125) scales peak tire friction (mu)
+    double physSidewall = 75.0;    // % (45..135) lower = softer tire sidewall & rounder slip breakaway
 };
 
 unsigned toastSeq();               // counts the engine's / menu's messages (cheap: for the closed menu's notice)

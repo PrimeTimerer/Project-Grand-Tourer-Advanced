@@ -41,6 +41,7 @@
 #include <vector>
 
 extern "C" {
+int gt6_lan_mode(void);
 extern int (*rsx_window_message_hook)(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp);
 extern int (*rsx_live_draw_overlay_on)(void);
 extern void (*rsx_live_draw_overlay_draw)(void* dev, void* queue, void* list, void* backbuffer, size_t rtv, unsigned width,
@@ -507,6 +508,7 @@ const PageDef kPages[] = {
     {T_("게임 · 해제"), T_("언제든 쓰는 기능: 크레딧, 커리어·라이선스 해제, 내 차 외형 무손상."), T_("언제든"), 5},
     {T_("설정"), T_("메뉴 조작과 글자 크기."), nullptr, 6},
     {T_("입력"), T_("브레이크·가속·조향 패드 응답 커브를 실시간으로 조절합니다 (기본 끄기 = 순정 GT6 1:1)."), T_("실시간"), 0},
+    {T_("물리"), T_("서스펜션 롤·댐퍼 감쇠·타이어 그립과 사이드월 강성을 실시간 조절합니다 (기본 끄기 = 순정 GT6, LAN 자동 비활성)."), T_("실시간"), 2},
 };
 constexpr int kPageCount = (int)(sizeof kPages / sizeof kPages[0]);
 
@@ -1196,6 +1198,62 @@ void pageInput(Settings& s)
     endCard();
 }
 
+// [GT6 0285] Optional live suspension & tyre scaling (PR #91 by not-brz), off by default and forced off in LAN mode
+void pagePhysics(Settings& s)
+{
+    beginCard("physmode", T_("모드 · A/B 프리셋"), s.physEnabled ? T_("커스텀 물리") : T_("순정 GT6"), s.physEnabled ? kGood : kMuted);
+    if (beginRows("phm")) {
+        U.dirty |= rowToggle(T_("실시간 서스펜션 · 타이어 물리 조절 (끄기 = 순정 GT6)"),
+                             T_("재시작 없이 즉시 A/B 전환합니다. 끄면 원본 GT6 스프링·안티롤바·댐퍼·타이어 값으로 100% 복원됩니다 (LAN 모드 자동 비활성)."), &s.physEnabled);
+        rowLabel(T_("프리셋"), T_("GT7 스트리트 밸런스는 차고를 유지한 채 스프링·안티롤바를 부드럽게 하고 댐퍼 진동과 타이어 사이드월 탄성을 더합니다."));
+        {
+            const float sp = ImGui::GetStyle().ItemSpacing.x;
+            const float w = std::floor((ImGui::GetContentRegionAvail().x - sp * 2.0f) / 3.0f);
+            if (button(T_("GT7 스트리트 밸런스"), s.physEnabled && s.physSpring > 70.0 && s.physSpring < 90.0 ? 1 : 2, w)) {
+                s.physEnabled = true;
+                s.physSpring = 81.0; s.physArb = 65.0; s.physDamper = 72.0; s.physGrip = 90.0; s.physSidewall = 75.0;
+                U.dirty = true;
+                toast(T_("GT7 스트리트 밸런스 물리를 적용했습니다"));
+            }
+            ImGui::SameLine();
+            if (button(T_("소프트 / 클래식 롤"), s.physEnabled && s.physSpring <= 70.0 ? 1 : 2, w)) {
+                s.physEnabled = true;
+                s.physSpring = 64.0; s.physArb = 48.0; s.physDamper = 56.0; s.physGrip = 88.0; s.physSidewall = 65.0;
+                U.dirty = true;
+                toast(T_("소프트 / 클래식 롤 프리셋을 적용했습니다"));
+            }
+            ImGui::SameLine();
+            if (button(T_("순정 GT6 (100%)"), !s.physEnabled ? 1 : 2, w)) {
+                s.physEnabled = false;
+                s.physSpring = 100.0; s.physArb = 100.0; s.physDamper = 100.0; s.physGrip = 100.0; s.physSidewall = 100.0;
+                U.dirty = true;
+                toast(T_("순정 GT6 (100%) 물리로 복원했습니다"));
+            }
+        }
+        endRows();
+    }
+    endCard();
+
+    beginCard("physsusp", T_("차체 · 서스펜션 감각"));
+    if (beginRows("phs")) {
+        U.dirty |= rowSlider(T_("스프링 강성 (차체 롤 / 피치)"), T_("낮출수록 스프링이 부드러워져 제동·코너링 시 하중 이동이 커집니다 (정적 차고 유지)."), nullptr, &s.physSpring, 50.0, 125.0, 35.0, 150.0, "%.0f %%");
+        U.dirty |= rowSlider(T_("안티롤바 (롤 강성)"), T_("낮출수록 코너 중 좌우 차체 기울어짐이 자연스럽게 커집니다."), nullptr, &s.physArb, 30.0, 125.0, 20.0, 150.0, "%.0f %%");
+        U.dirty |= rowSlider(T_("댐퍼 (차체 감쇠)"), T_("낮출수록 범프·리바운드 감쇠가 풀려 연석·노면 요철에서 차체 움직임이 살아납니다."), nullptr, &s.physDamper, 40.0, 125.0, 30.0, 150.0, "%.0f %%");
+        endRows();
+    }
+    endCard();
+
+    beginCard("phystire", T_("타이어 그립 · 사이드월 탄성"));
+    if (beginRows("pht")) {
+        U.dirty |= rowSlider(T_("최대 타이어 그립 (mu)"), T_("타이어 횡·종방향 최대 접지력 배율입니다 (낮출수록 자연스러운 슬라이드)."), nullptr, &s.physGrip, 70.0, 115.0, 60.0, 125.0, "%.0f %%");
+        U.dirty |= rowSlider(T_("타이어 사이드월 강성"), T_("낮출수록 사이드월이 부드러워져 한계 이탈이 급격하지 않고 둥글게 풀립니다."), nullptr, &s.physSidewall, 50.0, 120.0, 45.0, 135.0, "%.0f %%");
+        endRows();
+    }
+    note(gt6_lan_mode() ? T_("LAN 모드에서는 비활성화됩니다: 모든 LAN 참가자가 순정 차량으로 주행합니다.")
+                        : T_("매 프레임 실시간 반영됩니다. 트랙 위에서 켜고 끄며 순정 GT6와 비교해 보세요."), kFaint);
+    endCard();
+}
+
 // ---- the frame ----------------------------------------------------------------------------------------------------
 void icon(ImDrawList* dl, int kind, ImVec2 c, float r, ImU32 color)
 {
@@ -1437,7 +1495,8 @@ void drawMenu(unsigned w, unsigned h)
         case 0: pagePP(s); break;
         case 1: pageGame(s); break;
         case 2: pageSettings(s); break;
-        default: pageInput(s); break;
+        case 3: pageInput(s); break;
+        default: pagePhysics(s); break;
         }
         ImGui::EndChild();
         ImGui::PopStyleVar();

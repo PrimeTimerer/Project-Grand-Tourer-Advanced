@@ -9,6 +9,8 @@
 #include "gt6_trainer.h"
 #include "ps3recomp/libs/input/cellPad.h"
 
+extern "C" int gt6_lan_mode(void);   /* main.cpp [GT6 0114]: this run is in LAN mode */
+
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -300,6 +302,48 @@ void cameraTick(const Settings& s)
     last = on;
     lastSpring = spring;
     lastAngle = angle;
+}
+
+// [GT6 0285] Optional live suspension & tyre feel scaling (PR #91 by not-brz).
+// Off by default and forced off in LAN mode so every LAN racer drives stock cars.
+// Zero overhead while untouched: gen stays 0 until first enabled, so car hooks exit in 2 instructions.
+// Bridge page P + 0x340: +0x00 flags (bit 0 = enable), +0x04 gen, +0x08 spring, +0x0C arb, +0x10 damper, +0x14 grip, +0x18 sidewall.
+void physicsTick(const Settings& s)
+{
+    if (!bridgeReady())
+        return;
+    const uint32_t on = (s.physEnabled && !gt6_lan_mode()) ? 1u : 0u;
+    const float spring = (float)std::clamp(std::isfinite(s.physSpring) ? s.physSpring : 81.0, 35.0, 150.0) * 0.01f;
+    const float arb = (float)std::clamp(std::isfinite(s.physArb) ? s.physArb : 65.0, 20.0, 150.0) * 0.01f;
+    const float damper = (float)std::clamp(std::isfinite(s.physDamper) ? s.physDamper : 72.0, 30.0, 150.0) * 0.01f;
+    const float grip = (float)std::clamp(std::isfinite(s.physGrip) ? s.physGrip : 90.0, 60.0, 125.0) * 0.01f;
+    const float sidewall = (float)std::clamp(std::isfinite(s.physSidewall) ? s.physSidewall : 75.0, 45.0, 135.0) * 0.01f;
+
+    static uint32_t gen = 0;
+    static uint32_t lastOn = 0u;
+    static float lSp = -1.0f, lAr = -1.0f, lDm = -1.0f, lGr = -1.0f, lSw = -1.0f;
+
+    // Never wake the per-step car hook if Physics has remained OFF since boot.
+    if (gen == 0u && on == 0u)
+        return;
+
+    wpf32(P + 0x348, spring);
+    wpf32(P + 0x34C, arb);
+    wpf32(P + 0x350, damper);
+    wpf32(P + 0x354, grip);
+    wpf32(P + 0x358, sidewall);
+    wp32(P + 0x340, on);
+
+    if (on != lastOn || (on != 0u && (spring != lSp || arb != lAr || damper != lDm || grip != lGr || sidewall != lSw))) {
+        ++gen;
+        wp32(P + 0x344, gen);
+        lastOn = on;
+        lSp = spring;
+        lAr = arb;
+        lDm = damper;
+        lGr = grip;
+        lSw = sidewall;
+    }
 }
 
 // [GT6 0215] RPCS3 community patches by AlexHaust for BCES01893 1.22 (public), live from the F2 menu. Everything stays as the game
@@ -984,6 +1028,12 @@ std::string settingsToJson(const Settings& s)
     w.kv("PadSteerDeadzone", s.steerDeadzone);
     w.kv("PadSteerGamma", s.steerGamma);
     w.kv("PadSteerDampMs", s.steerDampMs);
+    w.kv("PhysEnabled", s.physEnabled);
+    w.kv("PhysSpring", s.physSpring);
+    w.kv("PhysArb", s.physArb);
+    w.kv("PhysDamper", s.physDamper);
+    w.kv("PhysGrip", s.physGrip);
+    w.kv("PhysSidewall", s.physSidewall);
     w.close('}');
     w.o += "\n";
     return w.o;
@@ -1098,6 +1148,12 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         D("PadSteerDeadzone", s.steerDeadzone);       s.steerDeadzone = clampFin(s.steerDeadzone, 0.0, 25.0, 4.0);
         D("PadSteerGamma", s.steerGamma);             s.steerGamma = clampFin(s.steerGamma, 0.5, 3.0, 1.55);
         D("PadSteerDampMs", s.steerDampMs);           s.steerDampMs = clampFin(s.steerDampMs, 0.0, 120.0, 24.0);
+        B("PhysEnabled", s.physEnabled);
+        D("PhysSpring", s.physSpring);                s.physSpring = clampFin(s.physSpring, 35.0, 150.0, 81.0);
+        D("PhysArb", s.physArb);                      s.physArb = clampFin(s.physArb, 20.0, 150.0, 65.0);
+        D("PhysDamper", s.physDamper);                s.physDamper = clampFin(s.physDamper, 30.0, 150.0, 72.0);
+        D("PhysGrip", s.physGrip);                    s.physGrip = clampFin(s.physGrip, 60.0, 125.0, 90.0);
+        D("PhysSidewall", s.physSidewall);            s.physSidewall = clampFin(s.physSidewall, 45.0, 135.0, 75.0);
     }
 }
 
@@ -2126,6 +2182,7 @@ struct Engine {
                 }
             }
             cameraTick(s);
+            physicsTick(s);
             patchTick(s);
             control(now, s);
             std::vector<Command> cmds;
