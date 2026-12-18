@@ -15,6 +15,7 @@ A native Windows PC port of **Gran Turismo 6** (PlayStation 3, Polyphony Digital
 
 - **Windows 10 / 11, 64-bit PCs only.** Steam Deck, Android, macOS, iOS and Linux are not supported, and support for them is not planned.
 - **A CPU with AVX2:** Intel Core 4th generation (2013, Haswell) or newer, or AMD Ryzen or newer. On an older CPU (and many Pentium, Celeron and Atom models) the game stops with error 0xC000001D; the launcher checks this before the setup starts.
+- **Recommended for smooth 60 FPS:** An **8-core / 16-thread CPU or high-wattage APU** (e.g. Ryzen 7 8840U / Ryzen 9 5900HX or equivalent desktop CPU and above). Ultra-low-power 15W 6-core laptops (such as Ryzen 5 7430U) hit hardware power/clock limits under GT6's 8–9 concurrent threads and 6,000–15,000 draw calls — use **Max FPS (angular cars)** + **720p** + **`F2 → Frame rate: 30`** on those machines (60 FPS is not targeted below 8-core / 28W+ class).
 - **One region only: the European disc BCES01893** with its official update 1.22 (the launcher downloads it). Other regions are not supported, and support for them is not planned.
 - **Frame rate & visual quality:** Choose directly on the launcher's **Home (Game Start)** screen between maximum 60 FPS gameplay and full SmoothMesh car curves (see [Frame Rate vs. Car Curves (SmoothMesh)](#frame-rate-vs-car-curves-smoothmesh) below).
 
@@ -162,6 +163,7 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 - **Windows 10 / 11 64비트 PC 전용입니다.** Steam Deck, 안드로이드, macOS, iOS, 리눅스는 지원하지 않으며 지원할 예정도 없습니다.
 - **AVX2가 있는 CPU가 필요합니다:** 인텔 코어 4세대(2013년, Haswell) 이후 또는 AMD 라이젠 이후. 그보다 오래된 CPU(그리고 펜티엄 · 셀러론 · 아톰의 많은 모델)에서는 게임이 0xC000001D 오류로 멈춥니다. 런처가 설치를 시작하기 전에 확인합니다.
+- **쾌적한 60 FPS 권장 사양:** **8코어 16스레드 이상 데스크톱 CPU 또는 고전력 APU** (예: Ryzen 7 8840U / Ryzen 9 5900HX 동급 이상). 15W 6코어 이하 초저전력 사무용 노트북(예: Ryzen 5 7430U)은 GT6의 동시 8~9스레드 및 6,000~15,000 드로우콜 부하에서 하드웨어 전력·클럭 한계에 걸리므로 **`최대 프레임 (각진 차체)` + 720p + `F2 → 프레임 레이트 30`** 설정을 권장합니다(15W 6코어 이하에서의 60 FPS는 지원 목표 밖입니다).
 - **한 지역판만 지원합니다: 유럽판 디스크 BCES01893**과 공식 업데이트 1.22(런처가 받아 줍니다). 다른 지역판은 지원하지 않으며 지원할 예정도 없습니다.
 - **프레임과 그래픽(차량 곡면) 선택:** 런처 **홈(게임 시작) 화면**에서 60 FPS 최우선 모드와 최고 곡면 모드를 클릭 한 번으로 골라 플레이할 수 있습니다(아래 [프레임 vs 차량 곡면 (SmoothMesh) 모드 안내](#프레임-vs-차량-곡면-smoothmesh-모드-안내) 참고).
 
