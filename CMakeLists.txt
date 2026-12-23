@@ -591,7 +591,9 @@ function(gt6_stage_owner_trace_ppu_0190 input output expected_sha kind result)
         return()
     endif()
     file(SHA256 "${input}" digest)
-    if(NOT digest STREQUAL "${expected_sha}")
+    string(REPLACE "," ";" _expected_list "${expected_sha}")
+    list(FIND _expected_list "${digest}" _sha_match)
+    if(_sha_match LESS 0)
         return()
     endif()
     file(READ "${input}" body)
@@ -657,8 +659,8 @@ include("${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/arena_0207.cmake")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RECOMP_DIR}/ppu_recomp_058.cpp")
 set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${RECOMP_DIR}/ppu_recomp_057.cpp")
 foreach(_spec IN ITEMS
-    "011|ppu_recomp_011.cpp|2ec14483c9c5bbd8d1549f2f7df38598558d8d4728a6915740b0bbafdc2c959e"
-    "026|ppu_recomp_026.cpp|4cc54af508764d2b4f01bf11aa5cde09dc463359af67904e5878b297c4828c20"
+    "011|ppu_recomp_011.cpp|2ec14483c9c5bbd8d1549f2f7df38598558d8d4728a6915740b0bbafdc2c959e,30eb19586fe5419a9482b7679bd12e570be8008a0d808186c0b8b11d5a9411f3"
+    "026|ppu_recomp_026.cpp|4cc54af508764d2b4f01bf11aa5cde09dc463359af67904e5878b297c4828c20,cf3d0638e668169be5abc796c987230caa7b67800dd82985992a89ed5ed8ae61"
     "036|ppu_recomp_036.cpp|f42f182a59c4a7ce76dc3247ddd4133e71c90cddcdc4d8592ae7bb7830cdcc00")
     string(REPLACE "|" ";" _parts "${_spec}")
     list(GET _parts 0 _kind)
