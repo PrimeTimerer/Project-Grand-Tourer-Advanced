@@ -20,12 +20,16 @@
  * Env switches:
  *   GT6_MOUSE_POINTER=0      force-disable PC mouse menu pointer
  *   GT6_MOUSE_HIDE_CURSOR=0  keep the Windows arrow cursor visible over the game
+ *   GT6_MOUSE_FOCUS_0198=0   restore fixed-duration direction taps after focus arrives
+ *   GT6_MOUSE_PAD_ARBITRATION=1  yield to real pad buttons before arming mouse navigation
+ *   GT6_MOUSE_REPORT_0198=0     restore legacy synthesized pad packets
  *   GT6_MOUSE_POINTER_DBG=1  log state transitions and D-pad taps to stderr
  */
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
 #endif
 #include "gt6_mouse.h"
+#include "gt6_mouse_focus_0198.h"
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -110,6 +114,11 @@ bool probe_rw(uint32_t a, uint32_t n) {
 int env_int(const char* name, int def) {
     const char* e = getenv(name);
     return (e && *e) ? atoi(e) : def;
+}
+
+bool mouse_pad_arbitration_on() {
+    static const bool enabled = env_int("GT6_MOUSE_PAD_ARBITRATION", 0) != 0;
+    return enabled;
 }
 
 struct Rect { float x0, y0, x1, y1; };
@@ -333,9 +342,11 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
 
     /* Any physical controller or keyboard button hands the arrow back to the focused widget. */
     const uint32_t phys = g_phys_btns.load(std::memory_order_relaxed);
-    if (s_p.mouse && (phys & 0xFFFFu)) {
-        if (dbg) fprintf(stderr, "[gt6-mouse] %llu pad %04X -> back to focus\n", now, phys & 0xFFFFu);
-        give_back(true);
+    if (gt6_mouse_focus::physical_controls_focus(mouse_pad_arbitration_on(), s_p.mouse, phys)) {
+        if (s_p.mouse) {
+            if (dbg) fprintf(stderr, "[gt6-mouse] %llu pad %04X -> back to focus\n", now, phys & 0xFFFFu);
+            give_back(true);
+        }
         return;
     }
 
@@ -381,7 +392,19 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
     if (l_down) s_p.click_until = now + 1000;
 
     if (s_p.tap) {
-        if (now < s_p.tap_release) return;
+        if (now < s_p.tap_release) {
+            /* A new focused widget already contains the cursor. Do not send a
+             * second direction report into that widget. Keep the original
+             * settle window, click buttons and explicit step-back intact. */
+            static const bool stop_at_focus = env_int("GT6_MOUSE_FOCUS_0198", 1) != 0;
+            if (stop_at_focus && !s_p.returning && (s_p.tap & (kLeft | kRight | kUp | kDown)) &&
+                rect_valid(r) && !rect_same(r, s_p.tap_from) && want_dir(r, ux, uy, 0.f) == 0 &&
+                g_inject.load(std::memory_order_acquire) == s_p.tap) {
+                set_inject_bits(0u);
+                if (dbg) fprintf(stderr, "[gt6-mouse] %llu arrived dir %d -> release\n", now, s_p.last_dir);
+            }
+            return;
+        }
         set_inject_bits(0u);
         if (now < s_p.tap_settle) return;
         const uint32_t was = s_p.tap;
@@ -393,6 +416,14 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
             return;
         }
         const Rect r2 = read_rect(p);
+        // A transient empty widget has no direction or distance. An invalid
+        // box must not turn a completed tap into an opposite pad injection.
+        static const bool valid_settle = env_int("GT6_MOUSE_SETTLE_0198", 1) != 0;
+        if (valid_settle && !rect_valid(r2)) {
+            s_p.returning = false;
+            s_p.blocked = 0;
+            return;
+        }
         if (rect_same(r2, s_p.tap_from)) {
             s_p.blocked |= s_p.returning ? 0xFu : dir_bit(s_p.last_dir);
             s_p.returning = false;
@@ -473,34 +504,51 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
 }
 
 extern "C" void gt6_mouse_on_pad_get(uint32_t port, int32_t rc, uint32_t buf_ea) {
-    if (port != 0u || rc != 0 || !vm_base) return;
+    if (port != 0u || !vm_base) return;
+    const bool arbitrate_pad = mouse_pad_arbitration_on();
+    if (rc != 0) {
+        if (arbitrate_pad) g_phys_btns.store(0u, std::memory_order_relaxed);
+        return;
+    }
     const ULONGLONG now = GetTickCount64();
     const uint64_t last_rc = g_last_rc_ms.load(std::memory_order_relaxed);
     const bool stale = (last_rc == 0u) || (now > last_rc + 300u);
     const bool menu_up = g_menu_open.load(std::memory_order_relaxed) != 0;
+    const bool inactive = stale || menu_up || !mouse_feature_on();
 
-    if (stale || menu_up || !mouse_feature_on()) {
+    if (inactive) {
         if (g_inject.load(std::memory_order_relaxed) != 0u)
             g_inject.store(0u, std::memory_order_release);
         if (stale && s_p.mouse) {
             s_p.mouse = false;
             cursor_hidden((HWND)g_hwnd.load(std::memory_order_relaxed), false);
         }
-        return;
+        if (!arbitrate_pad) return;
     }
 
     if (!probe_rw(buf_ea, 0x38u)) return;
     uint8_t* p = vm_base + buf_ea;
-    int32_t len = (int32_t)be32(p + 0x00u);
+    const int32_t len = (int32_t)be32(p + 0x00u);
+    static const bool preserve_report = env_int("GT6_MOUSE_REPORT_0198", 1) != 0;
+    const uint32_t mode_len = preserve_report
+        ? gt6_mouse_focus::pad_report_length(be16(p + 0x04u), be16(p + 0x06u)) : 0u;
+    const uint32_t report_len = len == 0 || len == static_cast<int32_t>(mode_len) ? mode_len : 0u;
 
+    uint32_t raw_buttons = 0u;
     if (len > 0) {
         const uint16_t b1 = be16(p + 0x06u);
         if ((b1 >> 4) == 7u) g_last_pad_type.store(b1, std::memory_order_relaxed);
         const uint32_t d1 = be16(p + 0x08u) & 0xFFu;
         const uint32_t d2 = be16(p + 0x0Au) & 0xFFu;
-        g_phys_btns.store(d1 | (d2 << 8), std::memory_order_relaxed);
-    } else {
-        g_phys_btns.store(0u, std::memory_order_relaxed);
+        raw_buttons = d1 | (d2 << 8);
+    }
+    const uint32_t physical = gt6_mouse_focus::physical_buttons(
+        arbitrate_pad, len, raw_buttons, g_phys_btns.load(std::memory_order_relaxed));
+    g_phys_btns.store(physical, std::memory_order_relaxed);
+    if (inactive) return;
+    if (arbitrate_pad && physical != 0u) {
+        set_inject_bits(0u);
+        return;
     }
 
     const uint32_t inj = g_inject.load(std::memory_order_acquire);
@@ -508,7 +556,9 @@ extern "C" void gt6_mouse_on_pad_get(uint32_t port, int32_t rc, uint32_t buf_ea)
         const uint32_t rel = g_release_pulses.load(std::memory_order_acquire);
         if (rel > 0u) {
             g_release_pulses.store(rel - 1u, std::memory_order_release);
-            if (len <= 0) {
+            if (len == 0 && report_len != 0u) {
+                wbe32(p + 0x00u, report_len);
+            } else if (len <= 0) {
                 wbe32(p + 0x00u, 24u);
                 wbe16(p + 0x04u, 0u);
                 wbe16(p + 0x06u, g_last_pad_type.load(std::memory_order_relaxed));
@@ -524,7 +574,9 @@ extern "C" void gt6_mouse_on_pad_get(uint32_t port, int32_t rc, uint32_t buf_ea)
         return;
     }
 
-    if (len <= 0) {
+    if (len == 0 && report_len != 0u) {
+        wbe32(p + 0x00u, report_len);
+    } else if (len <= 0) {
         wbe32(p + 0x00u, 24u);
         wbe16(p + 0x04u, 0u);
         wbe16(p + 0x06u, g_last_pad_type.load(std::memory_order_relaxed));
@@ -536,16 +588,22 @@ extern "C" void gt6_mouse_on_pad_get(uint32_t port, int32_t rc, uint32_t buf_ea)
         wbe16(p + 0x12u, 128u);
         memset(p + 0x14u, 0, 24);
     }
-    const uint16_t d1 = (uint16_t)(be16(p + 0x08u) | (inj & 0xFFu));
-    const uint16_t d2 = (uint16_t)(be16(p + 0x0Au) | ((inj >> 8) & 0xFFu));
+    const uint16_t raw_d1 = be16(p + 0x08u);
+    const uint16_t raw_d2 = be16(p + 0x0Au);
+    const uint16_t d1 = (uint16_t)(raw_d1 | (inj & 0xFFu));
+    const uint16_t d2 = (uint16_t)(raw_d2 | ((inj >> 8) & 0xFFu));
     wbe16(p + 0x08u, d1);
     wbe16(p + 0x0Au, d2);
 
+    /* The default report has no pressure channels. */
+    if (report_len == 8u) return;
     /* Fill matching pressure-sensitive channels (GT6 uses press mode). */
-    if (inj & kRight)  wbe16(p + 0x14u, 255u);
-    if (inj & kLeft)   wbe16(p + 0x16u, 255u);
-    if (inj & kUp)     wbe16(p + 0x18u, 255u);
-    if (inj & kDown)   wbe16(p + 0x1Au, 255u);
-    if (inj & kCircle) wbe16(p + 0x1Eu, 255u);
-    if (inj & kCross)  wbe16(p + 0x20u, 255u);
+    const uint32_t real_buttons = (raw_d1 & 0xFFu) | ((raw_d2 & 0xFFu) << 8);
+    const uint32_t synth_pressure = report_len != 0u ? inj & ~real_buttons : inj;
+    if (synth_pressure & kRight)  wbe16(p + 0x14u, 255u);
+    if (synth_pressure & kLeft)   wbe16(p + 0x16u, 255u);
+    if (synth_pressure & kUp)     wbe16(p + 0x18u, 255u);
+    if (synth_pressure & kDown)   wbe16(p + 0x1Au, 255u);
+    if (synth_pressure & kCircle) wbe16(p + 0x1Eu, 255u);
+    if (synth_pressure & kCross)  wbe16(p + 0x20u, 255u);
 }

@@ -1,0 +1,1434 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -3112,7 +3112,9 @@
+     if (flags < 0) {
+         const char* enable = getenv("GCM_BLOCKED_WRITE_KICK");
+         const char* log = getenv("GCM_BLOCKED_WRITE_KICK_LOG");
+-        flags = ((!enable || *enable != '0') ? 1 : 0) | ((log && *log == '1') ? 2 : 0);
++        const char* quick = getenv("GCM_PUT_MATCH_0197");
++        flags = ((!enable || *enable != '0') ? 1 : 0) | ((log && *log == '1') ? 2 : 0)
++              | ((!quick || strcmp(quick, "0")) ? 4 : 0);
+         atomic_store_explicit(&cached, flags, memory_order_relaxed);
+     }
+     return ((unsigned)flags & ~1u) | (ps3_ab_on(PS3_AB_GCM_BWW, flags & 1) ? 1u : 0u);
+@@ -3159,11 +3161,15 @@
+ static void gcm_blocked_write_notify(u32 ea, u32 size)
+ {
+     /* No policy lookup, A/B evaluation or RMW on the unarmed path. */
+-    if (!(atomic_load_explicit(&s_gcm_blocked_write.generation, memory_order_relaxed) & 1u)) return;
+-    if (!(gcm_blocked_write_flags() & 1u)) return;
++    const uint64_t generation = atomic_load_explicit(&s_gcm_blocked_write.generation, memory_order_acquire);
++    if (!(generation & 1u)) return;
++    const unsigned flags = gcm_blocked_write_flags();
++    if (!(flags & 1u)) return;
+     gcm_blocked_write_ticket claimed = {0};
+-    const unsigned kind = gcm_bww_written_id(&s_gcm_blocked_write, ea, size,
+-                                             s_w2_wait ? &claimed : NULL);
++    const unsigned kind = (flags & 4u)
++        ? gcm_bww_match197(&s_gcm_blocked_write, generation, ea, size, s_w2_wait ? &claimed : NULL)
++        : gcm_bww_written_id(&s_gcm_blocked_write, ea, size, s_w2_wait ? &claimed : NULL);
++    if (!kind) return;
+     enum gcm_put_evidence196 evidence = GCM_PUT_UNKNOWN196;
+     if (claimed.generation) {
+         uint64_t prev = atomic_load_explicit(&s_w2_put_generation, memory_order_relaxed);
+diff --git a/libs/video/gcm_blocked_write_watch.h b/libs/video/gcm_blocked_write_watch.h
+--- a/libs/video/gcm_blocked_write_watch.h
++++ b/libs/video/gcm_blocked_write_watch.h
+@@ -81,6 +81,26 @@
+     if (claimed) *claimed = ticket;
+     return ticket.kind;
+ }
++/* The caller acquired generation after write visibility. A disjoint PUT
++ * does not require a value, kind or second generation load. The exact CAS
++ * also validates all overlapping fields: a newer release-store to any
++ * field follows disarm and therefore cannot pass the old generation CAS.
++ * A newly armed word is always rechecked by the FIFO owner. */
++static inline unsigned gcm_bww_match197(gcm_blocked_write_watch* watch, uint64_t generation,
++                                        uint32_t address, uint32_t size, gcm_blocked_write_ticket* claimed)
++{
++    if (!(generation & 1u) || !size) return 0;
++    const uint32_t word = atomic_load_explicit(&watch->address, memory_order_acquire);
++    if ((uint64_t)address >= (uint64_t)word + 4u || (uint64_t)address + size <= word) return 0;
++    gcm_blocked_write_ticket t;
++    t.generation = generation; t.address = word;
++    t.kind = atomic_load_explicit(&watch->kind, memory_order_acquire);
++    t.value = claimed ? atomic_load_explicit(&watch->value, memory_order_acquire) : 0u;
++    if (!gcm_bww_claim(watch, &t)) return 0;
++    if (claimed) *claimed = t;
++    return t.kind;
++}
++
+ static inline unsigned gcm_bww_written(gcm_blocked_write_watch* watch,
+                                       uint32_t address, uint32_t size)
+ {
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2059,8 +2059,10 @@
+     }
+     return mode;
+ }
++static void ld_delta_log197(u64 present);
+ static void ld_detail_flush192(u64 present)
+ {
++    ld_delta_log197(present);
+     ld_detail192* d = &g_detail192;
+     fprintf(stderr, "[rsx192] present=%llu slab_span=%llu visited=%llu "
+             "dynamic=%llu ordinary=%llu zeta=%llu colour=%llu miss=%llu",
+@@ -25738,6 +25740,7 @@
+ }
+ 
+ #include "rsx_pull_reuse_0196.h"
++#include "rsx_pull_delta_0197.h"
+ 
+ static u32 ld_vertex_cb(const float xf[8])
+ {
+@@ -25962,6 +25965,7 @@
+     int vs_on = 0, vertex_pull = 0;
+     int pull_vb_direct = 0, direct_vb_written = 0;
+     ld_pull_entry* pulled = NULL;
++    ld_delta_draw197 delta197 = {0};
+     int reused = 0;
+     rsx_vertex_pull_plan pull_plan;
+     ID3D12PipelineState* pull_pso = NULL;
+@@ -25995,11 +25999,16 @@
+                 pull_pso = get_pso_ex(&used_layout, 1, 1, 0);
+                 LD_SX_MARK(sx_on, sx_t, pso);
+                 int admitted192 = 0;
+-                if (pull_pso)
+-                    pulled = ld_pull_choose196(&pull_plan, vs.n_index, &reused, &admitted192);
+-                pull_vb_direct = pulled != NULL || ld_pull_snapshot_direct(&pull_plan, vs.n_index, pull_pso);
++                if (pull_pso && pull_plan.bytes > 32768u && ld_delta_on197() &&
++                    ld_pull_fits(pull_plan.bytes, vs.n_index) && ld_delta_try197(&pull_plan, &delta197)) {
++                    pull_vb_direct = admitted192 = 1;
++                } else {
++                    if (pull_pso)
++                        pulled = ld_pull_choose196(&pull_plan, vs.n_index, &reused, &admitted192);
++                    pull_vb_direct = pulled != NULL || ld_pull_snapshot_direct(&pull_plan, vs.n_index, pull_pso);
++                }
+                 if (__builtin_expect(ld_perf190_on(), 0)) {
+-                    if (pull_vb_direct && !pulled) LD_PERF190_INC(pull_direct_uploads);
++                    if (pull_vb_direct && !pulled && !delta197.slot) LD_PERF190_INC(pull_direct_uploads);
+                     if (pull_pso && ld_detail_on192()) {
+                         const u32 bin = (pull_plan.range_count < 2 ? 0u : pull_plan.range_count == 2 ? 3u : 6u)
+                             + (pull_plan.bytes < 8192u ? 0u : pull_plan.bytes <= 32768u ? 1u : 2u);
+@@ -26007,7 +26016,8 @@
+                         g_detail192.bypass[bin] += !admitted192;
+                         g_detail192.reuse[bin] += pulled && reused;
+                         if (pulled && !reused) g_detail192.copy[bin] += pull_plan.bytes;
+-                        if (pull_vb_direct && !pulled) g_detail192.direct[bin] += pull_plan.bytes;
++                        if (delta197.slot) g_detail192.copy[bin] += delta197.written;
++                        else if (pull_vb_direct && !pulled) g_detail192.direct[bin] += pull_plan.bytes;
+                     }
+                 }
+             }
+@@ -26159,7 +26169,7 @@
+     const void* vertex_data = vs_on == 1 ? NULL : vc ? (const void*)vc->verts
+         : ld_vertex_compact_payload()
+         ? (const void*)dc.compact_verts : (const void*)dc.verts;
+-    const u64 draw_vb_bytes = vertex_pull ? (reused ? 0u : pull_plan.bytes) : (u64)uploaded_vertices * vertex_stride;
++    const u64 draw_vb_bytes = vertex_pull ? ((reused || delta197.slot) ? 0u : pull_plan.bytes) : (u64)uploaded_vertices * vertex_stride;
+     const int narrow_ib195 = vs_on && ld_ib_can_pack195(&vs, prim);
+     const u64 draw_ib_bytes = narrow_ib195 ? ld_ib_reserve195(n_tri, 1) :
+         indexed ? (u64)n_tri * sizeof(u32) : 0;
+@@ -26170,7 +26180,7 @@
+         ld_fifo188_path* c = &g_ld_fifo188.path[path];
+         ++c->groups;
+         c->ticks += ld_sx_sub0(g_ld_sx_cur.vtx_plan, start188);
+-        c->vb += draw_vb_bytes;
++        c->vb += draw_vb_bytes + delta197.written;
+         c->ib += draw_ib_bytes;
+     }
+     const u64 vb_capacity = g_ld_vb_bytes;
+@@ -27285,14 +27295,8 @@
+         vtex_table = pulled->table;
+     } else if (have_vertex_table) {
+         if (vertex_pull) {
+-            D3D12_SHADER_RESOURCE_VIEW_DESC raw = {0};
+-            raw.Format = DXGI_FORMAT_R32_TYPELESS;
+-            raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
+-            raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+-            raw.Buffer.FirstElement = (pulled ? pulled->offset : g.vb_used) / 4u;
+-            raw.Buffer.NumElements = pull_plan.bytes / 4u;
+-            raw.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+-            LDD_CreateShaderResourceView(g.vb, &raw, srv_cpu_write(SRV_VERTEX_PULL));
++            ld_pull_srv197(&delta197, pulled ? pulled->offset : g.vb_used,
++                           pull_plan.bytes, srv_cpu_write(SRV_VERTEX_PULL));
+         }
+         vtex_table = srv_table(vtex_slots);
+         if (pulled && !vtex_mask && pulled->serial == g_upload_serial) {
+@@ -27522,6 +27526,8 @@
+         : line_draw ? D3D_PRIMITIVE_TOPOLOGY_LINELIST
+                     : D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
+     packet.topo = topology;
++    /* Descriptor or render-target work may have submitted an intermediate list. */
++    if (delta197.slot) delta197.slot->retire = g.fence_value + 1u;
+     ld_draw_inputs(&packet, ls_ok, vertex_pull, fused);
+     if (g_flag_capture) ld_flag_record(prim, packet.count, sf.color_format, texture_mask, slots, gamma_views);
+     g_ls.valid = ld_ls_on();   /* every cached field now holds what the list has */
+@@ -27651,7 +27657,7 @@
+     g_ld_profile.total.legacy_vertex_upload_bytes +=
+         (u64)(prim == PRIM_TRIANGLES ? n_tri : dc.n_source_refs) *
+         VERT_STRIDE;
+-    g_ld_profile.total.vertex_upload_bytes += draw_vb_bytes;
++    g_ld_profile.total.vertex_upload_bytes += draw_vb_bytes + delta197.written;
+ #endif
+ 
+     for (u32 k = 0; k < n_surf_used; k++) {
+@@ -27706,7 +27712,7 @@
+     if (__builtin_expect(ld_perf190_on(), 0)) {
+         LD_PERF190_ADD(vb_ring_advance_bytes, draw_vb_bytes);
+         LD_PERF190_ADD(ib_ring_advance_bytes, draw_ib_bytes);
+-        if (vertex_pull) LD_PERF190_ADD(pull_committed_vb_bytes, draw_vb_bytes);
++        if (vertex_pull) LD_PERF190_ADD(pull_committed_vb_bytes, draw_vb_bytes + delta197.written);
+         /* Includes baseline hits. Count saved bytes only for issued draws. */
+         if (vertex_pull && reused && ld_detail_on192()) {
+             g_detail196.saved += pull_plan.bytes;
+@@ -31189,6 +31195,7 @@
+     }
+     free(g_flag_capture); g_flag_capture = NULL;
+     if (!g.ready) {
++        ld_delta_release197();
+         ld_vc_clear();
+         ld_fp_release();
+         rsx_live_draw_set_video_active(0);
+@@ -31209,6 +31216,8 @@
+     /* let the GPU drain, then release. (Best-effort; process teardown also
+      * reclaims.) */
+     ld_flush(LD_FLUSH_SHUTDOWN);
++    if (ld_perf190_on()) ld_delta_log197(g_ld_frames);
++    ld_delta_release197();
+     ld_vc_clear();
+     ld_up_close76();
+     ld_overlay_release();
+diff --git a/libs/video/rsx_pull_delta_0197.h b/libs/video/rsx_pull_delta_0197.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_pull_delta_0197.h
+@@ -0,0 +1,201 @@
++#ifndef RSX_PULL_DELTA_0197_H
++#define RSX_PULL_DELTA_0197_H
++#include "rsx_pull_delta_bytes_0197.h"
++
++/* Private upload arena. Neither the frame-ring cursor nor a descriptor
++ * from a previous heap is retained. The producer is the single draw owner.
++ * A fence is an ownership boundary, never a reason to stall the queue. */
++enum { LD_D197_BYTES = 128u << 10, LD_D197_SLOTS = 16u };
++typedef struct {
++    uintptr_t address[2];
++    u32 length[2], offset[2], ranges, size;
++} ld_delta_key197;
++typedef struct {
++    ld_delta_key197 key;
++    u64 retire, backoff;
++    int valid;
++} ld_delta_slot197;
++typedef struct { ld_delta_slot197* slot; u32 offset, written; } ld_delta_draw197;
++typedef struct { u64 seen, train, busy, dense, raced, full, hit, part, logical, written; } ld_delta_stats197;
++static struct {
++    ID3D12Resource* resource;
++    u8 *mapped, *shadow;
++    int failed;
++    ld_delta_slot197 slots[LD_D197_SLOTS];
++    struct { ld_delta_key197 key; u64 fence; } seen[512];
++    ld_delta_stats197 stats;
++} g_delta197;
++static int g_ld_pull_delta197 = -1;
++static inline int ld_delta_on197(void)
++{
++    if (__builtin_expect(g_ld_pull_delta197 < 0, 0)) {
++        const char* e = getenv("LD_PULL_DELTA_0197");
++        g_ld_pull_delta197 = e && !strcmp(e, "1");
++    }
++    return g_ld_pull_delta197;
++}
++/* Shared by the real descriptor staging path and the WARP readback test.
++ * The resource, byte offset and view length must change as one tuple. */
++static inline void ld_pull_srv197(const ld_delta_draw197* d, u32 ordinary, u32 bytes,
++                                  D3D12_CPU_DESCRIPTOR_HANDLE dst)
++{
++    D3D12_SHADER_RESOURCE_VIEW_DESC raw = {0};
++    raw.Format = DXGI_FORMAT_R32_TYPELESS;
++    raw.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
++    raw.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    raw.Buffer.FirstElement = (d->slot ? d->offset : ordinary) / 4u;
++    raw.Buffer.NumElements = bytes / 4u;
++    raw.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
++    LDD_CreateShaderResourceView(d->slot ? g_delta197.resource : g.vb, &raw, dst);
++}
++static void ld_delta_log197(u64 present)
++{
++    ld_delta_stats197* s = &g_delta197.stats;
++    if (!s->seen) return;
++    fprintf(stderr, "[pull197] present=%llu seen=%llu train=%llu busy=%llu dense=%llu "
++            "raced=%llu full=%llu same=%llu partial=%llu logical=%llu written=%llu\n",
++            present,s->seen,s->train,s->busy,s->dense,s->raced,s->full,s->hit,s->part,s->logical,s->written);
++    memset(s, 0, sizeof *s);
++}
++static void ld_delta_release197(void)
++{
++    ID3D12Resource* r = g_delta197.resource;
++    if (r) {
++        r->lpVtbl->Unmap(r, 0, NULL);
++        r->lpVtbl->Release(r);
++    }
++    free(g_delta197.shadow);
++    memset(&g_delta197, 0, sizeof g_delta197);
++}
++static int ld_delta_init197(void)
++{
++    if (g_delta197.resource) return 1;
++    if (g_delta197.failed || !g.dev) return 0;
++    const u32 bytes = LD_D197_BYTES * LD_D197_SLOTS;
++    D3D12_HEAP_PROPERTIES hp = {0}; hp.Type = D3D12_HEAP_TYPE_UPLOAD;
++    D3D12_RESOURCE_DESC bd = {0};
++    bd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER; bd.Width = bytes;
++    bd.Height = bd.DepthOrArraySize = bd.MipLevels = 1;
++    bd.SampleDesc.Count = 1; bd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    D3D12_RANGE rr = {0,0};
++    ID3D12Resource* r = NULL;
++    void* mapped = NULL;
++    u8* shadow = (u8*)malloc(bytes);
++    if (!shadow || FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp,
++            D3D12_HEAP_FLAG_NONE, &bd, D3D12_RESOURCE_STATE_GENERIC_READ, NULL,
++            &IID_ID3D12Resource, (void**)&r)) || !r ||
++            FAILED(r->lpVtbl->Map(r, 0, &rr, &mapped)) || !mapped) {
++        if (r) r->lpVtbl->Release(r);
++        free(shadow); g_delta197.failed = 1; return 0;
++    }
++    g_delta197.shadow = shadow; g_delta197.resource = r; g_delta197.mapped = (u8*)mapped;
++    return 1;
++}
++
++/* Layout equality includes all range offsets and lengths. Padding is
++ * canonical zero. A leased slot can only be rebound after a full proof
++ * against the WB shadow. No path performs a CPU read of upload memory. */
++static inline int ld_delta_same197(const rsx_vertex_pull_plan* p, const u8* wb)
++{
++    if (memcmp(wb, p->attr, sizeof p->attr)) return 0;
++    for (u32 i = 0; i < p->range_count; ++i)
++        if (!ld_pull_same196(wb + p->ranges[i].offset, p->ranges[i].source, p->ranges[i].bytes))
++            return 0;
++    return 1;
++}
++static inline int ld_delta_key_make197(const rsx_vertex_pull_plan* p, ld_delta_key197* k, u32* hash)
++{
++    if (!p || p->bytes <= 32768u || p->bytes > LD_D197_BYTES || (p->bytes & 3u) ||
++        !p->range_count || p->range_count > 2u || p->ranges[0].offset != sizeof p->attr) return 0;
++    u32 prev = (u32)sizeof p->attr, h = p->bytes;
++    k->size = p->bytes; k->ranges = p->range_count;
++    for (u32 i = 0; i < p->range_count; ++i) {
++        const rsx_vertex_pull_range* r = &p->ranges[i];
++        if (!r->source || !ld_pull_range196(r, p->bytes) || r->offset < prev) return 0;
++        k->address[i] = (uintptr_t)r->source; k->length[i] = r->bytes; k->offset[i] = r->offset;
++        h = (h ^ (u32)(k->address[i] >> 4) ^ r->bytes) * 2654435761u;
++        prev = r->offset + r->bytes;
++    }
++    *hash = h ^ (h >> 16);
++    return 1;
++}
++
++static inline int ld_delta_churn197(const rsx_vertex_pull_plan* p,const u8* wb)
++{
++    /* Only a veto: at least four changed 16-byte samples suggest a full
++     * rewrite. Scores never authorize reuse or skip exact validation. */
++    const rsx_vertex_pull_range* r = p->ranges;
++    if (p->range_count == 2u && r[1].bytes > r->bytes) ++r;
++    if (r->bytes < 4096u) return 0;
++    const u32 step = (r->bytes - 16u) >> 2;
++    u32 changed = 0;
++    for (u32 i = 0; i < 5u; ++i)
++        changed += memcmp(r->source + step*i,wb + r->offset + step*i,16u) != 0;
++    return changed >= 4u;
++}
++
++/* Completed is a snapshot from this resource's queue. The open list
++ * retires at submitted+1. An interrupted snapshot is never published. */
++static int ld_delta_stage197(const rsx_vertex_pull_plan* p, ld_delta_draw197* draw,
++    const ld_delta_key197* key, u32 hash, u64 submitted, u64 completed, u64 seq)
++{
++    if (completed > submitted || submitted >= UINT64_MAX - 8u || (seq & 1u)) return 0;
++    ld_delta_stats197* st = &g_delta197.stats;
++    const u32 base = (hash & (LD_D197_SLOTS / 2u - 1u)) * 2u;
++    ld_delta_slot197* slot = NULL;
++    int same = 0;
++    for (u32 i = base; i < base + 2; ++i) {
++        ld_delta_slot197* s = &g_delta197.slots[i];
++        if (s->valid && !memcmp(&s->key,key,sizeof *key)) { slot = s; same = 1; break; }
++        if (s->retire <= completed && (!slot || !s->valid || s->retire < slot->retire)) slot = s;
++    }
++    if (!slot) { ++st->busy; return 0; }
++    if (same && slot->backoff > submitted) { ++st->dense; return 0; }
++    const u32 offset = (u32)(slot - g_delta197.slots) * LD_D197_BYTES;
++    u8* wb = g_delta197.shadow + offset;
++    u32 written = 0;
++    const int leased = slot->retire > completed;
++    if (same && ld_delta_churn197(p,wb)) {
++        slot->backoff = submitted + 8u;
++        ++st->dense;
++        return 0;
++    }
++    if (leased) {
++        if (!same || !ld_delta_same197(p, wb)) { ++st->busy; return 0; }
++    } else if (!ld_delta_bytes197(p, wb, g_delta197.mapped + offset, LD_D197_BYTES, same, &written)) return 0;
++    __atomic_thread_fence(__ATOMIC_ACQUIRE);
++    if (seq != __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE)) {
++        if (!leased) slot->valid = 0;
++        ++st->raced; return 0;
++    }
++    slot->valid = 1; slot->key = *key; slot->retire = submitted + 1u;
++    slot->backoff = same && written > p->bytes / 2u ? submitted + 8u : 0;
++    draw->slot = slot; draw->offset = offset; draw->written = written;
++    st->logical += p->bytes; st->written += written;
++    if (!written) ++st->hit;
++    else if (written == p->bytes) ++st->full;
++    else ++st->part;
++    return 1;
++}
++static inline int ld_delta_admit197(const rsx_vertex_pull_plan* p, ld_delta_key197* key,
++                                   u32* hash, u64 submitted)
++{
++    if (!ld_delta_key_make197(p,key,hash)) return 0;
++    ++g_delta197.stats.seen;
++    /* Train across submission boundaries, not repeated passes of one draw. */
++    const u32 i = *hash & 511u;
++    if (memcmp(&g_delta197.seen[i].key,key,sizeof *key)) {
++        g_delta197.seen[i].key = *key; g_delta197.seen[i].fence = submitted;
++        ++g_delta197.stats.train; return 0;
++    }
++    return g_delta197.seen[i].fence != submitted;
++}
++static int ld_delta_try197(const rsx_vertex_pull_plan* p, ld_delta_draw197* draw)
++{
++    if (!ld_delta_on197() || !g.fence || !vm_base || !draw) return 0;
++    ld_delta_key197 key = {0}; u32 hash;
++    if (!ld_delta_admit197(p,&key,&hash,g.fence_value) || !ld_delta_init197()) return 0;
++    return ld_delta_stage197(p, draw, &key, hash, g.fence_value,
++        g.fence->lpVtbl->GetCompletedValue(g.fence), __atomic_load_n(&g_ww_seq,__ATOMIC_ACQUIRE));
++}
++#endif
+diff --git a/libs/video/rsx_pull_delta_bytes_0197.h b/libs/video/rsx_pull_delta_bytes_0197.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_pull_delta_bytes_0197.h
+@@ -0,0 +1,128 @@
++#ifndef PS3RECOMP_RSX_PULL_DELTA_BYTES_0197_H
++#define PS3RECOMP_RSX_PULL_DELTA_BYTES_0197_H
++
++#if defined(__AVX2__) || defined(__SSE2__) || defined(_M_X64)
++#include <immintrin.h>
++#endif
++
++/* All checked intervals are nonempty and have representable endpoints. */
++static inline int ld_delta_overlap197(uintptr_t a, u32 an, uintptr_t b, u32 bn)
++{
++    return a < b + bn && b < a + an;
++}
++
++/* A null source denotes padding. Only WB is read to compare with the
++ * captured bytes. Both destinations receive the same captured values. */
++static inline u32 ld_delta_span197(const u8* src, u8* wb, u8* wc, u32 bytes, int valid)
++{
++    u32 written = 0, off = 0;
++#if defined(__AVX2__)
++    for (; bytes - off >= 64u; off += 64u) {
++        const __m256i a = src ? _mm256_loadu_si256((const __m256i*)(src + off)) : _mm256_setzero_si256();
++        const __m256i b = src ? _mm256_loadu_si256((const __m256i*)(src + off + 32u)) : _mm256_setzero_si256();
++        if (valid) {
++            const __m256i x = _mm256_xor_si256(a, _mm256_loadu_si256((const __m256i*)(wb + off)));
++            const __m256i y = _mm256_xor_si256(b, _mm256_loadu_si256((const __m256i*)(wb + off + 32u)));
++            const __m256i diff = _mm256_or_si256(x, y);
++            if (_mm256_testz_si256(diff, diff)) continue;
++        }
++        _mm256_storeu_si256((__m256i*)(wb + off), a);
++        _mm256_storeu_si256((__m256i*)(wb + off + 32u), b);
++        _mm256_storeu_si256((__m256i*)(wc + off), a);
++        _mm256_storeu_si256((__m256i*)(wc + off + 32u), b);
++        written += 64u;
++    }
++#elif defined(__SSE2__) || defined(_M_X64)
++    for (; bytes - off >= 64u; off += 64u) {
++        const __m128i a = src ? _mm_loadu_si128((const __m128i*)(src + off)) : _mm_setzero_si128();
++        const __m128i b = src ? _mm_loadu_si128((const __m128i*)(src + off + 16u)) : _mm_setzero_si128();
++        const __m128i c = src ? _mm_loadu_si128((const __m128i*)(src + off + 32u)) : _mm_setzero_si128();
++        const __m128i d = src ? _mm_loadu_si128((const __m128i*)(src + off + 48u)) : _mm_setzero_si128();
++        if (valid) {
++            const __m128i x = _mm_xor_si128(a, _mm_loadu_si128((const __m128i*)(wb + off)));
++            const __m128i y = _mm_xor_si128(b, _mm_loadu_si128((const __m128i*)(wb + off + 16u)));
++            const __m128i z = _mm_xor_si128(c, _mm_loadu_si128((const __m128i*)(wb + off + 32u)));
++            const __m128i w = _mm_xor_si128(d, _mm_loadu_si128((const __m128i*)(wb + off + 48u)));
++            const __m128i diff = _mm_or_si128(_mm_or_si128(x, y), _mm_or_si128(z, w));
++            if (_mm_movemask_epi8(_mm_cmpeq_epi8(diff, _mm_setzero_si128())) == 0xffff) continue;
++        }
++        _mm_storeu_si128((__m128i*)(wb + off), a);
++        _mm_storeu_si128((__m128i*)(wb + off + 16u), b);
++        _mm_storeu_si128((__m128i*)(wb + off + 32u), c);
++        _mm_storeu_si128((__m128i*)(wb + off + 48u), d);
++        _mm_storeu_si128((__m128i*)(wc + off), a);
++        _mm_storeu_si128((__m128i*)(wc + off + 16u), b);
++        _mm_storeu_si128((__m128i*)(wc + off + 32u), c);
++        _mm_storeu_si128((__m128i*)(wc + off + 48u), d);
++        written += 64u;
++    }
++#endif
++    for (; bytes - off >= (u32)sizeof(u64); off += (u32)sizeof(u64)) {
++        u64 value = 0;
++        if (src) memcpy(&value, src + off, sizeof value);
++        if (valid) {
++            u64 old;
++            memcpy(&old, wb + off, sizeof old);
++            if (old == value) continue;
++        }
++        memcpy(wb + off, &value, sizeof value);
++        memcpy(wc + off, &value, sizeof value);
++        written += (u32)sizeof value;
++    }
++    for (; off < bytes; ++off) {
++        const u8 value = src ? src[off] : (u8)0;
++        if (valid && wb[off] == value) continue;
++        wb[off] = value;
++        wc[off] = value;
++        ++written;
++    }
++    return written;
++}
++
++/* A valid shadow represents the exact contents of this WC allocation.
++ * The caller owns the allocation and must prove that writes are fence-safe.
++ * Reject an invalid plan before writing either destination or the count. */
++static inline int ld_delta_bytes197(const rsx_vertex_pull_plan* p, u8* wb, u8* wc,
++                                   u32 capacity, int valid, u32* written)
++{
++    if (!p || !wb || !wc || !written || !p->range_count || p->range_count > 16u ||
++        p->bytes < sizeof p->attr || p->bytes > capacity || p->ranges[0].offset != sizeof p->attr)
++        return 0;
++    const uintptr_t a = (uintptr_t)wb, b = (uintptr_t)wc, plan = (uintptr_t)p;
++    const uintptr_t out = (uintptr_t)written;
++    if (a > UINTPTR_MAX - p->bytes || b > UINTPTR_MAX - p->bytes ||
++        plan > UINTPTR_MAX - sizeof *p || out > UINTPTR_MAX - sizeof *written ||
++        ld_delta_overlap197(a, p->bytes, b, p->bytes) ||
++        ld_delta_overlap197(a, p->bytes, plan, (u32)sizeof *p) ||
++        ld_delta_overlap197(b, p->bytes, plan, (u32)sizeof *p) ||
++        ld_delta_overlap197(a, p->bytes, out, (u32)sizeof *written) ||
++        ld_delta_overlap197(b, p->bytes, out, (u32)sizeof *written) ||
++        ld_delta_overlap197(plan, (u32)sizeof *p, out, (u32)sizeof *written)) return 0;
++
++    u32 prev = (u32)sizeof p->attr;
++    for (u32 i = 0; i < p->range_count; ++i) {
++        const rsx_vertex_pull_range* r = p->ranges + i;
++        const uintptr_t src = (uintptr_t)r->source;
++        if (!src || !r->bytes || r->offset < prev || r->offset > p->bytes ||
++            r->bytes > p->bytes - r->offset || src > UINTPTR_MAX - r->bytes ||
++            ld_delta_overlap197(a, p->bytes, src, r->bytes) ||
++            ld_delta_overlap197(b, p->bytes, src, r->bytes) ||
++            ld_delta_overlap197(out, (u32)sizeof *written, src, r->bytes)) return 0;
++        prev = r->offset + r->bytes;
++    }
++
++    const u32 metadata = (u32)sizeof p->attr;
++    u32 count = ld_delta_span197((const u8*)p->attr, wb, wc, metadata, valid);
++    prev = metadata;
++    for (u32 i = 0; i < p->range_count; ++i) {
++        const rsx_vertex_pull_range* r = p->ranges + i;
++        count += ld_delta_span197(NULL, wb + prev, wc + prev, r->offset - prev, valid);
++        count += ld_delta_span197(r->source, wb + r->offset, wc + r->offset, r->bytes, valid);
++        prev = r->offset + r->bytes;
++    }
++    count += ld_delta_span197(NULL, wb + prev, wc + prev, p->bytes - prev, valid);
++    *written = count;
++    return 1;
++}
++
++#endif
+diff --git a/tests/test_delta_bytes_0197.h b/tests/test_delta_bytes_0197.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_delta_bytes_0197.h
+@@ -0,0 +1,253 @@
++/* Included after test_pull_copy_0196.h in live191. */
++enum { DELTA197_REGION = 64 << 10, DELTA197_GUARD = 4096, DELTA197_CAP = 132 << 10 };
++
++static u8* delta_sources197(const u8* ends[2], u32 seed)
++{
++    const u32 step = DELTA197_REGION + DELTA197_GUARD;
++    u8* base = VirtualAlloc(NULL, 2u * step, MEM_RESERVE, PAGE_NOACCESS);
++    CHECK151(base != NULL);
++    for (u32 r = 0; r < 2u; ++r) {
++        u8* start = base + r * step;
++        CHECK151(VirtualAlloc(start, DELTA197_REGION, MEM_COMMIT, PAGE_READWRITE) == start);
++        for (u32 i = 0; i < DELTA197_REGION; ++i)
++            start[i] = (u8)((i * 197u) ^ (i >> 3) ^ (seed + r * 83u));
++        ends[r] = start + DELTA197_REGION;
++    }
++    return base;
++}
++
++static u32 delta_oracle_span197(const u8* before, const u8* after, u32 bytes)
++{
++    u32 changed = 0, offset = 0;
++#if defined(__AVX2__) || defined(__SSE2__) || defined(_M_X64)
++    const u32 whole = bytes & ~63u;
++    for (; offset < whole; offset += 64u)
++        if (memcmp(before + offset, after + offset, 64u)) changed += 64u;
++#endif
++    const u32 qword = bytes & ~7u;
++    for (; offset < qword; offset += 8u)
++        if (memcmp(before + offset, after + offset, 8u)) changed += 8u;
++    for (; offset < bytes; ++offset) changed += before[offset] != after[offset];
++    return changed;
++}
++
++static u32 delta_oracle197(const rsx_vertex_pull_plan* p, const u8* before, const u8* after)
++{
++    u32 offset = 0, changed = 0;
++    for (u32 i = 0; i < p->range_count; ++i) {
++        const rsx_vertex_pull_range* r = p->ranges + i;
++        changed += delta_oracle_span197(before + offset, after + offset, r->offset - offset);
++        changed += delta_oracle_span197(before + r->offset, after + r->offset, r->bytes);
++        offset = r->offset + r->bytes;
++    }
++    return changed + delta_oracle_span197(before + offset, after + offset, p->bytes - offset);
++}
++
++static void delta_gpu_compare197(ID3D12Resource* upload, ID3D12Resource* readback, const u8* expected, u32 bytes)
++{
++    g.list->lpVtbl->CopyBufferRegion(g.list, readback, 0, upload, 0, bytes);
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    CHECK151(g.ready && !g_ldr_failures);
++    const D3D12_RANGE reads = {0, bytes}, writes = {0, 0};
++    void* mapped = NULL;
++    OK151(readback->lpVtbl->Map(readback, 0, &reads, &mapped));
++    CHECK151(!memcmp(mapped, expected, bytes));
++    readback->lpVtbl->Unmap(readback, 0, &writes);
++}
++
++static void delta_bytes_check197(void)
++{
++    const u8* ends[2];
++    u8* source = delta_sources197(ends, 197u);
++    u8* workspace = malloc(4u * (DELTA197_CAP + 64u));
++    CHECK151(workspace != NULL);
++    u8* const old = workspace;
++    u8* const expected = old + DELTA197_CAP + 64u;
++    u8* const mirror = expected + DELTA197_CAP + 64u;
++    u8* const target = mirror + DELTA197_CAP + 64u;
++    const u32 tiny[] = {1, 7, 8, 15, 16, 31, 32, 63, 64, 65, 127, 128, 129, 4095, 65535, 65536};
++    u32 seed = 197u;
++    for (u32 i = 0; i < 256u; ++i) {
++        seed = seed * 1664525u + 1013904223u;
++        const u32 n = i < 16u ? tiny[i] : 1u + (seed >> 16);
++        const u32 m = i < 16u ? tiny[15u - i] : 1u + (seed & 65535u);
++        rsx_vertex_pull_plan p;
++        copy_plan196(&p, ends[0], ends[1], n, m, i);
++        const u32 align = i & 31u;
++        u8* wb = mirror + align;
++        u8* dst = target + align + 1u;
++        memset(mirror, 0x75, DELTA197_CAP + 64u);
++        memset(target, 0xb7, DELTA197_CAP + 64u);
++        rsx_vertex_pull_snapshot(&p, old);
++        u32 written = UINT32_MAX;
++        CHECK151(ld_delta_bytes197(&p, wb, dst, DELTA197_CAP, 0, &written) && written == p.bytes);
++        CHECK151(!memcmp(wb, old, p.bytes) && !memcmp(dst, old, p.bytes));
++        CHECK151(ld_delta_bytes197(&p, wb, dst, DELTA197_CAP, 1, &written) && !written);
++        if (!i) {
++            const u32 pad = p.ranges[0].offset + p.ranges[0].bytes;
++            wb[pad] = dst[pad] = 0xffu;
++            CHECK151(ld_delta_bytes197(&p, wb, dst, DELTA197_CAP, 1, &written) && written == 1u);
++            CHECK151(!memcmp(wb, old, p.bytes) && !memcmp(dst, old, p.bytes));
++        }
++        u8* const byte = (u8*)p.ranges[1].source + m / 3u;
++        *byte ^= 0x5bu;
++        p.attr[i & 15u].fallback[1] = (float)(i + 1u);
++        rsx_vertex_pull_snapshot(&p, expected);
++        CHECK151(ld_delta_bytes197(&p, wb, dst, DELTA197_CAP, 1, &written));
++        CHECK151(written == delta_oracle197(&p, old, expected));
++        CHECK151(!memcmp(wb, expected, p.bytes) && !memcmp(dst, expected, p.bytes));
++        *byte ^= 0x5bu;
++        for (u32 k = 0; k < 16u; ++k) {
++            CHECK151(wb[p.bytes + k] == 0x75u && dst[p.bytes + k] == 0xb7u);
++            if (k < align) CHECK151(mirror[k] == 0x75u && target[k] == 0xb7u);
++        }
++    }
++
++    rsx_vertex_pull_plan good;
++    copy_plan196(&good, ends[0], ends[1], 65u, 129u, 0u);
++    memset(mirror, 0x36, good.bytes);
++    memset(target, 0x49, good.bytes);
++    for (u32 i = 0; i < 10u; ++i) {
++        rsx_vertex_pull_plan p = good;
++        u32 cap = good.bytes;
++        u8* dst = target;
++        switch (i) {
++        case 0: p.bytes = 0; break;
++        case 1: p.range_count = 0; break;
++        case 2: p.range_count = 17u; break;
++        case 3: p.ranges[0].bytes = 0; break;
++        case 4: p.ranges[1].offset = p.ranges[0].offset; break;
++        case 5: p.ranges[1].bytes = UINT32_MAX; break;
++        case 6: cap--; break;
++        case 7: dst = mirror; break;
++        case 8: p.ranges[1].source = target + 1; break;
++        case 9: p.ranges[0].offset++; break;
++        }
++        u32 written = UINT32_MAX;
++        CHECK151(!ld_delta_bytes197(&p, mirror, dst, cap, 1, &written));
++        CHECK151(written == UINT32_MAX);
++        for (u32 k = 0; k < good.bytes; ++k)
++            CHECK151(mirror[k] == 0x36u && target[k] == 0x49u);
++    }
++
++    init151(1, 1);
++    u8* wc;
++    ID3D12Resource* upload = upload151(DELTA197_CAP, &wc);
++    ID3D12Resource* readback = res151(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
++        DELTA197_CAP, 0, 1, D3D12_RESOURCE_FLAG_NONE);
++    copy_plan196(&good, ends[0], ends[1], 60001u, 59003u, 77u);
++    for (u32 round = 0; round < 3u; ++round) {
++        if (round == 1u) ((u8*)good.ranges[0].source)[63] ^= 0x3fu;
++        rsx_vertex_pull_snapshot(&good, expected);
++        u32 written;
++        CHECK151(ld_delta_bytes197(&good, mirror, wc, DELTA197_CAP, round != 0u, &written));
++        CHECK151(written == (round == 0u ? good.bytes : round == 1u ? 64u : 0u));
++        CHECK151(!memcmp(mirror, expected, good.bytes));
++        delta_gpu_compare197(upload, readback, expected, good.bytes);
++    }
++    DROP151(readback); DROP151(upload);
++    finish151();
++    free(workspace);
++    CHECK151(VirtualFree(source, 0, MEM_RELEASE));
++    puts("DELTA197 CHECK HOST=256 INVALID=10 WARP=3 BYTE_DIFFS=0 WC_CPU_READS=0");
++}
++
++enum { DELTA197_PLANS = 8, DELTA197_ROUNDS = 49 };
++typedef struct {
++    rsx_vertex_pull_plan plans[2][DELTA197_PLANS];
++    u32 offsets[DELTA197_PLANS], bytes;
++} delta_fixture197;
++
++static __declspec(noinline) u64 delta_loop197(const delta_fixture197* fixture, u8* wb, u8* wc, int arm)
++{
++    u64 physical = 0;
++    for (u32 round = 0; round < DELTA197_ROUNDS; ++round) {
++        for (u32 i = 0; i < DELTA197_PLANS; ++i) {
++            const rsx_vertex_pull_plan* p = &fixture->plans[(round + 1u) & 1u][i];
++            const u32 off = fixture->offsets[i];
++            if (arm) {
++                u32 bytes;
++                CHECK151(ld_delta_bytes197(p, wb + off, wc + off, p->bytes, 1, &bytes));
++                physical += bytes;
++            } else {
++                /* OFF is the actual direct upload, without a WB witness. */
++                ld_pull_direct_bytes190(p, wc + off);
++                physical += p->bytes;
++            }
++        }
++    }
++    return physical;
++}
++
++static void delta_bytes_micro197(void)
++{
++    const u8* ends[2][2];
++    u8* source0 = delta_sources197(ends[0], 49u);
++    u8* source1 = delta_sources197(ends[1], 49u);
++    delta_fixture197 fixture = {0};
++    for (u32 i = 0; i < DELTA197_PLANS; ++i) {
++        fixture.offsets[i] = fixture.bytes;
++        const u32 n = 32801u + 3901u * i, m = 32717u + 3889u * i;
++        for (u32 bank = 0; bank < 2u; ++bank)
++            copy_plan196(&fixture.plans[bank][i], ends[bank][0] - 1, ends[bank][1] - 3, n, m, i);
++        fixture.bytes += fixture.plans[0][i].bytes;
++    }
++    u8* wb = malloc(fixture.bytes);
++    u8* expected[2] = {malloc(fixture.bytes), malloc(fixture.bytes)};
++    CHECK151(wb && expected[0] && expected[1]);
++    init151(1, 1);
++    u8* wc[2];
++    ID3D12Resource* upload[2] = {upload151(fixture.bytes, &wc[0]), upload151(fixture.bytes, &wc[1])};
++    ID3D12Resource* readback = res151(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
++        fixture.bytes, 0, 1, D3D12_RESOURCE_FLAG_NONE);
++    const u64 logical = (u64)fixture.bytes * DELTA197_ROUNDS;
++    const ULONGLONG deadline = GetTickCount64() + 19000u;
++    for (u32 kind = 0; kind < 4u; ++kind) {
++        for (u32 r = 0; r < 2u; ++r) {
++            const u8* original = ends[0][r] - DELTA197_REGION;
++            u8* changed = (u8*)ends[1][r] - DELTA197_REGION;
++            memcpy(changed, original, DELTA197_REGION);
++            if (kind == 1u && !r) changed[DELTA197_REGION - 7000u] ^= 1u;
++            if (kind == 2u)
++                for (u32 i = 4096u; i < DELTA197_REGION; i += 4096u) changed[i] ^= 0x5au;
++            if (kind == 3u)
++                for (u32 i = 0; i < DELTA197_REGION; ++i) changed[i] ^= 0xffu;
++        }
++        u64 changed = 0;
++        for (u32 i = 0; i < DELTA197_PLANS; ++i) {
++            const u32 off = fixture.offsets[i];
++            for (u32 bank = 0; bank < 2u; ++bank)
++                rsx_vertex_pull_snapshot(&fixture.plans[bank][i], expected[bank] + off);
++            changed += delta_oracle197(&fixture.plans[0][i], expected[0] + off, expected[1] + off);
++        }
++        if (kind == 0u) CHECK151(!changed);
++        if (kind == 1u) CHECK151(changed == 64u * DELTA197_PLANS);
++        for (u32 pair = 0; pair < 4u; ++pair) {
++            for (u32 side = 0; side < 2u; ++side) {
++                CHECK151(GetTickCount64() < deadline);
++                const u32 arm = (pair + side) & 1u;
++                memcpy(wb, expected[0], fixture.bytes);
++                memcpy(wc[arm], wb, fixture.bytes);
++                ULONG64 start, stop;
++                _mm_sfence();
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &start));
++                const u64 physical = delta_loop197(&fixture, wb, wc[arm], (int)arm);
++                _mm_sfence();
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &stop));
++                CHECK151(physical == (arm ? changed * DELTA197_ROUNDS : logical));
++                CHECK151(!memcmp(wb, expected[arm ? (DELTA197_ROUNDS & 1u) : 0], fixture.bytes));
++                delta_gpu_compare197(upload[arm], readback, expected[DELTA197_ROUNDS & 1u], fixture.bytes);
++                printf("DELTA197 KIND=%u PAIR=%u ARM=%c C=%llu LOGICAL=%llu WRITTEN=%llu\n",
++                    kind, pair, 'A' + (int)arm, stop - start, logical, physical);
++            }
++        }
++    }
++    DROP151(readback); DROP151(upload[0]); DROP151(upload[1]);
++    finish151();
++    free(expected[1]); free(expected[0]); free(wb);
++    CHECK151(VirtualFree(source1, 0, MEM_RELEASE));
++    CHECK151(VirtualFree(source0, 0, MEM_RELEASE));
++    CHECK151(GetTickCount64() < deadline);
++    puts("DELTA197 MICRO KINDS=4 PAIRS=4 BYTE_DIFFS=0 WC_CPU_READS=0");
++}
+diff --git a/tests/test_delta_slot_0197.h b/tests/test_delta_slot_0197.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_delta_slot_0197.h
+@@ -0,0 +1,141 @@
++/* Included after test_delta_bytes_0197.h in live191. */
++static void delta_pixel197(ID3D12RootSignature* root, ID3D12PipelineState* pso,
++    const D3D12_INDEX_BUFFER_VIEW* iv, const rsx_vertex_pull_plan* p, u32 x, const ld_delta_draw197* d,
++    ID3D12DescriptorHeap* heap)
++{
++    const D3D12_RECT sc = {(LONG)x, 0, (LONG)x + 1, 1};
++    const u32 constants[4] = {p->ranges[0].offset, p->ranges[0].bytes,
++                            p->ranges[1].offset, p->ranges[1].bytes};
++    LDL_SetGraphicsRootSignature(root);
++    LDL_SetPipelineState(pso);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_IASetIndexBuffer(iv);
++    LDL_RSSetScissorRects(1, &sc);
++    g.list->lpVtbl->SetGraphicsRoot32BitConstants(g.list, 1, 4, constants, 0);
++    const u32 size = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    D3D12_CPU_DESCRIPTOR_HANDLE cpu = cpu151(heap);
++    D3D12_GPU_DESCRIPTOR_HANDLE gpu = gpu151(heap);
++    cpu.ptr += size*x; gpu.ptr += size*x;
++    ld_pull_srv197(d, 0, p->bytes, cpu);
++    LDL_SetDescriptorHeaps(1,&heap);
++    LDL_SetGraphicsRootDescriptorTable(0,gpu);
++    LDL_DrawIndexedInstanced(3, 1, 0, 0, 0);
++}
++
++static void warp197(void)
++{
++    enum { W = 4, H = 1 };
++    const int old_mode = g_ld_pull_delta197;
++    const u64 old_fence_value = g.fence_value;
++    g.fence_value = 0;
++    page_setup189();
++    init151(W, H);
++
++    const u32 first = 20003u, second = 24007u;
++    u8* const a = vm_base + 3u;
++    u8* const b = vm_base + 65541u;
++    for (u32 i = 0; i < first; ++i) a[i] = (u8)((i * 167u) ^ 0x67u);
++    for (u32 i = 0; i < second; ++i) b[i] = (u8)((i * 91u) ^ 0x9bu);
++    rsx_vertex_pull_plan plan;
++    copy_plan196(&plan, a + first, b + second, first, second, 197u);
++    CHECK151(plan.bytes > 32768u && plan.bytes <= (128u << 10));
++    plan.attr[1].stride = second / 3u;
++    plan.attr[1].type = 7u;
++    plan.attr[1].size = 1u;
++
++    u8* index_bytes;
++    const u32 indices[] = {0, 1, 2};
++    ID3D12Resource* ib = upload151((u32)sizeof indices, &index_bytes);
++    memcpy(index_bytes, indices, sizeof indices);
++    const D3D12_INDEX_BUFFER_VIEW iv = {va151(ib), sizeof indices, DXGI_FORMAT_R32_UINT};
++    D3D12_ROOT_PARAMETER params[2] = {0};
++    ID3D12DescriptorHeap* heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,W,1);
++    const D3D12_DESCRIPTOR_RANGE srvs = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,19,0,0};
++    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    params[0].DescriptorTable.NumDescriptorRanges = 1;
++    params[0].DescriptorTable.pDescriptorRanges = &srvs;
++    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    params[1].Constants.Num32BitValues = 4;
++    ID3D12RootSignature* root = root151(params, 2);
++    char vs[8192];
++    const int vs_len = snprintf(vs, sizeof vs, "%s\n"
++        "cbuffer Span:register(b0){uint4 q;}"
++        "struct O{float4 p:SV_Position;nointerpolation float4 c:COLOR;};"
++        "uint edge(uint p,uint n){return vp_byte(p)|(vp_byte(p+n-1u)<<8)|(vp_byte(p+n)<<16);}"
++        "O main(uint i:SV_VertexID){O o;o.p=float4(i==2u?3:-1,i==1u?-3:1,0,1);"
++        "o.c=float4((float)edge(q.x,q.y),(float)edge(q.z,q.w),"
++        "(float)vp_byte(q.z+q.w/3u),vp_pull(1u,1u).x);return o;}", rsx_vertex_pull_hlsl);
++    CHECK151(vs_len > 0 && (size_t)vs_len < sizeof vs);
++    ID3D12PipelineState* pso = pipeline151(root, vs,
++        "float4 main(float4 p:SV_Position,nointerpolation float4 c:COLOR):SV_Target{return c;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++
++    ld_delta_draw197 off = {0}, training = {0};
++    g_ld_pull_delta197 = 0;
++    CHECK151(!ld_delta_try197(&plan, &off) && !off.slot);
++    g_ld_pull_delta197 = 1;
++    CHECK151(!ld_delta_try197(&plan, &training) && !training.slot);
++    ld_flush(LD_FLUSH_READBACK);
++    CHECK151(g.ready && g.fence_value > 0u && g.fence->lpVtbl->GetCompletedValue(g.fence) == g.fence_value);
++    attach151();
++
++    ld_delta_draw197 staged = {0}, hit = {0};
++    CHECK151(ld_delta_try197(&plan, &staged) && staged.slot && staged.written == plan.bytes);
++    CHECK151(ld_delta_try197(&plan, &hit) && hit.slot == staged.slot && hit.offset == staged.offset && !hit.written);
++    const u8 initial = b[second / 3u];
++    delta_pixel197(root, pso, &iv, &plan, 0, &staged, heap);
++    delta_pixel197(root, pso, &iv, &plan, 1, &hit, heap);
++
++    /* Hold the submitted commands behind a separate fence. The real draw
++     * fence must remain incomplete while the changed source is offered. */
++    ID3D12Fence* gate = NULL;
++    OK151(g.dev->lpVtbl->CreateFence(g.dev, 0, 0, &IID_ID3D12Fence, (void**)&gate));
++    OK151(g.list->lpVtbl->Close(g.list));
++    OK151(g.queue->lpVtbl->Wait(g.queue, gate, 1u));
++    ID3D12CommandList* lists[] = {(ID3D12CommandList*)g.list};
++    g.queue->lpVtbl->ExecuteCommandLists(g.queue, 1, lists);
++    const u64 ticket = ++g.fence_value;
++    OK151(g.queue->lpVtbl->Signal(g.queue, g.fence, ticket));
++    CHECK151(g.fence->lpVtbl->GetCompletedValue(g.fence) < ticket);
++    b[second / 3u] ^= 0x5au;
++    ld_delta_draw197 inflight = {0};
++    const int accepted_while_busy = ld_delta_try197(&plan, &inflight);
++    OK151(gate->lpVtbl->Signal(gate, 1u));
++    OK151(g.fence->lpVtbl->SetEventOnCompletion(g.fence, ticket, g.fence_event));
++    CHECK151(WaitForSingleObject(g.fence_event, 10000u) == WAIT_OBJECT_0);
++    CHECK151(g.fence->lpVtbl->GetCompletedValue(g.fence) == ticket);
++    CHECK151(!accepted_while_busy && !inflight.slot);
++    DROP151(gate);
++    OK151(g.alloc->lpVtbl->Reset(g.alloc));
++    OK151(g.list->lpVtbl->Reset(g.list, g.alloc, NULL));
++    ld_ls_invalidate();
++    attach151();
++
++    ld_delta_draw197 updated = {0}, updated_hit = {0};
++    CHECK151(ld_delta_try197(&plan, &updated) && updated.slot == staged.slot && updated.offset == staged.offset);
++#if defined(__AVX2__) || defined(__SSE2__) || defined(_M_X64)
++    CHECK151(updated.written == 64u);
++#else
++    CHECK151(updated.written == 8u);
++#endif
++    CHECK151(ld_delta_try197(&plan, &updated_hit) && updated_hit.slot == updated.slot && !updated_hit.written);
++    delta_pixel197(root, pso, &iv, &plan, 2, &updated, heap);
++    delta_pixel197(root, pso, &iv, &plan, 3, &updated_hit, heap);
++
++    float pixels[W][4];
++    pixels151(pixels);
++    for (u32 x = 0; x < W; ++x) {
++        const float value = (float)(x < 2u ? initial : b[second / 3u]);
++        const float expected[4] = {(float)((u32)a[0] | ((u32)a[first - 1u] << 8)),
++            (float)((u32)b[0] | ((u32)b[second - 1u] << 8)), value, value};
++        CHECK151(!memcmp(pixels[x], expected, sizeof expected));
++    }
++    ld_delta_release197();
++    DROP151(pso); DROP151(root); DROP151(ib); DROP151(heap);
++    finish151();
++    page_end189();
++    g.fence_value = old_fence_value;
++    g_ld_pull_delta197 = old_mode;
++    printf("WARP197 FULL=%u PARTIAL=%u INFLIGHT_REJECT=1 OFF_MISS=1 PIXEL_DIFFS=0\n",
++        staged.written, updated.written);
++}
+diff --git a/tests/test_mix_0197.h b/tests/test_mix_0197.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_mix_0197.h
+@@ -0,0 +1,290 @@
++/* Fixed 0196 work distribution, changing only 3 out of 64 shapes to
++ * recurrent addresses with interior edits. This is a sensitivity test.
++ * The historical capture contains sizes, not successive VB payloads.
++ * Synthetic completion after each 64-draw list, identical WC heaps.
++ * Real in-flight refusal and shader consumption are covered by warp197. */
++#if defined(__SSE4_1__)
++static u64 submit197;
++static void delta_begin_mix197(void)
++{
++    CHECK151(!g_delta197.resource && !g_delta197.mapped && !g_delta197.shadow);
++    g_delta197.mapped = VirtualAlloc(NULL, LD_D197_BYTES * LD_D197_SLOTS,
++        MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE);
++    g_delta197.shadow = malloc(LD_D197_BYTES * LD_D197_SLOTS);
++    CHECK151(g_delta197.shadow && g_delta197.mapped);
++}
++static void delta_reset_mix197(int mode)
++{
++    submit197 = 0;
++    memset(&g_delta197.stats,0,sizeof g_delta197.stats);
++    memset(g_delta197.seen,0,sizeof g_delta197.seen);
++    memset(g_delta197.slots,0,sizeof g_delta197.slots);
++    g_ld_pull_delta197 = mode;
++}
++static void delta_end_mix197(void)
++{
++    CHECK151(VirtualFree(g_delta197.mapped,0,MEM_RELEASE));
++    ld_delta_release197();
++    g_ld_pull_delta197 = -1;
++}
++/* Deterministic queue model. Real GPU ownership is tested separately. */
++static void gate197(void)
++{
++    if (!ld_delta_on197()) { puts("GATE197 BEFORE DELTA=0"); exit(3); }
++    mix_begin192();
++    delta_begin_mix197();
++    delta_reset_mix197(1);
++    rsx_vertex_pull_plan p;
++    copy_plan196(&p, vm_base + 40000u, NULL, 40000u, 0u, 71u);
++    ld_delta_key197 key = {0};
++    u32 h = 0;
++    const u64 seq = __atomic_load_n(&g_ww_seq,__ATOMIC_ACQUIRE);
++    CHECK151(!(seq & 1u) && !ld_delta_admit197(&p,&key,&h,0));
++    CHECK151(!ld_delta_admit197(&p,&key,&h,0) && ld_delta_admit197(&p,&key,&h,1));
++    ld_delta_draw197 a = {0}, b = {0}, miss = {0};
++    CHECK151(!ld_delta_stage197(&p,&miss,&key,h,1,UINT64_MAX,seq));
++    CHECK151(!ld_delta_stage197(&p,&miss,&key,h,1,1,seq|1u));
++    CHECK151(ld_delta_stage197(&p,&a,&key,h,1,1,seq) && a.written==p.bytes);
++    p.attr[0].stride++;
++    CHECK151(!ld_delta_stage197(&p,&miss,&key,h,1,1,seq));
++    CHECK151(ld_delta_stage197(&p,&b,&key,h,2,2,seq) && b.slot==a.slot && b.written==64u);
++    /* Even a lost generation after a completed write poisons the shadow. */
++    vm_base[3145]^=0x21;
++    CHECK151(!ld_delta_stage197(&p,&miss,&key,h,3,3,seq+2u) && !a.slot->valid);
++    CHECK151(ld_delta_stage197(&p,&a,&key,h,4,4,seq) && a.written==p.bytes);
++    for (u32 i=0;i<40000u;++i) vm_base[i]^=0xa5u;
++    CHECK151(!ld_delta_stage197(&p,&miss,&key,h,5,5,seq) && a.slot->backoff==13u);
++    CHECK151(!ld_delta_stage197(&p,&miss,&key,h,12,12,seq));
++    for (u32 i=0;i<40000u;++i) vm_base[i]^=0xa5u;
++    CHECK151(ld_delta_stage197(&p,&b,&key,h,13,13,seq) && !b.written);
++    /* Force two colliding addresses, then a third before either retires. */
++    p.ranges[0].source=vm_base+65536u;
++    u32 other;
++    CHECK151(ld_delta_key_make197(&p,&key,&other));
++    CHECK151(ld_delta_stage197(&p,&b,&key,h,13,13,seq) && a.slot!=b.slot);
++    p.ranges[0].source=vm_base+131072u;
++    CHECK151(ld_delta_key_make197(&p,&key,&other));
++    CHECK151(!ld_delta_stage197(&p,&miss,&key,h,13,13,seq) && !miss.slot);
++    CHECK151(ld_delta_stage197(&p,&b,&key,h,14,14,seq) && b.written==p.bytes);
++    CHECK151(!ld_delta_key_make197(NULL,&key,&other));
++    p.ranges[0].offset=1u;
++    CHECK151(!ld_delta_key_make197(&p,&key,&other));
++    delta_end_mix197();
++    mix_end192();
++    puts("GATE197 AFTER DELTA=1 TRAIN=PASS RACE=PASS COLLISION=PASS DENSE=PASS STALE=0");
++}
++
++static rsx_vertex_pull_plan mix_plan197(u32 frame,u32 begin,u32 i)
++{
++    if (i!=7 && i!=55 && i!=58) return mix_plan196(frame,begin,i);
++    const u32 j = i==7 ? 0 : i==55 ? 1 : 2;
++    const u32 k = frame*53u + begin/64u;
++    u8* const base = vm_base + (3u<<20) + j*LD_D197_BYTES;
++    rsx_vertex_pull_plan p;
++    const u32 n = j ? 57871u : 103999u;
++    const u32 m = j ? 57431u : 0u;
++    copy_plan196(&p,base+n,base+n+m,n,m,j);
++    base[2048u+j*256u] = (u8)(k*31u);
++    if (j) base[n+187u] = (u8)(k*17u);
++    if (j==2) for (u32 x=4096u;x<n;x+=4096u) base[x]=(u8)(k+x/1024u);
++    return p;
++}
++
++static void mix_pull197(mix194_row* result, mix194_clock* clock, u32 count, u32 frame,
++    ULONGLONG deadline)
++{
++    mix191_work* work = &result->row.work;
++    for (u32 begin = 0; begin < count; begin += 64u) {
++        CHECK151(GetTickCount64() < deadline);
++        const u32 remaining = count - begin;
++        const u32 n = remaining < 64u ? remaining : 64u;
++        u32 offsets[64u];
++        u8 resident[64u] = {0};
++        const u64 submitted = ++submit197;
++        mix194_clock start = {0};
++        if (clock) start = mix_now194();
++        ld_upload_reset();
++        g.vb_used = 0;
++        for (u32 i = 0; i < n; ++i) {
++            const rsx_vertex_pull_plan plan = mix_plan197(frame, begin, i);
++            CHECK151(ld_pull_fits(plan.bytes, 3u));
++            ld_delta_key197 key = {0}; u32 hash;
++            ld_delta_draw197 d = {0};
++            if (plan.bytes > 32768u && ld_delta_on197() &&
++                ld_delta_admit197(&plan,&key,&hash,submitted) &&
++                ld_delta_stage197(&plan,&d,&key,hash,submitted,submitted, __atomic_load_n(&g_ww_seq,__ATOMIC_ACQUIRE))) {
++                offsets[i] = d.offset;
++                resident[i] = 1;
++                work->vb += d.written;
++                work->logical += plan.bytes;
++                work->hit += d.written == 0;
++                ++work->pulls;
++                ++result->admissions;
++                continue;
++            }
++            int hit, admitted;
++            ld_pull_entry* entry = ld_pull_choose196(&plan, 3u, &hit, &admitted);
++            offsets[i] = entry ? entry->offset : g.vb_used;
++            if (!entry) {
++                ld_pull_direct_bytes190(&plan, g.vb_mapped + offsets[i]);
++                ++work->direct;
++            } else if (!hit) {
++                entry->committed = 1;
++                work->witness += plan.bytes;
++            }
++            if (!hit) {
++                g.vb_used += plan.bytes;
++                work->vb += plan.bytes;
++            }
++            work->logical += plan.bytes;
++            work->hit += (u32)hit;
++            result->admissions += (u32)admitted;
++            ++work->pulls;
++        }
++        if (clock) mix_clock194(clock, start);
++        _mm_mfence();
++
++        /* Validate every uploaded byte against the generic snapshot, after
++         * the timed section and before the ring resets. A hit may reference
++         * an earlier offset and must still give this draw's exact bytes. */
++        for (u32 i = 0; i < n; ++i) {
++            const rsx_vertex_pull_plan plan = mix_plan197(frame, begin, i);
++            static u8 expected[131072], actual[131072];
++            CHECK151(plan.bytes <= sizeof expected && !((plan.bytes | offsets[i]) & 15u));
++            rsx_vertex_pull_snapshot(&plan, expected);
++            const u8* src = (resident[i] ? g_delta197.mapped : g.vb_mapped) + offsets[i];
++            for (u32 j = 0; j < plan.bytes; j += 16u) {
++                __m128i block = _mm_stream_load_si128((__m128i*)(src + j));
++                _mm_storeu_si128((__m128i*)(actual + j), block);
++            }
++            CHECK151(!memcmp(expected, actual, plan.bytes));
++            for (u32 off = 0; off < plan.bytes; off += 256u) {
++                u64 word;
++                memcpy(&word, expected + off, sizeof word);
++                work->hash = work->hash * 1099511628211ull + word;
++            }
++            for (u32 r = 0; r < plan.range_count; ++r) {
++                const rsx_vertex_pull_range* span = &plan.ranges[r];
++                const uintptr_t low = (uintptr_t)span->source - (uintptr_t)vm_base;
++                result->pages += (u32)((low + span->bytes - 1u) / PULL190_PAGE - low / PULL190_PAGE + 1u);
++            }
++        }
++    }
++}
++
++static mix194_row mix_measure197(u32 n, u32 frame, LONGLONG hz, ULONGLONG deadline)
++{
++    mix194_row result = {0};
++    mix194_clock clock = {0};
++    mix191_work* work = &result.row.work;
++    work->hash = 1;
++    mix_pull197(&result, &clock, n * 14u / 100u, frame, deadline);
++    const mix194_clock start = mix_now194();
++    mix_tex191(work, n / 3u, frame);
++    mix_zeta192(work, n / 12u, frame);
++    for (u32 i = 0; i < n / 1500u; ++i) mix_dirty192(work, frame + i, (i & 3u) == 0);
++    mix_clock194(&clock, start);
++    CHECK151(GetTickCount64() < deadline);
++    CHECK151(work->logical >= work->vb && work->vb >= work->witness);
++    result.row.cycles = clock.cycles;
++    result.row.us = 1000000.0 * clock.ticks / hz;
++    return result;
++}
++
++static void mix_check197(void)
++{
++    mix194_row rows[2] = {0};
++    mix_begin192();
++    delta_begin_mix197();
++    g.ib_used = 0;
++    g_ld_ib_bytes = PULL190_PAGE;
++    for (int arm = 0; arm < 2; ++arm) {
++        mix_arm192(1);
++        g_ld_pull_stream194 = 1;
++        delta_reset_mix197(arm);
++        g_ld_pull_reuse196 = g_ld_pull_large196 = g_ld_pull_copy196 = 1;
++        for (u32 i = 0; i < PULL190_SPAN * PULL190_SLOTS; ++i)
++            vm_base[i] = (u8)((i * 421u) ^ (i >> 5));
++        mix_pull197(&rows[arm], NULL, 384u, 0, GetTickCount64() + 10000u);
++    }
++    mix_check191(&rows[0].row.work, &rows[1].row.work);
++    CHECK151(rows[0].pages == rows[1].pages && rows[1].row.work.vb < rows[0].row.work.vb);
++    CHECK151(g_delta197.stats.part);
++    delta_end_mix197();
++    mix_end192();
++    puts("MIX197 LAYOUT=64 CASES=768 PAYLOAD_DIFFS=0");
++}
++static void mix197(void)
++{
++    enum { STEADY = 120 };
++    const u32 levels[] = {6000u,10000u,12000u,15000u};
++    const ULONGLONG deadline = GetTickCount64() + 250000u;
++    LARGE_INTEGER freq;
++    CHECK151(QueryPerformanceFrequency(&freq) && !g.n_surfaces);
++    ib195 = malloc(IB195_CAP);
++    CHECK151(ib195 != NULL);
++    memset(ib195, 0, IB195_CAP);
++    const int enable_short = ld_pull_enabled196(1024u);
++    const int large = ld_pull_enabled196(65536u);
++    const int copy = ld_pull_switch196(&g_ld_pull_copy196, "LD_PULL_COPY_0196");
++    mix_begin192();
++    delta_begin_mix197();
++    g.ib_used = 0;
++    g_ld_ib_bytes = PULL190_PAGE;
++    for (u32 pair = 0; pair < 4; ++pair) {
++        mix194_row rows[2][STEADY];
++        u32 bytes[2][STEADY];
++        for (u32 side = 0; side < 2u; ++side) {
++            const int mode = (int)((pair + side) & 1u);
++            g_ld_mirror_index195 = g_ld_tex_span195 = g_ld_index16_195 = 1;
++            delta_reset_mix197(mode);
++            g_ld_pull_reuse196 = enable_short;
++            g_ld_pull_large196 = large;
++            g_ld_pull_copy196 = copy;
++            memset(g_ld_tex_span_table195, 0, sizeof g_ld_tex_span_table195);
++            for (u32 i = 0; i < PULL190_SPAN * PULL190_SLOTS; ++i)
++                vm_base[i] = (u8)((i * 421u) ^ (i >> 5));
++            mix_arm192(1);
++            g_ld_pull_stream194 = 1;
++            for (u32 step = 0; step <= STEADY; ++step) {
++                const u32 n = step ? levels[(step - 1u) & 3u] : 12000u;
++                CHECK151(GetTickCount64() < deadline);
++                mix194_row r = mix_measure197(n, step, freq.QuadPart, deadline);
++                mix194_clock extra = {0};
++                const u32 ib = mix_indices195(n / 8u, step, &extra);
++                mirror_seed195(64u + (step & 31u), 17u);
++                const mix194_clock t = mix_now194();
++                r.row.work.hash ^= mirror_loop195(n / 20u, step, NULL);
++                r.row.work.hash ^= tex_span_loop195(n / 4u, NULL);
++                mix_clock194(&extra, t);
++                g.n_surfaces = 0;
++                ld_mirror_bounds();
++                r.row.cycles += extra.cycles;
++                r.row.us += 1000000.0 * extra.ticks / freq.QuadPart;
++                if (!step) continue;
++                const u32 f = step - 1u;
++                bytes[mode][f] = ib;
++                rows[mode][f] = r;
++                if (side) {
++                    mix_check191(&rows[0][f].row.work, &rows[1][f].row.work);
++                    CHECK151(rows[0][f].pages == rows[1][f].pages);
++                    CHECK151(bytes[1][f] == bytes[0][f]);
++                }
++            }
++            if (mode) ld_delta_log197(pair);
++            for (u32 f = 0; f < STEADY; ++f) {
++                const mix194_row* r = &rows[mode][f];
++                printf("MIX197 PAIR=%u ARM=%c F=%u D=%u IB=%u PAGES=%u", pair, 'A' + mode,
++                    f, levels[f & 3u], bytes[mode][f], r->pages);
++                mix_print191(&r->row);
++            }
++        }
++    }
++    delta_end_mix197();
++    mix_end192();
++    free(ib195);
++    ib195 = NULL;
++    CHECK151(GetTickCount64() < deadline);
++    puts("MIX197 PAIRS=4 FRAMES=120 PAYLOAD_DIFFS=0 EXPANDED_IB_DIFFS=0 CHECKSUM_DIFFS=0");
++}
++#endif
+diff --git a/tests/test_notify_0197.c b/tests/test_notify_0197.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_notify_0197.c
+@@ -0,0 +1,187 @@
++#include <windows.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../libs/video/gcm_blocked_write_watch.h"
++
++#define CHECK197(expr) do { if (!(expr)) { \
++    fprintf(stderr, "NOTIFY197 failed at line %d: %s\n", __LINE__, #expr); abort(); \
++} } while (0)
++
++static unsigned notify197(gcm_blocked_write_watch* watch, uint32_t address, uint32_t size,
++                          gcm_blocked_write_ticket* ticket)
++{
++    const uint64_t generation = atomic_load_explicit(&watch->generation, memory_order_acquire);
++    return gcm_bww_match197(watch, generation, address, size, ticket);
++}
++
++static int ticket_eq197(const gcm_blocked_write_ticket* a, const gcm_blocked_write_ticket* b)
++{
++    return a->generation == b->generation && a->address == b->address &&
++           a->kind == b->kind && a->value == b->value;
++}
++
++static void notify_edges197(void)
++{
++    static const struct { uint32_t watch, address, size; unsigned hit; } cases[] = {
++        {100u, 100u, 0u, 0u}, {100u, 96u, 4u, 0u}, {100u, 96u, 5u, 1u},
++        {100u, 99u, 2u, 1u}, {100u, 100u, 1u, 1u}, {100u, 102u, 1u, 1u},
++        {100u, 103u, 8u, 1u}, {100u, 104u, 1u, 0u}, {100u, 90u, 32u, 1u},
++        {0, 0, 1u, 1u}, {0, UINT32_MAX, 2u, 0u}, {0, 4u, UINT32_MAX, 0u},
++        {UINT32_MAX, 0u, UINT32_MAX, 0u}, {UINT32_MAX, 1u, UINT32_MAX, 1u},
++        {UINT32_MAX, UINT32_MAX - 3u, 3u, 0u}, {UINT32_MAX, UINT32_MAX - 3u, 4u, 1u},
++        {UINT32_MAX - 1u, UINT32_MAX, 16u, 1u}, {UINT32_MAX - 7u, UINT32_MAX, 16u, 0u},
++    };
++    gcm_blocked_write_watch old = {0}, next = {0};
++    for (uint32_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
++        const uint32_t kind = 1u + (i & 1u);
++        const gcm_blocked_write_ticket a = gcm_bww_arm(&old, cases[i].watch, i + 0x42u, kind);
++        const gcm_blocked_write_ticket b = gcm_bww_arm(&next, cases[i].watch, i + 0x42u, kind);
++        CHECK197(ticket_eq197(&a, &b));
++        gcm_blocked_write_ticket observed_old = {0}, observed_next = {0};
++        const unsigned before = gcm_bww_written_id(&old, cases[i].address, cases[i].size, &observed_old);
++        const unsigned after = notify197(&next, cases[i].address, cases[i].size, &observed_next);
++        CHECK197(before == after && after == (cases[i].hit ? kind : 0u));
++        if (after) {
++            CHECK197(ticket_eq197(&observed_old, &observed_next) && ticket_eq197(&b, &observed_next));
++            CHECK197(!notify197(&next, cases[i].watch, 4u, NULL));
++        }
++        CHECK197(atomic_load_explicit(&next.generation, memory_order_relaxed) ==
++                 atomic_load_explicit(&old.generation, memory_order_relaxed));
++    }
++
++    gcm_blocked_write_ticket observed = {0};
++    gcm_bww_clear(&next);
++    const uint64_t even = atomic_load_explicit(&next.generation, memory_order_acquire);
++    const gcm_blocked_write_ticket stale = gcm_bww_arm(&next, 300u, 77u, 1u);
++    const uint64_t acquired = atomic_load_explicit(&next.generation, memory_order_acquire);
++    const gcm_blocked_write_ticket live = gcm_bww_arm(&next, 300u, 77u, 2u);
++    CHECK197(acquired == stale.generation && acquired != live.generation);
++    CHECK197(!gcm_bww_match197(&next, even, 300u, 4u, &observed));
++    CHECK197(!gcm_bww_match197(&next, acquired, 300u, 4u, &observed));
++    CHECK197(notify197(&next, 300u, 4u, &observed) == 2u && ticket_eq197(&live, &observed));
++    printf("NOTIFY197 EDGES=%u STALE_CASES=2 DIFFS=0\n", (unsigned)(sizeof cases / sizeof cases[0]));
++}
++
++enum { NOTIFY197_THREADS = 4, NOTIFY197_ROUNDS = 2048 };
++typedef struct {
++    gcm_blocked_write_watch watch;
++    atomic_uint start, sampled, rearmed, done, winners, faults;
++} notify_race197;
++
++static void notify_wait197(const atomic_uint* phase, unsigned value)
++{
++    const ULONGLONG deadline = GetTickCount64() + 5000u;
++    unsigned spins = 0;
++    while (atomic_load_explicit(phase, memory_order_acquire) < value) {
++        YieldProcessor();
++        if ((++spins & 4095u) == 0u) {
++            CHECK197(GetTickCount64() < deadline);
++            SwitchToThread();
++        }
++    }
++}
++
++static DWORD WINAPI notify_worker197(void* opaque)
++{
++    notify_race197* race = opaque;
++    for (unsigned round = 1; round <= NOTIFY197_ROUNDS; ++round) {
++        notify_wait197(&race->start, round);
++        const uint64_t old = atomic_load_explicit(&race->watch.generation, memory_order_acquire);
++        atomic_fetch_add_explicit(&race->sampled, 1u, memory_order_acq_rel);
++        notify_wait197(&race->rearmed, round);
++        if (!(old & 1u) || gcm_bww_match197(&race->watch, old, 0x1000u, 4u, NULL))
++            atomic_fetch_add_explicit(&race->faults, 1u, memory_order_relaxed);
++        gcm_blocked_write_ticket ticket = {0};
++        const unsigned hit = notify197(&race->watch, 0xfffu, 3u, &ticket);
++        if (hit) {
++            if (hit != 2u || ticket.kind != 2u || ticket.address != 0x1000u ||
++                ticket.value != round || ticket.generation != old + 2u)
++                atomic_fetch_add_explicit(&race->faults, 1u, memory_order_relaxed);
++            atomic_fetch_add_explicit(&race->winners, 1u, memory_order_relaxed);
++        }
++        atomic_fetch_add_explicit(&race->done, 1u, memory_order_acq_rel);
++    }
++    return 0;
++}
++
++static void notify_races197(void)
++{
++    notify_race197 race = {0};
++    HANDLE threads[NOTIFY197_THREADS];
++    for (unsigned i = 0; i < NOTIFY197_THREADS; ++i) {
++        threads[i] = CreateThread(NULL, 0, notify_worker197, &race, 0, NULL);
++        CHECK197(threads[i] != NULL);
++    }
++    for (unsigned round = 1; round <= NOTIFY197_ROUNDS; ++round) {
++        const unsigned all = round * NOTIFY197_THREADS;
++        atomic_store_explicit(&race.winners, 0u, memory_order_relaxed);
++        (void)gcm_bww_arm(&race.watch, 0x1000u, round ^ 0x81u, 1u);
++        atomic_store_explicit(&race.start, round, memory_order_release);
++        notify_wait197(&race.sampled, all);
++        const gcm_blocked_write_ticket live = gcm_bww_arm(&race.watch, 0x1000u, round, 2u);
++        atomic_store_explicit(&race.rearmed, round, memory_order_release);
++        notify_wait197(&race.done, all);
++        CHECK197(atomic_load_explicit(&race.winners, memory_order_relaxed) == 1u);
++        CHECK197(atomic_load_explicit(&race.watch.generation, memory_order_acquire) == (live.generation & ~UINT64_C(1)));
++        CHECK197(!atomic_load_explicit(&race.faults, memory_order_relaxed));
++    }
++    CHECK197(WaitForMultipleObjects(NOTIFY197_THREADS, threads, TRUE, 5000u) == WAIT_OBJECT_0);
++    for (unsigned i = 0; i < NOTIFY197_THREADS; ++i) CHECK197(CloseHandle(threads[i]));
++    printf("NOTIFY197 RACE_ROUNDS=%u WRITERS=%u FALSE_CLAIMS=0 LOST=0\n",
++           (unsigned)NOTIFY197_ROUNDS, (unsigned)NOTIFY197_THREADS);
++}
++
++enum { NOTIFY197_GROUPS = 32768, NOTIFY197_DISJOINT = 31 };
++/* An automatic, unescaped atomic watch lets the optimizer memoize the
++ * entire benchmark. Prove that every sample advanced the publication. */
++gcm_blocked_write_watch notify_watch197;
++static __declspec(noinline) uint64_t notify_work197(int fast, uint32_t seed)
++{
++    uint64_t claims = 0;
++    for (uint32_t i = 0; i < NOTIFY197_GROUPS; ++i) {
++        const uint32_t target = 0x10000u + ((i + seed) & 255u) * 128u;
++        (void)gcm_bww_arm(&notify_watch197, target, i, 1u);
++        for (uint32_t j = 0; j <= NOTIFY197_DISJOINT; ++j) {
++            const uint32_t address = j == NOTIFY197_DISJOINT ? target + (i & 3u) : target + 32u + j * 4u;
++            const uint64_t gen = atomic_load_explicit(&notify_watch197.generation, memory_order_acquire);
++            if (gen & 1u)
++                claims += fast ? gcm_bww_match197(&notify_watch197, gen, address, 4u, NULL) :
++                                 gcm_bww_written_id(&notify_watch197, address, 4u, NULL);
++        }
++    }
++    return claims;
++}
++
++static void notify_micro197(void)
++{
++    const ULONGLONG deadline = GetTickCount64() + 9000u;
++    for (unsigned pair = 0; pair < 4u; ++pair) {
++        for (unsigned side = 0; side < 2u; ++side) {
++            const unsigned arm = (pair + side) & 1u;
++            ULONG64 start, stop;
++            CHECK197(GetTickCount64() < deadline);
++            const uint64_t before = atomic_load_explicit(&notify_watch197.generation, memory_order_acquire);
++            CHECK197(QueryThreadCycleTime(GetCurrentThread(), &start));
++            const uint64_t claims = notify_work197((int)arm, pair * 17u);
++            CHECK197(QueryThreadCycleTime(GetCurrentThread(), &stop));
++            CHECK197(claims == NOTIFY197_GROUPS);
++            CHECK197(atomic_load_explicit(&notify_watch197.generation,memory_order_acquire) ==
++                     before + 2u * NOTIFY197_GROUPS);
++            CHECK197(stop - start > NOTIFY197_GROUPS);
++            printf("NOTIFY197 PAIR=%u ARM=%c C=%llu PUTS=%u DISJOINT=%u CLAIMS=%llu\n",
++                pair, 'A' + (int)arm, stop - start,
++                (unsigned)(NOTIFY197_GROUPS * (NOTIFY197_DISJOINT + 1)),
++                (unsigned)(NOTIFY197_GROUPS * NOTIFY197_DISJOINT), (unsigned long long)claims);
++        }
++    }
++    CHECK197(GetTickCount64() < deadline);
++}
++
++int main(int argc, char** argv)
++{
++    if (argc == 2 && !strcmp(argv[1], "--bench")) notify_micro197();
++    else if (argc == 1) { notify_edges197(); notify_races197(); }
++    else { fputs("usage: test_notify_0197 [--bench]\n", stderr); return 2; }
++    return 0;
++}

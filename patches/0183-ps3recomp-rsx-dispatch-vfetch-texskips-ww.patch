@@ -1,0 +1,984 @@
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -45,6 +45,7 @@
+ #include <string.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++#include <stdatomic.h>
+ #include "ps3emu/log_first.h"
+ 
+ #define M_DMA_COLOR1            0x018C
+@@ -71,10 +72,8 @@
+ #define M_VIEWPORT_TRANSLATE    0x0A20
+ #define M_VIEWPORT_SCALE        0x0A30
+ #define M_VP_UPLOAD_INST        0x0B80
+-#define M_VTXBUF_OFFSET         0x1680
+ #define M_VERTEX_DATA_BASE      0x1738
+ #define M_VB_ELEMENT_BASE       0x173C
+-#define M_VTXFMT                0x1740
+ #define M_VERTEX_BEGIN_END      0x1808
+ #define M_VB_VERTEX_BATCH       0x1814
+ #define M_INLINE_ARRAY          0x1818
+@@ -87,7 +86,6 @@
+ #define M_FP_ACTIVE_PROGRAM     0x08E4  /* offset | dma-context [1:0]        */
+ #define M_FP_CONTROL            0x1D60
+ #define M_VP_START_FROM_ID      0x1EA0
+-#define M_VTX_ATTR_4F           0x1C00  /* + attr * 0x10, 4 float words      */
+ #define M_CLEAR_DEPTH_VALUE     0x1D8C
+ #define M_CLEAR_COLOR_VALUE     0x1D90
+ #define M_CLEAR_BUFFERS         0x1D94
+@@ -266,9 +264,9 @@
+     mark_class(rsx, M_COLOR2_PITCH,      4, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_VIEWPORT_HORIZ,    2, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_VIEWPORT_TRANSLATE, 8, RSX_DSP_CLASS_STATE);
+-    mark_class(rsx, M_VTXBUF_OFFSET,    16, RSX_DSP_CLASS_STATE);
++    mark_class(rsx, RSX_DSP_VTXBUF_OFFSET,    16, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_VERTEX_DATA_BASE,  2, RSX_DSP_CLASS_STATE);
+-    mark_class(rsx, M_VTXFMT,           16, RSX_DSP_CLASS_STATE);
++    mark_class(rsx, RSX_DSP_VTXFMT,           16, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_IDXBUF_OFFSET,     2, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_TEX_SIZE1,        16, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_TEX_OFFSET, RSX_DSP_NUM_TEXTURES * 8, RSX_DSP_CLASS_STATE);
+@@ -279,7 +277,7 @@
+     mark_class(rsx, M_FP_ACTIVE_PROGRAM, 1, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_FP_CONTROL,        1, RSX_DSP_CLASS_STATE);
+     mark_class(rsx, M_VP_START_FROM_ID,  1, RSX_DSP_CLASS_STATE);
+-    mark_class(rsx, M_VTX_ATTR_4F,      64, RSX_DSP_CLASS_STATE);
++    mark_class(rsx, RSX_DSP_VTX_ATTR_4F,      64, RSX_DSP_CLASS_STATE);
+ 
+     /* Alpha test / blend / color-mask / depth / cull: rsx_dsp_reg reads these
+      * straight from the register file (replay_main.c's decode_render_state,
+@@ -351,7 +349,7 @@
+ static void vtx_const_set(rsx_dispatch* rsx, u32* dirty, u32 attr, u32 c, float v)
+ {
+     u32 w; memcpy(&w, &v, 4);
+-    const u32 idx = (M_VTX_ATTR_4F + attr * 0x10 + c * 4) >> 2;
++    const u32 idx = (RSX_DSP_VTX_ATTR_4F + attr * 0x10 + c * 4) >> 2;
+     *dirty |= rsx_dirty_change(rsx->regs, rsx->seen, idx, w);
+     rsx->regs[idx] = w;
+     /* Folded packed constants also have an explicit canonical value, even
+@@ -691,6 +689,43 @@
+ static const u8* s_burst_stop;
+ static int s_burst_ready, s_burst_refuse;
+ 
++#if defined(__clang__) && (defined(__SSE2__) || defined(_M_X64))
++static int rsx_dispatch_fast_0183(void)
++{
++    static atomic_int mode;
++    int value = atomic_load_explicit(&mode, memory_order_relaxed);
++    if (!value) {
++        const char* env = getenv("LD_DSP_FAST_0183");
++        value = env && strcmp(env, "0") == 0 ? -1 : 1;
++        atomic_store_explicit(&mode, value, memory_order_relaxed);
++    }
++    return value > 0;
++}
++
++/* Four consecutive ordinary register stores. The lane mask captures both
++ * writes that change the value and first writes of the existing value. */
++static inline u32 rsx_burst_store4(
++    u32* regs, u32* seen, u32 mi, const u8* src)
++{
++    typedef u8 bytes16 __attribute__((vector_size(16)));
++    typedef u32 words4 __attribute__((vector_size(16)));
++    bytes16 in;
++    words4 arg, old, hits, groups;
++    memcpy(&in, src, 16);
++    const bytes16 swapped = __builtin_shufflevector(in, in,
++        3,2,1,0,7,6,5,4,11,10,9,8,15,14,13,12);
++    memcpy(&arg, &swapped, 16);
++    memcpy(&old, regs + mi, 16);
++    memcpy(&hits, seen + mi, 16);
++    memcpy(&groups, s_dirty_bit + mi, 16);
++    groups &= (words4)((arg != old) | (hits == (words4){0}));
++    hits += (words4){1, 1, 1, 1};
++    memcpy(regs + mi, &arg, 16);
++    memcpy(seen + mi, &hits, 16);
++    return groups[0] | groups[1] | groups[2] | groups[3];
++}
++#endif
++
+ static void rsx_burst_tables(const u8* stop)
+ {
+     for (u32 m = 0; m < 0x2000u; m += 4u) {
+@@ -719,6 +754,9 @@
+     if (rsx->in_begin_end) return 0;
+     if (!s_burst_ready || b->stop != s_burst_stop) rsx_burst_tables(b->stop);
+     if (s_burst_refuse) return 0;
++#if defined(__clang__) && (defined(__SSE2__) || defined(_M_X64))
++    const int fast_store = rsx_dispatch_fast_0183();
++#endif
+     u32 dirty = 0;
+     const u8* p = (const u8*)be;
+     u32* const regs = rsx->regs;
+@@ -758,7 +796,14 @@
+                 if (n > count - i) n = count - i;
+                 const u32 k = s_bkind[mi];
+                 if (k == 1) {
+-                    for (u32 j = 0; j < n; j++) {
++                    u32 j = 0;
++#if defined(__clang__) && (defined(__SSE2__) || defined(_M_X64))
++                    if (fast_store) {
++                        for (; j + 4u <= n; j += 4u)
++                            dirty |= rsx_burst_store4(regs, seen, mi + j, d + (i + j) * 4u);
++                    }
++#endif
++                    for (; j < n; j++) {
+                         const u32 arg = rsx_run_word(d, i + j);
+                         dirty |= rsx_dirty_change(regs, seen, mi + j, arg);
+                         seen[mi + j]++;
+@@ -914,17 +959,11 @@
+ 
+ void rsx_dsp_get_vertex_attr(const rsx_dispatch* rsx, u32 index, rsx_dsp_vertex_attr* out)
+ {
+-    memset(out, 0, sizeof(*out));
+-    if (index >= RSX_DSP_NUM_VERTEX_ATTR)
++    if (index >= RSX_DSP_NUM_VERTEX_ATTR) {
++        memset(out, 0, sizeof(*out));
+         return;
+-    const u32 fmt = rsx_dsp_reg(rsx, M_VTXFMT + index * 4);
+-    const u32 off = rsx_dsp_reg(rsx, M_VTXBUF_OFFSET + index * 4);
+-    out->type      = fmt & 7;
+-    out->size      = (fmt >> 4) & 0xF;
+-    out->stride    = (fmt >> 8) & 0xFF;
+-    out->frequency = fmt >> 16;
+-    out->offset    = off & 0x7FFFFFFF;
+-    out->location  = off >> 31;
++    }
++    rsx_dsp_vertex_attr_in_range(rsx, index, out);
+ }
+ 
+ void rsx_dsp_get_texture(const rsx_dispatch* rsx, u32 unit, rsx_dsp_texture* out)
+@@ -1047,7 +1086,7 @@
+     u32 w[4];
+     u32 any = 0;
+     for (u32 i = 0; i < 4; i++) {
+-        w[i] = rsx_dsp_reg(rsx, M_VTX_ATTR_4F + index * 0x10 + i * 4);
++        w[i] = rsx_dsp_reg(rsx, RSX_DSP_VTX_ATTR_4F + index * 0x10 + i * 4);
+         any |= w[i];
+     }
+     if (!any)
+@@ -1059,7 +1098,7 @@
+ {
+     if (index >= RSX_DSP_NUM_VERTEX_ATTR)
+         return 0;
+-    const u32 i = (M_VTX_ATTR_4F + index * 0x10) >> 2;
++    const u32 i = (RSX_DSP_VTX_ATTR_4F + index * 0x10) >> 2;
+     return (rsx->seen[i] | rsx->seen[i + 1] | rsx->seen[i + 2] | rsx->seen[i + 3]) != 0;
+ }
+ 
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -24,6 +24,7 @@
+ #define PS3RECOMP_RSX_DISPATCH_H
+ 
+ #include "ps3emu/ps3types.h"
++#include <string.h>
+ 
+ #ifdef __cplusplus
+ extern "C" {
+@@ -260,6 +261,34 @@
+ } rsx_dsp_vertex_attr;
+ void rsx_dsp_get_vertex_attr(const rsx_dispatch* rsx, u32 index, rsx_dsp_vertex_attr* out);
+ 
++/* Canonical vertex register bases shared by the dispatcher and the
++ * compact fetch decoder. The in-range helpers require index < 16. */
++#define RSX_DSP_VTXBUF_OFFSET   0x1680u
++#define RSX_DSP_VTXFMT          0x1740u
++#define RSX_DSP_VTX_ATTR_4F     0x1C00u
++
++static inline void rsx_dsp_vertex_attr_in_range(
++    const rsx_dispatch* rsx, u32 index, rsx_dsp_vertex_attr* out)
++{
++    const u32 fmt = rsx->regs[RSX_DSP_VTXFMT / 4u + index];
++    const u32 off = rsx->regs[RSX_DSP_VTXBUF_OFFSET / 4u + index];
++    out->type      = fmt & 7;
++    out->size      = (fmt >> 4) & 0xF;
++    out->stride    = (fmt >> 8) & 0xFF;
++    out->frequency = fmt >> 16;
++    out->offset    = off & 0x7FFFFFFF;
++    out->location  = off >> 31;
++}
++
++static inline void rsx_dsp_vertex_default_in_range(
++    const rsx_dispatch* rsx, u32 index, float out[4])
++{
++    static const float initial[4] = {0.0f, 0.0f, 0.0f, 1.0f};
++    const u32* words = rsx->regs + RSX_DSP_VTX_ATTR_4F / 4u + index * 4u;
++    const u32 any = words[0] | words[1] | words[2] | words[3];
++    memcpy(out, any ? (const void*)words : initial, 16);
++}
++
+ /* VERTEX_DATA_BASE_OFFSET / BASE_INDEX applied on top of attr offsets */
+ u32 rsx_dsp_vertex_data_base_offset(const rsx_dispatch* rsx);
+ u32 rsx_dsp_vertex_data_base_index(const rsx_dispatch* rsx);
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -514,7 +514,7 @@
+     u32 last_2d_gen;
+     u64 last_use_serial;
+     u32 ww_gen;               /* write-watch generation of the last hash, 0 = unknown (ld_ww_*) */
+-    u32 ww_skips;             /* hashes skipped since the last full hash (safety net at 128) */
++    u32 ww_skips;             /* clean frames since full hash, default limit 128 */
+     rsx_texture_watch_policy watch_policy; /* per-descriptor admission; reset with the entry */
+     u32 volume;               /* depth of a 3D texture, 0 = not one [GT6 0036] */
+ } texcache_t;
+@@ -868,6 +868,8 @@
+ LD_OPT_167(ld_vp_content_memo, "LD_VP_CONTENT_MEMO")
+ LD_OPT_167(ld_vcache_smart_skip, "LD_VCACHE_SMART_SKIP")
+ LD_OPT_167(ld_ww_pack_opt, "LD_WW_PACK_OPT")
++LD_OPT_167(ld_ww_coalesce183, "LD_WW_COALESCE_0183")
++LD_OPT_167(ld_vs_dyn183, "LD_VSLAB_DYN_BACKOFF")
+ LD_OPT_167(ld_vs_volatile_fast, "LD_VS_VOLATILE_FAST")
+ LD_OPT_167(ld_set_range_fast, "LD_SET_RANGE_FAST")
+ LD_OPT_167(ld_short_packet, "LD_SHORT_PACKET")
+@@ -6183,7 +6185,7 @@
+                 refused = 1; widened = 0; hp0 = pg0; hp1 = pg1;
+                 goto again;
+             }
+-            g_ww_fails++;
++            __atomic_fetch_add(&g_ww_fails, 1u, __ATOMIC_RELAXED);
+             return 0;
+         }
+         g_ww_pages_asked += (unsigned long long)(len >> 12);
+@@ -7907,6 +7909,23 @@
+         *w = (ld_bind_watch){src, bytes, fifo, g_ld_frames, gen, mapping};
+     return gen;
+ }
++/* Both descriptor reuse and a full lookup must expire on the same frame.
++ * Only a clean watch can extend the interval. Errors are sticky. */
++static u32 ld_tex_ww_max_skips(void)
++{
++    static u32 limit;
++    if (!limit) {
++        const char* p = getenv("LD_TEX_WW_MAX_SKIPS");
++        u32 n = 0;
++        while (p && *p >= '0' && *p <= '9' && n <= 65535u)
++            n = n * 10u + (u32)(*p++ - '0');
++        limit = p && !*p && n >= 128u && n <= 65535u ? n : 128u;
++    }
++    if (limit == 128u) return 128u;
++    return (__atomic_load_n(&g_ww_fails, __ATOMIC_RELAXED) ||
++            __atomic_load_n(&g_ww_misses, __ATOMIC_RELAXED)) ? 128u : limit;
++}
++
+ /* Decode a guest texture descriptor into a cached SRV slot.  Unlike the old
+  * descriptor-only cache, re-hash the source once per frame and refresh the
+  * D3D resource when the game rewrites the same guest address. */
+@@ -7979,7 +7998,7 @@
+                 g_ww_checks++;
+                 ld_ww_stats();
+             }
+-            if (ww_clean && (same_frame || entry->ww_skips < 128u)) {
++            if (ww_clean && (same_frame || entry->ww_skips < ld_tex_ww_max_skips())) {
+                 if (adaptive && !same_frame) ld_tex_ww_adaptive_note(entry, RSX_TEX_WATCH_CLEAN, 0);
+                 if (!same_frame) entry->ww_skips++;
+                 g_ww_skips++;
+@@ -8043,9 +8062,9 @@
+             entry->last_2d_gen = cur_2d_gen;
+             if (ww_now) entry->ww_gen = ww_now;
+             if (readable && hash != entry->content_hash && ww_clean) {
+-                /* The 128-frame safety net found a change the write watch
++                /* The periodic safety net found a change the write watch
+                  * did not report. Refreshed below like any other change. */
+-                g_ww_misses++;
++                __atomic_fetch_add(&g_ww_misses, 1u, __ATOMIC_RELAXED);
+                 if (g_ww_misses <= 32)
+                     fprintf(stderr, "[ww-miss] n=%llu frame=%u src=%u:0x%08X fmt=0x%02X %ux%u\n",
+                             g_ww_misses, g_ld_frames, t->location, t->offset,
+@@ -19377,6 +19396,25 @@
+ static u32 g_vs_chunks, g_vs_live_chunks, g_vs_chunk_cap, g_vs_cur;
+ static ld_vs_slab** g_vs_bucket;
+ static ld_vs_sigstate* g_vs_sig;
++/* Remember only the way of an existing negative entry, not a slab or
++ * guest pointer. A collision, expiry or a newly resident mesh must fall
++ * through to normal admission. This never extends the original delay. */
++static u8 g_vs_delay_way183[LD_VS_SIG_SETS];
++static void ld_vs_delay_note183(const ld_vs_sigstate* st)
++{
++    const u32 set = (u32)(st->sig ^ (st->sig >> 32)) & (LD_VS_SIG_SETS - 1u);
++    if (ld_vs_dyn183())
++        g_vs_delay_way183[set] = (u8)(1u + (u32)(st - (g_vs_sig + set * LD_VS_SIG_WAYS)));
++}
++static int ld_vs_delay_hit183(u64 sig, u32 frame)
++{
++    const u32 set = (u32)(sig ^ (sig >> 32)) & (LD_VS_SIG_SETS - 1u);
++    const u32 way = g_vs_delay_way183[set];
++    if (!way) return 0;
++    const ld_vs_sigstate* st = g_vs_sig + set * LD_VS_SIG_WAYS + way - 1u;
++    return st->sig == sig && st->until > frame;
++}
++
+ static struct { ld_vs_free *head, *tail; } g_vs_retireq;    /* FIFO pending GPU fence retirements */
+ static u64 g_vs_live_bytes, g_vs_free_bytes;
+ static u32 g_vs_slabs, g_vs_sweep_at;
+@@ -19938,8 +19976,25 @@
+             (size_t)(r[j].p - p) + r[j].n <= 16u * 4096u &&
+             (((uintptr_t)(p - vm_base) ^ (uintptr_t)(r[j].p - vm_base)) >> 18)) {
+             static int tight = -1;
+-            if (tight < 0) { const char* e = getenv("LD_WW_TIGHT"); tight = (e && *e == '1'); }
+-            if (tight && ld_ww_batch_on() && ld_new_paths_on()) {
++            if (tight < 0) {
++                const char* opt = getenv("LD_WW_TIGHT");
++                tight = opt ? (*opt == '1') : (ld_ww_coalesce183() ? 2 : 0);
++            }
++            /* Two producer writes after a completed tile scan force two
++             * narrow RESETs. Combine just those requests. Do not give
++             * the gap an epoch, prefetch a cold tile or discard a hit. */
++            int combine = tight == 1;
++            if (tight == 2 && g_ww_page_epoch && blk == eblk &&
++                (size_t)(r[j].p - end) <= 4u * 4096u) {
++                const uintptr_t u = (uintptr_t)p - (uintptr_t)vm_base;
++                const uintptr_t v2 = (uintptr_t)r[j].p - (uintptr_t)vm_base;
++                const u32 ep = __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE) + 1u;
++                combine = ep && u <= UINT32_MAX && v2 <= UINT32_MAX &&
++                    r[j].n - 1u <= UINT32_MAX - v2 && (v2 >> 22) == blk &&
++                    g_ww_sub_epoch[u >> 18] == ep && g_ww_sub_epoch[v2 >> 18] == ep &&
++                    !g_ww_page_epoch[u >> 12] && !g_ww_page_epoch[v2 >> 12];
++            }
++            if (combine && ld_ww_batch_on() && ld_new_paths_on()) {
+                 const u32 lo = (u32)(((uintptr_t)(end - vm_base) + 4095u) >> 12);
+                 const u32 hi = (u32)((uintptr_t)(r[j].p - vm_base) >> 12);
+                 const u32 pair = ld_ww_harvest_span_locked(p, (u32)(r[j].p - p) + r[j].n, lo, hi);
+@@ -20007,6 +20062,7 @@
+     if (st) {
+         if (st->misses < 8u) st->misses++;
+         st->until = frame + (60u << st->misses);
++        ld_vs_delay_note183(st);
+         st->state = 0;
+         st->frame = frame;
+     }
+@@ -20730,7 +20786,12 @@
+     /* An empty bucket proves no resident slab can be lost here. Hot
+      * rotating addresses should not age unrelated signature state.
+      * The normal direct and pull code still checks range and format. */
+-    if (!g_vs_bucket[(u32)(sig ^ (sig >> 32)) & (LD_VS_BUCKETS - 1u)] &&
++    const int empty = !g_vs_bucket[(u32)(sig ^ (sig >> 32)) & (LD_VS_BUCKETS - 1u)];
++    if (empty && ld_vs_dyn183() && ld_vs_delay_hit183(sig, frame)) {
++        g_vss.f_volatile++;
++        return LD_VS_DIRECT();
++    }
++    if (empty &&
+         ld_vs_ring_fast() && ld_dynamic_pull() && ld_vertex_pull_on() &&
+         out->span >= 32u && out->span <= total + total / 4u) {
+         const rsx_vertex_fetch_attr* f = &pl->attr[layout->attrs[0]];
+@@ -20801,6 +20862,7 @@
+                 if (st->state == 2 && st->sample_at == at) {        /* it changed from one frame to another */
+                     if (st->misses < 8u) st->misses++;
+                     st->until = frame + (16u << st->misses);
++                    ld_vs_delay_note183(st);
+                     st->state = 1;
+                     g_vss.f_volatile++;
+                 } else {
+@@ -20838,7 +20900,8 @@
+         if (ld_vslab_fast()) s->source_map = cellGcm_iomap_generation();
+     } else if (ld_vslab_fast() && !ld_vs_map_ready(s, pl, layout, frame)) {
+         return LD_VS_DIRECT();
+-    } else if (s->epoch_ok != ep && ld_vs_pending(s, vmin, vmax, frame)) {
++    } else if ((s->epoch_ok != ep || (s->wait_fence && ld_vs_dyn183())) &&
++               ld_vs_pending(s, vmin, vmax, frame)) {
+         g_vss.f_volatile++;
+         return LD_VS_DIRECT();
+     } else if (ld_vs_due(s, pl, layout, ep) && !ld_vs_validate(s, pl, layout, ep, frame)) {
+@@ -23788,7 +23851,7 @@
+     if (check) {
+         if (!tex->ww_gen || !__atomic_load_n(&g_ww_fast_ready, __ATOMIC_ACQUIRE) ||
+             (k->ww - tex->ww_gen) >> 31 ||
+-            (tex->last_hash_frame != k->frame && tex->ww_skips >= 128u)) return 0;
++            (tex->last_hash_frame != k->frame && tex->ww_skips >= ld_tex_ww_max_skips())) return 0;
+         if (advance && !ld_texture_harvest(src, span, k->fifo, __LINE__)) return 0;
+         const u64 post = __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE);
+         if ((g_ww_gen - tex->ww_gen) >> 31 ||
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -4,6 +4,7 @@
+ 
+ #include <limits.h>
+ #include <stdlib.h>
++#include <stdatomic.h>
+ #include <string.h>
+ 
+ static float rsx_compact_be_f32(const u8* p)
+@@ -109,6 +110,39 @@
+     plan->stride = (u32)plan->count * 16u;
+ }
+ 
++static int rsx_vfetch_fast_0183(void)
++{
++    static atomic_int mode;
++    int value = atomic_load_explicit(&mode, memory_order_relaxed);
++    if (!value) {
++        const char* env = getenv("LD_VFETCH_FAST_0183");
++        value = env && strcmp(env, "0") == 0 ? -1 : 1;
++        atomic_store_explicit(&mode, value, memory_order_relaxed);
++    }
++    return value > 0;
++}
++
++/* Attr 3 uses white until a guest writes the immediate color register. */
++static inline void rsx_vertex_fetch_default_color(
++    rsx_vertex_fetch_attr* fetch, const rsx_dispatch* rsx)
++{
++    if (!rsx_dsp_vertex_default_written(rsx, 3) &&
++        fetch->default_value[0] == 0.0f &&
++        fetch->default_value[1] == 0.0f &&
++        fetch->default_value[2] == 0.0f &&
++        fetch->default_value[3] == 1.0f) {
++        fetch->default_value[0] = 1.0f;
++        fetch->default_value[1] = 1.0f;
++        fetch->default_value[2] = 1.0f;
++    }
++}
++
++static inline void rsx_vertex_fetch_size(rsx_vertex_fetch_attr* fetch)
++{
++    fetch->elem_size = rsx_vertex_attrib_size(fetch->desc.type, fetch->desc.size);
++    fetch->stride = fetch->desc.stride ? fetch->desc.stride : fetch->elem_size;
++}
++
+ void rsx_vertex_fetch_plan_init(
+     rsx_vertex_fetch_plan* plan, const rsx_dispatch* rsx,
+     const rsx_vertex_layout_plan* layout,
+@@ -122,24 +156,24 @@
+     plan->divider_mask = rsx_dsp_reg(rsx, 0x1FC0);
+     plan->guest_ptr = guest_ptr;
+     plan->guest_user = guest_user;
+-    for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; attr++) {
+-        rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
+-        rsx_dsp_get_vertex_attr(rsx, attr, &fetch->desc);
+-        fetch->elem_size =
+-            rsx_vertex_attrib_size(fetch->desc.type, fetch->desc.size);
+-        fetch->stride =
+-            fetch->desc.stride ? fetch->desc.stride : fetch->elem_size;
+-        rsx_dsp_vertex_default(rsx, attr, fetch->default_value);
+-        if (attr == 3 && !rsx_dsp_vertex_default_written(rsx, 3) &&
+-            fetch->default_value[0] == 0.0f &&
+-            fetch->default_value[1] == 0.0f &&
+-            fetch->default_value[2] == 0.0f &&
+-            fetch->default_value[3] == 1.0f) {
+-            fetch->default_value[0] = 1.0f;
+-            fetch->default_value[1] = 1.0f;
+-            fetch->default_value[2] = 1.0f;
+-        }
+-    }
++    /* Keep all 16 descriptors available to callers even for sparse layouts.
++     * Inline the in-range register decodes and finalize color just once. */
++    if (rsx_vfetch_fast_0183()) {
++        for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; attr++) {
++            rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
++            rsx_dsp_vertex_attr_in_range(rsx, attr, &fetch->desc);
++            rsx_vertex_fetch_size(fetch);
++            rsx_dsp_vertex_default_in_range(rsx, attr, fetch->default_value);
++        }
++    } else {
++        for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; attr++) {
++            rsx_vertex_fetch_attr* fetch = &plan->attr[attr];
++            rsx_dsp_get_vertex_attr(rsx, attr, &fetch->desc);
++            rsx_vertex_fetch_size(fetch);
++            rsx_dsp_vertex_default(rsx, attr, fetch->default_value);
++        }
++    }
++    rsx_vertex_fetch_default_color(&plan->attr[3], rsx);
+ }
+ 
+ u32 rsx_vertex_inline_layout(
+diff --git a/tests/run_0183.py b/tests/run_0183.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_0183.py
+@@ -0,0 +1,118 @@
++"""Standalone 0183 fixtures. Run in a VS x64 developer shell with an empty output directory."""
++from pathlib import Path
++import os
++import re
++import shutil
++import subprocess
++import sys
++
++T = Path(__file__).resolve().parent
++E = T.parent
++V = E / "libs/video"
++OPTS = ("LD_DSP_FAST_0183", "LD_VFETCH_FAST_0183", "LD_WW_COALESCE_0183", "LD_VSLAB_DYN_BACKOFF")
++
++
++def generate(src):
++    def sub(a, b):
++        nonlocal src
++        assert src.count(a) == 1, a
++        src = src.replace(a, b)
++    a = "static void warp70(void)"
++    sub(a, '#include "test_rsx_0183.h"\n' + a)
++    a = "    g.n_textures=1;g.textures[0].tex=g.vb;g.textures[0].offset=addr;"
++    sub(a, """    /* Use a separate source so writing it cannot affect the original
++     * clean-tile neighbour and descriptor-set regression below. */
++    const u32 probe183=88u*MB70;
++    g.n_textures=1;g.textures[0].tex=g.vb;g.textures[0].offset=probe183;
++    g.textures[0].ww_gen=ld_ww_harvest(vm_base+probe183,4096);
++    g.textures[0].last_hash_frame=g_ld_frames;
++    rsx_dsp_texture tex183={0};
++    tex183.width=tex183.height=32;tex183.pitch=128;tex183.dimension=2;
++    tex183.format=0xa5;tex183.mipmaps=1;tex183.offset=probe183;
++    g.rsx.regs[0x1a00/4]=probe183;
++    ld_unit_key old183=ld_unit_key_for(0,0,1,4);
++    ld_bind_store(0,&tex183,&(ld_unit_tex){old183,SRV_TEXTURE_BASE,0,0,0,1});
++    CHECK151(ld_bind_find(0,&old183,0));
++    expiry183(ld_tex_ww_max_skips(), &old183);
++    memset(&g.textures[0],0,sizeof g.textures[0]);
++"""+a)
++    a = "    CHECK151(tval==72);"
++    sub(a, a + '\n    CHECK151(vm_base[probe183]==73);tval=vm_base[probe183];')
++    a = "    if(argc<2)return 2;"
++    sub(a, a + "\n    if(test183(argc,argv))return 0;")
++    return src
++
++
++def build(out, fx, env):
++    cc = shutil.which("clang-cl", path=env["PATH"])
++    assert cc
++    inc = [V, E/"runtime/spu", T, fx/"fixtures"] + [E/p for p in
++        ("include", "runtime", "libs/input", ".", "runtime/ppu", "libs/video/rsx",
++         "libs/sys", "libs", "runtime/platform", "libs/system", "runtime/syscalls",
++         "libs/sync", "runtime/spu/tests", "libs/misc", "runtime/memory")]
++    flags = [cc, "/nologo", "/std:c11", "/O2", "/W4", "/WX", "/Gy", "/Gw",
++             "/D_CRT_SECURE_NO_WARNINGS=", "/arch:AVX2", *("/I"+str(p) for p in inc)]
++    names = ["rsx_"+k for k in ("dispatch", "vertex_compact", "vp_decompiler",
++                                "fp_decompiler", "texture_layout")]
++    link = [*(x+".obj" for x in names), "d3d12.lib", "dxgi.lib", "d3dcompiler.lib",
++            "dxguid.lib", "user32.lib", "ole32.lib", "synchronization.lib", "uuid.lib",
++            "advapi32.lib", "gdi32.lib", "shlwapi.lib", "winmm.lib", "psapi.lib", "ws2_32.lib",
++            "dbghelp.lib", "/link", "/opt:ref", "/incremental:no"]
++    def call(args):
++        subprocess.run([*flags, *args], cwd=out, env=env, timeout=160, check=True)
++    source = generate((fx/"draw.c").read_text(encoding="utf8"))
++    (out/"draw83.c").write_text(source, encoding="utf8", newline="\n")
++    call(["/c", *(V/(x+".c") for x in names)])
++    call(["draw83.c", fx/"idle.obj", fx/"fixtures/put.obj", fx/"fixtures/sample.obj",
++          "/Fe:draw83.exe", *link])
++    call([T/"test_ww_0178.c", "/Fe:stress83.exe", *link])
++
++
++def checks(out, env):
++    def run(tag, args, opts):
++        q = subprocess.run(args, cwd=out, env={**env, **opts}, timeout=60,
++                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (out/(tag+".log")).write_bytes(q.stdout)
++        log = q.stdout.decode(errors="replace")
++        assert not q.returncode, (tag, q.returncode, log[-600:])
++        return log
++    for s, expected in [("0",128),("127",128),("128",128),("2048",2048),("65535",65535),
++                        ("65536",128),("2048x",128),("-2",128),("99999999999999999",128)]:
++        raw = run("limit"+s, [out/"draw83.exe","limit183"], {"LD_TEX_WW_MAX_SKIPS":s})
++        assert "LIMIT "+str(expected) in raw
++    pixels = []
++    for state in ("on","rollback"):
++        switches = {k:"0" for k in OPTS} if state=="rollback" else {}
++        for n in ("128","2048"):
++            env2 = dict(switches, LD_TEX_WW_MAX_SKIPS=n)
++            raw = run("hash-"+state+n, [out/"draw83.exe","hash183"], env2)
++            assert "HASH limit="+n in raw
++            raw = run("warp-"+state+n, [out/"draw83.exe","W"], env2)
++            assert "R2 limit="+n+" fails=128 misses=128 notified_delay=0 fifo_delay=0" in raw
++            assert "WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" in raw
++            pixels.append(re.findall(r"fnv=([a-f0-9]+)",raw))
++        for test in ("scans183","delay183"):
++            print(run(test+state,[out/"draw83.exe",test],switches).strip().splitlines()[-1])
++        raw = run("stress-"+state,[out/"stress83.exe"],switches)
++        assert "writes=48000 missed=0 stale=0 torn=0" in raw
++    assert pixels[0] and all(x==pixels[0] for x in pixels)
++    print("PASS WARP=4 PIXEL_DIFFS=0 writes=96000", pixels[0])
++
++
++def main():
++    out = Path(sys.argv[1]).resolve()
++    out.mkdir(exist_ok=True)
++    assert not any(out.iterdir())
++    fx = out/"fixtures"
++    env = {k:v for k,v in os.environ.items() if not k.startswith(
++        ("LD_", "SPU_", "GT6_", "GCM_", "RSX_", "LLVM_PROFILE", "PIXELS151"))}
++    env.update(TMP=str(out), TEMP=str(out), TMPDIR=str(out), LD_WW_SUB="3",
++               LD_GPU_VERTEX_PULL="1", LD_VTX_SLAB="1", LD_NO_PSO_LIBRARY="1")
++    subprocess.run([sys.executable,"-B",T/"run_0175.py",fx,"--build-only"],
++                   cwd=out,env=env,check=True,timeout=320)
++    build(out,fx,env)
++    checks(out,env)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_r1_0183.c b/tests/test_r1_0183.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_r1_0183.c
+@@ -0,0 +1,184 @@
++/* Standalone parity and cycle fixture for 0183. Run each mode in a fresh
++ * process because both environment switches are read on first use. */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "rsx_vertex_compact.h"
++
++extern unsigned g_rsx_vp_upload_gen;
++extern unsigned g_rsx_vp_slot_gen[RSX_DSP_VP_INSTR];
++extern unsigned long long g_rsx_run_stat[6];
++
++static rsx_dispatch rsx;
++static volatile u32 bench_result;
++static u32 seed = 0x183acdedu;
++
++static u32 random_word(void)
++{
++    seed ^= seed << 13;
++    seed ^= seed >> 17;
++    seed ^= seed << 5;
++    return seed;
++}
++
++static void be_store(u8* out, u32 word)
++{
++    out[0] = (u8)(word >> 24);
++    out[1] = (u8)(word >> 16);
++    out[2] = (u8)(word >> 8);
++    out[3] = (u8)word;
++}
++
++static u32 add_packet(u8* fifo, u32 method, u32 flags, u32 count, int zero)
++{
++    be_store(fifo, (count << 18) | method | flags);
++    for (u32 j = 0; j < count; ++j)
++        be_store(fifo + 4u + j * 4u, zero ? 0u : random_word());
++    return 4u + count * 4u;
++}
++
++static int check_bytes(FILE* oracle, int save, const void* actual, size_t size)
++{
++    static u8 expected[sizeof(rsx_dispatch)];
++    if (save) return fwrite(actual, 1, size, oracle) == size;
++    return fread(expected, 1, size, oracle) == size &&
++        memcmp(expected, actual, size) == 0;
++}
++
++static int parity(const char* path, int save)
++{
++    FILE* oracle = fopen(path, save ? "wb" : "rb");
++    if (!oracle) return 2;
++    unsigned diffs = 0;
++    u8 stop[0x800] = {0};
++    stop[0x318u / 4u] = 1;
++    for (u32 trial = 0; trial < 320u; ++trial) {
++        rsx_dispatch_init(&rsx, NULL);
++        rsx.regs[0x1738u / 4u] = random_word();
++        rsx.regs[0x1FC0u / 4u] = random_word();
++        rsx.regs[0x1EFCu / 4u] = trial % 513u;
++        rsx.regs[0x1E9Cu / 4u] = (trial & 2u) ? 543u : 0u;
++        rsx.seen[0x300u / 4u] = UINT32_MAX;
++        for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; ++attr) {
++            rsx.regs[0x1740u / 4u + attr] = random_word();
++            rsx.regs[0x1680u / 4u + attr] = random_word();
++            if ((trial + attr) & 1u)
++                for (u32 lane = 0; lane < 4; ++lane)
++                    rsx.regs[0x1C00u / 4u + attr * 4u + lane] = random_word();
++        }
++        if (trial & 4u)
++            rsx.seen[0x1C30u / 4u] = 1;
++        u8 storage[513] = {0};
++        u8* fifo = storage + 1;
++        u32 bytes = add_packet(fifo, 0x300u, 0, 1u + trial % 24u, trial & 1u);
++        bytes += add_packet(fifo + bytes, 0x1700u, 0x40000000u, trial % 5u + 1u, 0);
++        bytes += add_packet(fifo + bytes, 0x0B78u, 0, 19u, 0);
++        bytes += add_packet(fifo + bytes, 0x1EFCu, 0, 19u, 0);
++        bytes += add_packet(fifo + bytes, 0x1808u, 0, 1u, 0);
++        if (trial & 8u) bytes -= trial % 100u;
++        u32 trace_off[4] = {0}, trace_w[4] = {0}, trace_i = 3;
++        rsx_fifo_burst burst = {0};
++        burst.stop = (trial & 16u) ? stop : NULL;
++        burst.max_headers = (trial & 32u) ? trial % 6u : 32u;
++        burst.io = 0x1000u;
++        if (trial & 64u) {
++            burst.trace_off = trace_off;
++            burst.trace_w = trace_w;
++            burst.trace_i = &trace_i;
++            burst.trace_mask = 3;
++        }
++        rsx.in_begin_end = trial % 17u == 0;
++        g_rsx_vp_gen_on_change = (trial & 128u) != 0;
++        const u32 consumed = rsx_dispatch_fifo_burst(&rsx, fifo, bytes, &burst);
++        const u32 meta[] = {consumed, burst.headers, burst.last, trace_i, g_rsx_vp_upload_gen};
++        diffs += !check_bytes(oracle, save, meta, sizeof(meta));
++        diffs += !check_bytes(oracle, save, &rsx, sizeof(rsx));
++        diffs += !check_bytes(oracle, save, trace_off, sizeof(trace_off));
++        diffs += !check_bytes(oracle, save, trace_w, sizeof(trace_w));
++        diffs += !check_bytes(oracle, save, g_rsx_vp_slot_gen, sizeof(g_rsx_vp_slot_gen));
++        diffs += !check_bytes(oracle, save, g_rsx_run_stat, sizeof(g_rsx_run_stat));
++
++        rsx_vertex_layout_plan layout;
++        rsx_vertex_fetch_plan plan;
++        rsx_vertex_layout_plan_init(&layout, trial % 4u ? random_word() : 0u);
++        rsx_vertex_fetch_plan_init(&plan, &rsx, &layout, NULL, NULL);
++        diffs += !check_bytes(oracle, save, &plan, sizeof(plan));
++        for (u32 attr = 0; attr <= RSX_DSP_NUM_VERTEX_ATTR; ++attr) {
++            float values[4];
++            rsx_dsp_vertex_default(&rsx, attr, values);
++            diffs += !check_bytes(oracle, save, values, sizeof(values));
++        }
++    }
++    if (!save && (fgetc(oracle) != EOF || ferror(oracle))) ++diffs;
++    if (fclose(oracle)) ++diffs;
++    printf("R1 %s cases=320 comparisons=7680 diffs=%u\n", save ? "record" : "compare", diffs);
++    return diffs != 0;
++}
++
++static int bench(int dispatch, int fetch, u32 rounds)
++{
++    rsx_dispatch_init(&rsx, NULL);
++    rsx_vertex_layout_plan layout;
++    rsx_vertex_layout_plan_init(&layout, 0x401Bu);
++    rsx_vertex_fetch_plan plan;
++    u8 fifo[1024];
++    u32 bytes = 0;
++    const u32 sizes[] = {1, 1, 4, 2, 16, 3, 8, 1, 20, 2, 1, 8};
++    const u32 methods[] = {0x100, 0x1FF0, 0x300, 0xA20, 0x1740, 0x200,
++                           0x1680, 0x1FC0, 0x1A00, 0x208, 0x1700, 0x150};
++    for (u32 j = 0; j < sizeof(sizes) / sizeof(sizes[0]); ++j)
++        bytes += add_packet(fifo + bytes, methods[j], 0, sizes[j], 0);
++    rsx_fifo_burst burst = {0};
++    burst.max_headers = 64;
++    u32 taken = rsx_dispatch_fifo_burst(&rsx, fifo, bytes, &burst);
++    if (taken != bytes) return 2;
++    float values[4];
++    rsx_dsp_vertex_default(&rsx, 3, values);
++    rsx_vertex_fetch_plan_init(&plan, &rsx, &layout, NULL, NULL);
++    unsigned long long total_bytes = 0, total_headers = 0;
++    ULONG64 before, after;
++    if (!QueryThreadCycleTime(GetCurrentThread(), &before)) return 2;
++    if (dispatch) {
++        for (u32 i = 0; i < rounds; ++i) {
++            taken = rsx_dispatch_fifo_burst(&rsx, fifo, bytes, &burst);
++            total_bytes += taken;
++            total_headers += burst.headers;
++        }
++    }
++    if (fetch) {
++        for (u32 i = 0; i < rounds; ++i) {
++            rsx_vertex_fetch_plan_init(&plan, &rsx, &layout, NULL, NULL);
++            bench_result = plan.attr[i & 15u].desc.offset;
++        }
++    }
++    if (!dispatch && !fetch) {
++        for (u32 i = 0; i < rounds; ++i) {
++            u32 bits;
++            rsx_dsp_vertex_default(&rsx, i & 15u, values);
++            memcpy(&bits, values, sizeof(bits));
++            bench_result = bits;
++        }
++    }
++    if (!QueryThreadCycleTime(GetCurrentThread(), &after)) return 2;
++    printf("R1 cycles=%llu headers=%llu words=%llu plans=%u defaults=%u\n",
++           after - before, total_headers, total_bytes / 4u - total_headers,
++           fetch ? rounds : 0u, !dispatch && !fetch ? rounds : 0u);
++    return 0;
++}
++
++int main(int argc, char** argv)
++{
++    if (argc != 3) return 2;
++    if (!strcmp(argv[1], "record")) return parity(argv[2], 1);
++    if (!strcmp(argv[1], "compare")) return parity(argv[2], 0);
++    char* end;
++    const unsigned long rounds = strtoul(argv[2], &end, 10);
++    if (!rounds || *end || rounds > 10000000ul) return 2;
++    if (!strcmp(argv[1], "dsp")) return bench(1, 0, (u32)rounds);
++    if (!strcmp(argv[1], "vfetch")) return bench(0, 1, (u32)rounds);
++    if (!strcmp(argv[1], "default")) return bench(0, 0, (u32)rounds);
++    return 2;
++}
+diff --git a/tests/test_rsx_0183.h b/tests/test_rsx_0183.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0183.h
+@@ -0,0 +1,179 @@
++/* Inserted into the independent 0175 WARP/WriteWatch fixture by run_0183.py. */
++static u64 ticks183(void)
++{
++    ULONG64 t0 = 0;
++    CHECK151(QueryThreadCycleTime(GetCurrentThread(), &t0));
++    return t0;
++}
++
++static void expiry183(u32 limit, const ld_unit_key* previous)
++{
++    texcache_t* image = &g.textures[0];
++    ld_unit_key next = *previous;
++    ++g_ld_frames;
++    next.frame = g_ld_frames;
++    image->ww_skips = limit - 1u;
++    CHECK151(ld_bind_clean(0, 4096, previous, &next));
++    image->ww_skips = limit;
++    CHECK151(!ld_bind_clean(0, 4096, previous, &next));
++    image->ww_skips = 128;
++    CHECK151(ld_bind_clean(0, 4096, previous, &next) == (limit > 128u));
++    g_ww_fails = 1;
++    CHECK151(ld_tex_ww_max_skips() == 128 && !ld_bind_clean(0, 4096, previous, &next));
++    g_ww_fails = 0;
++    g_ww_misses = 1;
++    CHECK151(ld_tex_ww_max_skips() == 128 && !ld_bind_clean(0, 4096, previous, &next));
++    g_ww_misses = 0;
++    CHECK151(ld_tex_ww_max_skips() == limit);
++    image->ww_skips = 0;
++    const u32 addr = image->offset;
++    vm_base[addr] = 72;
++    rsx_ww_note_write(addr, 1);
++    ld_unit_key dirty = ld_unit_key_for(0, 0, 1, 4);
++    CHECK151(!ld_bind_clean(0, 4096, &next, &dirty));
++    CHECK151(!ld_bind_find(0, &dirty, 0));
++    /* A raw producer without a notification publishes at the FIFO boundary. */
++    image->ww_gen = ld_ww_harvest(vm_base + addr, 4096);
++    CHECK151(image->ww_gen);
++    dirty = ld_unit_key_for(0, 0, 1, 4);
++    vm_base[addr] = 73;
++    ++g_gcm_ww_epoch;
++    next = ld_unit_key_for(0, 0, 1, 4);
++    CHECK151(!ld_bind_clean(0, 4096, &dirty, &next));
++    printf("R2 limit=%u fails=128 misses=128 notified_delay=0 fifo_delay=0\n", limit);
++}
++
++static void hash183(u32 frames, int timing)
++{
++    init70();
++    prepareB70();
++    const u32 count = 32, limit = ld_tex_ww_max_skips();
++    const u64 start = timing ? ticks183() : 0;
++    u32 hashes = 0;
++    for (u32 f = 0; f < frames; ++f) {
++        ++g_ld_frames;
++        for (u32 i = 0; i < count; ++i) {
++            CHECK151(texture_srv_slot(&tex70[i]) == SRV_TEXTURE_BASE + i);
++            if (!g.textures[i].ww_skips) ++hashes;
++        }
++    }
++    const u64 ticks = timing ? ticks183() - start : 0;
++    CHECK151(hashes == count * (frames / (limit + 1u)));
++    CHECK151(!g_ww_fails && !g_ww_misses);
++    printf("HASH limit=%u frames=%u checks=%u rehash=%u cycles=%llu\n",
++           limit, frames, frames * count, hashes, ticks);
++}
++
++/* Interleaved, adjacent and overlapping sources. Leave an unrequested
++ * tile between the third and fourth physical tile to check gap handling. */
++static void scans183(u32 rounds, int timing)
++{
++    init70();
++    const u32 tile = 1u << 18;
++    u8* base = vm_base + 40u * MB70;
++    ld_vc_range ranges[4] = {{base + 2u*tile + 128u, 16}, {base, 64},
++                            {base + tile, 16}, {base + tile + 64u, 16}};
++    const u32 first = (u32)(base - vm_base) >> 18;
++    const u64 start = timing ? ticks183() : 0;
++    const u32 before = calls70;
++    u32 stale = 0;
++    for (u32 j = 0; j < rounds; ++j) {
++        ++g_gcm_ww_epoch;
++        const u32 ep = g_gcm_ww_epoch + 1u;
++        const u32 old = g_ww_gen;
++        base[2u*tile + 128u] ^= 1;
++        CHECK151(ld_vs_epochs(ranges, 4, ep));
++        stale += !!ld_ww_clean_since(base + 2u*tile + 128u, 16, old);
++        for (u32 i = 0; i < 3; ++i)
++            CHECK151(atomic_load(&g_ww_physical[first+i]) == ep);
++        CHECK151(ld_vs_epochs(ranges, 4, ep));
++    }
++    const u64 ticks = timing ? ticks183() - start : 0;
++    CHECK151(!stale && !g_ww_fails);
++    const u32 scans = calls70 - before;
++    printf("SCAN rounds=%u calls=%u stale=%u cycles=%llu\n", rounds, scans, stale, ticks);
++    /* No epoch for an unseen hole, false clean after a write or reuse
++     * of a sub-block after an intervening write by a second producer. */
++    ++g_gcm_ww_epoch;
++    ld_vc_range holes[2] = {{base, 16}, {base + 4u*tile, 16}};
++    {
++        const int old_mature = g_ww_sub_mature;
++        g_ww_sub_mature = 1;
++        const u32 ep = g_gcm_ww_epoch + 1u;
++        CHECK151(ld_vs_epochs(holes, 2, ep));
++        CHECK151(atomic_load(&g_ww_physical[first+3u]) != ep);
++        g_ww_sub_mature = old_mature;
++    }
++    u32 split_calls = 0;
++    u64 split_ticks = 0;
++    for (u32 j = 0; j < rounds; ++j) {
++        ++g_gcm_ww_epoch;
++        u32 last = ld_ww_harvest(base, 2u*tile);
++        CHECK151(last);
++        ld_vc_range split[2] = {{base + tile - 8192u, 8}, {base + tile + 4096u, 8}};
++        for (u32 i = 0; i < 2; ++i) {
++            u32 ea = (u32)(split[i].p - vm_base);
++            vm_base[ea] ^= 1;
++            rsx_ww_note_write(ea, 8);
++            u32 from_self = 0;
++            CHECK151(ld_ww_guard_harvest(split[i].p, 8, &from_self) && from_self);
++        }
++        last = g_ww_gen;
++        for (u32 i = 0; i < 2; ++i) vm_base[split[i].p-vm_base] ^= 2;
++        const u32 cut = calls70;
++        const u64 begin = timing ? ticks183() : 0;
++        CHECK151(ld_ww_harvest_ranges(split, 2, __LINE__));
++        if (timing) split_ticks += ticks183() - begin;
++        split_calls += calls70 - cut;
++        CHECK151(!ld_ww_clean_since(split[0].p, 8, last));
++        CHECK151(!ld_ww_clean_since(split[1].p, 8, last));
++    }
++    CHECK151(split_calls == rounds * (ld_ww_coalesce183() ? 1u : 2u));
++    printf("SPLIT rounds=%u calls=%u cycles=%llu\n", rounds, split_calls, split_ticks);
++}
++
++static void delay183(u32 rounds, int timing)
++{
++    init70();
++    if (!g_vs_sig) g_vs_sig = calloc(LD_VS_SIG_SETS * LD_VS_SIG_WAYS, sizeof *g_vs_sig);
++    CHECK151(g_vs_sig);
++    const u32 frame = g_ld_frames;
++    const u32 sig = 11;
++    ld_vs_sigstate* row = g_vs_sig + sig * LD_VS_SIG_WAYS;
++    for (u32 j = 0; j < LD_VS_SIG_WAYS; ++j) {
++        row[j].sig = sig + (LD_VS_SIG_WAYS - 1u - j) * LD_VS_SIG_SETS;
++        row[j].until = frame + 12u;
++        ld_vs_delay_note183(row + j);
++    }
++    CHECK151(!ld_vs_delay_hit183(sig, frame+12u));
++    CHECK151(!ld_vs_delay_hit183(sig+9u*LD_VS_SIG_SETS, frame));
++    CHECK151(ld_vs_delay_hit183(sig, frame) == ld_vs_dyn183());
++    volatile u32 key = sig;
++    u32 rejected = 0, searches = 0;
++    u64 start = timing ? ticks183() : 0;
++    for (u32 j = 0; j < rounds; ++j) {
++        const u32 k = key;
++        if (ld_vs_dyn183() && ld_vs_delay_hit183(k, frame)) ++rejected;
++        else {
++            ld_vs_sigstate* s = ld_vs_sig_get(k, frame, 0);
++            ++searches;
++            rejected += s && s->until > frame;
++        }
++    }
++    const u64 ticks = timing ? ticks183()-start : 0;
++    CHECK151(rejected == rounds);
++    row[LD_VS_SIG_WAYS-1u].sig = 0;
++    CHECK151(!ld_vs_delay_hit183(sig, frame));
++    printf("DELAY rounds=%u searched=%u rejects=%u cycles=%llu\n", rounds, searches, rejected, ticks);
++}
++
++static int test183(int argc, char** argv)
++{
++    const int timing = argc == 3 && !strcmp(argv[2], "bench");
++    if (!strcmp(argv[1], "hash183")) hash183(timing ? 8192u : 2050u, timing);
++    else if (!strcmp(argv[1], "scans183")) scans183(timing ? 1024u : 8u, timing);
++    else if (!strcmp(argv[1], "delay183")) delay183(timing ? 4000000u : 32u, timing);
++    else if (!strcmp(argv[1], "limit183")) printf("LIMIT %u\n", ld_tex_ww_max_skips());
++    else return 0;
++    return 1;
++}

@@ -38,6 +38,7 @@ PREFIX = MODULE + "_spu_func_"
 
 # Pinned SHA-256 of every untouched lifted function body (LF line ends).
 PINNED = {
+    "00008EF8": "a9fa168a29efffc84ef87cd800010c822e0d2910a9c0919ad0c2bf7bb3843752",
     "0000ADB0": "6075d183554360bf8098a1b190a6372d840c9006c59a78a4f2ef9e5e61811ba4",
     "0000C438": "7d38c04f00dd4504c9b2232e0aeae5a4f38e4465287e2d1d1bbc88b5b15a5eb1",
     "0000C578": "9c84a8a9705d6c6b32a083d3458874c9f9d272eb271597812320f60bf65ca6d1",
@@ -61,10 +62,12 @@ PINNED = {
     "00013010": "c4eab9300140265e91f9f278692d15d6c79019dec18b458257dd1ea72d242140",
     "000134D8": "6dd182376e321f8dd9baa99c2a7eee7cf9bf61d0eb6ebfe3d1bf9426323ce0e2",
     "00013E88": "10df90a1022ae85b788bcc6b076e79529ad88cae98340ee68c9e8436e82f094b",
+    "00014210": "b7211f7493c4a8b57c67f33f714d653a6b9422d6e8e5884a0d67cb9d1b8d6604",
 }
 
 # Measured per-leaf promotion policy (verified with test_pdi_leaves under build-release flags).
 LEAVES = {
+    "00008EF8": "fill",
     "0000ADB0": "wo",
     "0000C438": "all",
     "0000C578": "all",
@@ -81,6 +84,7 @@ LEAVES = {
     "00013010": "wo",
     "000134D8": "wo",
     "00013E88": "wo",
+    "00014210": "wo",
 }
 
 # Multi-chunk SPU_DIRECT loops fused at their loop head (interior chunks remain intact for fallback).
@@ -103,12 +107,23 @@ __attribute__((weak)) int g_gt6_pdi_leaves2 = -1;
 #endif
 static inline int gt6_pdi_leaves2_enabled(void)
 {
+#if defined(__clang__) || defined(__GNUC__)
+    int v = __atomic_load_n(&g_gt6_pdi_leaves2, __ATOMIC_RELAXED);
+#else
     int v = g_gt6_pdi_leaves2;
+#endif
     if (__builtin_expect(v < 0, 0)) {
         const char* native = getenv("GT6_NATIVE_PDI_LEAVES");
         const char* off = getenv("GT6_PDI_LEAVES2");
         v = native && native[0] == '1' && native[1] == '\0' && !(off && off[0] == '0' && off[1] == '\0');
+#if defined(__clang__) || defined(__GNUC__)
+        int initial = -1;
+        if (!__atomic_compare_exchange_n(&g_gt6_pdi_leaves2, &initial, v, 0,
+                                         __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            v = initial;
+#else
         g_gt6_pdi_leaves2 = v;
+#endif
     }
     return v;
 }
@@ -121,6 +136,32 @@ static inline int gt6_pdi_ls_diag_off(void)
 #endif
 }
 #if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS)
+static int gt6_pdi_8ef8_fast = -1;
+static int gt6_pdi_14210_fast = -1;
+static inline int gt6_pdi_leaf_enabled(int* flag, const char* env)
+{
+    int enabled = __atomic_load_n(flag, __ATOMIC_RELAXED);
+    if (__builtin_expect(enabled < 0, 0)) {
+        const char* value = getenv(env);
+        enabled = !(value && value[0] == '0' && value[1] == '\0');
+        __atomic_store_n(flag, enabled, __ATOMIC_RELAXED);
+    }
+    return enabled;
+}
+/* Resident-code stores have observable per-store callbacks. Check only pages
+ * touched by this contiguous fill before issuing any wide stores. */
+static inline int gt6_pdi_fill_clear(const spu_context* ctx, uint32_t start, uint32_t end)
+{
+    const unsigned first = start >> SPU_CODE_PAGE_SHIFT;
+    const unsigned last = (end - 1u) >> SPU_CODE_PAGE_SHIFT;
+    for (unsigned word = first >> 6; word <= (last >> 6); ++word) {
+        uint64_t mask = UINT64_MAX;
+        if (word == (first >> 6)) mask &= UINT64_MAX << (first & 63u);
+        if (word == (last >> 6)) mask &= UINT64_MAX >> (63u - (last & 63u));
+        if (ctx->resident_code_pages[word] & mask) return 0;
+    }
+    return 1;
+}
 /* Scalar word-0 extract without Clang {i32, i96} SROA splitting of local u128 values. */
 static inline uint32_t gt6_pdi_u32(u128 v)
 {
@@ -166,6 +207,35 @@ FLOAT = {
     "cuflt": "gt6_pdi_cuflt_rz({})",
 }
 FLOAT_RE = re.compile(r"\bspu_(" + "|".join(FLOAT) + r")\(([^()]*)\)")
+
+FILL = r'''        const uint32_t address = gt6_pdi_u32(ctx->gpr[3]);
+        const uint32_t start_ls = address & (SPU_LS_MASK & ~15u);
+        const uint32_t count = gt6_pdi_u32(ctx->gpr[4]);
+        if (!(address & 15u) && count <= (SPU_LS_SIZE - start_ls) / 16u &&
+            gt6_pdi_fill_clear(ctx, start_ls, start_ls + count * 16u)) {
+            uint8_t* dst = ctx->ls + start_ls;
+            const __m128i initial = spu__xe_ld(ctx->gpr[5]);
+            const __m128i swap32 = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4,
+                                               11, 10, 9, 8, 15, 14, 13, 12);
+            const __m256i swap_pair = _mm256_broadcastsi128_si256(swap32);
+            const __m128i one = _mm_set1_epi32(1);
+            __m256i value = _mm256_set_m128i(_mm_add_epi32(initial, one), initial);
+            for (uint32_t i = 0; i < count / 2u; ++i) {
+                _mm256_storeu_si256((__m256i*)(dst + i * 32u), _mm256_shuffle_epi8(value, swap_pair));
+                value = _mm256_add_epi32(value, _mm256_set1_epi32(2));
+            }
+            if (count & 1u)
+                _mm_storeu_si128((__m128i*)(dst + (count - 1u) * 16u),
+                                 _mm_shuffle_epi8(_mm256_castsi256_si128(value), swap32));
+            const __m128i n = _mm_set1_epi32((int)count);
+            const u128 final_value = spu__xe_st(_mm_add_epi32(initial, n));
+            ctx->gpr[3] = spu__xe_st(_mm_add_epi32(spu__xe_ld(ctx->gpr[3]), _mm_slli_epi32(n, 4)));
+            ctx->gpr[4] = spu__xe_st(_mm_sub_epi32(spu__xe_ld(ctx->gpr[4]), n));
+            ctx->gpr[43] = final_value;
+            ctx->gpr[5] = final_value;
+            SPU_DIRECT(ctx, 0x8F10, jobmod_9039b3cc346b_e0030_spu_func_00008F10);
+        }
+'''
 
 
 def sha256(text: str) -> str:
@@ -307,11 +377,23 @@ def transform_body(addr: str, body: str, all_bodies: dict[str, str] | None = Non
         guard = "#if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS) && defined(SPU_DIRECT_TAILCALLS)"
         comment = (f"    /* tools/optimize_pdi_leaves.py (V2 fused cycle {' -> '.join(chain)}): written regs in locals,\n"
                    f"     * cached _ls, gt6_pdi_u32() SROA fix, RZ float forms. Untouched chunks stay below for fallback. */")
+    elif mode == "fill":
+        init = ""
+        fast = FILL
+        gate = ('gt6_pdi_u32(ctx->gpr[4]) > 3u && gt6_pdi_leaves2_enabled() && '
+                'gt6_pdi_ls_diag_off() && ctx->ls == ctx->ls_store && '
+                'gt6_pdi_leaf_enabled(&gt6_pdi_8ef8_fast, "GT6_SPU_8EF8_FAST")')
+        if budget:
+            gate += " && gt6_pdi_u32(ctx->gpr[4]) < test_budget"
+        guard = "#if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS)"
+        comment = "    /* Use the lifted loop for short, wrapped, unaligned or observable stores. */"
     else:
         inner = body[start:body.rfind("}")]
         init, fast, _, _ = fast_body(addr, inner, mode, budget)
         diag_term = " && gt6_pdi_ls_diag_off()" if mode != "r5" else ""
         gate = f"gt6_pdi_leaves2_enabled() && spu__x8_rz(){diag_term}"
+        if addr == "00014210":
+            gate += ' && gt6_pdi_leaf_enabled(&gt6_pdi_14210_fast, "GT6_SPU_14210_FAST")'
         guard = "#if defined(__AVX2__) && defined(__FMA__) && !defined(SPU_SCALAR_HELPERS)"
         comment = (f"    /* tools/optimize_pdi_leaves.py (V2 mode={mode}): pure leaf, cached _ls, gt6_pdi_u32() SROA fix,\n"
                    f"     * RZ float forms. The untouched lifted body stays below for fallback. */")
@@ -434,8 +516,14 @@ def fixture(text: str, out: Path) -> None:
             original = body[:start] + add_budget(body[start:], "")
             native = transform_body(addr, body, bodies, budget=True)
             for label, src in (("original_", original), ("native_", native)):
+                src = src[:src.rfind("}") + 1]
                 parts.append(src.replace("void " + name(addr) + "(spu_context* ctx)",
                                          "__declspec(noinline) void " + label + addr + "(spu_context* ctx)", 1))
+            if addr in ("00008EF8", "00014210"):
+                for label, src in (("bench_original_", body), ("bench_native_", transform_body(addr, body, bodies))):
+                    parts.append(src[:src.rfind("}") + 1].replace(
+                        "void " + name(addr) + "(spu_context* ctx)",
+                        "__declspec(noinline) static void " + label + addr + "(spu_context* ctx)", 1))
             regs, writes = registers(body[start:body.rfind("}")], mode)
             counter = re.findall(r"if \(ctx->gpr\[(\d+)\]\._u32\[0\] != 0\) goto loc_", body)
             targets = sorted(set(re.findall(r"SPU_DIRECT\(ctx, 0x[0-9A-Fa-f]+, (\w+)\)", body)))
@@ -472,7 +560,13 @@ def main() -> None:
     if args.fixture:
         fixture(text, args.fixture)
         return
-    output, applied = rewrite(text, args.restore)
+    # 0185 adds an independent kernel ahead of the pinned C8C8 V2 leaf.
+    # Keep it in place for normal rewrites and restore the full lift on --restore.
+    from optimize_spu_0185 import MARK, install
+    bare = MARK.sub("", text)
+    output, applied = rewrite(bare, args.restore)
+    if bare != text and not args.restore:
+        output = install(output)
     changed = output != text
     if args.check:
         if applied != len(LEAVES) or changed:

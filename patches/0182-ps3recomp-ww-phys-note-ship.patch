@@ -1,0 +1,162 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5584,6 +5584,18 @@ static int ld_2d_written_since(const u8* p, u32 bytes, u32 since_gen)
+     return 0;
+ }
+ /* This thread wrote guest bytes [ea, ea+bytes) itself in the middle of a FIFO pass. */
++static int ld_ww_note_fast_on(void)
++{
++    static _Atomic int cached;
++    int state = atomic_load_explicit(&cached, memory_order_relaxed);
++    if (!state) {
++        const char* opt = getenv("LD_WW_NOTE_FAST");
++        state = opt && *opt == '0' ? 1 : 2;
++        atomic_store_explicit(&cached, state, memory_order_relaxed);
++    }
++    return state == 2;
++}
++
+ static void ld_note_bytes(u32 ea, u32 bytes)
+ {
+     ld_ww_own_note(ea, bytes);
+@@ -5605,7 +5617,10 @@ static void ld_note_bytes(u32 ea, u32 bytes)
+      * again. The first watcher publishes its bit before checking dirt.
+      * Thus either the watcher harvests this write, or we take the lock. */
+     if (p0 == p1 && __atomic_load_n(&g_ww_fast_ready, __ATOMIC_ACQUIRE) && !ld_ww_watched(p0)) {
+-        g_ww_self_dirty[p0] = 1;
++        /* Both SC registration checks remain. A reader taking ownership
++         * between them forces publication under the lock below. */
++        if (!ld_ww_note_fast_on() || !atomic_load_explicit(&g_ww_self_dirty[p0], memory_order_seq_cst))
++            g_ww_self_dirty[p0] = 1;
+         if (!ld_ww_watched(p0)) return;
+     }
+     ld_ww_begin();
+@@ -5614,7 +5629,8 @@ static void ld_note_bytes(u32 ea, u32 bytes)
+     const u32 stamp = published ? ++g_ww_gen : 0u;
+     if (p0 == p1) {
+         if (published) ld_ww_stamp(p0, stamp);
+-        g_ww_self_dirty[p0] = 1;
++        if (ld_ww_note_fast_on()) atomic_store_explicit(&g_ww_self_dirty[p0], 1, memory_order_release);
++        else g_ww_self_dirty[p0] = 1;
+         ld_ww_sub_dirty(p0 / LD_WW_SUB_PAGES);
+         if (g_ww_block_epoch_pages) {
+             const u32 b = p0 / g_ww_block_epoch_pages;
+@@ -5628,7 +5644,8 @@ static void ld_note_bytes(u32 ea, u32 bytes)
+     }
+     for (u32 pg = p0; pg <= p1 && pg < LD_WW_PAGES; pg++) {
+         if (published) ld_ww_stamp(pg, stamp);
+-        g_ww_self_dirty[pg] = 1;
++        if (ld_ww_note_fast_on()) atomic_store_explicit(&g_ww_self_dirty[pg], 1, memory_order_release);
++        else g_ww_self_dirty[pg] = 1;
+     }
+     for (u32 sb = p0 / LD_WW_SUB_PAGES; sb <= p1 / LD_WW_SUB_PAGES && sb < LD_WW_SUB_COUNT; ++sb)
+         ld_ww_sub_dirty(sb);
+@@ -5768,6 +5785,17 @@ static void ld_skip_hot(u8* want, u32 c0, u32 nsub, u32 mb, u16 ask, u32 fr)
+  * give them epoch credit simply to refresh this hint. */
+ static u32 g_hot_dense[LD_WW_SUB_COUNT];
+ static _Atomic u32 g_ww_physical[LD_WW_SUB_COUNT];
++static int ld_ww_phys_reuse_on(void)
++{
++    static _Atomic int cached;
++    int state = atomic_load_explicit(&cached, memory_order_relaxed);
++    if (!state) {
++        const char* opt = getenv("LD_WW_PHYS_REUSE");
++        state = opt && *opt == '0' ? 1 : 2;
++        atomic_store_explicit(&cached, state, memory_order_relaxed);
++    }
++    return state == 2;
++}
+ static void ld_ww_bridge_hot(u8* want, u32 c0, u32 nsub, u32 mb, u16 ask, u32 fr)
+ {
+     /* A moderate island costs a 64-page scan plus the next first stores.
+@@ -6095,7 +6123,7 @@ static u32 ld_ww_harvest_span_locked(const u8* p, u32 n, u32 gap_lo, u32 gap_hi)
+                                     g_ww_sub_epoch[sub] = ep;
+                             if (hi - lo == LD_WW_SUB_PAGES) {
+                                 ld_ww_certify(sub, ep);
+-                                atomic_store_explicit(&g_ww_physical[sub], ep, memory_order_relaxed);
++                                atomic_store_explicit(&g_ww_physical[sub], ep, memory_order_release);
+                             }
+                                 }
+                                 runs++; scanned += h1 - h0;
+@@ -6203,9 +6231,17 @@ again:
+         for (u32 pg = hp0; pg < hp1; pg++)
+             if (pg < gap_lo || pg >= gap_hi)
+                 __atomic_store_n(&g_ww_page_epoch[pg], ep, __ATOMIC_RELAXED);
+-        if (!gap_hi)
+-            for (u32 sub = (hp0 + 63u) >> 6; sub < hp1 >> 6; ++sub)
++        /* Publish only after the entire reset succeeded, never from
++         * demand prediction, a partial tile, a hole, or a page memo. */
++        if (!gap_hi) {
++            const int reuse = ep && ld_ww_phys_reuse_on() && ld_ww_summary();
++            for (u32 sub = (hp0 + 63u) >> 6; sub < hp1 >> 6; ++sub) {
+                 ld_ww_certify(sub, ep);
++                if (reuse && atomic_load_explicit(&g_ww_sub_clean_epoch[sub],
++                                                  memory_order_acquire) == ep)
++                    atomic_store_explicit(&g_ww_physical[sub], ep, memory_order_release);
++            }
++        }
+     }
+     return g_ww_gen;
+ }
+@@ -20001,25 +20037,25 @@ static int ld_vs_epoch_range(const ld_vc_range* q, u32 ep)
+     if (!q->n || off > UINT32_MAX || q->n - 1u > UINT32_MAX - off) return 0;
+     const u32 lo = (u32)(off >> 12), hi = (u32)((off + q->n - 1u) >> 12);
+     for (u32 sb = lo >> 6; sb <= (hi >> 6); ++sb) {
+-        if (atomic_load_explicit(&g_ww_physical[sb], memory_order_relaxed) == ep) continue;
++        if (atomic_load_explicit(&g_ww_physical[sb], memory_order_acquire) == ep) continue;
+         const u32 start = sb * LD_WW_SUB_PAGES;
+         const u32 first = lo > start ? lo : start;
+         const u32 last = hi < start + 63u ? hi : start + 63u;
+         const u8* ptr = vm_base + ((size_t)first << 12);
+         if (!ld_ww_harvest(ptr, (last - first + 1u) << 12)) return 0;
+-        if (atomic_load_explicit(&g_ww_physical[sb], memory_order_relaxed) != ep) {
++        if (atomic_load_explicit(&g_ww_physical[sb], memory_order_acquire) != ep) {
+             /* A static shortcut or partial harvest. Complete only a
+              * known-good 256 KiB tile. A failed query stays uncredited. */
+             ld_ww_begin();
+             int ok = 1;
+-            if (atomic_load_explicit(&g_ww_physical[sb], memory_order_relaxed) != ep) {
++            if (atomic_load_explicit(&g_ww_physical[sb], memory_order_acquire) != ep) {
+                 int found = 0;
+                 unsigned long long written = 0;
+                 PVOID pages[64];
+                 ok = !g_ww_block_bad[sb / 16u] &&
+                     __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE) + 1u == ep &&
+                     ld_ww_scan_run(start, start + 64u, &found, &written, pages);
+-                if (ok) atomic_store_explicit(&g_ww_physical[sb], ep, memory_order_relaxed);
++                if (ok) atomic_store_explicit(&g_ww_physical[sb], ep, memory_order_release);
+             }
+             ld_ww_end();
+             if (!ok) return 0;
+@@ -20047,7 +20083,7 @@ static int ld_vs_epochs(const ld_vc_range* r, u32 n, u32 ep)
+         const uintptr_t off = (uintptr_t)r[i].p - (uintptr_t)vm_base;
+         if (!r[i].n || off > UINT32_MAX || r[i].n - 1u > UINT32_MAX - off) return 0;
+         u32 a = (u32)(off >> 18), b = (u32)((off + r[i].n - 1u) >> 18) + 1u;
+-        while (a < b && atomic_load_explicit(&g_ww_physical[a], memory_order_relaxed) == ep) ++a;
++        while (a < b && atomic_load_explicit(&g_ww_physical[a], memory_order_acquire) == ep) ++a;
+         if (a == b) continue;
+         u32 j = count++;
+         while (j && a < spans[j-1].a) { spans[j] = spans[j-1]; --j; }
+@@ -20075,10 +20111,10 @@ static int ld_vs_epochs(const ld_vc_range* r, u32 n, u32 ep)
+             ++i;
+         }
+         while (ok && a < b) {
+-            if (atomic_load_explicit(&g_ww_physical[a], memory_order_relaxed) == ep) { ++a; continue; }
++            if (atomic_load_explicit(&g_ww_physical[a], memory_order_acquire) == ep) { ++a; continue; }
+             const u32 first = a;
+             while (a < b && !g_ww_block_bad[a >> 4] &&
+-                   atomic_load_explicit(&g_ww_physical[a], memory_order_relaxed) != ep) ++a;
++                   atomic_load_explicit(&g_ww_physical[a], memory_order_acquire) != ep) ++a;
+             ld_ww_watch_span(first << 6, a << 6);
+             if (a == first || !ld_ww_scan_run(first << 6, a << 6, &found, &written, pages)) {
+                 ok = 0;
+@@ -20088,7 +20124,7 @@ static int ld_vs_epochs(const ld_vc_range* r, u32 n, u32 ep)
+                 ld_ww_sub_scanned(first << 6, a << 6,
+                                   __atomic_load_n(&g_ld_frames, __ATOMIC_RELAXED) + 1u);
+             for (u32 j = first; j < a; ++j) {
+-                atomic_store_explicit(&g_ww_physical[j], ep, memory_order_relaxed);
++                atomic_store_explicit(&g_ww_physical[j], ep, memory_order_release);
+                 if (g_ww_page_epoch) {
+                     for (u32 pg = j*64u; pg < (j+1u)*64u; ++pg)
+                         __atomic_store_n(&g_ww_page_epoch[pg], ep, __ATOMIC_RELAXED);

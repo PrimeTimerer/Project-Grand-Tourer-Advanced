@@ -1,0 +1,2496 @@
+diff --git a/include/gcm_producer_0192.h b/include/gcm_producer_0192.h
+--- a/include/gcm_producer_0192.h
++++ b/include/gcm_producer_0192.h
+@@ -15,6 +15,18 @@
+     uint64_t ticket, span[7];
+     uint32_t address, word, module, tag, linked, candidate;
+ } gcm_probe192;
++/* Extra provenance is separate from the 0192 callback ABI. A submit must
++ * survive both J publication and a full, matching GET in the current scope.
++ * The DMA pointer is borrowed only during the synchronous publish hook. */
++typedef struct gcm_origin199 {
++    uint64_t submit, request_qpc, write_qpc, run, scope, generation, dma;
++    uint32_t link, address;
++} gcm_origin199;
++typedef struct gcm_dma199 {
++    uint64_t issue, commit;
++    uint32_t cmd, tag, irq, lsa, lr;
++    w2_transfer transfer;
++} gcm_dma199;
+ #ifdef __cplusplus
+ extern "C" {
+ #define GCM_ZERO192 {}
+@@ -22,9 +34,15 @@
+ #define GCM_ZERO192 {0}
+ #endif
+ #ifdef _MSC_VER
++__declspec(selectany) int gcm_chain199_enabled = 0;
++__declspec(selectany) __declspec(thread) gcm_origin199 gcm_tls199 = GCM_ZERO192;
++__declspec(selectany) __declspec(thread) const gcm_dma199* gcm_current199 = 0;
+ __declspec(selectany) int gcm_trace192 = 0;
+ __declspec(selectany) __declspec(thread) gcm_source192 gcm_tls192 = GCM_ZERO192;
+ #else
++__attribute__((weak)) int gcm_chain199_enabled = 0;
++__attribute__((weak)) __thread gcm_origin199 gcm_tls199 = GCM_ZERO192;
++__attribute__((weak)) __thread const gcm_dma199* gcm_current199 = 0;
+ __attribute__((weak)) int gcm_trace192 = 0;
+ __attribute__((weak)) __thread gcm_source192 gcm_tls192 = GCM_ZERO192;
+ #endif
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -31,6 +31,7 @@
+ #include <stdint.h>
+ #include "ps3emu/log_first.h"
+ #include "gcm_blocked_write_watch.h"
++static void gcm_chain_setup199(void);
+ 
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -654,6 +655,7 @@
+       void gcm_note_spu_put(u32 ea, u32 size);       /* defined with the walker */
+       void gcm_forget_spu_blocks(void);
+       gcm_forget_spu_blocks();
++      gcm_chain_setup199();
+       g_spu_put_hook = gcm_note_spu_put; }
+ 
+     s_gcm_initialized = 1;
+@@ -2764,6 +2766,7 @@
+ #include "gcm_halt_0188.h"
+ #include "gcm_halt_0196.h"
+ #include "gcm_put_trace_0196.h"
++#include "gcm_halt_chain_0199.h"
+ static w2_put_fn s_w2_put;
+ static int s_halt_phase_enabled;
+ static int s_producer194;
+@@ -2776,6 +2779,7 @@
+ static gcm_stamp_stats196 s_stamp_stats196;
+ void gcm_wave2_put_register(w2_put_fn sink)
+ {
++    gcm_chain_setup199();
+     const char* phase = sink ? getenv("GCM_HALT_PHASE_0188") : NULL;
+     s_halt_phase_enabled = sink && (!phase || strcmp(phase, "0"));
+     const char* detail = s_halt_phase_enabled ? getenv("GCM_PRODUCER_0192") : NULL;
+@@ -3113,8 +3117,12 @@
+         const char* enable = getenv("GCM_BLOCKED_WRITE_KICK");
+         const char* log = getenv("GCM_BLOCKED_WRITE_KICK_LOG");
+         const char* quick = getenv("GCM_PUT_MATCH_0197");
++        const char* rewatch = getenv("GCM_HALT_REWATCH_0199");
++        const char* poll = getenv("GCM_HALT_POLL_0199");
+         flags = ((!enable || *enable != '0') ? 1 : 0) | ((log && *log == '1') ? 2 : 0)
+-              | ((!quick || strcmp(quick, "0")) ? 4 : 0);
++              | ((!quick || strcmp(quick, "0")) ? 4 : 0)
++              | ((!rewatch || strcmp(rewatch, "0")) ? 8 : 0)
++              | ((!poll || strcmp(poll, "0")) ? 16 : 0);
+         atomic_store_explicit(&cached, flags, memory_order_relaxed);
+     }
+     return ((unsigned)flags & ~1u) | (ps3_ab_on(PS3_AB_GCM_BWW, flags & 1) ? 1u : 0u);
+@@ -3122,7 +3130,7 @@
+ 
+ static void gcm_blocked_write_clear(void)
+ {
+-    if (s_w2_wait) s_w2_armed = 0;
++    s_w2_armed = 0;
+     /* Retire a ticket even when an in-run A/B phase just disabled kicks. */
+     if (atomic_load_explicit(&s_gcm_blocked_write.generation, memory_order_relaxed) & 1u)
+         gcm_bww_clear(&s_gcm_blocked_write);
+@@ -3143,7 +3151,7 @@
+     /* Create before publication: a producer may claim the watch immediately. */
+     if (!cellGcm_fifo_kick_event()) return;
+     const gcm_blocked_write_ticket ticket = gcm_bww_arm(&s_gcm_blocked_write, ea, value, kind);
+-    if (s_w2_wait) s_w2_armed = ticket.generation;
++    s_w2_armed = ticket.generation;
+     atomic_fetch_add_explicit(&s_bww_arms[kind], 1, memory_order_relaxed);
+     /* Close write-before-arm: the producer may have completed after the
+      * walker's original blocked read but before this publication. Only this
+@@ -3158,6 +3166,23 @@
+     }
+ }
+ 
++/* The sole FIFO waiter may accept the notification in its existing poll.
++ * A producer can transfer a hint only to the owner of this exact ticket.
++ * Closing the gate and claiming it are ordered by one atomic modification
++ * sequence. An unrelated event (refs, semaphore, PPU) is never consumed. */
++_Alignas(64) static _Atomic(uint64_t) s_gcm_poll199;
++static inline void gcm_deliver199(unsigned kind, unsigned flags, uint64_t ticket)
++{
++    if (kind == 2u && (flags & 16u) &&
++        atomic_load_explicit(&s_gcm_poll199, memory_order_relaxed) == ticket &&
++        atomic_compare_exchange_strong_explicit(&s_gcm_poll199, &ticket, 0,
++                                                memory_order_acq_rel, memory_order_relaxed)) {
++        atomic_fetch_add_explicit(&s_bww_writes[2], 1, memory_order_relaxed);
++        return;
++    }
++    gcm_blocked_write_signal(kind, 1);
++}
++
+ static void gcm_blocked_write_notify(u32 ea, u32 size)
+ {
+     /* No policy lookup, A/B evaluation or RMW on the unarmed path. */
+@@ -3166,12 +3191,15 @@
+     const unsigned flags = gcm_blocked_write_flags();
+     if (!(flags & 1u)) return;
+     gcm_blocked_write_ticket claimed = {0};
++    const int chain199 = gcm_chain_enabled199();
+     const unsigned kind = (flags & 4u)
+-        ? gcm_bww_match197(&s_gcm_blocked_write, generation, ea, size, s_w2_wait ? &claimed : NULL)
+-        : gcm_bww_written_id(&s_gcm_blocked_write, ea, size, s_w2_wait ? &claimed : NULL);
++        ? gcm_bww_match197(&s_gcm_blocked_write, generation, ea, size, (s_w2_wait || chain199) ? &claimed : NULL)
++        : gcm_bww_written_id(&s_gcm_blocked_write, ea, size, &claimed);
+     if (!kind) return;
+     enum gcm_put_evidence196 evidence = GCM_PUT_UNKNOWN196;
+-    if (claimed.generation) {
++    const uint64_t ticket199 = (flags & 4u) ? generation : claimed.generation;
++    if (chain199 && kind == 2u) gcm_chain_record199(&claimed, ea, size);
++    if (s_w2_wait && claimed.generation) {
+         uint64_t prev = atomic_load_explicit(&s_w2_put_generation, memory_order_relaxed);
+         while (prev < claimed.generation &&
+                !atomic_compare_exchange_weak_explicit(&s_w2_put_generation, &prev,
+@@ -3190,7 +3218,7 @@
+             }
+             /* Wake the owner before the optional per-context histogram.
+              * The writer still owns its source until this callback returns. */
+-            if (kind && s_halt_phase_enabled) gcm_blocked_write_signal(kind, 1);
++            if (s_halt_phase_enabled) gcm_deliver199(kind, flags, ticket199);
+             if (s_halt_reason196_enabled && kind == 2u) {
+                 if (sampled) (void)gcm_stamp_publish196(&s_stamp_table196, claimed.generation, sampled);
+                 if (!predicate) evidence = GCM_PUT_PARTIAL196;
+@@ -3206,7 +3234,7 @@
+     /* Only a write overlapping the currently blocked four-byte word can
+      * signal, at most once per publication. No guest reads on the producer;
+      * a repeated same-value write merely gives a harmless wake hint. */
+-    if (kind) gcm_blocked_write_signal(kind, 1);
++    gcm_deliver199(kind, flags, ticket199);
+     if (s_halt_reason196_enabled && evidence != GCM_PUT_UNKNOWN196)
+         (void)gcm_put_memo_note196(&s_put_memo196, claimed.generation, evidence);
+ }
+@@ -3299,6 +3327,31 @@
+     memset(&s_kick_stats, 0, sizeof s_kick_stats);
+     ReleaseSRWLockExclusive(&s_kick_lock);
+ }
++/* A partial or same-value write can consume the original watch without
++ * satisfying the wait. Never resurrect a cleared or superseded watch.
++ * Its published address, word and kind are immutable until the next arm.
++ * The post-CAS read closes the gap with a write during re-registration. */
++static int gcm_rewatch199(uint64_t old, u32 ea, u32 word)
++{
++    if (!(old & 1u) || old > UINT64_MAX - 2u ||
++        atomic_load_explicit(&s_gcm_blocked_write.generation, memory_order_acquire) != old - 1u ||
++        !TryAcquireSRWLockExclusive(&s_gcm_fifo_lock)) return 0;
++    uint64_t expected = old - 1u;
++    int changed = 0;
++    if (old == s_w2_armed && ea && s_wait_self_jump && s_wait_kind == 2u &&
++        atomic_load_explicit(&s_gcm_blocked_write.address, memory_order_acquire) == ea &&
++        atomic_load_explicit(&s_gcm_blocked_write.value, memory_order_acquire) == word &&
++        atomic_load_explicit(&s_gcm_blocked_write.kind, memory_order_acquire) == 2u &&
++        atomic_compare_exchange_strong_explicit(&s_gcm_blocked_write.generation, &expected,
++                                               old + 2u, memory_order_acq_rel, memory_order_relaxed)) {
++        s_w2_armed = old + 2u;
++        atomic_fetch_add_explicit(&s_bww_arms[2], 1, memory_order_relaxed);
++        atomic_thread_fence(memory_order_seq_cst);
++        changed = vm_read32(ea) != word;
++    }
++    ReleaseSRWLockExclusive(&s_gcm_fifo_lock);
++    return changed;
++}
+ static void gcm_wait_publish(u32 put)
+ {
+     const int kind = s_wait_kind == 1 ? CELL_GCM_WAIT_SEMA :
+@@ -3484,6 +3537,8 @@
+     const int spin_us = general ? g_gcm_wait_spin_us : targeted ? gcm_halt_spin_us() : 0;
+     LARGE_INTEGER start, end;
+     int early = 0, hit = 0, skipped_park = 0;
++    int transferred199 = 0;
++    const uint64_t armed199 = s_w2_armed;
+     DWORD result = WAIT_TIMEOUT;
+     QueryPerformanceCounter(&start);
+     static LONGLONG recent_halt;
+@@ -3493,6 +3548,9 @@
+             early = 1;
+         } else if (ms && (!s_wait_spun || (targeted && s_wait_spun == 2)) && (targeted || s_wait_spin_frames > 0)) {
+             const LONGLONG lim = freq.QuadPart * spin_us / 1000000;
++            const uint64_t poll199 = targeted && on && s_wait_self_jump && s_w2_armed &&
++                (gcm_blocked_write_flags() & 17u) == 17u ? s_w2_armed : 0;
++            if (poll199) atomic_store_explicit(&s_gcm_poll199, poll199, memory_order_release);
+             s_wait_spun = s_wait_spun == 2 ? 3 : 1;
+             for (unsigned batch = 1; ; ++batch) {
+                 for (unsigned i = 0; i < (targeted ? 16u : 32u); ++i) YieldProcessor();
+@@ -3520,6 +3578,14 @@
+                     }
+                 }
+             }
++            /* Close before ANY park. If the producer won but the word is
++             * still blocked, restore its hint exactly once. A later writer
++             * sees a closed gate and uses the original event path. */
++            transferred199 = poll199 && !atomic_exchange_explicit(&s_gcm_poll199, 0, memory_order_acq_rel);
++            if (transferred199 && !hit) {
++                HANDLE forwarded = (HANDLE)cellGcm_fifo_kick_event();
++                if (forwarded) SetEvent(forwarded);
++            }
+         }
+     }
+     HANDLE ev = NULL;
+@@ -3533,6 +3599,10 @@
+                                                       s_wait_seq != s_wait_seq_early,
+                                                       s_ref_qhead == s_ref_qtail,
+                                                       s_wait_ea, s_wait_word, vm_read32);
++        if (!early && ev && ms && halt && s_wait_self_jump && s_w2_armed &&
++            s_wait_seq != s_wait_seq_early && s_ref_qhead == s_ref_qtail &&
++            gcm_halt_ready_enabled() && (gcm_blocked_write_flags() & 9u) == 9u)
++            early = skipped_park = gcm_rewatch199(s_w2_armed, s_wait_ea, s_wait_word);
+     }
+     if (early || hit) {
+         s_wait_seq_early = s_wait_seq;
+@@ -3575,22 +3645,35 @@
+                 w->peak_end_qpc = (u64)end.QuadPart;
+                 w->peak_ea = s_wait_ea;
+                 w->peak_kind = s_wait_kind;
+-                w->ticket = s_w2_wait ? s_w2_armed : 0;
++                w->ticket = (s_w2_wait || gcm_chain_enabled199()) ? s_w2_armed : 0;
+             }
+         }
+         gcm_halt_note(halt, us, hit, !early && !hit && result == WAIT_TIMEOUT);
+     }
+     atomic_store_explicit(&s_kick_last, kind, memory_order_release);
+     ReleaseSRWLockExclusive(&s_kick_lock);
++    if (__builtin_expect(gcm_chain_enabled199(), 0)) {
++        if (halt && s_wait_self_jump)
++            gcm_chain_wait199(s_w2_armed, s_flip_request_count, s_wait_ea, s_wait_word,
++                start.QuadPart, end.QuadPart, freq.QuadPart, !early && !hit && result == WAIT_TIMEOUT,
++                transferred199 && hit, armed199 != s_w2_armed, s_fifo_getoff, s_wait_put);
++        else gcm_chain_missed199();
++    }
+     if (s_w2_wait && (halt || kind == CELL_GCM_WAIT_SEMA)) {
+         /* A matching PUT is an overlap hint. It is never evidence by itself
+          * that this writer changed the blocked value. No extra guest reads. */
+-        const uint64_t id = s_w2_armed;
++        /* 0196 counts an overlap even when its write left the word
++         * unchanged. A replacement watch must not erase that evidence.
++         * Prefer its own claim if it fired. 0199 still requires the
++         * final ticket and actual first word for a full producer link. */
++        const uint64_t published199 = atomic_load_explicit(&s_w2_put_generation, memory_order_acquire);
++        const uint64_t id = armed199 != s_w2_armed && published199 == armed199 &&
++            result == WAIT_OBJECT_0 && !early && !hit ? armed199 : s_w2_armed;
+         if (halt && s_halt_phase_enabled)
+             gcm_halt_put_phase_wait(id, start.QuadPart, end.QuadPart, ms && !early && !hit,
+                                     skipped_park, s_wait_self_jump ? s_wait_ea : 0u, s_wait_word);
+         const unsigned source = !id ? 0u : id == s_w2_recheck ? 2u :
+-            id == atomic_load_explicit(&s_w2_put_generation, memory_order_acquire) ? 1u : 0u;
++            id == published199 ? 1u : 0u;
+         if (halt && s_halt_reason196_enabled && s_put_pending196.active) {
+             /* Reuse the precise source sent to the existing callback. Never
+              * reinterpret a later generation as a wake for this wait. */
+@@ -3625,6 +3708,7 @@
+     static int on = -1;
+     if (on < 0) {
+         if (on == -1) {
++            gcm_chain_setup199();
+             const char* e = getenv("GCM_FIFO_KICK");
+             const int kick = !(e && *e == '0');
+             const char* flag = getenv("GCM_HALT_TRACE");
+@@ -4099,7 +4183,10 @@
+      * `put` and the IO table, both of which the syscall layer fills; the one part
+      * that does read the context (the ring-recycle heuristic) is separately guarded
+      * by s_gcm_ctx_out_ea, which stays 0 on that path. */
+-    if (!s_gcm_context_ea && !s_gcm_syscall_mode) return;
++    if (!s_gcm_context_ea && !s_gcm_syscall_mode) {
++        if (s_chain_active199) gcm_chain_missed199();
++        return;
++    }
+     if (!s_inited) { rsx_state_init(&s_state); s_inited = 1; }
+     const int wdiag = gcm_word_diag();
+     static int s_inline_diag = -1;
+@@ -4263,6 +4350,7 @@
+          * mapping does nothing. */
+         __builtin_prefetch(vm_base + ea + 256u);
+         u32 w = vm_read32(ea);
++        if (__builtin_expect(s_chain_active199, 0)) gcm_chain_read199(ea, w);
+         if (__builtin_expect(s_halt_phase.returned != 0, 0)) gcm_halt_phase_read(ea, w);
+         /* Remember offsets in the active ring (including wrapped rotating
+          * tail-ring slots sharing put's 64 KB region) without letting a park
+@@ -4500,7 +4588,7 @@
+                   s_wait_ea = gcm_io2ea(s_fifo_getoff); s_wait_word = w;      /* [GT6 0056] what the wait looks at */
+                   if (s_fifo_getoff == tgt) {
+                       s_wait_self_jump = 1;
+-                      gcm_blocked_write_arm(gcm_io2ea(s_fifo_getoff), w, 2);
++                      gcm_blocked_write_arm((gcm_blocked_write_flags() & 8u) ? s_wait_ea : gcm_io2ea(s_fifo_getoff), w, 2);
+                   }
+                   s_ft_pass_flags |= 1;
+                   if (PS3_FT_ON()) g_ps3_ft_park_ea = gcm_io2ea(s_fifo_getoff);
+@@ -5134,6 +5222,7 @@
+     AcquireSRWLockExclusive(&s_ref_pub_lock);                           /* ref */
+     gcm_ref_publish_one();
+     ReleaseSRWLockExclusive(&s_ref_pub_lock);
++    if (__builtin_expect(s_chain_active199, 0)) gcm_chain_missed199();
+     gcm_wait_publish(put);
+ }
+ 
+diff --git a/libs/video/gcm_halt_chain_0199.h b/libs/video/gcm_halt_chain_0199.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/gcm_halt_chain_0199.h
+@@ -0,0 +1,302 @@
++#ifndef GCM_HALT_CHAIN_0199_H
++#define GCM_HALT_CHAIN_0199_H
++/* Optional single-consumer HALT audit. No addresses are dereferenced on
++ * the writer. The record contains no borrowed pointer. Diagnostic loss is
++ * preferable to waiting for another thread or reusing an older record. */
++typedef struct gcm_publication199 {
++    uint64_t ticket, issue, commit, publish, get, body, dispatch, finish, output;
++    uint32_t address, jump, word, site, pc, cmd, tag, spu, image, overlay, lsa, lr;
++    gcm_origin199 origin;
++} gcm_publication199;
++
++typedef struct gcm_attempt199 {
++    uint64_t ticket, start, end, hz, seq, waited, first_start;
++    uint32_t frame, ea, jump, io, head, tries, timeouts, timeout, polled, rearmed;
++} gcm_attempt199;
++
++typedef struct gcm_metrics199 {
++    uint64_t waits, read, changed, missing, mismatch, late, observed, upper, stale;
++    uint64_t before_issue, transfer, notify, resume, reread, linked_ticks;
++    uint64_t polled, rearmed, expired, same, unobserved, timed_out, waited;
++    uint32_t details, slow, aggregates;
++} gcm_metrics199;
++static SRWLOCK s_chain_lock199 = SRWLOCK_INIT;
++static gcm_publication199 s_publication199;
++static gcm_attempt199 s_attempt199;
++static gcm_metrics199 s_metrics199;
++static _Atomic(uint64_t) s_chain_busy199;
++static int s_chain_active199;
++
++static void gcm_chain_setup199(void)
++{
++    static atomic_int state;
++    int zero = 0;
++    if (!atomic_compare_exchange_strong(&state, &zero, 1)) return;
++    const char* e = getenv("GCM_HALT_CHAIN_0199");
++    if (e && !strcmp(e, "1")) {
++        __atomic_store_n(&gcm_chain199_enabled, 1, __ATOMIC_RELEASE);
++        fprintf(stderr, "[gcm-chain199-on] clock=QPC per_wait=1 detail_limit=256 slow_limit=128\n");
++    }
++}
++
++static inline int gcm_chain_enabled199(void)
++{
++    return __atomic_load_n(&gcm_chain199_enabled, __ATOMIC_ACQUIRE);
++}
++
++static uint64_t gcm_clock199(void)
++{
++    LARGE_INTEGER now;
++    return QueryPerformanceCounter(&now) ? (uint64_t)now.QuadPart : 0;
++}
++
++/* Called on the successful watch claim, after normal write visibility,
++ * IO block publication and guest-write consumers. This is earlier than
++ * the optional old per-site sample and earlier than the MFC tag update. */
++static __declspec(noinline) void gcm_chain_record199(const gcm_blocked_write_ticket* t,
++                                                    uint32_t ea, uint32_t size)
++{
++    const gcm_dma199* d = gcm_current199;
++    if (!d || d->irq || !d->issue || d->commit < d->issue || d->tag >= 32u ||
++        d->cmd - 32u > 2u || !(t->generation & 1u) || t->kind != 2u ||
++        !t->address || (t->address & 3u)) return;
++    const w2_transfer* src = &d->transfer;
++    if (!src->data || src->ea != ea || src->size != size ||
++        w2_put_sample(src, ea, size, t->address, t->value, 2) != 2u) return;
++    const uint64_t publish = gcm_clock199();
++    if (publish < d->commit) return;
++    gcm_source192 site = {0};
++    site.command = d->cmd;
++    site.tag = d->tag;
++    const gcm_probe194 p = gcm_capture194(&site, src, t->generation, t->address, publish, 0);
++    if (!p.ticket) return;
++    gcm_publication199 r = {0};
++    r.ticket = t->generation;
++    r.issue = d->issue;
++    r.commit = d->commit;
++    r.publish = publish;
++    r.address = t->address;
++    r.jump = t->value;
++    r.word = p.word;
++    r.site = p.site;
++    r.pc = src->pc;
++    r.lsa = d->lsa;
++    r.lr = d->lr;
++    r.cmd = d->cmd;
++    r.tag = d->tag;
++    r.spu = src->spu;
++    r.image = src->image;
++    r.overlay = src->overlay;
++    if (gcm_trace192 && p.site == GCM194_249) {
++        gcm_probe192 probe;
++        const gcm_source192* s = &gcm_tls192;
++        const gcm_origin199* o = &gcm_tls199;
++        gcm_snapshot192(&probe, s, src, t->generation, d->issue);
++        if (probe.linked && s->module == 249 && s->tag == d->tag && s->command == d->cmd &&
++            o->run == s->run && o->scope == s->scope && o->dma == s->dma &&
++            o->generation == s->generation && o->link == s->link && o->address == t->address &&
++            o->submit && o->request_qpc && o->request_qpc <= o->write_qpc &&
++            o->write_qpc <= s->tick[1]) {
++            r.origin = *o;
++            r.get = s->tick[1];
++            r.body = s->tick[2];
++            r.dispatch = s->tick[3];
++            r.finish = s->tick[4];
++            r.output = s->tick[5];
++        }
++    }
++    if (!TryAcquireSRWLockExclusive(&s_chain_lock199)) {
++        atomic_fetch_add_explicit(&s_chain_busy199, 1, memory_order_relaxed);
++        return;
++    }
++    if (s_publication199.ticket < r.ticket) s_publication199 = r;
++    ReleaseSRWLockExclusive(&s_chain_lock199);
++}
++
++/* The 0198 worst legacy frame contained 120 timeouts at one GET.
++ * Keep only the exact wait intervals of one continuous episode. Do not
++ * attribute the gaps, or infer that earlier attempts had the same writer.
++ * Overflow returns no partition, never a truncated one. */
++enum { GCM_WINDOWS199 = 256 };
++typedef struct gcm_range199 { uint64_t a, b; } gcm_range199;
++static gcm_range199 s_ranges199[GCM_WINDOWS199];
++typedef struct gcm_slices199 {
++    uint64_t pre, queue, input, enter, prep, kernel, out, send, unknown, copy, note, wake;
++    uint32_t covered;
++} gcm_slices199;
++
++static gcm_slices199 gcm_clip199(const gcm_attempt199* w, const gcm_publication199* p,
++                                const gcm_range199* ranges)
++{
++    gcm_slices199 x = {0}, empty = {0};
++    if (!w->tries || w->tries > GCM_WINDOWS199 || !p->issue ||
++        p->ticket != w->ticket || p->publish > w->end) return empty;
++    uint64_t prev = w->first_start;
++    for (uint32_t i = 0; i < w->tries; ++i) {
++        const uint64_t a = ranges[i].a, b = ranges[i].b;
++        if (a < prev || a > b || b > w->end) return empty;
++        prev = b;
++        if (p->origin.submit) {
++            x.pre += gcm_overlap194(0, p->origin.request_qpc, a, b);
++            x.queue += gcm_overlap194(p->origin.request_qpc, p->origin.write_qpc, a, b);
++            x.input += gcm_overlap194(p->origin.write_qpc, p->get, a, b);
++            x.enter += gcm_overlap194(p->get, p->body, a, b);
++            x.prep += gcm_overlap194(p->body, p->dispatch, a, b);
++            x.kernel += gcm_overlap194(p->dispatch, p->finish, a, b);
++            x.out += gcm_overlap194(p->finish, p->output, a, b);
++            x.send += gcm_overlap194(p->output, p->issue, a, b);
++        } else x.unknown += gcm_overlap194(0, p->issue, a, b);
++        x.copy += gcm_overlap194(p->issue, p->commit, a, b);
++        x.note += gcm_overlap194(p->commit, p->publish, a, b);
++        x.wake += gcm_overlap194(p->publish, b, a, b);
++    }
++    if (prev != w->end || x.pre + x.queue + x.input + x.enter + x.prep + x.kernel +
++        x.out + x.send + x.unknown + x.copy + x.note + x.wake != w->waited) return empty;
++    x.covered = w->tries;
++    return x;
++}
++
++static void gcm_chain_missed199(void)
++{
++    if (s_chain_active199) ++s_metrics199.unobserved;
++    s_chain_active199 = 0;
++    s_attempt199.tries = 0;
++}
++
++static __declspec(noinline) void gcm_chain_wait199(uint64_t ticket, uint32_t frame,
++    uint32_t ea, uint32_t jump, uint64_t start, uint64_t end, uint64_t hz,
++    int timeout, int polled, int rearmed, uint32_t io, uint32_t head)
++{
++    gcm_attempt199* w = &s_attempt199;
++    if (s_chain_active199) gcm_chain_missed199();
++    if (!ticket || !ea || !hz || !start || end < start) {
++        w->tries = 0;
++        ++s_metrics199.expired;
++        return;
++    }
++    if (!w->tries || frame != w->frame || ea != w->ea || jump != w->jump ||
++        io != w->io || head != w->head ||
++        start < w->end || hz != w->hz || ticket <= w->ticket || w->tries == UINT32_MAX) {
++        memset(w, 0, sizeof *w);
++        w->first_start = start;
++    }
++    w->seq = ++s_metrics199.waits;
++    w->ticket = ticket;
++    w->frame = frame;
++    w->io = io;
++    w->head = head;
++    w->ea = ea;
++    w->jump = jump;
++    w->start = start;
++    w->end = end;
++    w->hz = hz;
++    if (w->tries < GCM_WINDOWS199) {
++        s_ranges199[w->tries].a = start;
++        s_ranges199[w->tries].b = end;
++    }
++    ++w->tries;
++    w->timeout = (unsigned)timeout;
++    w->timeouts += w->timeout;
++    w->waited += end - start;
++    w->polled = (unsigned)polled;
++    w->rearmed = (unsigned)rearmed;
++    s_metrics199.polled += w->polled;
++    s_metrics199.rearmed += w->rearmed;
++    s_metrics199.timed_out += w->timeout;
++    s_metrics199.waited += end - start;
++    s_chain_active199 = 1;
++}
++
++/* Consume exactly the first actual command read. An equal value, a later
++ * overwrite or a different address cannot authorize attribution. A PUT
++ * that arrived between wait return and the read is reported separately. */
++static __declspec(noinline) void gcm_chain_read199(uint32_t ea, uint32_t first)
++{
++    const uint64_t read = gcm_clock199();
++    gcm_attempt199* w = &s_attempt199;
++    gcm_metrics199* m = &s_metrics199;
++    s_chain_active199 = 0;
++    ++m->read;
++    gcm_publication199 p = {0};
++    const int same = s_fifo_getoff == w->io && ea == w->ea && first == w->jump;
++    const int slow = w->waited >= (w->hz + 99u) / 100u;
++    int matched = 0;
++    if (s_fifo_getoff != w->io || ea != w->ea || read < w->end) {
++        ++m->stale;
++    } else if (same) {
++        ++m->same;
++    } else {
++        ++m->changed;
++        if (TryAcquireSRWLockShared(&s_chain_lock199)) {
++            if (s_publication199.ticket == w->ticket) p = s_publication199;
++            ReleaseSRWLockShared(&s_chain_lock199);
++        } else {
++            atomic_fetch_add_explicit(&s_chain_busy199, 1, memory_order_relaxed);
++        }
++        if (!p.ticket) ++m->missing;
++        else if (p.address != ea || p.jump != w->jump || p.word != first || p.publish > read)
++            ++m->mismatch;
++        else if (p.publish > w->end) ++m->late;
++        else {
++            matched = 1;
++            ++m->observed;
++            m->upper += p.origin.submit != 0;
++            const uint64_t a = w->start, b = w->end;
++            m->before_issue += gcm_overlap194(0, p.issue, a, b);
++            m->transfer += gcm_overlap194(p.issue, p.commit, a, b);
++            m->notify += gcm_overlap194(p.commit, p.publish, a, b);
++            m->resume += gcm_overlap194(p.publish, b, a, b);
++            m->reread += read - b;
++            m->linked_ticks += b - a;
++        }
++    }
++    /* Separate quota for long retry episodes. Never add an entire episode
++     * to the final writer. Totals below cover all observations, not just
++     * sampled detail rows. Keep output bounded even if no PUT is observed. */
++    /* Keep headroom for late long stalls, rather than burning the entire
++     * detail quota on the first few loading screens. */
++    static uint64_t longest;
++    static unsigned records;
++    const int peak = slow && !same && w->waited > longest && records < 32u;
++    if (peak) { ++records; longest = w->waited; }
++    const int rare = slow && m->slow < 128u && (peak ||
++        (m->slow < 96u && ((!same && (m->slow < 32u || w->tries >= 10)) ||
++                           (same && w->tries == 128))));
++    if (rare || (m->details < 256 && (m->read <= 8 || (matched &&
++        (m->observed <= 4 || !(m->observed & 1023u) ||
++         (p.origin.submit && m->upper <= 8)))))) {
++        gcm_slices199 x = {0};
++        if (matched) x = gcm_clip199(w, &p, s_ranges199);
++        if (rare) ++m->slow;
++        else ++m->details;
++        fprintf(stderr, "[gcm-chain199] seq=%llu frame=%u hz=%llu ticket=%llu ea=%u jump=%u first=%u "
++            "start=%llu end=%llu read=%llu addr=%u word=%u issue=%llu commit=%llu publish=%llu "
++            "request=%llu write=%llu get=%llu submit=%llu gen=%llu dma=%llu site=%u pc=%u cmd=%u "
++            "tag=%u tries=%u timeouts=%u waited=%llu spu=%u image=%u overlay=%u run=%llu scope=%llu "
++            "link=%u body=%llu dispatch=%llu finish=%llu output=%llu first_start=%llu timeout=%u "
++            "polled=%u rearmed=%u matched=%d io=%u first_io=%u head=%u lsa=%u lr=%u "
++            "covered=%u ep_pre=%llu ep_queue=%llu ep_input=%llu ep_enter=%llu ep_prep=%llu "
++            "ep_kernel=%llu ep_out=%llu ep_send=%llu ep_unknown=%llu ep_copy=%llu ep_note=%llu ep_wake=%llu\n",
++            w->seq, w->frame, w->hz, w->ticket, w->ea, w->jump, first, w->start, w->end, read, ea,
++            p.word, p.issue, p.commit, p.publish, p.origin.request_qpc, p.origin.write_qpc, p.get,
++            p.origin.submit, p.origin.generation, p.origin.dma, p.site, p.pc, p.cmd, p.tag,
++            w->tries, w->timeouts, w->waited, p.spu, p.image, p.overlay, p.origin.run, p.origin.scope,
++            p.origin.link, p.body, p.dispatch, p.finish, p.output, w->first_start, w->timeout,
++            w->polled, w->rearmed, matched, w->io, s_fifo_getoff, w->head, p.lsa, p.lr,
++            x.covered, x.pre, x.queue, x.input, x.enter, x.prep, x.kernel, x.out, x.send,
++            x.unknown, x.copy, x.note, x.wake);
++    }
++    if (((m->read & 4095u) == 0 || m->read == 1 || (rare && !same)) && m->aggregates < 256) {
++        ++m->aggregates;
++        fprintf(stderr, "[gcm-chain199-stats] hz=%llu waits=%llu read=%llu changed=%llu same=%llu "
++            "missing=%llu mismatch=%llu late=%llu observed=%llu upper=%llu stale=%llu busy=%llu "
++            "before=%llu transfer=%llu notify=%llu resume=%llu reread=%llu linked=%llu "
++            "polled=%llu rearmed=%llu expired=%llu unread=%llu timed_out=%llu waited=%llu\n",
++            w->hz, m->waits, m->read, m->changed, m->same, m->missing, m->mismatch, m->late,
++            m->observed, m->upper, m->stale, atomic_load_explicit(&s_chain_busy199, memory_order_relaxed),
++            m->before_issue, m->transfer, m->notify, m->resume, m->reread, m->linked_ticks,
++            m->polled, m->rearmed, m->expired, m->unobserved, m->timed_out, m->waited);
++    }
++    if (!same) w->tries = 0;
++}
++#endif
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -193,7 +193,7 @@
+ /* Inline only the single-page success case of mfc_ea_pin. The bitmap is
+  * authoritative outside the mapper window. Mapped, uncommitted, wrapping
+  * and cross-page spans still take the complete pin/fault/retry path. */
+-static inline int mfc_pin_transfer81(uint64_t ea, uint32_t size, mfc_ea_guard* guard, int diag80)
++static inline int mfc_regular199(uint64_t ea, uint32_t size, mfc_ea_guard* guard, int diag80)
+ {
+ #ifdef _WIN32
+     const uint32_t e = (uint32_t)ea;
+@@ -210,9 +210,46 @@
+         }
+     }
+ #else
+-    (void)diag80;
++    (void)ea; (void)size; (void)guard; (void)diag80;
+ #endif
++    return 0;
++}
++static inline int mfc_pin_transfer81(uint64_t ea, uint32_t size, mfc_ea_guard* guard, int diag80)
++{
++    if (mfc_regular199(ea, size, guard, diag80)) return 1;
+     return mfc_ea_pin(ea, size, guard);
++}
++
++/* One aligned word cannot cross a 64 KiB page. In the mapper window
++ * publish the same SC private span as mfc_ea_pin, then check the gate.
++ * Contention, faults, protection and unknown mappings all fall through to
++ * the full path after releasing this span. Never pin across two requests. */
++static inline int mfc_word_pin199(uint32_t ea, mfc_ea_guard* guard)
++{
++#ifdef _WIN32
++    const uint32_t pg = ea >> 16;
++    if (pg < SPU_MM_FIRST || pg >= SPU_MM_END) return mfc_regular199(ea, 4, guard, 0);
++    if (!vm_base) return 0;
++    const uint32_t i = (GetCurrentThreadId() >> 2) & (SPU_MM_SLOTS - 1u);
++    uint32_t* slot = &g_spu_mm_active[i].span;
++    uint32_t empty = 0;
++    if (!__atomic_compare_exchange_n(slot, &empty, (pg << 16) | pg, 0,
++                                     __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return 0;
++    const uint32_t state = __atomic_load_n(&g_spu_mm_page[pg - SPU_MM_FIRST], __ATOMIC_SEQ_CST);
++    extern uint8_t g_vm_page_bitmap[65536 / 8];
++    if (!(state & (SPU_MM_BUSY | SPU_MM_HOLE | SPU_MM_DENY)) &&
++        ((state & SPU_MM_LIVE) ||
++         (__atomic_load_n(&g_vm_page_bitmap[pg >> 3], __ATOMIC_ACQUIRE) & (1u << (pg & 7u))))) {
++        guard->slot = slot;
++        guard->first = pg - SPU_MM_FIRST;
++        guard->count = 0;
++        return 1;
++    }
++    __atomic_store_n(slot, 0, __ATOMIC_RELEASE);
++#else
++    (void)ea; (void)guard;
++#endif
++    return 0;
+ }
+ 
+ /* A point-in-time probe only. Every actual transfer keeps its guard. */
+@@ -912,8 +949,73 @@
+                           spu->image_id, e, size, lsa, hitregion, haspoison);
+           } }
+ }
+-static inline int mfc_do_transfer_ex(uint64_t mfc_flags, spu_context* spu, uint32_t lsa, uint64_t ea,
+-                                   uint32_t size, uint32_t cmd)
++/* Only ordinary synchronous PUT commands issued through the channel carry
++ * a request timestamp. A GET, list element or atomic is not a PUT request.
++ * Commit follows copy, reservation notifications and unpin. Tag completion
++ * still follows the callback in mfc_submit_ex, exactly as before. */
++static inline uint64_t mfc_qpc199(void)
++{
++#ifdef _WIN32
++    LARGE_INTEGER now;
++    if (QueryPerformanceCounter(&now)) return (uint64_t)now.QuadPart;
++#endif
++    return 0;
++}
++
++static MFC_NI80 void mfc_dispatch199(spu_context* ctx, uint32_t ea, uint32_t size,
++                                     int locked, const uint8_t* data, uint32_t cmd, uint64_t issue)
++{
++    const gcm_dma199* previous = gcm_current199;
++    const gcm_dma199 now = {issue, mfc_qpc199(), cmd & 0xffffu, ctx->mfc_tag,
++        ctx->irq_frame != NULL, (uint32_t)(data - ctx->ls), ctx->gpr[0]._u32[0],
++        {ea, size, ctx->spu_id, (uint32_t)ctx->image_id,
++        (uint32_t)ctx->resident_ovl, ctx->pc, data}};
++    gcm_current199 = &now;
++    mfc_publish_transfer192(ctx, ea, size, locked, data, cmd);
++    gcm_current199 = previous;
++    /* Consume once even without a live FIFO watch. A subsequent PUT to
++     * the same address must not inherit the first request. */
++    if (gcm_tls199.submit && !now.irq && gcm_tls199.scope == gcm_tls192.scope &&
++        gcm_tls192.spu == ctx->spu_id && gcm_tls199.address == ea &&
++        now.transfer.pc == gcm_tls192.pc && now.cmd == 34u)
++        gcm_tls199.submit = 0;
++}
++
++/* Both GET paths release the same pin and observe overlays, profiling,
++ * debug watches and owner hooks in the same order, including for a word
++ * whose contents are unchanged since the previous request. */
++static inline void mfc_receive199(spu_context* spu, uint32_t lsa, uint64_t ea,
++    uint32_t size, uint32_t cmd, uint8_t* ls_ptr, uint8_t* ea_ptr, mfc_ea_guard* guard,
++    int diag80, int word199)
++{
++    /* GET: main memory -> local store */
++    const unsigned long long js_t0 = SPU_JS_TSC();   /* [GT6 0270, Phase 6A-3] 0 when the profiler is off */
++    if (word199) memcpy(ls_ptr, ea_ptr, 4u);
++    else memcpy(ls_ptr, ea_ptr, size);
++    mfc_ea_release(guard);
++    if (js_t0) spu_js_dma_done(spu, js_t0, size, ea, 0);
++    if (diag80) dma_payload80(spu, lsa, ea, size, cmd, ls_ptr);
++
++    /* Swappable-overlay tracking: a GET from a registered overlay source
++     * (by EA or by content signature) marks that overlay's lifted
++     * functions resident for this context. */
++    { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
++      spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
++    if (__builtin_expect(g_spu_get_hook != NULL, 0)) {
++        spu_dma_get_hook_fn get_hook = __atomic_load_n(&g_spu_get_hook, __ATOMIC_ACQUIRE);
++        if (get_hook) {
++            get_hook(spu->spu_id, (uint32_t)spu->image_id,
++                     (uint32_t)spu->resident_ovl, spu->pc, lsa,
++                     (uint32_t)ea, size, ls_ptr);
++        }
++    }
++    /* SPU_LS_WATCH: a DMA GET landing on a watched LS line is how the PPU
++     * delivers commands into the SPU's queue (bypasses spu_ls_write128). */
++    if (diag80 || g_spu_ls_watch_n!=0) dma_ls80(spu, lsa, ea, size, cmd);
++}
++
++static inline int mfc_transfer199(uint64_t mfc_flags, spu_context* spu, uint32_t lsa, uint64_t ea,
++                                 uint32_t size, uint32_t cmd, uint64_t issue199)
+ {
+     mfc_ea_guard guard;
+     const int diag80=__builtin_expect(mfc_flags != MFC_READY80, 0);
+@@ -1138,30 +1240,7 @@
+     if (mfc_is_get(cmd)) {
+     if (diag80) dma_overlay80(spu, lsa, ea, size, cmd, ls_ptr, ea_ptr);
+ 
+-        /* GET: main memory -> local store */
+-        const unsigned long long js_t0 = SPU_JS_TSC();   /* [GT6 0270, Phase 6A-3] 0 when the profiler is off */
+-        memcpy(ls_ptr, ea_ptr, size);
+-        mfc_ea_release(&guard);
+-        if (js_t0) spu_js_dma_done(spu, js_t0, size, ea, 0);
+-    if (diag80) dma_payload80(spu, lsa, ea, size, cmd, ls_ptr);
+-
+-        /* Swappable-overlay tracking: a GET from a registered overlay source
+-         * (by EA or by content signature) marks that overlay's lifted
+-         * functions resident for this context. */
+-        { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+-          spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
+-        if (__builtin_expect(g_spu_get_hook != NULL, 0)) {
+-            spu_dma_get_hook_fn get_hook = __atomic_load_n(&g_spu_get_hook, __ATOMIC_ACQUIRE);
+-            if (get_hook) {
+-                get_hook(spu->spu_id, (uint32_t)spu->image_id,
+-                         (uint32_t)spu->resident_ovl, spu->pc, lsa,
+-                         (uint32_t)ea, size, ls_ptr);
+-            }
+-        }
+-        /* SPU_LS_WATCH: a DMA GET landing on a watched LS line is how the PPU
+-         * delivers commands into the SPU's queue (bypasses spu_ls_write128). */
+-    if (diag80 || g_spu_ls_watch_n!=0) dma_ls80(spu, lsa, ea, size, cmd);
+-
++        mfc_receive199(spu, lsa, ea, size, cmd, ls_ptr, ea_ptr, &guard, diag80, 0);
+     } else if (mfc_is_put(cmd)) {
+         /* PUT: local store -> main memory.
+          *
+@@ -1275,7 +1354,10 @@
+          * else -- so the DMA that writes it is the only evidence of which
+          * buffer the RSX is actually bound to. The GCM layer installs this to
+          * find the pushbuffer; NULL for every title that does not. */
+-        mfc_publish_transfer192(spu, (uint32_t)ea, size, put_locked, ls_ptr, cmd);
++        if (__builtin_expect(issue199 != 0, 0))
++            mfc_dispatch199(spu, (uint32_t)ea, size, put_locked, ls_ptr, cmd, issue199);
++        else
++            mfc_publish_transfer192(spu, (uint32_t)ea, size, put_locked, ls_ptr, cmd);
+     if (diag80 || g_barrier_sync_watch || ((uint32_t)ea<0x40005000u && (uint64_t)(uint32_t)ea+size>0x40003000u)) dma_put80(spu, lsa, ea, size, cmd, ls_ptr);
+ 
+     } else {
+@@ -1283,6 +1365,12 @@
+     }
+ 
+     return 0;
++}
++
++static inline int mfc_do_transfer_ex(uint64_t mfc_flags, spu_context* spu, uint32_t lsa, uint64_t ea,
++                                     uint32_t size, uint32_t cmd)
++{
++    return mfc_transfer199(mfc_flags, spu, lsa, ea, size, cmd, 0);
+ }
+ 
+ static inline int mfc_do_transfer(spu_context* spu, uint32_t lsa, uint64_t ea,
+@@ -1616,7 +1704,7 @@
+ typedef struct mfc_watch_config198 {
+     uint64_t seconds, backoff_ms, lines;
+     uint32_t limit, slow;
+-    int backoff_set, enabled, legacy, initialized;
++    int backoff_set, enabled, legacy, initialized, word199;
+     mfc_repeat198 fallback;
+ } mfc_watch_config198;
+ 
+@@ -1631,6 +1719,8 @@
+     cfg->backoff_ms = e ? strtoull(e, 0, 0) : 2u;
+     e = getenv("SPU_DMA_OWNER_0198");
+     cfg->legacy = e && !strcmp(e, "0");
++    e = getenv("SPU_GET4_0199");
++    cfg->word199 = !e || strcmp(e, "0");
+     /* Keep the original first-N and 4096-episode aggregate per worker.
+      * Optionally retain a bounded tail of >=10 ms episodes after that cap. */
+     e = getenv("SPU_DMA_REPEAT_LOG");
+@@ -2419,6 +2509,8 @@
+ static inline int mfc_submit_ex(uint64_t mfc_flags, mfc_engine* mfc, spu_context* spu, uint32_t cmd)
+ {
+     const int diag80=__builtin_expect(mfc_flags != MFC_READY80, 0);
++    const uint64_t issue199 = __builtin_expect(__atomic_load_n(&gcm_chain199_enabled, __ATOMIC_RELAXED), 0)
++        && (cmd & 0xffffu) - 0x20u <= 2u ? mfc_qpc199() : 0;
+     if (diag80) mfc_history80(spu, cmd);
+ 
+     uint32_t lsa  = spu->mfc_lsa;
+@@ -2448,8 +2540,8 @@
+      * time. Below that, back off 1 ms per repeat rather than spinning. */
+     /* Keep one TLS lookup. Read configuration privately, so another SPU
+      * cannot observe the limit before the timeout has been initialized. */
++    static SPU_THREAD_LOCAL mfc_watch_config198 cfg;
+     {
+-        static SPU_THREAD_LOCAL mfc_watch_config198 cfg;
+         if (!cfg.initialized) mfc_watch_configure198(&cfg);
+         mfc_repeat198* state = cfg.legacy ? &cfg.fallback : &mfc->watch;
+         if ((uint32_t)ea == state->last_ea && lsa == state->last_lsa) {
+@@ -2498,7 +2590,20 @@
+         rc = mfc_do_list_transfer_ex(mfc_flags, spu, (uint32_t)ea & SPU_LS_MASK,
+                                   ea & 0xFFFFFFFF00000000ull, size, cmd);
+     } else {
+-        rc = mfc_do_transfer_ex(mfc_flags, spu, lsa, ea, size, cmd);
++        /* A hot aligned control read still runs the complete watchdog and
++         * tag protocol. Revalidate the page and gate on every GET.
++         * No value, pointer or mapping survives a transfer. All other cases
++         * go through the original checks, including diagnostics and faults. */
++        mfc_ea_guard guard199;
++        if (size == 4 && cmd == MFC_GET_CMD && !diag80 && cfg.word199 &&
++            ea >= 0x10000u && ea <= UINT32_MAX && !(ea & 3u) &&
++            !((lsa ^ (uint32_t)ea) & 15u) && lsa <= SPU_LS_SIZE - 4u &&
++            mfc_word_pin199((uint32_t)ea, &guard199)) {
++            mfc_receive199(spu, lsa, ea, 4, cmd, spu->ls + lsa,
++                           vm_base + (uint32_t)ea, &guard199, 0, 1);
++        } else {
++            rc = mfc_transfer199(mfc_flags, spu, lsa, ea, size, cmd, issue199);
++        }
+     }
+ 
+     /* wwsjob batch-fetch probe: the claim path GETs the batch's command data
+diff --git a/tests/analyze_halt_0199.py b/tests/analyze_halt_0199.py
+new file mode 100644
+--- /dev/null
++++ b/tests/analyze_halt_0199.py
+@@ -0,0 +1,341 @@
++"""Read standalone HALT diagnostics and emit JSON without modifying the input."""
++import argparse
++from collections import Counter, defaultdict
++import json
++from pathlib import Path
++import re
++
++
++CHAIN = """seq frame hz ticket ea jump first start end read addr word
++           issue commit publish request write get submit gen dma site pc cmd
++           tag tries timeouts waited spu image overlay run scope link body dispatch finish
++           output first_start timeout polled rearmed matched io first_io head lsa lr""".split()
++EP = """ep_pre ep_queue ep_input ep_enter ep_prep ep_kernel ep_out ep_send
++        ep_unknown ep_copy ep_note ep_wake""".split()
++CHAIN += ["covered", *EP]
++STATS = """hz waits read changed same missing mismatch late observed upper stale busy
++           before transfer notify resume reread linked polled rearmed expired unread
++           timed_out waited""".split()
++HALT = "frame halt_count halt_us_sum halt_us_max spin_hits timeouts".split()
++PHASE = """qpc_hz paired unpaired put_before_wait parks prepark_skips
++           wait_to_put_qpc_sum put_to_return_qpc_sum resumed unchanged
++           unobserved return_to_read_qpc_sum""".split()
++DMA = "spu img pc ea lsa size repeats us".split()
++DETAIL = re.compile(r" get=([0-9A-Fa-f]{8})/put=([0-9A-Fa-f]{8})/n=([0-9]{1,10})"
++                    r"/us=([0-9]{1,20})/max=([0-9]{1,20})/hit=([0-9]{1,10})/to=([0-9]{1,10})")
++PAIR = re.compile(r"([a-zA-Z_][a-zA-Z_0-9]*)=(\S+)")
++PERF = re.compile(
++    r"\bkick=([0-9]+)ms\(i=([0-9]+),h=([0-9]+)/([0-9]+):([0-9]+),o=([0-9]+)\)"
++)
++
++
++def values(line, fields, hex_fields=()):
++    pairs = PAIR.findall(line.split("]", 1)[1])
++    raw = dict(pairs)
++    if len(raw) != len(pairs):
++        return None
++    result = {}
++    for key in fields:
++        token = raw.get(key, "")
++        if re.fullmatch(r"[0-9]+", token):
++            if len(token) > 20:
++                return None
++            result[key] = int(token, 10)
++        elif key in hex_fields and re.fullmatch(r"0[xX][0-9A-Fa-f]+", token):
++            if len(token) > 18:
++                return None
++            result[key] = int(token, 16)
++        else:
++            return None
++    return result
++
++
++def sections(row):
++    start, end = row["start"], row["end"]
++    boundaries = [start]
++    boundaries.extend(max(start, min(end, row[key])) for key in ("issue", "commit", "publish"))
++    boundaries.append(end)
++    names = ("before_issue", "issue_to_commit", "commit_to_publish", "after_publish")
++    return {name: b - a for name, a, b in zip(names, boundaries, boundaries[1:])}
++
++
++def upper_sections(row):
++    keys = "request write get body dispatch finish output issue".split()
++    stamp = [row[k] for k in keys]
++    if (row["site"] != 1 or row["cmd"] != 34 or row["image"] != 0x15B62B86 or
++            row["pc"] != 0x15B0C or row["overlay"] or not stamp[0] or
++            stamp != sorted(stamp) or not all(row[k] for k in
++                ("submit", "gen", "dma", "link", "run", "scope"))):
++        return None
++    start = row["start"]
++    end = row["end"]
++    ticks = [start] + [max(start, min(end, t)) for t in stamp]
++    return {name: b-a for name, a, b in zip(
++        ("pre_request", "request_to_write", "write_to_get", "get_to_body",
++         "body_to_dispatch", "dispatch_to_finish", "finish_to_output", "output_to_issue"),
++        ticks, ticks[1:])}
++
++
++def valid_totals(r):
++    return bool(r and r["hz"] and r["read"] and
++                r["observed"] + r["missing"] + r["mismatch"] + r["late"] == r["changed"] and
++                r["stale"] + r["same"] + r["changed"] == r["read"] and
++                r["upper"] <= r["observed"] and r["timed_out"] <= r["waits"] and
++                r["read"] + r["unread"] == r["waits"] and
++                r["before"] + r["transfer"] + r["notify"] + r["resume"] == r["linked"] <= r["waited"])
++
++
++def chain_report(rows, malformed):
++    seen = Counter(row["seq"] for _, row in rows)
++    tickets = Counter(row["ticket"] for _, row in rows if row["matched"])
++    rejected = Counter()
++    upper_by_hz = defaultdict(Counter)
++    sites = Counter()
++    upper_seen = set()
++    structured, late, linked = 0, 0, 0
++    accepted = []
++    phases_by_hz = defaultdict(Counter)
++    for line_no, row in rows:
++        if not row["seq"] or seen[row["seq"]] != 1:
++            rejected["invalid_or_duplicate_sequence"] += 1
++            continue
++        if not (row["hz"] > 0 and 0 < row["first_start"] <= row["start"] <= row["end"] <= row["read"] and
++                0 < row["tries"] <= row["seq"] and row["timeout"] <= row["timeouts"] <= row["tries"] and
++                row["end"] - row["start"] <= row["waited"] <= row["end"] - row["first_start"] and
++                max(row[k] for k in ("timeout", "polled", "rearmed", "matched")) <= 1):
++            rejected["invalid_wait_or_read_clock"] += 1
++            continue
++        if row["io"] != row["first_io"]:
++            rejected["changed_get_offset"] += 1
++            continue
++        if row["addr"] == row["ea"] and row["first"] == row["jump"]:
++            rejected["unchanged"] += 1
++            continue
++        if not row["issue"] and not row["publish"]:
++            rejected["no_ticketed_publication"] += 1
++            continue
++        if not (0 < row["issue"] <= row["commit"] <= row["publish"] <= row["read"]):
++            rejected["invalid_producer_clock"] += 1
++            continue
++        if not (row["ticket"] & 1 and row["ea"] == row["addr"] != 0 and not (row["ea"] & 3) and
++                row["first"] == row["word"] != row["jump"] and
++                0 <= row["tag"] < 32 and row["cmd"] in (32, 33, 34)):
++            rejected["ticket_address_word_or_dma_mismatch"] += 1
++            continue
++        structured += 1
++        if row["publish"] > row["end"]:
++            late += 1
++            continue
++        if not row["matched"] or tickets[row["ticket"]] != 1:
++            rejected["unconfirmed_or_duplicate_ticket"] += 1
++            continue
++        origin = tuple(row[name] for name in ("run", "scope", "gen", "dma", "link"))
++        upper = upper_sections(row) if origin not in upper_seen else None
++        joined = upper is not None
++        stages = {key: row[key] for key in EP}
++        complete = row["covered"] == row["tries"] <= 256
++        if ((not complete and (row["tries"] <= 256 or row["covered"] or any(stages.values()))) or
++                (complete and (sum(stages.values()) != row["waited"] or
++                               (joined and stages["ep_unknown"]) or
++                               (not joined and any(stages[k] for k in EP[:8]))))):
++            rejected["invalid_episode_partition"] += 1
++            continue
++        if joined:
++            upper_seen.add(origin)
++            upper_by_hz[row["hz"]].update(upper)
++        linked += joined
++        sites[f'{row["site"]}:0x{row["pc"]:X}'] += 1
++        split = sections(row)
++        phases_by_hz[row["hz"]].update(split)
++        accepted.append({"line": line_no, **row, "upper_link": joined, "upper_wait_qpc": upper, "current_wait_qpc": split})
++    return {
++        "parsed": len(rows), "malformed": malformed, "rejected": dict(rejected),
++        "structured": structured, "publication_after_wait_end": late,
++        "accepted": len(accepted), "upper_linked": linked, "sites": dict(sites),
++        "upper_subset_qpc_by_hz": dict(upper_by_hz),
++        "current_wait_qpc_by_hz": dict(phases_by_hz), "records": accepted,
++        "scope": ("ep_* partitions the displayed episode only when covered == tries. It is temporal "
++                  "overlap, not evidence of a single writer over all retries. Do not add it to "
++                  "current_wait or cumulative counters. Late publication excluded."),
++    }
++
++
++def analyze(lines):
++    frames = defaultdict(Counter)
++    windows = Counter()
++    top = []
++    shown = Counter()
++    dma_groups = defaultdict(Counter)
++    phase = defaultdict(Counter)
++    perf = Counter()
++    malformed = Counter()
++    chain = []
++    totals = []
++    dma_range = []
++    halt_range = []
++    for line_no, line in enumerate(lines, 1):
++        if line.startswith("[gcm-halt]"):
++            # GET details may contain repeated field fragments and are not a frame total.
++            row = values(line.split(" get=", 1)[0], HALT)
++            if row is None:
++                malformed["halt"] += 1
++                continue
++            frame = row.pop("frame")
++            for match in DETAIL.finditer(line):
++                io, head, count, us, peak, hit, expired = match.groups()
++                count, us, peak, hit, expired = map(int, (count, us, peak, hit, expired))
++                if (not count or count > row["halt_count"] or us > row["halt_us_sum"] or
++                        hit + expired > count or peak > us or peak > row["halt_us_max"]):
++                    malformed["halt_site"] += 1
++                    continue
++                shown.update({"rows": 1, "us": us, "timeouts": expired})
++                if expired >= 10:
++                    shown.update({"rows_ge10_timeouts": 1, "us_ge10_timeouts": us})
++                top.append(dict(line=line_no, frame=frame, io=int(io, 16), head=int(head, 16),
++                                calls=count, us=us, peak=peak, hits=hit, timeouts=expired))
++                top.sort(key=lambda item: (item["us"], item["timeouts"]), reverse=True)
++                del top[20:]
++            totals = frames[frame]
++            for key, value in row.items():
++                if key == "halt_us_max":
++                    totals[key] = max(totals[key], value)
++                else:
++                    totals[key] += value
++            totals["windows"] += 1
++            windows["total"] += 1
++            windows["sum_ge_30ms"] += row["halt_us_sum"] >= 30000
++            halt_range = [halt_range[0] if halt_range else line_no, line_no]
++        elif line.startswith("[perf]"):
++            match = PERF.search(line)
++            if not match:
++                malformed["perf_kick"] += 1
++                continue
++            perf["windows"] += 1
++            for key, value in zip(("kick_ms", "idle_ms", "halt_ms", "halt_spin_hits",
++                                   "halt_timeouts", "other_ms"), match.groups()):
++                perf[key] += int(value)
++        elif line.startswith("[dma-repeat]"):
++            row = values(line, DMA, ("pc", "ea", "lsa"))
++            if row is None:
++                malformed["dma_repeat"] += 1
++                continue
++            group = dma_groups[f'{row["img"]}:0x{row["pc"]:X}']
++            group["records"] += 1
++            group["repeats"] += row["repeats"]
++            group["observed_us_sum"] += row["us"]
++            group["observed_us_max"] = max(group["observed_us_max"], row["us"])
++            dma_range = [dma_range[0] if dma_range else line_no, line_no]
++        elif line.startswith("[gcm-halt-phase]"):
++            row = values(line, PHASE)
++            if row is None or not row["qpc_hz"]:
++                malformed["halt_phase"] += 1
++                continue
++            phase[row.pop("qpc_hz")].update(row)
++        elif line.startswith("[gcm-chain199-stats]"):
++            row = values(line, STATS)
++            if not valid_totals(row) or (totals and (
++                    row["read"] <= totals[-1]["read"] or row["hz"] != totals[-1]["hz"] or
++                    any(row[k] < totals[-1][k] for k in STATS))):
++                malformed["cumulative"] += 1
++            else:
++                totals.append(row)
++        elif line.startswith("[gcm-chain199]"):
++            row = values(line, CHAIN)
++            if row is None:
++                malformed["chain"] += 1
++            else:
++                chain.append((line_no, row))
++    return {
++        "halt": {
++            "windows": dict(windows), "frame_count": len(frames), "line_range": halt_range,
++            "highest_frame_sum": max(frames, key=lambda f: frames[f]["halt_us_sum"], default=None),
++            "highest_single_wait_frame": max(frames, key=lambda f: frames[f]["halt_us_max"], default=None),
++            "frames": dict(frames), "shown_site_sums": dict(shown), "slowest_shown_sites": top,
++            "sites_scope": "Only displayed GET rows. Do not add to the frame totals.",
++        },
++        "perf_kick": dict(perf),
++        "cumulative_checkpoints": len(totals),
++        "last_cumulative_only": (totals[-1] if totals and not malformed.get("cumulative") else None),
++        "dma_repeat": {
++            "line_range": dma_range, "groups_by_image_pc": dict(dma_groups),
++            "scope": "sampled log rows only; legacy rows have no frame or producer ticket link",
++        },
++        "halt_phase_by_hz": dict(phase),
++        "gcm_chain199": chain_report(chain, malformed["chain"]),
++        "malformed": dict(malformed),
++        "scope": "Legacy aggregates are reported separately; no causality or FPS attribution.",
++    }
++
++
++def self_test():
++    base = dict.fromkeys(CHAIN, 1)
++    base.update(frame=5297, hz=1000, ticket=3, ea=16, addr=16, jump=8,
++                first=9, word=9, start=100, end=150, read=160, issue=110,
++                commit=120, publish=130, request=60, write=70, get=80, cmd=32,
++                tag=31, tries=1, timeouts=0, timeout=0, first_start=100, waited=50,
++                image=0x15B62B86, overlay=0, pc=0x15B0C, body=85, dispatch=90, finish=99, output=105)
++    base["cmd"] = 34
++
++    def record(seq, **changes):
++        changes.setdefault("ticket", seq*2+1)
++        for k in EP:
++            changes.setdefault(k, 0)
++        if seq == 1:
++            changes.update(ep_out=5, ep_send=5)
++        else:
++            changes["ep_unknown"] = 10
++        changes.update(ep_copy=10, ep_note=10, ep_wake=20)
++        return "[gcm-chain199] " + " ".join(
++            f"{key}={value}" for key, value in dict(base, seq=seq, **changes).items()
++        )
++
++    output = analyze([
++        "[gcm-halt] frame=5297 halt_count=128 halt_us_sum=197995 halt_us_max=3914 spin_hits=0 timeouts=120",
++        "[gcm-halt] frame=5297 halt_count=1 halt_us_sum=59 halt_us_max=59 spin_hits=0 timeouts=0",
++        "[perf] kick=10ms(i=1,h=8/0:4,o=1)",
++        "[dma-repeat] spu=0 img=123 pc=0x07624 ea=0x80 lsa=0x10 size=4 repeats=300 us=500",
++        record(1), record(2, request=0), record(3, publish=155), record(4, first=8),
++        record(5), record(5), record(6, ticket=0), record(7, read=149),
++    ])
++    assert output["halt"]["frames"][5297]["halt_us_sum"] == 198054
++    assert output["halt"]["frames"][5297]["halt_us_max"] == 3914
++    assert output["perf_kick"]["halt_timeouts"] == 4
++    report = output["gcm_chain199"]
++    assert report["accepted"] == 2 and report["upper_linked"] == 1
++    assert not analyze([record(10, covered=0)])["gcm_chain199"]["accepted"]
++    assert not analyze([record(10, ep_queue=4)])["gcm_chain199"]["accepted"]
++    assert not analyze([record(10, first_io=3)])["gcm_chain199"]["accepted"]
++    assert report["publication_after_wait_end"] == 1 and sum(report["rejected"].values()) == 5
++    assert len(report["records"]) == 2 and sum(report["current_wait_qpc_by_hz"][1000].values()) == 100
++    assert sum(report["upper_subset_qpc_by_hz"][1000].values()) == 10
++    samples = [record(11, ticket=21), record(12, ticket=21), record(13, site=4),
++               record(14, output=120), record(15, waited=1), record(16, addr=12),
++               record(17, issue=140), record(18, tag=32), record(19, submit=0),
++               record(20) + " seq=999", record(21, seq_error="bad", first="9"*512)]
++    reject = analyze(samples)["gcm_chain199"]
++    assert reject["accepted"] == 3 and reject["upper_linked"] == 0
++    assert reject["malformed"] == 2 and sum(reject["rejected"].values()) == 6
++    snap = dict.fromkeys(STATS, 0)
++    snap.update(hz=10, waits=1, read=1, changed=1, observed=1, before=4, waited=4, linked=4)
++    log = "[gcm-chain199-stats] " + " ".join(f"{k}={v}" for k, v in snap.items())
++    assert analyze([log])["last_cumulative_only"] == snap
++    assert analyze([log, log])["last_cumulative_only"] is None
++    return {"self_test": "pass"}
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    mode = parser.add_mutually_exclusive_group(required=True)
++    mode.add_argument("--log", type=Path)
++    mode.add_argument("--self-test", action="store_true")
++    args = parser.parse_args()
++    if args.self_test:
++        report = self_test()
++    else:
++        with args.log.open(encoding="utf-8-sig", errors="replace") as source:
++            report = analyze(source)
++    print(json.dumps(report, sort_keys=True))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/run_0199.py b/tests/run_0199.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_0199.py
+@@ -0,0 +1,137 @@
++"""Offline checks from an x64 VS prompt. Requires a new output directory.
++
++py -3 -B tests/run_0199.py NEW_OUTPUT
++Optional --host-sources accepts a C++ owner fixture and its LOD dependency.
++No game build or performance runs. Logs and intermediates belong to the caller.
++"""
++import argparse
++import json
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("output", type=Path)
++    parser.add_argument("--host-sources", nargs=2, type=Path)
++    args = parser.parse_args()
++    out = args.output.resolve()
++    cc = shutil.which("clang-cl")
++    if not cc or not Path(cc).with_name("clang.exe").is_file():
++        parser.error("clang-cl and clang required")
++    out.mkdir(exist_ok=False)
++    tests = Path(__file__).resolve().parent
++    engine = tests.parent
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ("LD_", "SPU_", "GCM_", "GT6_", "PS3_", "RSX_", "LLVM_PROFILE", "CHAIN_PLAIN"))}
++    env.update(TMP=str(out), TEMP=str(out), TMPDIR=str(out), PYTHONDONTWRITEBYTECODE="1")
++    inc = [out, tests] + [engine / part for part in (
++        "libs/video", "runtime/spu", "include", "runtime", "libs/input", ".", "runtime/ppu",
++        "libs/video/rsx", "libs/sys", "libs", "runtime/platform", "libs/system",
++        "runtime/syscalls", "libs/sync", "runtime/spu/tests", "libs/misc", "runtime/memory")]
++    if args.host_sources:
++        owner, lod = (item.resolve(strict=True) for item in args.host_sources)
++        inc += [engine.parent, lod.parent, owner.parent]
++    common = [cc, "/nologo", "/O2", "/W4", "/WX", "/Gy", "/Gw", "/arch:AVX2",
++              "/clang:-ffp-contract=off", "/D_CRT_SECURE_NO_WARNINGS", *("/I" + str(p) for p in inc)]
++    c = [*common, "/TC", "/std:c11"]
++    cpp = [*common, "/TP", "/std:c++17", "/EHsc"]
++    native = [*c, "/DNDEBUG", "/DSPU_DIRECT_TAILCALLS", "-fno-strict-aliasing",
++              "/clang:-fwrapv", "-msse4.1", "-mavx2", "-mfma", "/DSPU_ASSUME_RZ=1"]
++    libs = ["synchronization.lib", "user32.lib", "advapi32.lib"]
++    link = ["/link", "/WX", "/opt:ref", "/incremental:no"]
++    passed = []
++
++    def run(label, *argv, expect=0, require="", **extra):
++        result = subprocess.run(argv, env={**env, **extra}, cwd=out, timeout=60,
++                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (out / (label + ".log")).write_bytes(result.stdout)
++        text = result.stdout.decode("utf-8", "replace")
++        if (result.returncode != expect or require not in text or
++                re.search(r"(?i): (?:fatal )?(?:warning|error) [A-Z0-9]*:", text)):
++            raise RuntimeError(f"{label}: expected {expect}, got {result.returncode}\n" + text[-1800:])
++        passed.append(dict(step=label, expected=expect, exit=result.returncode))
++        print(label, "PASS", flush=True)
++        return text
++
++    def spu(label, source, bridge=False):
++        # Localize unused host entry points like run_0198. Preserve selectany
++        # TLS so the C channel and FIFO can exercise the actual callback ABI.
++        option = ["/DPRODUCER_BRIDGE199"] if bridge else []
++        run(label+"_ir", *native, *option, "/clang:-S", "/clang:-emit-llvm", tests / source,
++            "/clang:-o", "/clang:" + label + ".ll")
++        ir = (out / (label + ".ll")).read_bytes()
++        keep = rb"(?:init_put199|send_put199)" if bridge else b"main"
++        ir = re.sub(rb"(?m)^define dso_local (?![^\n]*@" + keep + rb"\()", b"define internal ", ir)
++        ir = re.sub(rb"(?m)^(@[^ \n]+ = )dso_local (?!dllexport)", rb"\1internal ", ir)
++        ir = re.sub(rb"(?m)^(define internal [^\n]+?) comdat(?:\(\$[^)]+\))?", rb"\1", ir)
++        ir = re.sub(rb"(?m)^(@[\w.$]+ = internal [^\n]+?), comdat(?:\(\$[^)]+\))?", rb"\1", ir)
++        (out / (label + ".private.ll")).write_bytes(ir)
++        run(label+"_coff", Path(cc).with_name("clang.exe"), "-Werror", "-O2", "-c",
++            label+".private.ll", "-o", label+".obj")
++        if not bridge:
++            run(label+"_link", cc, "/nologo", label+".obj", *libs, "/Fe:"+label+".exe", *link)
++
++    def fifo(label, source, *extra):
++        run(label+"_link", *c, tests / source, *extra, *libs, "/Fe:"+label+".exe", *link)
++
++    writer = (engine / "runtime/syscalls/sys_memory.c").read_text(encoding="utf-8")
++    if not re.search(r"#define MM_PAGE\s+0x10000u", writer):
++        raise RuntimeError("unexpected mapper page size")
++    segment = writer[writer.index("static void mm_dma_close("):writer.index("static void mm_dma_publish(")]
++    (out / "writer_0199.inc").write_text(segment, encoding="utf-8")
++    spu("mapper", "test_mapper_0199.c")
++    run("mapper", out/"mapper.exe", require="EARLY_CLOSE=0 NEW_WHILE_BUSY=0 LEAKS=0")
++    spu("get4", "test_get4_0199.c")
++    run("get4", out/"get4.exe", require="GETS=33469 HOOKS=33469 YIELDS=100 SLEEPS=0 GENERIC=0")
++    run("get4_off", out/"get4.exe", expect=3, require="GENERIC=33469", SPU_GET4_0199="0")
++    run("get4_diag", out/"get4.exe", expect=3, require="GENERIC=33469", SPU_DMA_REPEAT_LOG="1")
++    spu("put", "test_put_bridge_0199.c")
++    run("put", out/"put.exe", require="MISSING_TLS=0")
++    for name, case, switch, proof in (
++        ("poll", "halt_poll", "GCM_HALT_POLL_0199", "SIGNALS=32 STALE=1"),
++        ("watch", "halt_rewatch", "GCM_HALT_REWATCH_0199", "LOST=2"),
++        ("fifo", "fifo_resume", "", "METHODS=3"),
++        ("stress", "halt_concurrency", "", "LOST=0 STALE=0 DUP=0"),
++    ):
++        fifo(name, "test_" + case + "_0199.c")
++        exe = out / (name + ".exe")
++        run(name, exe)
++        run(name+"_slow", exe, GCM_PUT_MATCH_0197="0")
++        flags = {switch: "0"} if switch else {"GCM_HALT_POLL_0199": "0", "GCM_HALT_REWATCH_0199": "0"}
++        run(name+"_off", exe, expect=3 if switch else 0, require=proof, **flags)
++
++    analyzer = [sys.executable, "-B", tests/"analyze_halt_0199.py"]
++    run("selftest", *analyzer, "--self-test", require='"pass"')
++    spu("producer", "test_put_bridge_0199.c", bridge=True)
++    fifo("chain", "test_halt_chain_0199.c", "producer.obj")
++    run("chain_off", out/"chain.exe", GCM_HALT_CHAIN_0199="0", require="ACTIVE=0")
++    if b"[gcm-chain199" in (out/"chain_off.log").read_bytes():
++        raise RuntimeError("unexpected diagnostics")
++    run("plain", out/"chain.exe", GCM_HALT_CHAIN_0199="1", CHAIN_PLAIN199="1", require="ACTIVE=1")
++    run("wave", out/"chain.exe", GCM_HALT_CHAIN_0199="1", require="ACTIVE=1")
++    if args.host_sources:
++        run("owner_build", *cpp, owner, lod, *libs, "/Fe:owner.exe", *link)
++        run("owner", out/"owner.exe", require="CASES=16 VALID=3 REJECTED=13")
++        run("owner_bridge", *cpp, "/DOWNER_BRIDGE199", "/c", owner, lod)
++        fifo("bridge", "test_halt_chain_0199.c", "/DOWNER_BRIDGE199", "producer.obj",
++             owner.stem+".obj", lod.stem+".obj")
++        run("joined", out/"bridge.exe", GCM_HALT_CHAIN_0199="1", require="UPPER=1")
++    for name in (["plain", "wave", "joined"] if args.host_sources else ["plain", "wave"]):
++        report = json.loads(run(name+"_check", *analyzer, "--log", out/(name+".log")))
++        items = report["gcm_chain199"]["records"]
++        if (report["malformed"] or len(items) != 1 or items[0]["upper_link"] != (name == "joined") or
++                items[0]["timeouts"] != 120 or items[0]["tries"] != 121 or
++                items[0]["covered"] != 121 or items[0]["io"] != 256 or items[0]["head"] != 520 or
++                sum(items[0]["current_wait_qpc"].values()) != items[0]["end"] - items[0]["start"]):
++            raise RuntimeError("invalid wait attribution: " + name)
++    (out/"steps.json").write_text(json.dumps(passed, indent=2), encoding="utf-8")
++    print("CHECKED199", len(passed), "PASS TIMING_RUNS=0")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_fifo_resume_0199.c b/tests/test_fifo_resume_0199.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_fifo_resume_0199.c
+@@ -0,0 +1,165 @@
++/* Real FIFO walker + 0185 in-memory guest VM. Only host time/event waits are faked. */
++#include <windows.h>
++
++static LONGLONG clock_199 = 1000000;
++static unsigned timeouts_199, wakes_199;
++static int pending_199;
++
++static BOOL WINAPI qpc_199(LARGE_INTEGER* value)
++{
++    value->QuadPart = clock_199;
++    return TRUE;
++}
++
++static BOOL WINAPI frequency_199(LARGE_INTEGER* value)
++{
++    value->QuadPart = 1000000;
++    return TRUE;
++}
++
++static ULONGLONG WINAPI tick_199(void)
++{
++    return (ULONGLONG)clock_199 / 1000u;
++}
++
++static BOOL WINAPI signal_199(HANDLE event)
++{
++    if (!event) return FALSE;
++    pending_199 = 1;
++    return TRUE;
++}
++
++static DWORD WINAPI wait_199(HANDLE event, DWORD ms)
++{
++    if (!event) return WAIT_FAILED;
++    if (pending_199) {
++        pending_199 = 0;
++        ++wakes_199;
++        return WAIT_OBJECT_0;
++    }
++    clock_199 += (LONGLONG)ms * 1000;
++    ++timeouts_199;
++    return WAIT_TIMEOUT;
++}
++
++#define QueryPerformanceCounter qpc_199
++#define QueryPerformanceFrequency frequency_199
++#define GetTickCount64 tick_199
++#define SetEvent signal_199
++#define WaitForSingleObject wait_199
++#define main fifo_fixture_0185_main
++#include "test_gcm_0185.c"
++#undef main
++#undef WaitForSingleObject
++#undef SetEvent
++#undef GetTickCount64
++#undef QueryPerformanceFrequency
++#undef QueryPerformanceCounter
++
++enum { PARK_A = 0x100, PARK_B = 0x180, FIRST_BODY = 0x200, OTHER_WORD = 0x700 };
++
++static u32 jump_199(u32 offset, int old)
++{
++    return old ? offset | 1u : offset | 0x20000000u;
++}
++
++static void check_progress_199(u32 control, u32 expected_get, u32 expected_ref, unsigned methods)
++{
++    CHECK(vm_read32(control + 4) == expected_get);
++    CHECK(vm_read32(control + 8) == expected_ref);
++    CHECK(g_seen_n == methods);
++}
++
++static void run_park_199(u32 control, HANDLE event, u32 park, u32 previous,
++                        u32 body, u32 ref, u32 last_ref, unsigned prior, int old)
++{
++    const u32 halt = jump_199(park, old);
++    const u32 end = body + 8u;
++    vm_write32(IO_EA + park, halt);
++    vm_write32(IO_EA + body, (1u << 18) | 0x0050u);
++    vm_write32(IO_EA + body + 4u, ref);
++    cellGcm_syscall_set_fifo(end, park);
++    gcm_rsx_process_fifo_unlocked();
++    check_progress_199(control, park, last_ref, prior);
++
++    pending_199 = 0;
++    const unsigned timeouts_before = timeouts_199;
++    cellGcm_fifo_kick_wait(1);
++    CHECK(cellGcm_last_wait_class() == CELL_GCM_WAIT_HALT);
++    CHECK(timeouts_199 == timeouts_before + 1u);
++
++    /* Unchanged full word, then only the stable low half of the park word.
++     * A spurious host hint is permitted. It must never advance the FIFO. */
++    vm_write32(IO_EA + park, halt);
++    gcm_note_spu_put(IO_EA + park, 4);
++    cellGcm_fifo_kick_wait(1);
++    gcm_rsx_process_fifo_unlocked();
++    check_progress_199(control, park, last_ref, prior);
++
++    vm_write16(IO_EA + park + 2u, (u16)halt);
++    gcm_note_spu_put(IO_EA + park + 2u, 2);
++    /* Leave any hint pending across the re-registration of that address. */
++    gcm_rsx_process_fifo_unlocked();
++    check_progress_199(control, park, last_ref, prior);
++    if (pending_199) CHECK(wait_199(event, 0) == WAIT_OBJECT_0);
++
++    /* A delayed write from a prior GET must not signal the live park. */
++    const u32 unrelated = previous == park ? OTHER_WORD : previous;
++    gcm_note_spu_put(IO_EA + unrelated, 4);
++    CHECK(!pending_199);
++    gcm_rsx_process_fifo_unlocked();
++    check_progress_199(control, park, last_ref, prior);
++
++    /* Publish the body before its entry jump, just as the producer does. */
++    gcm_note_spu_put(IO_EA + body, 8);
++    vm_write32(IO_EA + park, jump_199(body, old));
++    gcm_note_spu_put(IO_EA + park, 4);
++    CHECK(pending_199);
++    cellGcm_fifo_kick_wait(1);
++    /* Wait may observe the new word directly before consuming the hint. */
++    check_progress_199(control, park, last_ref, prior);
++    gcm_rsx_process_fifo_unlocked();
++    check_progress_199(control, end, ref, prior + 1u);
++    CHECK(g_seen_m[prior] == 0x0050u && g_seen_v[prior] == ref);
++
++    /* Neither an unconsumed event nor a late duplicate producer write can
++     * cause the first command to execute again. */
++    if (pending_199) CHECK(wait_199(event, 0) == WAIT_OBJECT_0);
++    gcm_note_spu_put(IO_EA + park, 4);
++    CHECK(!pending_199);
++    gcm_rsx_process_fifo_unlocked();
++    check_progress_199(control, end, ref, prior + 1u);
++}
++
++int main(void)
++{
++    CHECK(!_putenv_s("GCM_FIFO_KICK", "1"));
++    CHECK(!_putenv_s("GCM_BLOCKED_WRITE_KICK", "1"));
++    CHECK(!_putenv_s("GCM_BLOCKED_WRITE_KICK_LOG", "0"));
++    CHECK(!_putenv_s("GCM_HALT_READY_0188", "1"));
++    CHECK(!_putenv_s("GCM_HALT_SPIN_US", "0"));
++    CHECK(!_putenv_s("GCM_HALT_YIELD_US", "0"));
++    CHECK(!_putenv_s("GCM_WAIT_SPIN_US", "0"));
++    CHECK(!_putenv_s("GCM_PARK_GRACE_MS", "1000"));
++    CHECK(!_putenv_s("GCM_GET_EQ_PUT", "0"));
++    CHECK(!_putenv_s("GCM_HALT_TRACE", "0"));
++    ppu_hle_inject_base = 0x10000u;
++    (void)cellGcm_syscall_bringup(0);
++    cellGcm_syscall_iomap(IO_EA, 0, 0x100000u);
++    CHECK(gcm_io2ea(PARK_A) == IO_EA + PARK_A);
++    const u32 control = cellGcm_control_guest_addr();
++    HANDLE event = (HANDLE)cellGcm_fifo_kick_event();
++    CHECK(event != NULL);
++    run_park_199(control, event, PARK_A, PARK_A, FIRST_BODY, 0x01234567u, 0, 0, 0);
++    run_park_199(control, event, PARK_B, PARK_A, FIRST_BODY + 0x100u,
++                 0x89abcdefu, 0x01234567u, 1, 0);
++    run_park_199(control, event, PARK_A, PARK_B, FIRST_BODY + 0x200u,
++                 0x76543210u, 0x89abcdefu, 2, 1);
++    CHECK(timeouts_199 >= 3u);
++    gcm_blocked_write_clear();
++    g_spu_put_hook = NULL;
++    CHECK(CloseHandle(event));
++    printf("FIFO_RESUME_0199 METHODS=3 GET_REF=3 JUMP_OLD_JUMP=PASS REARM=PASS TIMEOUTS=%u WAKES=%u\n",
++           timeouts_199, wakes_199);
++    return 0;
++}
+diff --git a/tests/test_get4_0199.c b/tests/test_get4_0199.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_get4_0199.c
+@@ -0,0 +1,145 @@
++/* Real MFC request, tag completion and GET observation. Replay the six
++ * legacy repeat lengths with changing source bytes, no real backoff. */
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <string.h>
++#include <stdlib.h>
++static unsigned pauses199, sleeps199;
++static BOOL WINAPI next199(void) { ++pauses199; return TRUE; }
++static void WINAPI sleep199(DWORD n) { if (n) ++sleeps199; }
++#ifndef SCREEN199
++static const uint8_t* input199;
++static unsigned generic199;
++static void* copy199(void* dst, const void* src, size_t n, int constant)
++{
++    if (!constant && input199 && src == input199 && n == 4) ++generic199;
++    return memcpy(dst, src, n);
++}
++#define memcpy(dst,src,n) copy199(dst,src,n,__builtin_constant_p(n))
++#endif
++#define SwitchToThread next199
++#define Sleep sleep199
++#define PRODUCER_BRIDGE199 1
++#include "test_put_bridge_0199.c"
++#undef Sleep
++#undef SwitchToThread
++#undef memcpy
++
++static uint32_t value199, count199;
++static void on_get199(uint32_t id, uint32_t img, uint32_t ovl, uint32_t pc,
++    uint32_t lsa, uint32_t ea, uint32_t len, const uint8_t* bytes)
++{
++    if (id != 1 || img != 0x15b62b86 || ovl || pc != 0x7624 || lsa != producer199.mfc_lsa ||
++        ea != producer199.mfc_eal || len != 4 || memcmp(bytes, &value199, 4) ||
++        (engine199.tag_completed & 8u)) abort();
++    ++count199;
++}
++
++
++#ifndef SCREEN199
++static void check_pin199(void)
++{
++    mfc_ea_guard pin;
++    const uint32_t ea = 0x8641d878, pg = ea >> 16, key = pg - SPU_MM_FIRST;
++    const uint32_t slot = (GetCurrentThreadId() >> 2) & (SPU_MM_SLOTS - 1u);
++    uint32_t* span = &g_spu_mm_active[slot].span;
++    const uint32_t bit = pg >> 3;
++    const uint8_t saved = g_vm_page_bitmap[bit];
++    g_vm_page_bitmap[bit] = 0;
++    if (mfc_word_pin199(ea,&pin) || *span) abort();
++    g_spu_mm_page[key] = SPU_MM_LIVE;
++    if (!mfc_word_pin199(ea,&pin) || pin.slot != span || *span != ((pg<<16)|pg)) abort();
++    mfc_ea_guard other;
++    if (mfc_word_pin199(ea,&other) || !*span) abort();
++    if (!mfc_ea_pin(ea,4,&other) || other.slot == span) abort();
++    mfc_ea_release(&other);
++    mfc_ea_release(&pin);
++    if (*span) abort();
++    g_vm_page_bitmap[bit] = saved;
++    const uint32_t reject[] = {SPU_MM_DENY,SPU_MM_BUSY,SPU_MM_HOLE,SPU_MM_LIVE|SPU_MM_DENY,
++                               SPU_MM_BUSY|SPU_MM_LIVE,SPU_MM_HOLE|SPU_MM_LIVE};
++    for (unsigned i=0; i<sizeof(reject)/sizeof(reject[0]); ++i) {
++        g_spu_mm_page[key] = reject[i];
++        if (mfc_word_pin199(ea,&pin) || *span) abort();
++    }
++    g_spu_mm_page[key] = SPU_MM_DENY;
++    producer199.mfc_eal = ea;
++    producer199.mfc_lsa = 0x1008;
++    producer199.mfc_size = 4;
++    producer199.mfc_tag = 3;
++    memset(producer199.ls + 0x1008,0xab,4);
++    if (mfc_submit(&engine199,&producer199,MFC_GET_CMD) != -1 || count199 ||
++        spu_ls_read32(&producer199,0x1008) != 0xabababab || *span) abort();
++    g_spu_mm_page[key] = 0;
++    puts("PIN199 DENY=PASS BUSY=PASS HOLE=PASS LIVE=PASS COLLISION=PASS REF_LEAK=0");
++}
++#endif
++
++int main(void)
++{
++    /* Reserve address space only. Commit just the page of the four
++     * observed addresses, inside the actual mapper window. */
++    uint8_t* ram = (uint8_t*)VirtualAlloc(NULL, (SIZE_T)0x86420000u, MEM_RESERVE, PAGE_NOACCESS);
++    if (!ram || !VirtualAlloc(ram+0x86410000u,65536,MEM_COMMIT,PAGE_READWRITE)) return 1;
++    init_put199(NULL, ram);
++    spu_dma_set_get_hook(on_get199);
++#ifndef SCREEN199
++    check_pin199();
++#endif
++    spu_context* c = &producer199;
++    c->pc = 0x7624;
++    c->gpr[0] = spu_make_preferred_u32(0x45e0);
++    c->gpr[1] = spu_make_preferred_u32(0x3f1b0);
++    c->gpr[7] = spu_make_preferred_u32(0x40);
++    c->mfc_tag = 3;
++    c->mfc_size = 4;
++    c->mfc_eah = 0;
++    static const unsigned hist[][2]={{273,9},{274,12},{338,27},{339,13},{361,27},{362,12}};
++    unsigned episodes = 0, requests = 0;
++#ifdef SCREEN199
++    const unsigned rounds = 32;
++    ULONG64 begin, end;
++    if (!QueryThreadCycleTime(GetCurrentThread(), &begin)) return 1;
++#else
++    const unsigned rounds = 1;
++#endif
++    for (unsigned r=0;r<rounds;++r) for (unsigned h=0;h<6;++h) {
++        for (unsigned k=0;k<hist[h][1];++k) {
++            const unsigned n = hist[h][0];
++            const uint32_t ea = 0x8641d878u + (episodes++ & 3u) * 4u;
++            const uint32_t ls = 0x3f1d0u + (ea & 15u);
++            c->mfc_eal = ea;
++            c->mfc_lsa = ls;
++            c->gpr[108] = spu_make_preferred_u32(n+1);
++#ifndef SCREEN199
++            input199 = ram + ea;
++#endif
++            for (unsigned i=0;i<=n;++i) {
++                const uint32_t saved = SPU_BSWAP32(i == n ? 0x69c8u : 0x6488u);
++                memcpy(c->ls + 0x3f210, &saved, 4);
++                c->gpr[103] = spu_make_preferred_u32(i);
++                c->gpr[95] = spu_make_preferred_u32(0x1000u + 4u*i);
++                value199 = (++requests * 65537u) ^ 0x12345678u;
++                memcpy(ram+ea,&value199,4);
++                if (mfc_submit(&engine199,c,MFC_GET_CMD) || !(engine199.tag_completed & 8u) ||
++                    memcmp(c->ls+ls,&value199,4)) return 1;
++            }
++        }
++    }
++    if (count199 != requests || pauses199 != episodes || sleeps199) return 1;
++#ifdef SCREEN199
++    if (!QueryThreadCycleTime(GetCurrentThread(), &end)) return 1;
++    printf("GET4_199 GETS=%u HOOKS=%u YIELDS=%u SLEEPS=%u CYCLES=%llu\n",
++           requests,count199,pauses199,sleeps199,(unsigned long long)(end-begin));
++#else
++    printf("GET4_199 GETS=%u HOOKS=%u YIELDS=%u SLEEPS=%u GENERIC=%u\n",
++           requests,count199,pauses199,sleeps199,generic199);
++    if (generic199) {
++        if (!VirtualFree(ram,0,MEM_RELEASE)) return 1;
++        return 3;
++    }
++#endif
++    if (!VirtualFree(ram,0,MEM_RELEASE)) return 1;
++    return 0;
++}
+diff --git a/tests/test_halt_chain_0199.c b/tests/test_halt_chain_0199.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_halt_chain_0199.c
+@@ -0,0 +1,195 @@
++/* The real walker, synchronous MFC and GCM consumer share disposable RAM.
++ * Only the 1 ms kernel park is replaced by a deterministic producer slot. */
++#include <windows.h>
++#include <stdint.h>
++void init_put199(void (*hook)(uint32_t, uint32_t), uint8_t* guest);
++int send_put199(uint32_t ea, uint32_t word, uint32_t pc, uint32_t cmd);
++#ifdef OWNER_BRIDGE199
++void issue_origin199(void);
++#endif
++static DWORD WINAPI park199(HANDLE e, DWORD ms);
++#define WaitForSingleObject park199
++#define main original_0185
++#include "test_gcm_0185.c"
++#undef main
++#undef WaitForSingleObject
++
++enum { IO199 = 0x100, PARK199 = IO_EA + IO199, BLOCK199 = 0x20000100, BODY199 = 0x20000200 };
++static unsigned parks199, events199, waits199;
++static void witness199(uint32_t kind, uint32_t frame, uint64_t us, uint32_t hit,
++                       uint32_t timeout, uint32_t source)
++{
++    (void)frame;
++    (void)us;
++    CHECK(kind == 2 && !hit && timeout == (waits199 < 120) && source == (waits199 == 120));
++    ++waits199;
++}
++static void observe199(uint32_t spu, uint32_t image, uint32_t ovl, uint32_t pc,
++                       uint32_t kind, uint32_t predicate)
++{
++    CHECK(spu == 1 && image == 0x15b62b86 && !ovl && pc == 0x15b0c);
++    CHECK(kind == 2 && predicate == 2);
++    ++events199;
++}
++
++static DWORD WINAPI park199(HANDLE e, DWORD ms)
++{
++    CHECK(ms == 1 && e);
++    if (++parks199 <= 120) return WAIT_TIMEOUT;
++#ifdef OWNER_BRIDGE199
++    issue_origin199();
++#else
++    CHECK(!send_put199(PARK199, BODY199, 0x15b0cu, 34u));
++#endif
++    CHECK(WaitForSingleObject(e, 0) == WAIT_OBJECT_0);
++    return WAIT_OBJECT_0;
++}
++
++static void sample199(uint64_t id, uint64_t start, uint32_t addr, uint32_t word)
++{
++    gcm_chain_wait199(id, 8, PARK199, BLOCK199, start, start + 10, 10000000, 0, 0, 0, s_fifo_getoff, 0x208);
++    CHECK(s_chain_active199);
++    gcm_chain_read199(addr, word);
++    CHECK(!s_chain_active199);
++}
++
++static void reject199(void)
++{
++    const uint64_t id = s_publication199.ticket;
++    const uint64_t start = s_publication199.issue;
++    const uint64_t published = s_publication199.publish;
++    CHECK(id && start && published);
++    sample199(id + 2, start, PARK199, BODY199);
++    sample199(id, start, PARK199 + 4, BODY199);
++    sample199(id, start, PARK199, BODY199 + 4);
++    sample199(id, start, PARK199, BLOCK199);
++    sample199(id, start - 20u, PARK199, BODY199);
++    CHECK(s_metrics199.missing == 1 && s_metrics199.stale == 1 &&
++          s_metrics199.mismatch == 1 && s_metrics199.late == 1 &&
++          s_metrics199.same == 121 && s_metrics199.observed == 1);
++    gcm_chain_wait199(id, 8, PARK199, BLOCK199, start, start + 10, 10000000, 0, 0, 0, s_fifo_getoff + 4, 0x208);
++    gcm_chain_read199(PARK199, BODY199);
++    CHECK(s_metrics199.stale == 2 && s_metrics199.observed == 1);
++    gcm_chain_wait199(id + 4, 8, PARK199, BLOCK199, start, start + 10, 10000000, 0, 0, 0, s_fifo_getoff, 0x208);
++    gcm_chain_missed199();
++    CHECK(!s_chain_active199 && s_metrics199.unobserved == 1);
++    gcm_blocked_write_ticket t = {id + 6, PARK199, BLOCK199, 2};
++    const uint8_t data[4] = {0x20, 0, 2, 0};
++    gcm_dma199 d = {start, published, 34, 3, 0, 0x1000, 0x6ea8,
++        {PARK199, 4, 1, 0x15b62b86, 0, 0x7624, data}};
++    gcm_current199 = &d;
++    d.cmd = 0x40;
++    gcm_chain_record199(&t, PARK199, 4);
++    d.cmd = 34;
++    d.irq = 1;
++    gcm_chain_record199(&t, PARK199, 4);
++    d.irq = 0;
++    d.tag = 32;
++    gcm_chain_record199(&t, PARK199, 4);
++    d.tag = 3;
++    gcm_chain_record199(&t, PARK199, 2);
++    gcm_chain_record199(&t, PARK199 + 4, 4);
++    CHECK(s_publication199.ticket == id);
++    gcm_chain_record199(&t, PARK199, 4);
++    CHECK(s_publication199.ticket == id + 6 && s_publication199.site == GCM194_224 &&
++          !s_publication199.origin.submit);
++    t.generation = id + 2;
++    gcm_chain_record199(&t, PARK199, 4);
++    CHECK(s_publication199.ticket == id + 6);
++    gcm_current199 = NULL;
++}
++
++static void gaps199(void)
++{
++    /* Three waits cover 135 ticks of a 250-tick span. The 115 ticks
++     * in between contain unrelated owner work and must disappear. */
++    gcm_range199 rows[] = {{100,125},{170,210},{280,350}};
++    gcm_attempt199 w = {0};
++    w.ticket = 3;
++    w.tries = 3;
++    w.first_start = 100;
++    w.end = 350;
++    w.waited = 135;
++    gcm_publication199 p = {0};
++    p.ticket = 3;
++    p.origin.submit = 1;
++    p.origin.request_qpc = 110;
++    p.origin.write_qpc = 120;
++    p.get = 135;
++    p.body = 145;
++    p.dispatch = 175;
++    p.finish = 205;
++    p.output = 255;
++    p.issue = 290;
++    p.commit = 301;
++    p.publish = 330;
++    gcm_slices199 x = gcm_clip199(&w,&p,rows);
++    CHECK(x.covered == 3 && x.pre == 10 && x.queue == 10 && x.input == 5 && !x.enter);
++    CHECK(x.prep == 5 && x.kernel == 30 && x.out == 5 && x.send == 10 && !x.unknown);
++    CHECK(x.copy == 11 && x.note == 29 && x.wake == 20);
++    p.origin.submit = 0;
++    x = gcm_clip199(&w,&p,rows);
++    CHECK(x.covered == 3 && x.unknown == 75 && !x.kernel && !x.queue);
++    rows[1].a = 124;
++    CHECK(!gcm_clip199(&w,&p,rows).covered);
++    rows[1].a = 170;
++    ++p.ticket;
++    CHECK(!gcm_clip199(&w,&p,rows).covered);
++    --p.ticket;
++    ++w.waited;
++    CHECK(!gcm_clip199(&w,&p,rows).covered);
++    w.tries = GCM_WINDOWS199+1;
++    CHECK(!gcm_clip199(&w,&p,rows).covered);
++    puts("EPISODE199 SPAN=250 WAITS=135 EXCLUDED=115 OVERLAP_TICKET_SUM_CAP=PASS");
++}
++
++int main(void)
++{
++    gaps199();
++    CHECK(!_putenv_s("GCM_HALT_SPIN_US", "0"));
++    CHECK(!_putenv_s("GCM_WAIT_SPIN_US", "0"));
++    CHECK(!_putenv_s("GCM_PARK_GRACE_MS", "1000"));
++    CHECK(!_putenv_s("GCM_GET_EQ_PUT", "0"));
++    ppu_hle_inject_base = 0x10000;
++    (void)cellGcm_syscall_bringup(0);
++    cellGcm_syscall_iomap(IO_EA, 0, 0x100000u);
++    const int wave = !getenv("CHAIN_PLAIN199");
++    gcm_wave2_register(wave ? witness199 : NULL);
++    gcm_wave2_put_register(wave ? observe199 : NULL);
++    const int active = gcm_chain_enabled199();
++    init_put199(gcm_note_spu_put, guest);
++    vm_write32(PARK199, BLOCK199);
++    vm_write32(IO_EA + 0x200, (1u << 18) | 0x0050u);
++    vm_write32(IO_EA + 0x204, 0x1234);
++    cellGcm_syscall_set_fifo(0x208, IO199);
++    gcm_rsx_process_fifo_unlocked();
++    for (unsigned i = 0; i < 121; ++i) {
++        CHECK(!g_seen_n && s_wait_self_jump && vm_read32(PARK199) == BLOCK199);
++        const uint64_t ticket = s_w2_armed;
++        CHECK(ticket & 1);
++        cellGcm_fifo_kick_wait(1);
++        if (active) CHECK(s_attempt199.ticket == ticket && s_attempt199.tries == i + 1 &&
++                          s_attempt199.io == IO199 && s_attempt199.head == 0x208);
++        gcm_rsx_process_fifo_unlocked();
++    }
++    CHECK(waits199 == (wave ? 121u : 0u) && events199 == (unsigned)wave);
++    CHECK(parks199 == 121 && g_seen_n == 1 && g_seen_m[0] == 0x50 && g_seen_v[0] == 0x1234);
++    CHECK(vm_read32(cellGcm_control_guest_addr() + 4) == 0x208);
++    CHECK(CloseHandle((HANDLE)cellGcm_fifo_kick_event()));
++    if (active) {
++        CHECK(s_metrics199.observed == 1 && s_metrics199.read == 121 &&
++              s_metrics199.same == 120 && s_metrics199.timed_out == 120 &&
++              s_attempt199.timeouts == 120 && s_publication199.site == GCM194_249);
++        CHECK(s_metrics199.before_issue + s_metrics199.transfer + s_metrics199.notify +
++              s_metrics199.resume == s_metrics199.linked_ticks);
++#ifdef OWNER_BRIDGE199
++        CHECK(s_metrics199.upper == 1);
++#else
++        CHECK(!s_metrics199.upper);
++#endif
++        reject199();
++    } else CHECK(!s_metrics199.waits && !s_publication199.ticket);
++    printf("CHAIN199 ACTIVE=%d TIMEOUTS=120 RESUME=1 METHODS=1 UPPER=%llu SITE_GUARDS=%d\n",
++           active, s_metrics199.upper, active);
++    return 0;
++}
+diff --git a/tests/test_halt_concurrency_0199.c b/tests/test_halt_concurrency_0199.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_halt_concurrency_0199.c
+@@ -0,0 +1,114 @@
++/* Deterministic cross-thread handoff. The waiter blocks at controlled
++ * boundaries, so no guest load overlaps an unsynchronized guest store.
++ * A real auto-reset event must wake the actual WaitForSingleObject. */
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++static HANDLE begin199, done199, kick199;
++static volatile LONG stage199, mode199, stopped199, signals199;
++static unsigned hit199, parked199, forwarded199;
++static void request199(void);
++static BOOL WINAPI notify199(HANDLE h)
++{
++    if (h == kick199) InterlockedIncrement(&signals199);
++    return SetEvent(h);
++}
++static DWORD WINAPI wait199(HANDLE h, DWORD ms);
++#undef YieldProcessor
++#define YieldProcessor() do { if (stage199 == 1) request199(); } while (0)
++#define WaitForSingleObject wait199
++#define SetEvent notify199
++#define main old_wait199
++#include "test_gcm_0185.c"
++#undef main
++#undef SetEvent
++#undef WaitForSingleObject
++#undef YieldProcessor
++
++enum { ADDR199=0x1600, SELF199=0x20001600, PATCH199=0x20001700 };
++static void request199(void)
++{
++    InterlockedExchange(&stage199, 0);
++    CHECK(SetEvent(begin199));
++    CHECK(WaitForSingleObject(done199, 2000) == WAIT_OBJECT_0);
++}
++
++static DWORD WINAPI wait199(HANDLE h, DWORD ms)
++{
++    CHECK(h == kick199 && ms);
++    CHECK(!atomic_load(&s_gcm_poll199));
++    if (stage199 == 2) request199();
++    CHECK(WaitForSingleObject(h, 50) == WAIT_OBJECT_0);
++    ++parked199;
++    return WAIT_OBJECT_0;
++}
++
++static DWORD WINAPI writer199(void* unused)
++{
++    (void)unused;
++    while (WaitForSingleObject(begin199, 5000) == WAIT_OBJECT_0) {
++        if (stopped199) return 0;
++        gcm_blocked_write_notify(ADDR199+4,4);
++        if (mode199 != 1) vm_write32(ADDR199,PATCH199);
++        gcm_note_spu_put(ADDR199,4);
++        gcm_note_spu_put(ADDR199,4);
++        CHECK(SetEvent(done199));
++    }
++    return 7;
++}
++
++int main(void)
++{
++    CHECK(!_putenv_s("GCM_FIFO_KICK","1"));
++    CHECK(!_putenv_s("GCM_HALT_SPIN_US","1"));
++    CHECK(!_putenv_s("GCM_HALT_YIELD_US","0"));
++    CHECK(!_putenv_s("GCM_HALT_READY_0188","1"));
++    kick199 = (HANDLE)cellGcm_fifo_kick_event();
++    begin199 = CreateEventW(NULL,FALSE,FALSE,NULL);
++    done199 = CreateEventW(NULL,FALSE,FALSE,NULL);
++    HANDLE thread = CreateThread(NULL,0,writer199,NULL,0,NULL);
++    CHECK(kick199 && begin199 && done199 && thread);
++    const unsigned count = 48000u;
++    const int poll = (gcm_blocked_write_flags() & 16u) != 0;
++    for (unsigned i=0; i<count; ++i) {
++        gcm_blocked_write_clear();
++        vm_write32(ADDR199,SELF199);
++        ++s_wait_seq;
++        s_wait_spun = 0;
++        s_wait_self_jump = 1;
++        s_wait_kind = 2;
++        s_wait_word = SELF199;
++        s_wait_ea = ADDR199;
++        gcm_blocked_write_arm(ADDR199,SELF199,2);
++        gcm_wait_publish(0);
++        const unsigned op = i % 3u;
++        InterlockedExchange(&mode199, (LONG)op);
++        InterlockedExchange(&stage199, op == 2 ? 2 : 1);
++        const LONG before = signals199;
++        cellGcm_fifo_kick_wait(1);
++        CHECK(!stage199 && !atomic_load(&s_gcm_poll199));
++        CHECK(vm_read32(ADDR199)==(op==1 ? SELF199 : PATCH199));
++        CHECK(signals199 - before == (op == 0 && poll ? 0 : 1));
++        if (op == 0) {
++            ++hit199;
++            if (!poll) CHECK(WaitForSingleObject(kick199,0)==WAIT_OBJECT_0);
++        } else if (op == 1) ++forwarded199;
++        CHECK(WaitForSingleObject(kick199,0) == WAIT_TIMEOUT);
++    }
++    InterlockedExchange(&stopped199,1);
++    CHECK(SetEvent(begin199));
++    CHECK(WaitForSingleObject(thread,2000)==WAIT_OBJECT_0);
++    DWORD code = 0;
++    CHECK(GetExitCodeThread(thread,&code) && !code);
++    cellGcm_kick_stats_t totals;
++    cellGcm_kick_stats_take(&totals);
++    CHECK(totals.halt_spin_hits==hit199 && totals.event_wakes==parked199 && !totals.timeouts);
++    CHECK(parked199+hit199==count && forwarded199==count/3);
++    gcm_blocked_write_clear();
++    CHECK(CloseHandle(thread) && CloseHandle(begin199) && CloseHandle(done199) && CloseHandle(kick199));
++    printf("STRESS199 TRANSFERS=%u SPIN=%u SAME=%u AFTER_CLOSE=%u SIGNALS=%ld LOST=0 STALE=0 DUP=0\n",
++           count,hit199,forwarded199,parked199-forwarded199,signals199);
++    return 0;
++}
+diff --git a/tests/test_halt_poll_0199.c b/tests/test_halt_poll_0199.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_halt_poll_0199.c
+@@ -0,0 +1,102 @@
++/* An auto-reset kick must not survive a successful in-spin handoff.
++ * Test the actual wait with a controlled writer at the pause boundary.
++ * The optional screen uses a real Win32 event and never sleeps. */
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static unsigned armed199, observed199, pass199;
++static HANDLE event199;
++static void publish199(void);
++static BOOL WINAPI signal199(HANDLE e)
++{
++    ++observed199;
++    return SetEvent(e);
++}
++#undef YieldProcessor
++#define YieldProcessor() do { if (armed199) publish199(); } while (0)
++#define SetEvent signal199
++#define main previous199
++#include "test_gcm_0185.c"
++#undef main
++#undef SetEvent
++#undef YieldProcessor
++
++enum { EA199 = 0x1000, JUMP199 = 0x20001000, NEXT199 = 0x20002000 };
++static void publish199(void)
++{
++    armed199 = 0;
++    if (pass199 == 2) CHECK(SetEvent(event199)); /* independent reference */
++    if (pass199 != 1) vm_write32(EA199,NEXT199);
++    gcm_blocked_write_notify(EA199,4);
++}
++static void start199(void)
++{
++    gcm_blocked_write_clear();
++    vm_write32(EA199,JUMP199);
++    s_wait_self_jump = 1;
++    s_wait_kind = 2;
++    s_wait_word = JUMP199;
++    s_wait_ea = EA199;
++    s_wait_spun = 0;
++    ++s_wait_seq;
++    gcm_blocked_write_arm(EA199,JUMP199,2);
++    gcm_wait_publish(0);
++}
++int main(int argc, char** argv)
++{
++    CHECK(argc == 1 || (argc == 2 && !strcmp(argv[1],"--screen")));
++    CHECK(!_putenv_s("GCM_HALT_YIELD_US","0"));
++    CHECK(!_putenv_s("GCM_HALT_SPIN_US","1"));
++    CHECK(!_putenv_s("GCM_WAIT_SPIN_US","0"));
++    CHECK(!_putenv_s("GCM_FIFO_KICK","1"));
++    CHECK(!_putenv_s("GCM_BLOCKED_WRITE_KICK","1"));
++    event199 = (HANDLE)cellGcm_fifo_kick_event();
++    CHECK(event199);
++    if (argc == 1) {
++        pass199 = 1;
++        start199();
++        armed199 = 1;
++        cellGcm_fifo_kick_wait(1);
++        cellGcm_kick_stats_t st;
++        cellGcm_kick_stats_take(&st);
++        CHECK(!armed199 && st.event_wakes == 1 && !st.halt_timeouts);
++        CHECK(vm_read32(EA199) == JUMP199);
++        pass199 = 2;
++        start199();
++        armed199 = 1;
++        cellGcm_fifo_kick_wait(1);
++        CHECK(!armed199 && WaitForSingleObject(event199,0) == WAIT_OBJECT_0);
++        CHECK(WaitForSingleObject(event199,0) == WAIT_TIMEOUT);
++        cellGcm_kick_stats_take(&st);
++        CHECK(st.halt_spin_hits == 1);
++        /* No owner polling: the producer must still signal normally. */
++        start199();
++        pass199 = 0;
++        publish199();
++        CHECK(WaitForSingleObject(event199,0) == WAIT_OBJECT_0);
++    }
++    ULONG64 begin=0,end=0;
++    const unsigned count = argc==1 ? 32u : 100000u;
++    pass199=observed199=0;
++    if (argc==2) CHECK(QueryThreadCycleTime(GetCurrentThread(),&begin));
++    for (unsigned i=0;i<count;++i) {
++        start199();
++        armed199=1;
++        cellGcm_fifo_kick_wait(1);
++        CHECK(!armed199 && vm_read32(EA199)==NEXT199);
++    }
++    if (argc==2) CHECK(QueryThreadCycleTime(GetCurrentThread(),&end));
++    const int stale = WaitForSingleObject(event199,0)==WAIT_OBJECT_0;
++    cellGcm_kick_stats_t st;
++    cellGcm_kick_stats_take(&st);
++    CHECK(st.halt_spin_hits==count && !st.halt_timeouts);
++    gcm_blocked_write_clear();
++    CHECK(CloseHandle(event199));
++    printf("POLL199 CALLS=%u SIGNALS=%u STALE=%d CYCLES=%llu\n",count,observed199,stale,
++           (unsigned long long)(end-begin));
++    if (argc==2) return 0;
++    return stale || observed199 ? 3 : 0;
++}
+diff --git a/tests/test_halt_rewatch_0199.c b/tests/test_halt_rewatch_0199.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_halt_rewatch_0199.c
+@@ -0,0 +1,148 @@
++/* Deterministic HALT wait boundary, using actual GCM/VM and watch logic.
++ * Only the Win32 event signal and park consume an in-process event model. */
++#include <windows.h>
++
++static BOOL WINAPI rewatch_signal(HANDLE event);
++static DWORD WINAPI rewatch_park(HANDLE event, DWORD ms);
++#define SetEvent rewatch_signal
++#define WaitForSingleObject rewatch_park
++#define main gcm_fixture_0185_main
++#include "test_gcm_0185.c"
++#undef main
++#undef WaitForSingleObject
++#undef SetEvent
++
++enum { REWATCH_EA = 0x1000, REWATCH_JUMP = 0x20001000 };
++enum park_action { PARK_NONE, PARK_CONSUMED, PARK_UNCLAIMED };
++static enum park_action action;
++static unsigned pending, signals, parks;
++static DWORD last_park;
++static int had_current;
++static gcm_blocked_write_ticket previous;
++
++static BOOL WINAPI rewatch_signal(HANDLE event)
++{
++    CHECK(event);
++    ++signals;
++    pending = 1;
++    return TRUE;
++}
++
++static DWORD WINAPI rewatch_park(HANDLE event, DWORD ms)
++{
++    CHECK(event);
++    if (ms) {
++        ++parks;
++        if (action != PARK_NONE) {
++            gcm_blocked_write_ticket current;
++            had_current = gcm_bww_snapshot(&s_gcm_blocked_write, &current);
++            if (had_current) {
++                CHECK(current.address == REWATCH_EA && current.value == REWATCH_JUMP && current.kind == 2);
++                if (action == PARK_CONSUMED) {
++                    CHECK(current.generation != previous.generation);
++                    CHECK(!gcm_bww_claim(&s_gcm_blocked_write, &previous));
++                } else {
++                    CHECK(current.generation == previous.generation);
++                }
++            }
++            const unsigned before = signals;
++            gcm_blocked_write_notify(REWATCH_EA + 4u, 1);
++            CHECK(signals == before && !pending);
++            CHECK(vm_read32(REWATCH_EA) == REWATCH_JUMP);
++            vm_write32(REWATCH_EA, 0);
++            gcm_blocked_write_notify(REWATCH_EA, 4);
++            CHECK(vm_read32(REWATCH_EA) == 0);
++            CHECK(signals - before == (unsigned)had_current);
++            CHECK(!gcm_bww_snapshot(&s_gcm_blocked_write, &current));
++        }
++    }
++    last_park = pending ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
++    pending = 0;
++    return last_park;
++}
++
++static void publish_rewatch(unsigned kind)
++{
++    gcm_blocked_write_clear();
++    vm_write32(REWATCH_EA, REWATCH_JUMP);
++    s_wait_kind = kind;
++    s_wait_ea = REWATCH_EA;
++    s_wait_word = REWATCH_JUMP;
++    s_wait_self_jump = kind == 2u;
++    ++s_wait_seq;
++    if (kind)
++        gcm_blocked_write_arm(REWATCH_EA, kind == 1u ? 0u : REWATCH_JUMP, kind);
++    gcm_wait_publish(s_fifo_getoff);
++}
++
++int main(void)
++{
++    CHECK(_putenv_s("GCM_WAIT_SPIN_US", "0") == 0);
++    CHECK(_putenv_s("GCM_HALT_SPIN_US", "0") == 0);
++    CHECK(_putenv_s("GCM_BLOCKED_WRITE_KICK", "1") == 0);
++    CHECK(_putenv_s("GCM_FIFO_KICK", "1") == 0);
++    CHECK(_putenv_s("GCM_HALT_READY_0188", "1") == 0);
++    CHECK(_putenv_s("GCM_HALT_TRACE", "0") == 0);
++    HANDLE event = (HANDLE)cellGcm_fifo_kick_event();
++    CHECK(event != NULL);
++    unsigned missed = 0;
++    for (unsigned partial = 0; partial < 2; ++partial) {
++        publish_rewatch(2);
++        CHECK(gcm_bww_snapshot(&s_gcm_blocked_write, &previous));
++        if (partial) {
++            vm_write8(REWATCH_EA + 3u, 0);
++            gcm_blocked_write_notify(REWATCH_EA + 3u, 1);
++        } else {
++            vm_write32(REWATCH_EA, REWATCH_JUMP);
++            gcm_blocked_write_notify(REWATCH_EA, 4);
++        }
++        gcm_blocked_write_ticket consumed;
++        CHECK(vm_read32(REWATCH_EA) == REWATCH_JUMP);
++        CHECK(!gcm_bww_snapshot(&s_gcm_blocked_write, &consumed));
++        CHECK(rewatch_park(event, 0) == WAIT_OBJECT_0);
++        action = PARK_CONSUMED;
++        const unsigned before = parks;
++        cellGcm_fifo_kick_wait(1);
++        CHECK(parks == before + 1u && !pending && vm_read32(REWATCH_EA) == 0);
++        if (last_park == WAIT_TIMEOUT) {
++            CHECK(!had_current);
++            ++missed;
++        } else {
++            CHECK(last_park == WAIT_OBJECT_0 && had_current);
++        }
++        action = PARK_NONE;
++    }
++
++    publish_rewatch(2);
++    CHECK(gcm_bww_snapshot(&s_gcm_blocked_write, &previous));
++    action = PARK_UNCLAIMED;
++    cellGcm_fifo_kick_wait(1);
++    CHECK(had_current && last_park == WAIT_OBJECT_0);
++    action = PARK_NONE;
++
++    publish_rewatch(2);
++    CHECK(gcm_bww_snapshot(&s_gcm_blocked_write, &previous));
++    gcm_blocked_write_notify(REWATCH_EA, 4);
++    CHECK(rewatch_park(event, 0) == WAIT_OBJECT_0);
++    vm_write32(REWATCH_EA, 0);
++    const unsigned before = parks;
++    cellGcm_fifo_kick_wait(1);
++    CHECK(parks == before && !pending);
++
++    for (unsigned kind = 0; kind < 2; ++kind) {
++        publish_rewatch(kind);
++        if (kind) {
++            gcm_blocked_write_notify(REWATCH_EA, 4);
++            CHECK(rewatch_park(event, 0) == WAIT_OBJECT_0);
++        }
++        const unsigned old_parks = parks;
++        cellGcm_fifo_kick_wait(1);
++        gcm_blocked_write_ticket unexpected;
++        CHECK(parks == old_parks + 1u && last_park == WAIT_TIMEOUT &&
++              !gcm_bww_snapshot(&s_gcm_blocked_write, &unexpected));
++    }
++    gcm_blocked_write_clear();
++    CHECK(CloseHandle(event));
++    printf("HALT_REWATCH_0199 LOST=%u UNCLAIMED=1 READY=1 IDLE_SEMA=2\n", missed);
++    return missed ? 3 : 0;
++}
+diff --git a/tests/test_mapper_0199.c b/tests/test_mapper_0199.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_mapper_0199.c
+@@ -0,0 +1,79 @@
++/* Page-gate stress. The test runner extracts the unmodified writer
++ * function from sys_memory.c. No OS mapping change is performed. */
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#define PRODUCER_BRIDGE199 1
++#include "test_put_bridge_0199.c"
++#define MM_PAGE 65536u
++#include "writer_0199.inc"
++
++enum { ROUNDS199=12000, READERS199=4 };
++static const uint32_t target199=0x8641d878u;
++static SYNCHRONIZATION_BARRIER sync199;
++static volatile LONG closed199;
++static unsigned fast199[READERS199], counted199[READERS199];
++static void meet199(void)
++{
++    EnterSynchronizationBarrier(&sync199, 0);
++}
++static DWORD WINAPI reader199(void* opaque)
++{
++    const unsigned id=(unsigned)(uintptr_t)opaque;
++    uint32_t* gate=&g_spu_mm_page[(target199 >> 16) - SPU_MM_FIRST];
++    for (unsigned n=0;n<ROUNDS199;++n) {
++        const uint32_t ea=target199+4u*id;
++        mfc_ea_guard token, other;
++        if (mfc_word_pin199(ea,&token)) ++fast199[id];
++        else {
++            if (!mfc_ea_pin(ea,4,&token)) return 1;
++            ++counted199[id];
++        }
++        meet199();
++        while (!(__atomic_load_n(gate,__ATOMIC_ACQUIRE) & SPU_MM_BUSY)) YieldProcessor();
++        if (mfc_word_pin199(ea,&other) || InterlockedCompareExchange(&closed199,0,0)) abort();
++        mfc_ea_release(&token);
++        meet199();
++    }
++    return 0;
++}
++int main(void)
++{
++    HANDLE readers[READERS199];
++    /* All reader accesses end at the pin. Keep a reserved guest address
++     * range so even pointer arithmetic stays inside the test allocation. */
++    uint8_t* ram=(uint8_t*)VirtualAlloc(NULL, (SIZE_T)0x86420000u,MEM_RESERVE,PAGE_NOACCESS);
++    if (!ram || !VirtualAlloc(ram+0x86410000u,MM_PAGE,MEM_COMMIT,PAGE_READWRITE)) return 1;
++    init_put199(NULL,ram);
++    if (!InitializeSynchronizationBarrier(&sync199,READERS199+1,64)) return 2;
++    for (unsigned j=0;j<READERS199;++j) {
++        readers[j]=CreateThread(NULL,0,reader199,(void*)(uintptr_t)j,0,NULL);
++        if (!readers[j]) return 3;
++    }
++    uint32_t* gate=&g_spu_mm_page[(target199 >> 16) - SPU_MM_FIRST];
++    for (unsigned n=0;n<ROUNDS199;++n) {
++        meet199();
++        mm_dma_close(target199 & ~65535u, MM_PAGE);
++        InterlockedExchange(&closed199,1);
++        if (*gate!=SPU_MM_BUSY && *gate!=(SPU_MM_LIVE|SPU_MM_BUSY)) return 4;
++        for (unsigned j=0;j<SPU_MM_SLOTS;++j)
++            if (__atomic_load_n(&g_spu_mm_active[j].span,__ATOMIC_ACQUIRE)) return 5;
++        __atomic_store_n(gate,n&1u ? SPU_MM_LIVE : 0,__ATOMIC_RELEASE);
++        InterlockedExchange(&closed199,0);
++        meet199();
++    }
++    if (WaitForMultipleObjects(READERS199,readers,TRUE,3000)!=WAIT_OBJECT_0) return 6;
++    unsigned fast=0, fallback=0;
++    for (unsigned j=0;j<READERS199;++j) {
++        DWORD rc;
++        if (!GetExitCodeThread(readers[j],&rc) || rc || !CloseHandle(readers[j])) return 7;
++        fast+=fast199[j];
++        fallback+=counted199[j];
++    }
++    DeleteSynchronizationBarrier(&sync199);
++    if (!VirtualFree(ram,0,MEM_RELEASE) || !fast || fast+fallback!=ROUNDS199*READERS199) return 8;
++    printf("MAPPER199 READERS=%u CLOSES=%u DIRECT=%u FALLBACK=%u EARLY_CLOSE=0 NEW_WHILE_BUSY=0 LEAKS=0\n",
++           READERS199, ROUNDS199, fast, fallback);
++    return 0;
++}
+diff --git a/tests/test_put_bridge_0199.c b/tests/test_put_bridge_0199.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_put_bridge_0199.c
+@@ -0,0 +1,134 @@
++/* Real MFC command and guest visibility, with the isolated 0173/0185
++ * host fixture. No timing, game code, or synthetic producer callbacks. */
++#define main resume_main199
++#include "test_mfc_resume_elements.c"
++#undef main
++uint32_t g_ydkj_real_taskset_ea;
++SPU_THREAD_LOCAL volatile unsigned g_wws_batch_gets;
++void spu_halt(spu_context* ctx) { (void)ctx; abort(); }
++void spu_atom_ring_note(const char* format, ...) { (void)format; }
++
++void spu_overlay_note_ls_write(spu_context* ctx, uint32_t address, uint32_t size)
++{
++    (void)ctx;
++    (void)address;
++    (void)size;
++}
++
++int ps3_mmapper_page_fault(uint32_t address, int write)
++{
++    (void)address;
++    (void)write;
++    abort();
++}
++
++enum { PUT_TAG199 = 3, PUT_LSA199 = 0x1000 };
++static spu_context producer199;
++static mfc_engine engine199;
++static void (*consumer199)(uint32_t, uint32_t);
++static const gcm_dma199* previous199;
++static uint32_t expected_ea199, expected_pc199, expected_cmd199, expected_word199;
++static unsigned callbacks199;
++static int result199;
++
++static void publish199(uint32_t ea, uint32_t size)
++{
++    ++callbacks199;
++    const uint8_t* bytes = vm_base + ea;
++    const uint32_t word = (uint32_t)bytes[0] << 24 | (uint32_t)bytes[1] << 16 |
++                          (uint32_t)bytes[2] << 8 | (uint32_t)bytes[3];
++    if (ea != expected_ea199 || size != 4 || word != expected_word199 ||
++        (engine199.tag_completed & (1u << PUT_TAG199))) {
++        result199 = 1;
++    } else if (gcm_chain199_enabled) {
++        const gcm_dma199* current = gcm_current199;
++        if (!current || current == previous199) {
++            result199 = 3;
++        } else if (!current->issue || current->issue > current->commit ||
++                   current->cmd != expected_cmd199 || current->tag != PUT_TAG199 ||
++                   current->lsa != PUT_LSA199 || current->lr != 0x6ea8u ||
++                   current->transfer.ea != ea || current->transfer.size != size ||
++                   current->transfer.spu != 1u || current->transfer.image != 0x15b62b86u ||
++                   current->transfer.overlay != 0u || current->transfer.pc != expected_pc199 ||
++                   !current->transfer.data || memcmp(current->transfer.data, bytes, 4)) {
++            result199 = 1;
++        }
++    } else if (gcm_current199 != previous199) {
++        result199 = 1;
++    }
++    if (consumer199) consumer199(ea, size);
++}
++
++void init_put199(void (*hook)(uint32_t, uint32_t), uint8_t* guest)
++{
++    vm_base = guest;
++    memset(g_vm_page_bitmap, 255, sizeof g_vm_page_bitmap);
++    spu_context_init(&producer199, 1);
++    producer199.spu_id = 1;
++    producer199.image_id = 0x15b62b86u;
++    producer199.resident_ovl = 0;
++    mfc_engine_init(&engine199);
++    consumer199 = hook;
++    g_spu_put_hook = publish199;
++}
++
++int send_put199(uint32_t ea, uint32_t word, uint32_t pc, uint32_t cmd)
++{
++    if (!ea || (ea & 3u) || (cmd != MFC_PUT_CMD && cmd != MFC_PUTB_CMD && cmd != MFC_PUTF_CMD))
++        return 2;
++    expected_ea199 = ea;
++    expected_word199 = word;
++    expected_pc199 = pc;
++    expected_cmd199 = cmd;
++    previous199 = gcm_current199;
++    callbacks199 = 0;
++    result199 = 0;
++    producer199.pc = pc;
++    producer199.gpr[0] = spu_make_preferred_u32(0x6ea8u);
++    producer199.mfc_lsa = PUT_LSA199;
++    producer199.mfc_eah = 0;
++    producer199.mfc_eal = ea;
++    producer199.mfc_size = 4;
++    producer199.mfc_tag = PUT_TAG199;
++    spu_ls_write32(&producer199, PUT_LSA199, word);
++    if (mfc_submit(&engine199, &producer199, cmd) || callbacks199 != 1 ||
++        !(engine199.tag_completed & (1u << PUT_TAG199)) || gcm_current199 != previous199)
++        return 1;
++    return result199;
++}
++
++#ifndef PRODUCER_BRIDGE199
++static int get_control199(void)
++{
++    const gcm_dma199* const previous = gcm_current199;
++    callbacks199 = 0;
++    producer199.mfc_eal = 0x10000u;
++    producer199.mfc_size = 4;
++    return mfc_submit(&engine199, &producer199, MFC_GET_CMD) == 0 &&
++           !callbacks199 && gcm_current199 == previous &&
++           (engine199.tag_completed & (1u << PUT_TAG199)) != 0;
++}
++
++int main(void)
++{
++    init_put199(NULL, memory);
++    static const gcm_dma199 sentinel = {0};
++    unsigned missing = 0;
++    const uint32_t ops[] = {MFC_PUT_CMD, MFC_PUTB_CMD, MFC_PUTF_CMD};
++    for (int enable = 0; enable <= 1; ++enable) {
++        gcm_chain199_enabled = enable;
++        gcm_current199 = &sentinel;
++        for (unsigned i = 0; i < sizeof(ops) / sizeof(ops[0]); ++i) {
++            const int result = send_put199(0x10000u, 0x20001000u + (unsigned)enable * 16u + i * 4u,
++                                           0x05CECu + i * 4u, ops[i]);
++            if (result == 3) ++missing;
++            else if (result) return result;
++        }
++        if (!get_control199()) return 1;
++    }
++    gcm_current199 = NULL;
++    gcm_chain199_enabled = 0;
++    printf("PUT_BRIDGE_0199 PUT=6 GET=2 MISSING_TLS=%u\n", missing);
++    return missing ? 3 : 0;
++}
++#endif

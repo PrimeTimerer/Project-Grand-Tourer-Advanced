@@ -1,0 +1,983 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -25977,6 +25977,7 @@
+ #include "rsx_pull_delta_0197.h"
+ #include "rsx_pull_0201.h"
+ #include "rsx_pull_pack_0201.h"
++#include "rsx_pull_ring_0207.h"
+ 
+ static u32 ld_vertex_cb(const float xf[8])
+ {
+@@ -26206,6 +26207,7 @@
+     ld_imm_draw201 immutable201 = {0};
+     u32 packed201 = 0;
+     int compact204 = 0;
++    int pull_route207 = LD_PULL_STAGE_NONE207;
+     int reused = 0;
+     rsx_vertex_pull_plan pull_plan;
+     ID3D12PipelineState* pull_pso = NULL;
+@@ -26233,14 +26235,23 @@
+             if (vertex_pull && sparse_pull && pull_plan.bytes > (256u << 10)) { vertex_pull = 0; g_vsp.big++; }
+             /* vs_on == 2 fixes n_tri to vs.n_index. Check both rings before
+              * writing either. A miss must freeze guest bytes before compile. */
+-            if (vertex_pull && ld_vpull_direct_on() &&
+-                (ld_pull_fits(pull_plan.bytes, vs.n_index) || ld_pull_pressure196(&pull_plan, vs.n_index))) {
++            u32 index_words207 = vs.n_index;
++            ld_pack_layout204 layout207;
++            if (vertex_pull && ld_vpull_direct_on())
++                pull_route207 = ld_pull_route207(&pull_plan, &vs, prim, &index_words207, &layout207);
++            if (pull_route207 != LD_PULL_STAGE_NONE207) {
+                 LD_SX_MARK(sx_on, sx_t, vtx_plan);
+                 pull_pso = get_pso_ex(&used_layout, 1, 1, 0);
+                 LD_SX_MARK(sx_on, sx_t, pso);
+                 int admitted192 = 0;
+-                pull_vb_direct = ld_pull_stage204(&pull_plan, vs.span, vs.n_index, pull_pso,
+-                    &delta197, &immutable201, &pulled, &reused, &admitted192, &packed201, &compact204);
++                if (pull_route207 == LD_PULL_STAGE_COMPACT207) {
++                    pull_vb_direct = ld_pull_write_compact207(&pull_plan, vs.span,
++                        index_words207, &layout207, pull_pso, &packed201);
++                    compact204 = pull_vb_direct;
++                } else {
++                    pull_vb_direct = ld_pull_stage204(&pull_plan, vs.span, index_words207, pull_pso,
++                        &delta197, &immutable201, &pulled, &reused, &admitted192, &packed201, &compact204);
++                }
+                 if (__builtin_expect(ld_perf190_on(), 0)) {
+                     if (pull_vb_direct && !pulled && !delta197.slot && !immutable201.slot)
+                         LD_PERF190_INC(pull_direct_uploads);
+@@ -26440,6 +26451,7 @@
+          * safe to submit/wait and reuse every transient draw ring here.
+          */
+         ld_flush(LD_FLUSH_VERTEX_RING);
++        if (!g.ready) return;
+         g.vb_used = 0;
+         g.ib_used = 0;
+         g.cb_used = 0;
+@@ -27955,6 +27967,13 @@
+         }
+     }
+     if (vertex_pull) ld_vertex_pull_note(&pull_plan, &vs);
++    if (pull_vb_direct && pull_route207 >= LD_PULL_STAGE_EXACT207 &&
++        __builtin_expect(ld_imm_log_on201(), 0)) {
++        g_pull_stats207.direct_bytes += draw_vb_bytes;
++        g_pull_stats207.reused_bytes += reused ? pull_plan.bytes : 0u;
++        g_pull_stats207.compact += pull_route207 == LD_PULL_STAGE_COMPACT207;
++        g_pull_stats207.exact += pull_route207 == LD_PULL_STAGE_EXACT207;
++    }
+     g.vb_used += (u32)draw_vb_bytes;
+     if (pulled && !reused) pulled->committed = 1;
+     if (packed201 && ld_imm_log_on201()) {
+@@ -27962,6 +27981,13 @@
+         g_pack_stats201.logical += pull_plan.bytes;
+         g_pack_stats201.written += packed201;
+         if (compact204) {
++            /* Wide is a subset of pack204 and may use the pressure route. */
++            if (pull_plan.range_count > 4u) {
++                ++g_pull_stats207.wide;
++                g_pull_stats207.wide_logical += pull_plan.bytes;
++                g_pull_stats207.wide_written += packed201;
++                g_pull_stats207.wide_direct += !!pull_vb_direct;
++            }
+             ++g_pack_stats204.issued;
+             g_pack_stats204.logical += pull_plan.bytes;
+             g_pack_stats204.written += packed201;
+diff --git a/libs/video/rsx_pull_0201.h b/libs/video/rsx_pull_0201.h
+--- a/libs/video/rsx_pull_0201.h
++++ b/libs/video/rsx_pull_0201.h
+@@ -54,6 +54,10 @@
+ static struct { u64 issued, logical, written, gap12, gap24, triple; } g_pack_stats202;
+ static struct { u64 issued, logical, written, pitch, width, quad; } g_pack_stats203;
+ static struct { u64 issued, logical, written, staged, room; } g_pack_stats204;
++static struct {
++    u64 exact, compact, direct_bytes, reused_bytes;
++    u64 wide, wide_logical, wide_written, wide_direct;
++} g_pull_stats207;
+ 
+ /* CPU range copies including staged packets. Independent of issued draws. */
+ static struct { u64 ranges, rows, bytes, eligible, eligible_bytes, fast, fast_bytes; } g_gap205;
+@@ -103,6 +107,15 @@
+ }
+ static void ld_imm_log201(u64 present)
+ {
++    if (g_pull_stats207.exact || g_pull_stats207.compact || g_pull_stats207.wide) {
++        fprintf(stderr, "[pull207] present=%llu exact=%llu compact=%llu "
++                "direct_bytes=%llu reused_bytes=%llu wide=%llu wide_logical=%llu "
++                "wide_written=%llu wide_direct=%llu\n", present,
++                g_pull_stats207.exact, g_pull_stats207.compact,
++                g_pull_stats207.direct_bytes, g_pull_stats207.reused_bytes, g_pull_stats207.wide,
++                g_pull_stats207.wide_logical, g_pull_stats207.wide_written, g_pull_stats207.wide_direct);
++        memset(&g_pull_stats207, 0, sizeof g_pull_stats207);
++    }
+     if (g_gap205.ranges) {
+         fprintf(stderr, "[gap205] present=%llu ranges=%llu rows=%llu bytes=%llu "
+                 "eligible=%llu eligible_bytes=%llu fast=%llu fast_bytes=%llu\n",
+diff --git a/libs/video/rsx_pull_pack_0204.h b/libs/video/rsx_pull_pack_0204.h
+--- a/libs/video/rsx_pull_pack_0204.h
++++ b/libs/video/rsx_pull_pack_0204.h
+@@ -43,11 +43,10 @@
+ }
+ 
+ static int ld_pack_range_plan204(const rsx_vertex_pull_plan* p, u32 r, u32 count,
+-                                 ld_pack_layout204* plan, u32* seen, u32 candidates, int classified)
++    rsx_vertex_pull_attr* attrs_out, ld_pack_range204* out, u32* seen, u32 candidates, int classified)
+ {
+     const rsx_vertex_pull_range* raw = p->ranges + r;
+     const u32 next = r + 1u == p->range_count ? p->bytes : raw[1].offset;
+-    ld_pack_range204* out = plan->ranges + r;
+     u32 pitch = 0, n = 0, attrs = 0;
+     if (classified) {
+         attrs = candidates;
+@@ -88,8 +87,8 @@
+         for (u32 k = 0; k < keep; ++k) {
+             const ld_pack_run204* run = out->runs + k;
+             if (local < run->lo || local >= run->hi) continue;
+-            plan->attrs[i].offset = out->dst + run->dst + local - run->lo;
+-            plan->attrs[i].stride = width;
++            attrs_out[i].offset = out->dst + run->dst + local - run->lo;
++            attrs_out[i].stride = width;
+             break;
+         }
+     }
+@@ -116,11 +115,11 @@
+     return 1;
+ }
+ 
+-static u32 ld_pack_prepare204(const rsx_vertex_pull_plan* p, u32 count, int pressure,
+-                              ld_pack_layout204* plan)
++static u32 ld_pack_prepare_ranges204(const rsx_vertex_pull_plan* p, u32 count, int pressure,
++    rsx_vertex_pull_attr* attrs, ld_pack_range204* ranges, u32 max_ranges)
+ {
+     if (!ld_pack_on204() || !p || !vm_base || count < 128u || count > 0x100000u ||
+-        !p->range_count || p->range_count > 4u || p->bytes > (1u << 20)) return 0;
++        !p->range_count || p->range_count > max_ranges || p->bytes > (1u << 20)) return 0;
+     u32 old = sizeof p->attr;
+     for (u32 r = 0; r < p->range_count; ++r) {
+         const rsx_vertex_pull_range* raw = p->ranges + r;
+@@ -129,28 +128,35 @@
+     }
+     if (((old + 15u) & ~15u) != p->bytes) return 0;
+ 
+-    u32 cursor = sizeof plan->attrs, seen = 0, live = 0;
++    u32 cursor = sizeof p->attr, seen = 0, live = 0;
+     int holes = 0;
+-    const int classified = ld_pull_prep_on205();
++    const int classified = max_ranges == 4u && ld_pull_prep_on205();
+     u32 buckets[4] = {0};
+     if (classified) {
+         if (!ld_pack_classify205(p, buckets, &live)) return 0;
+     } else {
+         for (u32 i = 0; i < 16u; ++i) if (p->attr[i].type) live |= 1u << i;
+     }
+-    memcpy(plan->attrs, p->attr, sizeof plan->attrs);
++    memcpy(attrs, p->attr, sizeof p->attr);
+     for (u32 r = 0; r < p->range_count; ++r) {
+-        ld_pack_range204* out = plan->ranges + r;
++        ld_pack_range204* out = ranges + r;
+         out->dst = cursor;
+-        if (!ld_pack_range_plan204(p, r, count, plan, &seen, classified ? buckets[r] : 0xffffu,
+-                                   classified)) return 0;
++        if (!ld_pack_range_plan204(p, r, count, attrs, out, &seen,
++            classified ? buckets[r] : 0xffffu, classified)) return 0;
+         holes |= out->nruns > 1u;
+         cursor += (count * out->width + 7u) & ~3u;
+     }
+     const u32 bytes = (cursor + 15u) & ~15u;
+     if (seen != live || bytes * 4u > p->bytes * 3u ||
+         (!holes && p->bytes <= (256u << 10) && !pressure)) return 0;
+-    plan->bytes = bytes;
++    return bytes;
++}
++
++static u32 ld_pack_prepare204(const rsx_vertex_pull_plan* p, u32 count, int pressure,
++    ld_pack_layout204* plan)
++{
++    const u32 bytes = ld_pack_prepare_ranges204(p, count, pressure, plan->attrs, plan->ranges, 4u);
++    if (bytes) plan->bytes = bytes;
+     return bytes;
+ }
+ 
+@@ -229,10 +235,10 @@
+ /* With a count of zero the exact dispatch switch answers the width
+  * question without touching either pointer or reading any guest data.
+  * Count actual CPU work even when a staged upload is later abandoned. */
+-static void ld_gap_note205(const ld_pack_layout204* plan, u32 count, u32 ranges)
+-{
+-    for (u32 r = 0; r < ranges; ++r) {
+-        const ld_pack_range204* a = plan->ranges + r;
++static void ld_gap_note205(const ld_pack_range204* ranges, u32 count, u32 range_count)
++{
++    for (u32 r = 0; r < range_count; ++r) {
++        const ld_pack_range204* a = ranges + r;
+         const u64 bytes = (u64)count * a->width;
+         ++g_gap205.ranges;
+         g_gap205.rows += count;
+@@ -247,13 +253,13 @@
+     }
+ }
+ 
+-static void ld_pack_emit204(const rsx_vertex_pull_plan* p, u32 count,
+-                            const ld_pack_layout204* plan, u8* dst)
+-{
+-    if (__builtin_expect(ld_imm_log_on201(), 0)) ld_gap_note205(plan, count, p->range_count);
+-    memcpy(dst, plan->attrs, sizeof plan->attrs);
++static void ld_pack_emit_ranges204(const rsx_vertex_pull_plan* p, u32 count,
++    const rsx_vertex_pull_attr* attrs, const ld_pack_range204* ranges, u32 bytes, u8* dst)
++{
++    if (__builtin_expect(ld_imm_log_on201(), 0)) ld_gap_note205(ranges, count, p->range_count);
++    memcpy(dst, attrs, sizeof p->attr);
+     for (u32 r = 0; r < p->range_count; ++r) {
+-        const ld_pack_range204* a = plan->ranges + r;
++        const ld_pack_range204* a = ranges + r;
+         const u8* source = p->ranges[r].source;
+         u8* out = dst + a->dst;
+         if (a->nruns == 1u) {
+@@ -262,13 +268,46 @@
+             ld_pack_gap_rows204(out, source, count, a);
+         }
+         const u32 last = a->dst + count * a->width;
+-        const u32 next = r + 1u == p->range_count ? plan->bytes : a[1].dst;
++        const u32 next = r + 1u == p->range_count ? bytes : a[1].dst;
+         memset(dst + last, 0, next - last);
+     }
+ }
+ 
++static void ld_pack_emit204(const rsx_vertex_pull_plan* p, u32 count,
++    const ld_pack_layout204* plan, u8* dst)
++{
++    ld_pack_emit_ranges204(p, count, plan->attrs, plan->ranges, plan->bytes, dst);
++}
++
++/* Large multi-stream pulls otherwise transfer every interleaved hole.
++ * Keep the wide plan off the stack of the existing up-to-four-stream path. */
++static _Thread_local int g_ld_pull_wide207 = -1;
++static __declspec(noinline) u32 ld_pull_pack_wide207(const rsx_vertex_pull_plan* p,
++    u32 count, u32 indices, int staged)
++{
++    if (p->range_count > 8u || !ld_pull_switch196(&g_ld_pull_wide207, "LD_PULL_WIDE_0207"))
++        return 0;
++    const int pressure = !ld_pull_fits(p->bytes, indices);
++    if (!pressure && p->bytes <= (256u << 10)) return 0;
++    rsx_vertex_pull_attr attrs[16];
++    ld_pack_range204 ranges[8];
++    const u32 bytes = ld_pack_prepare_ranges204(p, count, pressure, attrs, ranges, 8u);
++    if (!bytes) return 0;
++    u8* dst;
++    if (staged) {
++        if (!reserve_compact_vertices(bytes)) return 0;
++        dst = dc.compact_verts;
++    } else {
++        if (!g.vb_mapped || !ld_pull_fits(bytes, indices)) return 0;
++        dst = g.vb_mapped + g.vb_used;
++    }
++    ld_pack_emit_ranges204(p, count, attrs, ranges, bytes, dst);
++    return bytes;
++}
++
+ static u32 ld_pull_pack204(const rsx_vertex_pull_plan* p, u32 count, u32 indices)
+ {
++    if (p && p->range_count > 4u) return ld_pull_pack_wide207(p, count, indices, 0);
+     /* Small split streams cost more to remap than to copy straight to an
+      * available ring. Keep compression for cold staging or ring pressure. */
+     if (p && p->range_count > 1u && p->bytes < 16384u && ld_pull_fits(p->bytes, indices)) return 0;
+@@ -283,6 +322,13 @@
+  * layout cannot fit the current ring or its whole capacity. */
+ static int ld_pull_snapshot204(const rsx_vertex_pull_plan* p, u32 count, u32 indices, u32* packed)
+ {
++    if (p->range_count > 4u) {
++        *packed = ld_pull_pack_wide207(p, count, indices, 1);
++        if (*packed) return 1;
++        if (!reserve_compact_vertices(p->bytes)) return 0;
++        rsx_vertex_pull_snapshot(p, dc.compact_verts);
++        return 1;
++    }
+     ld_pack_layout204 layout;
+     const u32 bytes = ld_pack_prepare204(p, count, !ld_pull_fits(p->bytes, indices), &layout);
+     *packed = 0;
+diff --git a/libs/video/rsx_pull_ring_0207.h b/libs/video/rsx_pull_ring_0207.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_pull_ring_0207.h
+@@ -0,0 +1,62 @@
++#ifndef PS3RECOMP_RSX_PULL_RING_0207_H
++#define PS3RECOMP_RSX_PULL_RING_0207_H
++
++enum {
++    LD_PULL_STAGE_NONE207,
++    LD_PULL_STAGE_LEGACY207,
++    LD_PULL_STAGE_EXACT207,
++    LD_PULL_STAGE_COMPACT207
++};
++
++static _Thread_local int g_ld_pull_ring207 = -1;
++
++/* R16 selection is the same proof used by the actual index upload. The
++ * existing pull staging APIs express index capacity in four-byte words. */
++static int ld_pull_route207(const rsx_vertex_pull_plan* plan, const ld_vs_draw* draw,
++                            u32 prim, u32* index_words, ld_pack_layout204* compact)
++{
++    *index_words = draw->n_index;
++    if (ld_pull_fits(plan->bytes, *index_words) ||
++        ld_pull_pressure196(plan, *index_words)) return LD_PULL_STAGE_LEGACY207;
++
++    if (!ld_pull_switch196(&g_ld_pull_ring207, "LD_PULL_RING_0207"))
++        return LD_PULL_STAGE_NONE207;
++    if (ld_ib_can_pack195(draw, prim)) {
++        *index_words = ld_ib_reserve195(draw->n_index, 1) / 4u;
++        if (ld_pull_fits(plan->bytes, *index_words) ||
++            ld_pull_pressure196(plan, *index_words)) return LD_PULL_STAGE_EXACT207;
++    }
++    if (!*index_words || !g.vb_mapped ||
++        (u64)g.ib_used + 4ull * *index_words > g_ld_ib_bytes)
++        return LD_PULL_STAGE_NONE207;
++
++    /* The same layout as the cold snapshot. Only publish it to the current
++     * ring if both allocations fit without recycling either resource. */
++    if (plan->range_count > 4u) {
++        /* Keep the wide scratch off the hot stack. A PSO hit still requires
++         * a complete layout and capacity proof before the first write. */
++        if (plan->range_count > 8u || !ld_pack_on204() ||
++            !ld_pull_switch196(&g_ld_pull_wide207, "LD_PULL_WIDE_0207"))
++            return LD_PULL_STAGE_NONE207;
++        return LD_PULL_STAGE_COMPACT207;
++    }
++    const u32 bytes = ld_pack_prepare204(plan, draw->span, 1, compact);
++    if (!bytes || !ld_pull_fits(bytes, *index_words)) return LD_PULL_STAGE_NONE207;
++    return LD_PULL_STAGE_COMPACT207;
++}
++
++static inline int ld_pull_write_compact207(const rsx_vertex_pull_plan* plan, u32 count,
++    u32 index_words, const ld_pack_layout204* layout, ID3D12PipelineState* pso, u32* packed)
++{
++    if (!pso || !g.vb_mapped) return 0;
++    if (plan->range_count > 4u) {
++        *packed = ld_pull_pack_wide207(plan, count, index_words, 0);
++        return *packed != 0u;
++    }
++    if (!ld_pull_fits(layout->bytes, index_words)) return 0;
++    ld_pack_emit204(plan, count, layout, g.vb_mapped + g.vb_used);
++    *packed = layout->bytes;
++    return 1;
++}
++
++#endif
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -1570,7 +1570,8 @@
+ }
+ static inline volatile LONG* resv_slot(uint64_t ea) { return &g_resv_locks[((uint32_t)ea >> 4) & (PPU_RESV_LOCKS - 1)]; }
+ static inline void resv_lock(volatile LONG* L)   { while (_InterlockedExchange(L, 1)) { while (*L) YieldProcessor(); } }
+-static inline void resv_unlock(volatile LONG* L) { _InterlockedExchange(L, 0); }
++#include "ppu_release_0207.h"
++static inline void resv_unlock(volatile LONG* L) { ppu_unlock207(L); }
+ static inline void ppu_resv_break(uint64_t addr)   /* MUST hold resv_slot lock */
+ {
+     /* Break the full 128-byte Cell reservation granule across all contexts. */
+diff --git a/runtime/ppu/ppu_release_0207.h b/runtime/ppu/ppu_release_0207.h
+new file mode 100644
+--- /dev/null
++++ b/runtime/ppu/ppu_release_0207.h
+@@ -0,0 +1,29 @@
++#pragma once
++#include <stdlib.h>
++#include <string.h>
++
++/* Private host shard lock, never a guest address. Acquisition stays a
++ * full interlocked exchange. Only its owner writes zero. A release store
++ * publishes the successful CAS, peer invalidation and notification before
++ * the next holder's reservation check. No guest CAS or fence is elided.
++ * Select once before acquiring any shard, even on the very first call. */
++static const bool ppu_release207 = [] {
++#if defined(_M_X64) && defined(__clang__)
++    const char* v = getenv("PPU_RESV_RELEASE_0207");
++    return !v || !strcmp(v, "1");
++#else
++    return false;
++#endif
++}();
++
++static inline void ppu_unlock207(volatile LONG* slot)
++{
++#if defined(_M_X64) && defined(__clang__)
++    static_assert(sizeof(LONG) == 4 && alignof(LONG) >= 4, "shard layout");
++    if (ppu_release207) {
++        __atomic_store_n(slot, 0L, __ATOMIC_RELEASE);
++        return;
++    }
++#endif
++    _InterlockedExchange(slot, 0);
++}
+diff --git a/tests/run_pull_0207.py b/tests/run_pull_0207.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_pull_0207.py
+@@ -0,0 +1,70 @@
++"""Standalone strict compile and WARP ring pressure checks. OUT must be fresh."""
++
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++import run_pull_0201
++
++
++DRIVER = run_pull_0201.DRIVER.replace(
++    "int main(int argc, char** argv)",
++    '#include "test_pull_pack_0202.h"\n'
++    '#include "test_pull_pack_0203.h"\n'
++    '#include "test_pull_pack_0204.h"\n'
++    '#include "test_pull_ring_0207.h"\n'
++    '#include "test_pull_wide_0207.h"\n'
++    "int main(int argc, char** argv)",
++).replace(
++    "    if (argc == 1)",
++    "    (void)&test_pull_pack_0202;\n"
++    "    (void)&test_pull_pack_0203;\n"
++    "    (void)&test_pull_pack_0204;\n"
++    '    if (argc == 2 && !strcmp(argv[1], "ring207")) return test_pull_ring_0207();\n'
++    '    if (argc == 2 && !strcmp(argv[1], "wide207")) return test_pull_wide_0207(0);\n'
++    '    if (argc == 2 && !strcmp(argv[1], "widegate207")) return test_pull_wide_0207(1);\n'
++    "    if (argc == 1)",
++)
++
++
++def main():
++    if len(sys.argv) != 2:
++        raise SystemExit("usage: run_pull_0207.py OUT")
++    out = Path(sys.argv[1]).resolve()
++    run_pull_0201.DRIVER = DRIVER
++    run_pull_0201.main()
++    env = {key: value for key, value in os.environ.items() if not key.startswith(
++        ("LD_", "SPU_", "GCM_", "GT6_", "PS3_", "RSX_", "PIXELS151", "LLVM_PROFILE"))}
++    env.update(TEMP=str(out), TMP=str(out), TMPDIR=str(out), LD_NO_PSO_LIBRARY="1", LD_GPU_VERTEX_PULL="1")
++    for test, switch, rollback, default in (
++        ("ring207", "LD_PULL_RING_0207", b"RECYCLES=1 STAGING_BYTES=5152", b"RECYCLES=0 STAGING_BYTES=0"),
++        ("wide207", "LD_PULL_WIDE_0207", b"CASES=8 RAW=3412224 UPLOADED=3412224 GATE_ACCEPTED=0 GATE_REJECTED=4",
++         b"CASES=8 RAW=3412224 UPLOADED=856320 GATE_ACCEPTED=0 GATE_REJECTED=4"),
++        ("widegate207", "LD_PULL_WIDE_0207", b"CASES=8 RAW=3198976 UPLOADED=3198976 GATE_ACCEPTED=4 GATE_REJECTED=0",
++         b"CASES=8 RAW=3198976 UPLOADED=1282304 GATE_ACCEPTED=4 GATE_REJECTED=0"),
++    ):
++        hashes = []
++        for mode, overrides, expected in (
++            ("rollback", {switch: "0"}, b"ACTIVE=0 " + rollback),
++            ("default", {}, b"ACTIVE=1 " + default),
++        ):
++            result = subprocess.run([out / "pull201.exe", test], cwd=out,
++                                    env=env | overrides, timeout=120,
++                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++            (out / f"{test}_{mode}.log").write_bytes(result.stdout)
++            markers = (expected, b"PIXEL_BYTE_DIFFS=0",
++                       b"WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0")
++            if test == "widegate207":
++                markers += (b"PRESSURE207 FITS=" + (b"4" if mode == "default" else b"0") +
++                            b" SHORT_WRITES=0 COLD_WRITES=0",)
++            if result.returncode or not all(marker in result.stdout for marker in markers):
++                raise RuntimeError(result.stdout.decode(errors="replace"))
++            hashes.append(next(line for line in result.stdout.splitlines() if line.startswith(b"RGBA bytes=")))
++            print(test, mode, "PASS", flush=True)
++        if hashes[0] != hashes[1]:
++            raise RuntimeError(f"{test}: rollback and default pixel hashes differ")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/run_release_0207.py b/tests/run_release_0207.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_release_0207.py
+@@ -0,0 +1,76 @@
++"""Check the host reservation shard release with real PPU CAS and SPU LR paths."""
++import argparse
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++
++sys.dont_write_bytecode = True
++from run_notify_0204 import extract
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("out", type=Path)
++    out = parser.parse_args().out.resolve()
++    tests = Path(__file__).resolve().parent
++    ppu = tests.parent / "runtime/ppu"
++    cc = shutil.which("clang-cl")
++    if not cc or out.exists():
++        parser.error("use a VS x64 shell and a fresh output directory")
++    out.mkdir()
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ("PPU_", "SPU_", "RESV_", "PS3_", "LLVM_PROFILE"))}
++    env.update(TEMP=str(out), TMP=str(out), TMPDIR=str(out))
++
++    def run(tag, *args, expected=0, **settings):
++        p = subprocess.run(args, cwd=out, env={**env, **settings}, timeout=45,
++                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (out / (tag + ".log")).write_bytes(p.stdout)
++        log = p.stdout.decode("utf8", "replace")
++        if p.returncode != expected or ": warning" in log or ": error" in log:
++            raise RuntimeError(f"{tag} rc={p.returncode} expected={expected}\n{log[-1500:]}")
++        print(tag, "PASS", log.strip()[-280:], flush=True)
++
++    # Keep the original single-walk 0204 implementation on BOTH arms.
++    data = extract(ppu).split('extern "C" int base_stwcx32(')[0]
++    pre, funcs = data.split('extern "C" int ppu_stwcx32(')
++    funcs = 'extern "C" int ppu_stwcx32(' + funcs
++    if funcs.count("resv_unlock(L);") != 6 or funcs.count("ppu_cas_notify204(") != 2:
++        raise ValueError("unrecognized commit path")
++    base = funcs.replace("resv_unlock(L);", "_InterlockedExchange(L, 0);").replace(
++        "int ppu_st", "int base_st")
++    # Count the actual release primitive, including the lost-reservation exits.
++    hook = '#include "ppu_release_0207.h"'
++    header = (ppu / "ppu_release_0207.h").read_text(encoding="ascii")
++    if pre.count(hook) != 1 or header.count("__atomic_store_n(slot, 0L, __ATOMIC_RELEASE);") != 1:
++        raise ValueError("release primitive missing")
++    pre = pre.replace(hook, """static thread_local unsigned stores207, exchanges207;
++#ifdef COUNT204
++#define __atomic_store_n(p,v,mo) (++stores207,__atomic_store_n(p,v,mo))
++#define _InterlockedExchange(p,v) (++exchanges207,_InterlockedExchange(p,v))
++#endif
++#include "ppu_release_0207.h"
++#ifdef COUNT204
++#undef __atomic_store_n
++#undef _InterlockedExchange
++#endif""")
++    (out / "notify204.inc").write_text(pre + funcs + base, encoding="utf8", newline="\n")
++    flags = [cc, "/nologo", "/O2", "/W4", "/WX", "/D_CRT_SECURE_NO_WARNINGS",
++             "/I" + str(tests.parent / "include"), "/I" + str(tests.parent / "runtime/spu"),
++             "/I" + str(ppu), "/I" + str(out)]
++    run("coh", *flags, "/c", "/TC", "/std:c11", tests / "test_notify_0204.c", "/Focoh.obj")
++    for label, defs in (("check", ["/DCOUNT204"]), ("cost", [])):
++        run(label, *flags, "/TP", "/std:c++17", "/EHsc", *defs, tests / "test_release_0207.cpp",
++            "coh.obj", "/Fe:" + label + ".exe", "/link", "/WX", "/incremental:no")
++    for name, value in (("baseline", "0"), ("enabled", "1"), ("bad", "10"), ("default", None)):
++        settings = {} if value is None else {"PPU_RESV_RELEASE_0207": value}
++        run(name, out / "check.exe", "--release", expected=0 if value in (None, "1") else 3, **settings)
++    for mode in ("0", "1"):
++        run("stress" + mode, out / "cost.exe", "--stress", PPU_RESV_RELEASE_0207=mode)
++    print("RELEASE207 CHECKS=9 TIMING_RUNS=0")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_pull_ring_0207.h b/tests/test_pull_ring_0207.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pull_ring_0207.h
+@@ -0,0 +1,154 @@
++#ifndef TEST_PULL_RING_0207_H
++#define TEST_PULL_RING_0207_H
++
++/* Included after test_pull_pack_0204.h. Keep the first sent draw live across
++ * the pressured upload. Compare RAW bytes, guard bytes and WARP output. */
++static int test_pull_ring_0207(void)
++{
++    enum { CAPACITY = 32768u, PIXELS = 9u };
++    const int enabled = ld_pull_switch196(&g_ld_pull_ring207, "LD_PULL_RING_0207");
++    init151(PIXELS, 1);
++    g_ld_vb_bytes = CAPACITY;
++    g_ld_ib_bytes = 4096u;
++    g.vb = upload151(CAPACITY, &g.vb_mapped);
++    vm_base = VirtualAlloc(NULL, PACK_VM204, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE);
++    CHECK151(vm_base);
++    DWORD protect = 0;
++    CHECK151(VirtualProtect(vm_base + PACK_SLOT204 - 4096u, 4096u, PAGE_NOACCESS, &protect));
++    g_ww_state = 1;
++    rsx_vertex_pull_plan p;
++    const pack_case204* c = pack_cases204;
++    pack_plan204(&p, c, 0u);
++    pack_seed204(&p, c);
++    const u32 raw_bytes = p.bytes;
++    u8* oracle = malloc(raw_bytes);
++    CHECK151(oracle);
++    const u32 compact_bytes = pack_oracle204(oracle, &p, c);
++
++    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 19, 0, 0};
++    D3D12_ROOT_PARAMETER params[2] = {0};
++    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    params[0].DescriptorTable.NumDescriptorRanges = 1;
++    params[0].DescriptorTable.pDescriptorRanges = &range;
++    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    params[1].Constants.Num32BitValues = 1;
++    ID3D12RootSignature* root = root151(params, 2);
++    ID3D12DescriptorHeap* heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, PIXELS, 1);
++    char vs[8192];
++    const int len = snprintf(vs, sizeof vs, "%s\n"
++        "cbuffer Span:register(b0){uint vertex;}"
++        "struct O{float4 p:SV_Position;nointerpolation float4 c:COLOR;};"
++        "O main(uint i:SV_VertexID){O o;o.p=float4(i==2u?3:-1,i==1u?-3:1,0,1);"
++        "o.c=float4(vp_pull(0,vertex).xy,vp_pull(1,vertex).xy);return o;}",
++        rsx_vertex_pull_hlsl);
++    CHECK151(len > 0 && (size_t)len < sizeof vs);
++    ID3D12PipelineState* pso = pipeline151(root, vs,
++        "float4 main(float4 p:SV_Position,nointerpolation float4 c:COLOR):SV_Target{return c;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++
++    const ld_vs_draw draw = {.span = c->count, .n_index = 3u};
++    const u32 ib = ld_ib_reserve195(draw.n_index, 1);
++    CHECK151(ib == 8u);
++    u32 words = 0, packed = 0;
++    ld_pack_layout204 layout;
++    int reuse = 0, admitted = 0;
++    ld_delta_draw197 delta = {0};
++    ld_imm_draw201 imm = {0};
++    ld_pull_entry* resident = ld_pull_probe196(&p, &reuse, UINT32_MAX, NULL, LD_PROBE_LEARN196);
++    CHECK151(resident && !reuse);
++    resident->committed = 1;
++    const u32 ids[] = {0u, c->count / 2u, c->count - 1u};
++    for (u32 i = 0; i < 3u; ++i) pack_draw201(root, pso, heap, i, 0u, raw_bytes, ids[i]);
++
++    g.vb_used = CAPACITY - 16u;
++    g.ib_used = g_ld_ib_bytes - ib;
++    CHECK151(!ld_pull_ring_room204(raw_bytes, ib));
++    CHECK151(ld_pull_route207(&p, &draw, PRIM_TRIANGLES, &words, &layout) ==
++        (enabled ? LD_PULL_STAGE_EXACT207 : LD_PULL_STAGE_NONE207));
++    CHECK151(ld_pull_route207(&p, &draw, PRIM_LINES, &words, &layout) == LD_PULL_STAGE_NONE207);
++    --g_ld_ib_bytes;
++    CHECK151(ld_pull_route207(&p, &draw, PRIM_TRIANGLES, &words, &layout) == LD_PULL_STAGE_NONE207);
++    ++g_ld_ib_bytes;
++    const u64 fence_before = g.fence_value;
++    u32 reuse_offset = 0u, reuse_bytes = raw_bytes, staged = 0u;
++    if (enabled) {
++        CHECK151(ld_pull_route207(&p, &draw, PRIM_TRIANGLES, &words, &layout) == LD_PULL_STAGE_EXACT207);
++        CHECK151(words == 2u);
++        ld_pull_entry* entry = NULL;
++        int compact = 0;
++        CHECK151(ld_pull_stage204(&p, draw.span, words, pso, &delta, &imm, &entry,
++            &reuse, &admitted, &packed, &compact) && reuse && entry == resident);
++        /* A same-epoch guest write must still defeat exact reuse. */
++        u8* changed = (u8*)p.ranges[0].source + p.ranges[0].bytes / 2u;
++        *changed ^= 1u;
++        entry = NULL;
++        CHECK151(!ld_pull_stage204(&p, draw.span, words, pso, &delta, &imm, &entry,
++            &reuse, &admitted, &packed, &compact) && !reuse && !entry);
++        *changed ^= 1u;
++    } else {
++        CHECK151(ld_pull_snapshot204(&p, draw.span, draw.n_index, &packed) && packed == compact_bytes);
++        CHECK151(!ld_pull_ring_room204(packed, ib));
++        ld_flush(LD_FLUSH_VERTEX_RING);
++        CHECK151(g.ready && g.fence->lpVtbl->GetCompletedValue(g.fence) >= g.fence_value);
++        attach151();
++        g.vb_used = g.ib_used = 0;
++        memcpy(g.vb_mapped, dc.compact_verts, packed);
++        reuse_bytes = packed;
++        staged += packed;
++    }
++    const u64 recycles = g.fence_value - fence_before;
++    CHECK151(recycles == (u64)!enabled);
++    for (u32 i = 0; i < 3u; ++i)
++        pack_draw201(root, pso, heap, 3u + i, reuse_offset, reuse_bytes, ids[i]);
++
++    const u32 offset = CAPACITY - compact_bytes - 16u;
++    g.vb_used = offset;
++    g.ib_used = g_ld_ib_bytes - ib;
++    memset(g.vb_mapped + offset, 0xA5, compact_bytes + 16u);
++    packed = 0;
++    CHECK151(ld_pull_route207(&p, &draw, PRIM_TRIANGLES, &words, &layout) ==
++        (enabled ? LD_PULL_STAGE_EXACT207 : LD_PULL_STAGE_NONE207));
++
++    /* Deny witness pressure admission, forcing the compact-only route. */
++    g_ld_pull_reuse196 = 0;
++    CHECK151(ld_pull_route207(&p, &draw, PRIM_TRIANGLES, &words, &layout) ==
++        (enabled ? LD_PULL_STAGE_COMPACT207 : LD_PULL_STAGE_NONE207));
++    if (enabled) {
++        CHECK151(!ld_pull_write_compact207(&p, draw.span, words, &layout, NULL, &packed) && !packed);
++        CHECK151(g.vb_mapped[offset] == 0xA5u);
++        CHECK151(ld_pull_write_compact207(&p, draw.span, words, &layout, pso, &packed));
++    } else {
++        CHECK151(ld_pull_snapshot204(&p, draw.span, draw.n_index, &packed));
++        CHECK151(ld_pull_ring_room204(packed, ib));
++        memcpy(g.vb_mapped + offset, dc.compact_verts, packed);
++        staged += packed;
++    }
++    CHECK151(packed == compact_bytes && !memcmp(g.vb_mapped + offset, oracle, packed));
++    for (u32 i = 0; i < 16u; ++i) CHECK151(g.vb_mapped[offset + packed + i] == 0xA5u);
++    for (u32 i = 0; i < 3u; ++i)
++        pack_draw201(root, pso, heap, 6u + i, offset, packed, ids[i]);
++    float pixels[PIXELS][4];
++    pixels151(pixels);
++    for (u32 i = 0; i < 3u; ++i) {
++        for (u32 lane = 0; lane < 4u; ++lane)
++            CHECK151(pixels[i][lane] == (float)pack_value202(0, ids[i], (lane & 1u) + (lane >= 2u ? 4u : 0u)));
++        CHECK151(!memcmp(pixels[i], pixels[3u + i], sizeof pixels[i]));
++        CHECK151(!memcmp(pixels[i], pixels[6u + i], sizeof pixels[i]));
++    }
++
++    g.vb->lpVtbl->Unmap(g.vb, 0, NULL);
++    DROP151(g.vb);
++    DROP151(pso);
++    DROP151(root);
++    DROP151(heap);
++    free(oracle);
++    free(dc.compact_verts);
++    free(g_pull_pool);
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    finish151();
++    printf("PULL_RING_0207 ACTIVE=%d RECYCLES=%llu STAGING_BYTES=%u PIXEL_BYTE_DIFFS=0\n",
++           enabled, recycles, staged);
++    return 0;
++}
++
++#endif
+diff --git a/tests/test_pull_wide_0207.h b/tests/test_pull_wide_0207.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pull_wide_0207.h
+@@ -0,0 +1,225 @@
++#ifndef TEST_PULL_WIDE_0207_H
++#define TEST_PULL_WIDE_0207_H
++
++enum { WIDE_ROWS207 = 1024u, WIDE_SLOT207 = 69632u, WIDE_STREAMS207 = 8u };
++
++static const u8* wide_guest207(void* user, u32 loc, u32 offset, u32 bytes)
++{
++    if (loc || offset >= WIDE_STREAMS207 * WIDE_SLOT207 ||
++        (u64)(offset % WIDE_SLOT207) + bytes > WIDE_SLOT207 - 4096u) return NULL;
++    return (u8*)user + offset;
++}
++
++static u32 wide_plan207(rsx_vertex_pull_plan* plan, u32 streams, u32 rows, u32 pitch,
++    u32 second, int production_gate)
++{
++    rsx_vertex_layout_plan layout;
++    rsx_vertex_layout_plan_init(&layout, (1u << (2u * streams)) - 1u);
++    for (u32 r = 0; r < streams; ++r) {
++        for (u32 a = 0; a < 2u; ++a) {
++            const u32 index = 2u * r + a;
++            g.rsx.regs[RSX_DSP_VTXFMT / 4u + index] = (pitch << 8) | (2u << 4) | 2u;
++            g.rsx.regs[RSX_DSP_VTXBUF_OFFSET / 4u + index] = r * WIDE_SLOT207 + a * second;
++        }
++        u8* source = vm_base + r * WIDE_SLOT207;
++        memset(source, 0xA9, rows * pitch);
++        for (u32 v = 0; v < rows; ++v) {
++            for (u32 j = 0; j < 4u; ++j) {
++                const float n = (float)pack_value202(r, v, j);
++                u32 word;
++                memcpy(&word, &n, 4u);
++                word = _byteswap_ulong(word);
++                const u32 offset = j < 2u ? j * 4u : second + (j - 2u) * 4u;
++                memcpy(source + v * pitch + offset, &word, 4u);
++            }
++        }
++    }
++    ld_vs_draw draw = {.span = rows, .n_index = 3u};
++    if (production_gate) {
++        batch_t batches[6];
++        CHECK151(rows == 6u * 256u);
++        for (u32 b = 0; b < 6u; ++b) batches[b] = (batch_t){.first = b * 256u, .count = 256u};
++        dc.arr = batches;
++        dc.n_arr = 6u;
++        g.guest_ptr = wide_guest207;
++        g.guest_user = vm_base;
++        CHECK151(ld_arrays_prepare(&layout, PRIM_TRIANGLES, &draw));
++        CHECK151(draw.span == rows && draw.total == rows && draw.n_index == rows);
++        dc.arr = NULL;
++        dc.n_arr = 0;
++        CHECK151(dc.fetch_plan.layout.stride == streams * 32u && ld_vertex_pull_prepare(plan, &draw));
++    } else {
++        rsx_vertex_fetch_plan_init(&dc.fetch_plan, &g.rsx, &layout, wide_guest207, vm_base);
++        CHECK151(rsx_vertex_pull_plan_dense193(plan, &dc.fetch_plan, 0u, rows));
++        CHECK151(!ld_vertex_pull_prepare(plan, &draw));
++    }
++    CHECK151(plan->range_count == streams);
++    return draw.n_index;
++}
++
++static u32 wide_oracle207(const rsx_vertex_pull_plan* plan, u32 rows, u32 pitch, u32 second, u8* dst)
++{
++    rsx_vertex_pull_attr attrs[16];
++    memcpy(attrs, plan->attr, sizeof attrs);
++    u32 out = sizeof attrs;
++    for (u32 r = 0; r < plan->range_count; ++r) {
++        attrs[2u * r].offset = out;
++        attrs[2u * r + 1u].offset = out + 8u;
++        attrs[2u * r].stride = attrs[2u * r + 1u].stride = 16u;
++        const u8* source = plan->ranges[r].source;
++        for (u32 v = 0; v < rows; ++v) {
++            memcpy(dst + out + v * 16u, source + v * pitch, 8u);
++            memcpy(dst + out + v * 16u + 8u, source + v * pitch + second, 8u);
++        }
++        out += rows * 16u;
++        memset(dst + out, 0, 4u);
++        out += 4u;
++    }
++    memcpy(dst, attrs, sizeof attrs);
++    const u32 bytes = (out + 15u) & ~15u;
++    memset(dst + out, 0, bytes - out);
++    return bytes;
++}
++
++static int test_pull_wide_0207(int production_gate)
++{
++    enum { CAPACITY = 8u << 20, MAX_BYTES = 600000u, PIXELS = 24u };
++    const int enabled = ld_pull_switch196(&g_ld_pull_wide207, "LD_PULL_WIDE_0207");
++    init151(PIXELS, 1u);
++    g_ld_vb_bytes = CAPACITY;
++    g_ld_ib_bytes = 16u << 10;
++    g.vb = upload151(CAPACITY, &g.vb_mapped);
++    vm_base = VirtualAlloc(NULL, WIDE_STREAMS207 * WIDE_SLOT207, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++    CHECK151(vm_base);
++    for (u32 r = 0; r < WIDE_STREAMS207; ++r) {
++        DWORD old;
++        CHECK151(VirtualProtect(vm_base + (r + 1u) * WIDE_SLOT207 - 4096u, 4096u, PAGE_NOACCESS, &old));
++    }
++    u8* oracle = malloc(MAX_BYTES);
++    CHECK151(oracle);
++    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 19, 0, 0};
++    D3D12_ROOT_PARAMETER params[2] = {0};
++    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    params[0].DescriptorTable.NumDescriptorRanges = 1;
++    params[0].DescriptorTable.pDescriptorRanges = &range;
++    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    params[1].Constants.Num32BitValues = 1;
++    ID3D12RootSignature* root = root151(params, 2);
++    ID3D12DescriptorHeap* heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, PIXELS, 1);
++    char vs[8192];
++    const int len = snprintf(vs, sizeof vs, "%s\n"
++        "cbuffer Span:register(b0){uint vertex;}"
++        "struct O{float4 p:SV_Position;nointerpolation float4 c:COLOR;};"
++        "O main(uint i:SV_VertexID){O o;o.p=float4(i==2u?3:-1,i==1u?-3:1,0,1);"
++        "o.c=0; [unroll] for(uint a=0;a<16;a+=2)"
++        "o.c+=float4(vp_pull(a,vertex).xy,vp_pull(a+1,vertex).xy);return o;}",
++        rsx_vertex_pull_hlsl);
++    CHECK151(len > 0 && (size_t)len < sizeof vs);
++    ID3D12PipelineState* pso = pipeline151(root, vs,
++        "float4 main(float4 p:SV_Position,nointerpolation float4 c:COLOR):SV_Target{return c;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++
++    const u32 rows = production_gate ? 1536u : WIDE_ROWS207;
++    const u32 pitch = production_gate ? 40u : 64u;
++    const u32 second = production_gate ? 28u : 56u;
++    const u32 ids[] = {0u, rows / 2u, rows - 1u};
++    u64 raw = 0, uploaded = 0;
++    u32 pressure_cases = 0;
++    CHECK151(ld_vertex_pull_on());
++    const u64 rejected_before = g_vpull.size_guard;
++    for (u32 streams = 5u; streams <= WIDE_STREAMS207; ++streams) {
++        rsx_vertex_pull_plan plan;
++        const u32 index_count = wide_plan207(&plan, streams, rows, pitch, second, production_gate);
++        CHECK151(plan.bytes < MAX_BYTES);
++        const u32 compact = enabled ? wide_oracle207(&plan, rows, pitch, second, oracle) : plan.bytes;
++        if (!enabled) rsx_vertex_pull_snapshot(&plan, oracle);
++        if (production_gate) {
++            /* No room for the original layout. Test a one-byte short
++             * ring and a cold PSO before the actual WARP draws. */
++            const ld_vs_draw real = {.span = rows, .n_index = index_count};
++            ld_pack_layout204 scratch;
++            u32 words = 0, packed = 0;
++            g_ld_vb_bytes = g.vb_used + (enabled ? compact : plan.bytes - 16u);
++            const int route = ld_pull_route207(&plan, &real, PRIM_TRIANGLES, &words, &scratch);
++            CHECK151(route == (enabled ? LD_PULL_STAGE_COMPACT207 : LD_PULL_STAGE_NONE207));
++            if (enabled) {
++                u8* dst = g.vb_mapped + g.vb_used;
++                memset(dst, 0xB6, compact + 1u);
++                CHECK151(!ld_pull_write_compact207(&plan, rows, words, &scratch, NULL, &packed));
++                --g_ld_vb_bytes;
++                CHECK151(!ld_pull_write_compact207(&plan, rows, words, &scratch, pso, &packed));
++                CHECK151(!packed);
++                for (u32 j = 0; j <= compact; ++j) CHECK151(dst[j] == 0xB6u);
++                ++g_ld_vb_bytes;
++                CHECK151(ld_pull_write_compact207(&plan, rows, words, &scratch, pso, &packed));
++                CHECK151(packed == compact && !memcmp(dst, oracle, compact) && dst[compact] == 0xB6u);
++                ++pressure_cases;
++            }
++            g_ld_vb_bytes = CAPACITY;
++        }
++        for (u32 pass = 0; pass < 2u; ++pass) {
++            const u32 offset = g.vb_used;
++            memset(g.vb_mapped + offset, 0xA5, compact + 16u);
++            u32 packed = 0;
++            if (pass) {
++                if (!production_gate) g_ld_vb_bytes = g.vb_used + compact;
++                CHECK151(ld_pull_snapshot204(&plan, rows, index_count, &packed));
++                memcpy(g.vb_mapped + offset, dc.compact_verts, compact);
++                g_ld_vb_bytes = CAPACITY;
++            } else {
++                ld_delta_draw197 delta = {0};
++                ld_imm_draw201 imm = {0};
++                ld_pull_entry* entry = NULL;
++                int reuse = 0, admitted = 0, compact204 = 0;
++                CHECK151(ld_pull_stage204(&plan, rows, index_count, pso, &delta, &imm,
++                    &entry, &reuse, &admitted, &packed, &compact204));
++                CHECK151(compact204 == enabled && !entry && !delta.slot && !imm.slot);
++            }
++            CHECK151(packed == (enabled ? compact : 0u) && g.vb_used == offset);
++            CHECK151(!memcmp(g.vb_mapped + offset, oracle, compact));
++            for (u32 i = 0; i < 16u; ++i) CHECK151(g.vb_mapped[offset + compact + i] == 0xA5u);
++            for (u32 i = 0; i < 3u; ++i)
++                pack_draw201(root, pso, heap, (streams - 5u) * 6u + pass * 3u + i, offset, compact, ids[i]);
++            g.vb_used += compact + 16u;
++            raw += plan.bytes;
++            uploaded += compact;
++        }
++        rsx_vertex_pull_plan invalid = plan;
++        ++invalid.attr[0].stride;
++        CHECK151(!ld_pull_pack204(&invalid, rows, 3u));
++        CHECK151(!ld_pull_pack204(&plan, 127u, 3u));
++        ++invalid.range_count;
++        if (streams == WIDE_STREAMS207) CHECK151(!ld_pull_pack204(&invalid, rows, 3u));
++    }
++    CHECK151(g_vpull.size_guard - rejected_before == (u64)(production_gate ? 0u : 4u));
++    float pixels[PIXELS][4];
++    pixels151(pixels);
++    for (u32 k = 0; k < 4u; ++k) for (u32 i = 0; i < 3u; ++i) {
++        CHECK151(!memcmp(pixels[k * 6u + i], pixels[k * 6u + 3u + i], sizeof pixels[0]));
++        for (u32 lane = 0; lane < 4u; ++lane) {
++            float expected = 0.f;
++            for (u32 r = 0; r < k + 5u; ++r) expected += (float)pack_value202(r, ids[i], lane);
++            CHECK151(pixels[k * 6u + i][lane] == expected);
++        }
++    }
++    g.vb->lpVtbl->Unmap(g.vb, 0, NULL);
++    DROP151(g.vb);
++    DROP151(pso);
++    DROP151(root);
++    DROP151(heap);
++    free(oracle);
++    free(dc.compact_verts);
++    free(g_vs_raw);
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    finish151();
++    if (production_gate) {
++        CHECK151(pressure_cases == (enabled ? 4u : 0u));
++        printf("PRESSURE207 FITS=%u SHORT_WRITES=0 COLD_WRITES=0\n", pressure_cases);
++    }
++    printf("PULL_WIDE_0207 ACTIVE=%d CASES=8 RAW=%llu UPLOADED=%llu GATE_ACCEPTED=%u GATE_REJECTED=%u "
++           "PIXEL_BYTE_DIFFS=0\n", enabled, raw, uploaded, production_gate ? 4u : 0u,
++           production_gate ? 0u : 4u);
++    return 0;
++}
++
++#endif
+diff --git a/tests/test_release_0207.cpp b/tests/test_release_0207.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_release_0207.cpp
+@@ -0,0 +1,24 @@
++// Reuse the real multi-writer, monitor and reservation fixture. The new
++// baseline differs only in the host shard unlock primitive.
++#define main entry204
++#include "test_notify_0204.cpp"
++#undef main
++
++int main(int argc, char** argv)
++{
++    if (argc != 2 || std::strcmp(argv[1], "--release")) return entry204(argc, argv);
++#ifdef COUNT204
++    REQUIRE204(check204() == 0);
++    // Per iteration: 2 failed CAS, one commit, one lost reservation.
++    // The last successful unmarked store exercises the other success path.
++    constexpr unsigned exits = 1024u * 4u + 1u;
++    REQUIRE204(stores207 + exchanges207 == exits);
++    REQUIRE204(stores207 == (ppu_release207 ? exits : 0u));
++    std::printf("RELEASE207 CALLS=%u STORES=%u EXCHANGES=%u\n", exits, stores207, exchanges207);
++    return ppu_release207 ? 0 : 3;
++#else
++    (void)stores207;
++    (void)exchanges207;
++    return 2;
++#endif
++}

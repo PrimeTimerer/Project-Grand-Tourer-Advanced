@@ -1,0 +1,976 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2759,15 +2759,94 @@
+ 
+ #include "../../include/rsx_wave2.h"
+ #include "wave2_put.h"
++#include "gcm_halt_0188.h"
+ static w2_put_fn s_w2_put;
++static int s_halt_phase_enabled;
+ void gcm_wave2_put_register(w2_put_fn sink)
+ {
++    const char* phase = sink ? getenv("GCM_HALT_PHASE_0188") : NULL;
++    s_halt_phase_enabled = sink && (!phase || strcmp(phase, "0"));
+     s_w2_put = sink;
+     w2_track_put = sink != NULL;
+ }
+ static w2_wait_fn s_w2_wait;
+ static _Atomic(uint64_t) s_w2_put_generation;
+ static uint64_t s_w2_armed, s_w2_recheck;
++static SRWLOCK s_halt_put_phase_lock = SRWLOCK_INIT;
++static uint64_t s_halt_put_phase_generation;
++static LONGLONG s_halt_put_phase_qpc;
++
++static void gcm_halt_put_phase_record(uint64_t generation)
++{
++    LARGE_INTEGER now;
++    QueryPerformanceCounter(&now);
++    if (!TryAcquireSRWLockExclusive(&s_halt_put_phase_lock)) return;
++    if (generation > s_halt_put_phase_generation) {
++        s_halt_put_phase_generation = generation;
++        s_halt_put_phase_qpc = now.QuadPart;
++    }
++    ReleaseSRWLockExclusive(&s_halt_put_phase_lock);
++}
++
++/* Only the FIFO owner touches the return/read pair. A second wait, a
++ * remapped address or an unchanged jump is not a successful resumption. */
++static struct {
++    LONGLONG returned;
++    u32 ea, jump;
++    unsigned paired, unpaired, before_wait, parks, skipped, resumed, unchanged, unobserved;
++    uint64_t wait_to_put, put_to_return, return_to_read;
++} s_halt_phase;
++
++static void gcm_halt_phase_read(u32 ea, u32 word)
++{
++    if (!s_halt_phase.returned) return;
++    if (!ea || ea != s_halt_phase.ea) ++s_halt_phase.unobserved;
++    else if (word == s_halt_phase.jump) ++s_halt_phase.unchanged;
++    else {
++        LARGE_INTEGER now;
++        QueryPerformanceCounter(&now);
++        ++s_halt_phase.resumed;
++        s_halt_phase.return_to_read += (uint64_t)(now.QuadPart - s_halt_phase.returned);
++    }
++    s_halt_phase.returned = 0;
++    if (s_halt_phase.paired + s_halt_phase.unpaired == 256u) {
++        LARGE_INTEGER freq;
++        QueryPerformanceFrequency(&freq);
++        fprintf(stderr, "[gcm-halt-phase] qpc_hz=%llu paired=%u unpaired=%u put_before_wait=%u "
++                "parks=%u prepark_skips=%u wait_to_put_qpc_sum=%llu put_to_return_qpc_sum=%llu "
++                "resumed=%u unchanged=%u unobserved=%u return_to_read_qpc_sum=%llu\n",
++                (unsigned long long)freq.QuadPart, s_halt_phase.paired, s_halt_phase.unpaired,
++                s_halt_phase.before_wait, s_halt_phase.parks, s_halt_phase.skipped,
++                (unsigned long long)s_halt_phase.wait_to_put, (unsigned long long)s_halt_phase.put_to_return,
++                s_halt_phase.resumed, s_halt_phase.unchanged, s_halt_phase.unobserved,
++                (unsigned long long)s_halt_phase.return_to_read);
++        memset(&s_halt_phase, 0, sizeof s_halt_phase);
++    }
++}
++
++static void gcm_halt_put_phase_wait(uint64_t generation, LONGLONG start, LONGLONG end,
++                                   int parked, int skipped_park, u32 ea, u32 jump)
++{
++    static uint64_t last_paired;
++    if (s_halt_phase.returned) gcm_halt_phase_read(0, 0);
++    const int locked = TryAcquireSRWLockShared(&s_halt_put_phase_lock);
++    const LONGLONG put = locked && generation > last_paired && generation == s_halt_put_phase_generation
++                        ? s_halt_put_phase_qpc : 0;
++    if (locked) ReleaseSRWLockShared(&s_halt_put_phase_lock);
++    if (put && put <= end) {
++        last_paired = generation;
++        ++s_halt_phase.paired;
++        if (put < start) ++s_halt_phase.before_wait;
++        else s_halt_phase.wait_to_put += (uint64_t)(put - start);
++        s_halt_phase.put_to_return += (uint64_t)(end - (put < start ? start : put));
++    } else ++s_halt_phase.unpaired;
++    s_halt_phase.parks += (unsigned)parked;
++    s_halt_phase.skipped += (unsigned)skipped_park;
++    s_halt_phase.ea = ea;
++    s_halt_phase.jump = jump;
++    s_halt_phase.returned = end;
++}
++
+ void gcm_wave2_register(w2_wait_fn sink) { s_w2_wait = sink; }
+ static gcm_blocked_write_watch s_gcm_blocked_write;
+ static _Atomic(uint64_t) s_bww_arms[3], s_bww_writes[3], s_bww_rechecks[3];
+@@ -2846,7 +2925,12 @@
+         if (s_w2_put && src && src->ea == ea && src->size == size) {
+             const unsigned predicate = w2_put_sample(src, ea, size, claimed.address,
+                                                       claimed.value, claimed.kind);
++            if (s_halt_phase_enabled && kind == 2u && predicate == 2u) gcm_halt_put_phase_record(claimed.generation);
++            /* Wake the owner before the optional per-context histogram.
++             * The writer still owns its source until this callback returns. */
++            if (kind && s_halt_phase_enabled) gcm_blocked_write_signal(kind, 1);
+             s_w2_put(src->spu,src->image,src->overlay,src->pc,kind,predicate);
++            if (kind && s_halt_phase_enabled) return;
+         }
+     }
+     /* Only a write overlapping the currently blocked four-byte word can
+@@ -2918,6 +3002,7 @@
+  * that holds its 60 frames a second waits as it always did, on the timer. GCM_WAIT_SPIN_ALWAYS=1 = no such rule. */
+ int g_gcm_wait_spin_us = -1;
+ static u32 s_wait_kind, s_wait_ea, s_wait_word, s_wait_put;     /* kind: 0 caught up or stopped, 1 acquire, 2 park */
++static int s_wait_self_jump;
+ static int s_wait_progress, s_wait_spun;
+ static unsigned s_wait_seq, s_wait_seq_early;
+ static LONGLONG s_wait_busy_ticks, s_wait_flip_qpc;             /* the passes since the last flip; when that flip was */
+@@ -2979,6 +3064,16 @@
+     static int on = -1;
+     if (on < 0) { const char* e = getenv("GCM_HALT_OPT"); on = !(e && *e == '0'); }
+     return on;
++}
++
++static int gcm_halt_ready_enabled(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("GCM_HALT_READY_0188");
++        enabled = !(e && *e == '0');
++    }
++    return enabled;
+ }
+ 
+ static int gcm_halt_yield_us(void)
+@@ -3106,7 +3201,7 @@
+     const int targeted = !general && halt && s_wait_kind == 2u && s_wait_ea != 0;
+     const int spin_us = general ? g_gcm_wait_spin_us : targeted ? gcm_halt_spin_us() : 0;
+     LARGE_INTEGER start, end;
+-    int early = 0, hit = 0;
++    int early = 0, hit = 0, skipped_park = 0;
+     DWORD result = WAIT_TIMEOUT;
+     QueryPerformanceCounter(&start);
+     static LONGLONG recent_halt;
+@@ -3145,10 +3240,21 @@
+             }
+         }
+     }
++    HANDLE ev = NULL;
++    if (!early && !hit) {
++        ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
++        /* A pending event is only a hint: it can belong to an older pass
++         * or an overlapping store that left this jump intact. Re-read the
++         * current self-jump before parking, even with HALT spin disabled. */
++        if (ms && halt && s_wait_self_jump)
++            early = skipped_park = gcm_halt_ready_0188(gcm_halt_ready_enabled(),
++                                                      s_wait_seq != s_wait_seq_early,
++                                                      s_ref_qhead == s_ref_qtail,
++                                                      s_wait_ea, s_wait_word, vm_read32);
++    }
+     if (early || hit) {
+         s_wait_seq_early = s_wait_seq;
+     } else {
+-        HANDLE ev = on ? (HANDLE)cellGcm_fifo_kick_event() : NULL;
+         if (ev) result = WaitForSingleObject(ev, ms);
+         else Sleep(ms);
+         if (result == WAIT_OBJECT_0 && ms && targeted && s_wait_spun == 1 &&
+@@ -3178,6 +3284,9 @@
+         /* A matching PUT is an overlap hint. It is never evidence by itself
+          * that this writer changed the blocked value. No extra guest reads. */
+         const uint64_t id = s_w2_armed;
++        if (halt && s_halt_phase_enabled)
++            gcm_halt_put_phase_wait(id, start.QuadPart, end.QuadPart, ms && !early && !hit,
++                                    skipped_park, s_wait_self_jump ? s_wait_ea : 0u, s_wait_word);
+         const unsigned source = !id ? 0u : id == s_w2_recheck ? 2u :
+             id == atomic_load_explicit(&s_w2_put_generation, memory_order_acquire) ? 1u : 0u;
+         s_w2_wait(halt ? 2u : 1u, s_flip_request_count, us, (unsigned)(hit || early),
+@@ -3653,6 +3762,7 @@
+     atomic_store_explicit(&s_kick_reason, CELL_GCM_WAIT_OTHER, memory_order_release);
+     g_gcm_last_pass_blocked = 0;
+     s_wait_kind = s_wait_ea = s_wait_word = 0;
++    s_wait_self_jump = 0;
+     s_wait_seq_early = s_wait_seq;
+     { static unsigned _n = 0; static unsigned long long _t0 = 0;
+       extern unsigned long long ps3_ms_now(void);
+@@ -3841,6 +3951,7 @@
+          * mapping does nothing. */
+         __builtin_prefetch(vm_base + ea + 256u);
+         u32 w = vm_read32(ea);
++        if (__builtin_expect(s_halt_phase.returned != 0, 0)) gcm_halt_phase_read(ea, w);
+         /* Remember offsets in the active ring (including wrapped rotating
+          * tail-ring slots sharing put's 64 KB region) without letting a park
+          * inside a secondary buffer overwrite s_last_ring_off. */
+@@ -4075,8 +4186,10 @@
+                   why = "parked";
+                   s_park_pass = 1;
+                   s_wait_ea = gcm_io2ea(s_fifo_getoff); s_wait_word = w;      /* [GT6 0056] what the wait looks at */
+-                  if (s_fifo_getoff == tgt)
++                  if (s_fifo_getoff == tgt) {
++                      s_wait_self_jump = 1;
+                       gcm_blocked_write_arm(gcm_io2ea(s_fifo_getoff), w, 2);
++                  }
+                   s_ft_pass_flags |= 1;
+                   if (PS3_FT_ON()) g_ps3_ft_park_ea = gcm_io2ea(s_fifo_getoff);
+                   break;
+diff --git a/libs/video/gcm_halt_0188.h b/libs/video/gcm_halt_0188.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/gcm_halt_0188.h
+@@ -0,0 +1,15 @@
++#ifndef GCM_HALT_0188_H
++#define GCM_HALT_0188_H
++
++#include <stdint.h>
++
++/* A publication can already be claimed by a writer when the FIFO checks
++ * readiness. The walker pass owns the address and expected self-jump. */
++static inline int gcm_halt_ready_0188(int enabled, int fresh, int refs_empty,
++                                     uint32_t ea, uint32_t jump,
++                                     uint32_t (*read_word)(unsigned int))
++{
++    return enabled && fresh && refs_empty && ea && read_word(ea) != jump;
++}
++
++#endif
+diff --git a/libs/video/rsx_dirty_0187.h b/libs/video/rsx_dirty_0187.h
+--- a/libs/video/rsx_dirty_0187.h
++++ b/libs/video/rsx_dirty_0187.h
+@@ -15,7 +15,7 @@
+     ld_draw_key key;
+     u32 tag, texture_valid;
+     unsigned vertex_valid, key_valid, disabled;
+-    unsigned misses, bypass_left;
++    unsigned misses, bypass_left, skip_format;
+     ld_187_count counts[LD_187_STAGES];
+ } g_ld_187;
+ /* Avoid shared lazy-init races and make a global zero an unconditional rollback.
+@@ -80,6 +80,125 @@
+     }
+ }
+ 
++static _Thread_local int g_ld_fifo_188 = -1;
++static _Thread_local struct { u64 full, rebind, checked, bad, probes; } g_ld_fifo_188_work;
++
++static inline int ld_fifo_188_on(void)
++{
++    if (g_ld_fifo_188 < 0) {
++        const char* setting = getenv("LD_FIFO_FAST_0188");
++        /* The isolated offset stream won. The mixed frame tail did not. */
++        g_ld_fifo_188 = setting && !strcmp(setting, "1");
++    }
++    return g_ld_fifo_188;
++}
++
++static inline void ld_fifo_188_decode(rsx_vertex_fetch_plan* plan, const rsx_dispatch* state,
++                                      const rsx_vertex_layout_plan* layout,
++                                      rsx_vertex_guest_ptr_fn resolve, void* user)
++{
++    const ld_w2_vinput* input = &g_ld_187.vertex_input;
++    /* Reuse the format-derived fields and default values only after
++     * checking their full inputs, including inactive attributes and color
++     * seen bits. Rebind address fields even during the 0187 miss cooldown. */
++    if (g_ld_187.vertex_valid && ld_fifo_188_on()) {
++        if (g_w2.flags & W2_TRACE) ++g_ld_fifo_188_work.probes;
++        if (memcmp(input->formats, state->regs + 0x1740/4, sizeof input->formats) ||
++            memcmp(input->defaults, state->regs + 0x1c00/4, sizeof input->defaults) ||
++            memcmp(input->color_seen, state->seen + 0x1c30/4, sizeof input->color_seen)) {
++            /* Retire the key test for the rest of a streaming cooldown.
++             * The next 0187 probe still checks the complete register set. */
++            if (g_ld_187_mode == 1 && (g_ld_187.bypass_left || g_ld_187.misses == 2u))
++                g_ld_187.skip_format = 1;
++            goto full_decode;
++        }
++        memcpy(plan, &g_ld_187.vertex, sizeof *plan);
++        plan->layout = *layout;
++        plan->base_offset = rsx_dsp_vertex_data_base_offset(state);
++        plan->divider_mask = state->regs[0x1fc0/4];
++        plan->guest_ptr = resolve;
++        plan->guest_user = user;
++        for (u32 attr = 0; attr < RSX_DSP_NUM_VERTEX_ATTR; ++attr) {
++            const u32 offset = state->regs[0x1680/4 + attr];
++            plan->attr[attr].desc.offset = offset & 0x7fffffffu;
++            plan->attr[attr].desc.location = offset >> 31;
++        }
++        if (g_ld_187_mode == 2) {
++            rsx_vertex_fetch_plan canonical;
++            rsx_vertex_fetch_plan_init(&canonical, state, layout, resolve, user);
++            ++g_ld_fifo_188_work.checked;
++            if (memcmp(plan, &canonical, sizeof canonical)) {
++                ++g_ld_fifo_188_work.bad;
++                g_ld_fifo_188 = 0;
++                fprintf(stderr, "[w4-fifo-mismatch] disabled=1\n");
++            }
++            memcpy(plan, &canonical, sizeof canonical);
++        } else if (g_w2.flags & W2_TRACE) ++g_ld_fifo_188_work.rebind;
++        return;
++    }
++full_decode:
++    if (g_w2.flags & W2_TRACE) ++g_ld_fifo_188_work.full;
++    rsx_vertex_fetch_plan_init(plan, state, layout, resolve, user);
++}
++
++/* Same draw sampling as the stage timer. Count requested validation page
++ * spans (possibly repeated), not unique dirty pages or OS calls. */
++enum { FIFO188_ARRAY, FIFO188_SLAB, FIFO188_PULL, FIFO188_DIRECT,
++       FIFO188_CACHE, FIFO188_FETCH, FIFO188_INLINE, FIFO188_PATHS };
++typedef struct { u64 groups, ticks, vb, ib; } ld_fifo188_path;
++static _Thread_local struct {
++    ld_fifo188_path path[FIFO188_PATHS];
++    u64 spans, pages, bytes;
++    int validating;
++} g_ld_fifo188;
++static inline int ld_fifo188_profile(void)
++{
++    static _Thread_local int enabled = -1;
++    if (!(g_w2.flags & W2_TRACE)) return 0;
++    if (enabled < 0) {
++        const char* e = getenv("LD_FIFO_PROFILE_0188");
++        enabled = !(e && !strcmp(e, "0"));
++    }
++    return enabled;
++}
++
++static inline void ld_fifo188_range(const u8* p, u32 n)
++{
++    if (!g_ld_fifo188.validating || !n) return;
++    ++g_ld_fifo188.spans;
++    g_ld_fifo188.bytes += n;
++    g_ld_fifo188.pages += (((uintptr_t)p & 4095u) + (u64)n + 4095u) >> 12;
++}
++
++static inline void ld_fifo188_emit(u32 frame)
++{
++    static const char* names[] = { "array_pull", "slab", "pull", "direct", "cache", "fetch", "inline" };
++    for (unsigned i = 0; i < FIFO188_PATHS; ++i) {
++        const ld_fifo188_path c = g_ld_fifo188.path[i];
++        if (c.groups)
++            fprintf(stderr, "[w4-vertices] frame=%u path=%s groups=%llu ticks=%llu vb=%llu ib=%llu\n",
++                    frame, names[i], (unsigned long long)c.groups, (unsigned long long)c.ticks,
++                    (unsigned long long)c.vb, (unsigned long long)c.ib);
++    }
++    if (g_ld_fifo188.spans)
++        fprintf(stderr, "[w4-validation] frame=%u spans=%llu pages=%llu bytes=%llu\n", frame,
++                (unsigned long long)g_ld_fifo188.spans, (unsigned long long)g_ld_fifo188.pages,
++                (unsigned long long)g_ld_fifo188.bytes);
++    memset(&g_ld_fifo188, 0, sizeof g_ld_fifo188);
++}
++
++static inline void ld_fifo_188_trace(u32 frame, int flush)
++{
++    if (!(g_w2.flags & W2_TRACE) || (!flush && frame % 120u)) return;
++    ld_fifo188_emit(frame);
++    if (!(g_ld_fifo_188_work.full || g_ld_fifo_188_work.rebind || g_ld_fifo_188_work.checked)) return;
++    fprintf(stderr, "[w4-fifo] frame=%u full=%llu rebind=%llu checked=%llu bad=%llu probes=%llu\n", frame,
++            (unsigned long long)g_ld_fifo_188_work.full, (unsigned long long)g_ld_fifo_188_work.rebind,
++            (unsigned long long)g_ld_fifo_188_work.checked, (unsigned long long)g_ld_fifo_188_work.bad,
++            (unsigned long long)g_ld_fifo_188_work.probes);
++    memset(&g_ld_fifo_188_work, 0, sizeof g_ld_fifo_188_work);
++}
++
+ static inline void ld_187_vertex(rsx_vertex_fetch_plan* out, const rsx_dispatch* state,
+                                  const rsx_vertex_layout_plan* layout,
+                                  rsx_vertex_guest_ptr_fn resolve, void* user)
+@@ -95,9 +214,13 @@
+     if (mode == 1 && g_ld_187.bypass_left) {
+         --g_ld_187.bypass_left;
+         if (g_w2.flags & W2_TRACE) ++g_ld_187.counts[LD_187_VERTEX].bypass;
+-        rsx_vertex_fetch_plan_init(out, state, layout, resolve, user);
+-        return;
+-    }
++        if (g_ld_187.skip_format) {
++            if (g_w2.flags & W2_TRACE) ++g_ld_fifo_188_work.full;
++            rsx_vertex_fetch_plan_init(out, state, layout, resolve, user);
++        } else ld_fifo_188_decode(out, state, layout, resolve, user);
++        return;
++    }
++    g_ld_187.skip_format = 0;
+     const int hit = g_ld_187.vertex_valid && ld_w2_vsame(&g_ld_187.vertex_input, state, layout);
+     ld_187_lookup(LD_187_VERTEX, hit);
+     if (hit && mode == 1) {
+@@ -108,8 +231,8 @@
+         return;
+     }
+ 
+-    rsx_vertex_fetch_plan_init(out, state, layout, resolve, user);
+     if (hit) {
++        rsx_vertex_fetch_plan_init(out, state, layout, resolve, user);
+         rsx_vertex_fetch_plan candidate;
+         memcpy(&candidate, &g_ld_187.vertex, sizeof candidate);
+         candidate.guest_ptr = resolve;
+@@ -117,6 +240,7 @@
+         ld_187_check(LD_187_VERTEX, !memcmp(out, &candidate, sizeof *out));
+         return;
+     }
++    ld_fifo_188_decode(out, state, layout, resolve, user);
+     if (mode == 1 && ++g_ld_187.misses >= 3u) {
+         g_ld_187.misses = 0;
+         g_ld_187.bypass_left = 24;
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -19565,13 +19565,16 @@
+         if (ok && e->first_p) {
+             const u8* p = e->first_p;
+             const u32 n = e->first_n;
++            ld_fifo188_range(p, n);
+             if (!ld_ww_harvest(p, n) || !ld_ww_clean_since(p, n, e->ww_gen)) {
+                 ok = 0;
+                 g_vcs.miss_dirty++;
+             }
+         } else {
+-            for (u32 i = 0; ok && i < e->n_ranges; i++)
++            for (u32 i = 0; ok && i < e->n_ranges; i++) {
++                ld_fifo188_range(e->ranges[i].p, e->ranges[i].n);
+                 if (!ld_ww_harvest(e->ranges[i].p, e->ranges[i].n)) { ok = 0; g_vcs.miss_dirty++; }
++            }
+             for (u32 i = 0; ok && i < e->n_ranges; i++)
+                 if (!ld_ww_clean_since(e->ranges[i].p, e->ranges[i].n, e->ww_gen)) { ok = 0; g_vcs.miss_dirty++; }
+         }
+@@ -25228,6 +25231,8 @@
+         g_ld_profile.total_used_attribute_max = used_layout.count;
+     const LONGLONG fetch_pack_begin = ld_profile_qpc();
+ #endif
++    const int profile188 = sx_on && ld_fifo188_profile();
++    const u64 start188 = profile188 ? g_ld_sx_cur.vtx_plan + __rdtsc() - sx_t : 0;
+     ld_vc_entry* vc = NULL;          /* vertex cache hit: its data replaces the fetch */
+     ld_vc_entry* vc_store = NULL;    /* miss on a known key: keep this group's result */
+     int vc_verify = 0;
+@@ -25320,8 +25325,11 @@
+     }
+     const int had_slab_plan = g_vs_plan_ready;
+     if (!vs_on && ld_vertex_compact_payload() && !dc.inl && ld_vc_on() &&
+-        !ld_vc_bypass_small_arrays(prim))
++        !ld_vc_bypass_small_arrays(prim)) {
++        g_ld_fifo188.validating = profile188;
+         vc = ld_vc_lookup(&used_layout, prim, &vc_store, &vc_verify);
++        g_ld_fifo188.validating = 0;
++    }
+     g_vs_plan_ready = 0;
+     if (vc || vs_on) {
+         /* nothing to fetch */
+@@ -25416,6 +25424,16 @@
+         ? (const void*)dc.compact_verts : (const void*)dc.verts;
+     const u64 draw_vb_bytes = vertex_pull ? (reused ? 0u : pull_plan.bytes) : (u64)uploaded_vertices * vertex_stride;
+     const u64 draw_ib_bytes = indexed ? (u64)n_tri * sizeof(u32) : 0;
++    if (__builtin_expect(profile188, 0)) {
++        const unsigned path = vertex_pull ? (array_pull ? FIFO188_ARRAY : FIFO188_PULL) :
++            vs_on == 1 ? FIFO188_SLAB : vs_on == 2 ? FIFO188_DIRECT :
++            vc ? FIFO188_CACHE : dc.inl ? FIFO188_INLINE : FIFO188_FETCH;
++        ld_fifo188_path* c = &g_ld_fifo188.path[path];
++        ++c->groups;
++        c->ticks += ld_sx_sub0(g_ld_sx_cur.vtx_plan, start188);
++        c->vb += draw_vb_bytes;
++        c->ib += draw_ib_bytes;
++    }
+     const u64 vb_capacity = g_ld_vb_bytes;
+     if (draw_vb_bytes > vb_capacity || draw_ib_bytes > g_ld_ib_bytes) {
+         live_draw_csv_emit(prim, n_tri, "drop_vbring_oversize");
+@@ -29518,6 +29536,7 @@
+       g_ld_last_frame_draws = (u32)(g_ld_stats.packets_seen - packets_at_last_frame);
+       packets_at_last_frame = g_ld_stats.packets_seen; }
+     if (LD_SX_ON()) ld_sx_frame_end(g_ld_last_frame_draws);
++    ld_fifo_188_trace(g_ld_frames, 0);
+     ld_187_trace(g_ld_frames, 0);
+     if ((g_w2.flags & W2_TRACE) && g_w2.draw) {
+         /* Keep X-Ray off by default. Sample complete frames at the configured rate.
+@@ -30388,6 +30407,7 @@
+ 
+ void rsx_live_draw_shutdown(void)
+ {
++    ld_fifo_188_trace(g_ld_frames, 1);
+     ld_187_trace(g_ld_frames, 1);
+     ld_shds_stop();
+     InterlockedExchange(&g_ld_mc_stop, 1);
+diff --git a/tests/test_12k_0188.h b/tests/test_12k_0188.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_12k_0188.h
+@@ -0,0 +1,158 @@
++/* Included after test_dirty_0187.h and test_fifo_0188.h. */
++typedef struct {
++    int fast, mode;
++    unsigned mask;
++    u32 flags, offset, format, texture;
++    ld_w2_draw* job;
++} fixture188_state;
++
++static fixture188_state fixture188_begin(void)
++{
++    const fixture188_state saved = {
++        g_ld_fifo_188, g_ld_187_mode, g_ld_187_mask, g_w2.flags,
++        g.rsx.regs[0x1680/4], g.rsx.regs[0x1740/4], g.rsx.regs[0x1a00/4],
++        g_ld_w2_draw
++    };
++    g_ld_187_mode = 1;
++    g_ld_187_mask = 1u;
++    g_w2.flags = W2_TRACE;
++    g_ld_w2_draw = NULL;
++    return saved;
++}
++
++static void fixture188_end(fixture188_state saved)
++{
++    memset(&g_ld_187, 0, sizeof g_ld_187);
++    memset(&g_ld_fifo_188_work, 0, sizeof g_ld_fifo_188_work);
++    g_ld_fifo_188 = saved.fast;
++    g_ld_187_mode = saved.mode;
++    g_ld_187_mask = saved.mask;
++    g_w2.flags = saved.flags;
++    g.rsx.regs[0x1680/4] = saved.offset;
++    g.rsx.regs[0x1740/4] = saved.format;
++    g.rsx.regs[0x1a00/4] = saved.texture;
++    g_ld_w2_draw = saved.job;
++}
++
++static void fixture188_reset(int enabled)
++{
++    g_ld_fifo_188 = enabled;
++    memset(&g_ld_187, 0, sizeof g_ld_187);
++    memset(&g_ld_fifo_188_work, 0, sizeof g_ld_fifo_188_work);
++}
++
++static u64 screen188_draw(u32 count, unsigned pattern)
++{
++    rsx_vertex_layout_plan layout;
++    rsx_vertex_layout_plan_init(&layout, 0x3fffu);
++    u64 hash = 1;
++    for (u32 i = 0; i < count; ++i) {
++        const u32 slot = pattern ? i : i >> 5;
++        g.rsx.regs[0x1680/4] = slot * 16u | ((slot & 1u) << 31);
++        g.rsx.regs[0x1740/4] = 0x00012042u ^ (pattern == 2u ? i << 16 : 0u);
++        rsx_vertex_fetch_plan plan;
++        ld_w2_vertex_plan(&plan, &g.rsx, &layout, NULL, NULL);
++        const rsx_vertex_fetch_attr* first = &plan.attr[0];
++        hash = hash * 1099511628211ull + first->desc.offset + first->desc.location +
++               first->desc.frequency + first->elem_size;
++    }
++    return hash;
++}
++
++static void screen188(void)
++{
++    const fixture188_state saved = fixture188_begin();
++    const ULONGLONG deadline = GetTickCount64() + 15000u;
++    const u32 count = 12000;
++    for (unsigned pattern = 0; pattern < 3; ++pattern) {
++        for (unsigned pair = 0; pair < 4; ++pair) {
++            u64 reference = 0;
++            for (unsigned side = 0; side < 2; ++side) {
++                CHECK151(GetTickCount64() < deadline);
++                const int enabled = (int)((pair + side) & 1u);
++                fixture188_reset(enabled);
++                (void)screen188_draw(256, pattern);
++                fixture188_reset(enabled);
++                ULONG64 before, after;
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &before));
++                const u64 hash = screen188_draw(count, pattern);
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &after));
++                CHECK151(GetTickCount64() < deadline);
++                if (side) CHECK151(hash == reference);
++                else reference = hash;
++                const u64 full = g_ld_fifo_188_work.full;
++                const u64 rebind = g_ld_fifo_188_work.rebind;
++                const u64 hit = g_ld_187.counts[LD_187_VERTEX].hit;
++                CHECK151(full + rebind + hit == count);
++                CHECK151((enabled && pattern < 2u) ? rebind > 0 : rebind == 0);
++                printf("SCREEN188 PATTERN=%u PAIR=%u ARM=%c N=%u C=%llu HASH=%llx FULL=%llu REBIND=%llu HIT=%llu\n",
++                       pattern, pair, 'A' + enabled, count, after - before, hash, full, rebind, hit);
++            }
++        }
++    }
++    fixture188_end(saved);
++    puts("SCREEN188 PATTERNS=3 PAIRS=4 CHECKSUM_DIFFS=0");
++}
++
++#if defined(WAVE2_COUPLED_FIXTURE) || defined(DIRTY187_COUPLED_FIXTURE)
++void fixture188_clip(int on);
++static void bench188(void)
++{
++    enum { FRAMES = 120 };
++    static const u32 tiers[] = {6000, 10000, 12000, 15000};
++    fixture86_begin();
++    const fixture188_state saved = fixture188_begin();
++    LARGE_INTEGER hz;
++    CHECK151(QueryPerformanceFrequency(&hz));
++    const ULONGLONG deadline = GetTickCount64() + 44000u;
++    for (unsigned pair = 0; pair < 4; ++pair) {
++        u64 reference[FRAMES];
++        for (unsigned side = 0; side < 2; ++side) {
++            const int enabled = (int)((side + pair) & 1u);
++            fixture188_reset(enabled);
++            fixture188_clip(0); /* The isolated clip screen rejected default promotion. */
++            for (u32 f = 0; f < 4; ++f) {
++                (void)draw187(tiers[f], f);
++                (void)fixture86_cpu(f, 0);
++            }
++            /* Retain warm caches and clear only operation counts. */
++            memset(&g_ld_fifo_188_work, 0, sizeof g_ld_fifo_188_work);
++            memset(g_ld_187.counts, 0, sizeof g_ld_187.counts);
++            struct { u64 cycles, hash, full, rebind, hit; double ms; } rows[FRAMES];
++            u64 full = 0, rebind = 0, hit = 0;
++            for (u32 f = 0; f < FRAMES; ++f) {
++                CHECK151(GetTickCount64() < deadline);
++                const u32 n = tiers[f & 3u];
++                LARGE_INTEGER begin, end;
++                ULONG64 ca, cb;
++                QueryPerformanceCounter(&begin);
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &ca));
++                const u64 draw = draw187(n, f);
++                const u64 cpu = fixture86_cpu(f, 0);
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &cb));
++                QueryPerformanceCounter(&end);
++                rows[f].cycles = cb - ca;
++                rows[f].ms = 1000.0 * (end.QuadPart - begin.QuadPart) / hz.QuadPart;
++                rows[f].hash = draw + cpu;
++                rows[f].full = g_ld_fifo_188_work.full - full;
++                rows[f].rebind = g_ld_fifo_188_work.rebind - rebind;
++                rows[f].hit = g_ld_187.counts[LD_187_VERTEX].hit - hit;
++                full = g_ld_fifo_188_work.full;
++                rebind = g_ld_fifo_188_work.rebind;
++                hit = g_ld_187.counts[LD_187_VERTEX].hit;
++                CHECK151(rows[f].full + rows[f].rebind + rows[f].hit == n);
++                if (side) CHECK151(rows[f].hash == reference[f]);
++                else reference[f] = rows[f].hash;
++            }
++            CHECK151(enabled ? rebind > 0 : rebind == 0);
++            for (u32 f = 0; f < FRAMES; ++f)
++                printf("PAIR=%u ARM=%c F=%u D=%u C=%llu MS=%.7f HASH=%llx FULL=%llu REBIND=%llu HIT=%llu\n",
++                       pair, 'A' + enabled, f, tiers[f & 3u], rows[f].cycles, rows[f].ms,
++                       rows[f].hash, rows[f].full, rows[f].rebind, rows[f].hit);
++        }
++    }
++    fixture188_end(saved);
++    fixture86_end();
++    puts("COUPLED188 PAIRS=4 FRAMES=120 CHECKSUM_DIFFS=0");
++}
++#endif
+diff --git a/tests/test_fifo_0188.h b/tests/test_fifo_0188.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_fifo_0188.h
+@@ -0,0 +1,128 @@
++/* Included after test_dirty_0187.h, which supplies the scalar comparison. */
++static void prime188(void)
++{
++    rsx_vertex_layout_plan layout;
++    rsx_vertex_layout_plan_init(&layout, 0x8009u);
++    g.rsx.regs[0x1680 / 4] ^= 0x80000010u;
++    plan187(&layout, resolver187, &layout);
++    g.rsx.regs[0x1680 / 4] ^= 0x80000010u;
++    plan187(&layout, resolver187, &layout);
++}
++
++static void warp188(void)
++{
++    warp187();
++    CHECK151(!g_ld_fifo_188_work.bad);
++    const int mode = ld_187_stage(LD_187_VERTEX);
++    const int fast = ld_fifo_188_on();
++    const char* requested = getenv("LD_FIFO_FAST_0188");
++    CHECK151(fast == (requested && !strcmp(requested, "1")));
++    CHECK151((g_ld_fifo_188_work.rebind > 0) == (fast && mode == 1));
++    CHECK151((g_ld_fifo_188_work.checked > 0) == (fast && mode == 2));
++    printf("WARP188 FAST=%d MODE=%d REBIND=%llu CHECKED=%llu BAD=0\n", fast, mode,
++           g_ld_fifo_188_work.rebind, g_ld_fifo_188_work.checked);
++    ld_fifo_188_trace(120, 1);
++}
++
++static void fifo188(void)
++{
++    const int saved_fast = g_ld_fifo_188;
++    const int saved_mode = g_ld_187_mode;
++    const unsigned saved_mask = g_ld_187_mask;
++    const u32 saved_flags = g_w2.flags;
++    ld_w2_draw* saved_job = g_ld_w2_draw;
++    rsx_vertex_layout_plan dense, sparse;
++    rsx_vertex_layout_plan_init(&dense, 0xffffu);
++    rsx_vertex_layout_plan_init(&sparse, 0x8009u);
++    g_ld_w2_draw = NULL;
++    g_w2.flags = W2_TRACE;
++    g_ld_187_mask = 1u;
++
++    const u32 inputs[][2] = {
++        {0x1680, 16}, {0x1740, 16}, {0x1c00, 64}, {0x1738, 1}, {0x1fc0, 1}
++    };
++    ld_fifo188_range((const u8*)(uintptr_t)4095u, 2);
++    CHECK151(!g_ld_fifo188.spans);
++    g_ld_fifo188.validating = 1;
++    ld_fifo188_range((const u8*)(uintptr_t)4095u, 2);
++    ld_fifo188_range((const u8*)(uintptr_t)8192u, 4096);
++    CHECK151(g_ld_fifo188.spans == 2 && g_ld_fifo188.pages == 3 && g_ld_fifo188.bytes == 4098);
++    ld_fifo188_emit(0);
++    CHECK151(!g_ld_fifo188.pages && !g_ld_fifo188.validating);
++    u64 decoded[2];
++    for (int fast = 0; fast <= 1; ++fast) {
++        g_ld_fifo_188 = fast;
++        g_ld_187_mode = 1;
++        memset(&g_ld_187, 0, sizeof g_ld_187);
++        memset(&g_ld_fifo_188_work, 0, sizeof g_ld_fifo_188_work);
++        plan187(&dense, resolver187, &dense);
++        for (unsigned i = 0; i < sizeof inputs / sizeof inputs[0]; ++i) {
++            for (u32 j = 0; j < inputs[i][1]; ++j) {
++                u32* word = &g.rsx.regs[inputs[i][0] / 4u + j];
++                *word ^= 0x82050071u;
++                plan187(&sparse, resolver187, &sparse);
++                *word ^= 0x82050071u;
++                plan187(&dense, NULL, &g);
++            }
++        }
++        for (u32 i = 0; i < 4; ++i) {
++            g.rsx.seen[0x1c30 / 4u + i] ^= 1u;
++            plan187(&sparse, NULL, NULL);
++            g.rsx.seen[0x1c30 / 4u + i] ^= 1u;
++            plan187(&dense, NULL, NULL);
++        }
++        decoded[fast] = g_ld_fifo_188_work.full + g_ld_fifo_188_work.rebind;
++        CHECK151(g_ld_fifo_188_work.full);
++        CHECK151(fast ? g_ld_fifo_188_work.rebind > 0 : g_ld_fifo_188_work.rebind == 0);
++        printf("FIFO188 FAST=%d FULL=%llu REBIND=%llu\n", fast,
++               g_ld_fifo_188_work.full, g_ld_fifo_188_work.rebind);
++    }
++    CHECK151(decoded[0] == decoded[1]);
++
++    const u64 rebound = g_ld_fifo_188_work.rebind;
++    g_ld_187_mode = 2;
++    memset(&g_ld_187, 0, sizeof g_ld_187);
++    plan187(&dense, resolver187, &dense);
++    CHECK151(g_ld_187.counts[0].checked == 1u && !g_ld_187.counts[0].bad);
++    g.rsx.regs[0x1680 / 4] ^= 0x80000010u;
++    plan187(&sparse, NULL, NULL);
++    g.rsx.regs[0x1680 / 4] ^= 0x80000010u;
++    CHECK151(g_ld_fifo_188_work.checked == 1 && !g_ld_fifo_188_work.bad);
++    g_ld_187_mode = 1;
++    g_ld_187.disabled = 1u;
++    plan187(&sparse, NULL, NULL);
++    CHECK151(g_ld_fifo_188_work.rebind == rebound);
++
++    memset(&g_ld_187, 0, sizeof g_ld_187);
++    memset(&g_ld_fifo_188_work, 0, sizeof g_ld_fifo_188_work);
++    g_ld_fifo_188 = saved_fast;
++    g_ld_187_mode = saved_mode;
++    g_ld_187_mask = saved_mask;
++    g_ld_w2_draw = saved_job;
++    g_w2.flags = saved_flags;
++    /* An always-changing format must not pay the key comparison per draw. */
++    const u32 old_format = g.rsx.regs[0x1740 / 4];
++    g_ld_187_mode = g_ld_fifo_188 = 1;
++    g_ld_187_mask = 1u;
++    g_ld_w2_draw = NULL;
++    g_w2.flags = W2_TRACE;
++    for (u32 i = 0; i < 12000u; ++i) {
++        rsx_vertex_fetch_plan got, expected;
++        g.rsx.regs[0x1740 / 4] = 0x00012042u ^ (i << 16);
++        ld_w2_vertex_plan(&got, &g.rsx, &sparse, NULL, NULL);
++        rsx_vertex_fetch_plan_init(&expected, &g.rsx, &sparse, NULL, NULL);
++        CHECK151(!memcmp(&got, &expected, sizeof got));
++    }
++    CHECK151(!g_ld_fifo_188_work.rebind && g_ld_fifo_188_work.full == 12000u);
++    CHECK151(g_ld_fifo_188_work.probes < 1500u);
++    printf("CHURN188 PLANS=12000 PROBES=%llu DIFFS=0\n", g_ld_fifo_188_work.probes);
++    g.rsx.regs[0x1740 / 4] = old_format;
++    memset(&g_ld_187, 0, sizeof g_ld_187);
++    memset(&g_ld_fifo_188_work, 0, sizeof g_ld_fifo_188_work);
++    g_ld_fifo_188 = saved_fast;
++    g_ld_187_mode = saved_mode;
++    g_ld_187_mask = saved_mask;
++    g_ld_w2_draw = saved_job;
++    g_w2.flags = saved_flags;
++    puts("FIFO188 EQUALITY=PASS DIRTY_RESTORE=PASS SHADOW=PASS ROLLBACK=PASS");
++}
+diff --git a/tests/test_halt_0188.c b/tests/test_halt_0188.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_halt_0188.c
+@@ -0,0 +1,62 @@
++#include <assert.h>
++#include <stdint.h>
++#include <stdio.h>
++
++#include "../libs/video/gcm_halt_0188.h"
++#include "../libs/video/gcm_blocked_write_watch.h"
++
++static unsigned reads;
++static uint32_t guest_word;
++static uint32_t read_word(unsigned int ea)
++{
++    assert(ea == 0x1000u);
++    ++reads;
++    return guest_word;
++}
++
++int main(void)
++{
++    const uint32_t ea = 0x1000u;
++    const uint32_t jump = 0x20001000u;
++    gcm_blocked_write_watch watch = {0};
++    const gcm_blocked_write_ticket first = gcm_bww_arm(&watch, ea, jump, 2);
++    /* A same-value write can consume the hint before completion changes
++     * the jump. The second write publishes no event for this ticket. */
++    assert(gcm_bww_written(&watch, ea, 4) == 2);
++    assert(gcm_bww_written(&watch, ea, 4) == 0);
++    guest_word = 0;
++    const gcm_blocked_write_ticket second = gcm_bww_arm(&watch, ea, jump, 2);
++    assert(!gcm_bww_claim(&watch, &first));
++    assert(gcm_bww_written(&watch, ea, 4) == 2);
++    assert(!gcm_bww_claim(&watch, &second));
++
++    const struct {
++        int fresh, refs_empty;
++        uint32_t ea, word;
++        int skip;
++    } cases[] = {
++        {1, 1, ea, 0, 1},     /* changed after the stale hint */
++        {1, 1, ea, jump, 0},  /* overlapping store did not change the jump */
++        {0, 1, ea, 0, 0},     /* pass already consumed */
++        {1, 0, ea, 0, 0},     /* queued reference still paced by waits */
++        {1, 1, 0, 0, 0}       /* invalid blocked address */
++    };
++    unsigned parks[2] = {0};
++    unsigned read_counts[2] = {0};
++    for (int enabled = 0; enabled < 2; ++enabled) {
++        reads = 0;
++        for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
++            guest_word = cases[i].word;
++            const int skipped = gcm_halt_ready_0188(enabled, cases[i].fresh,
++                                                   cases[i].refs_empty, cases[i].ea,
++                                                   jump, read_word);
++            assert(skipped == (enabled && cases[i].skip));
++            parks[enabled] += !skipped;
++        }
++        read_counts[enabled] = reads;
++    }
++    assert(parks[0] == 5 && parks[1] == 4);
++    assert(read_counts[0] == 0 && read_counts[1] == 2);
++    puts("HALT 0188 PASS: parks=5/4 checks=0/2 stale_generation_claim=0");
++    return 0;
++}
+diff --git a/tests/test_halt_live_0188.c b/tests/test_halt_live_0188.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_halt_live_0188.c
+@@ -0,0 +1,133 @@
++/* Reuse the isolated 0185 GCM/VM fixture and exercise the public wait entry. */
++#include <windows.h>
++
++static unsigned park_calls;
++static int event_pending;
++
++static BOOL WINAPI test_signal(HANDLE event)
++{
++    if (!event) return FALSE;
++    event_pending = 1;
++    return TRUE;
++}
++
++static DWORD WINAPI test_park(HANDLE event, DWORD ms)
++{
++    if (!event) return WAIT_FAILED;
++    park_calls += ms != 0;
++    const DWORD result = event_pending ? WAIT_OBJECT_0 : WAIT_TIMEOUT;
++    event_pending = 0;
++    return result;
++}
++
++#define SetEvent test_signal
++#define WaitForSingleObject test_park
++#define main gcm_fixture_0185_main
++#include "test_gcm_0185.c"
++#undef main
++#undef WaitForSingleObject
++#undef SetEvent
++
++enum { HALT_EA = 0x1000, HALT_JUMP = 0x20001000 };
++
++static void publish_halt(void)
++{
++    gcm_blocked_write_clear();
++    vm_write32(HALT_EA, HALT_JUMP);
++    s_wait_kind = 2;
++    s_wait_ea = HALT_EA;
++    s_wait_word = HALT_JUMP;
++    s_wait_self_jump = 1;
++    ++s_wait_seq;
++    gcm_blocked_write_arm(HALT_EA, HALT_JUMP, 2);
++    gcm_wait_publish(0);
++}
++
++static void complete_halt(uint32_t word)
++{
++    vm_write32(HALT_EA, word);
++    gcm_blocked_write_notify(HALT_EA, 4);
++}
++
++static void check_phase(void)
++{
++    /* One current ticket, a duplicate, a different word address and a
++     * contended sample. No writer or reader can block on the phase lock. */
++    s_halt_put_phase_generation = 11;
++    s_halt_put_phase_qpc = 89;
++    gcm_halt_put_phase_wait(11, 100, 145, 0, 1, HALT_EA, HALT_JUMP);
++    CHECK(s_halt_phase.before_wait == 1 && s_halt_phase.put_to_return == 45);
++    gcm_halt_phase_read(HALT_EA, HALT_JUMP);
++    gcm_halt_put_phase_wait(11, 200, 220, 1, 0, HALT_EA, HALT_JUMP);
++    gcm_halt_phase_read(HALT_EA + 4, 0);
++    AcquireSRWLockExclusive(&s_halt_put_phase_lock);
++    gcm_halt_put_phase_record(13);
++    gcm_halt_put_phase_wait(13, 230, 240, 1, 0, HALT_EA, HALT_JUMP);
++    ReleaseSRWLockExclusive(&s_halt_put_phase_lock);
++    CHECK(s_halt_put_phase_generation == 11);
++    gcm_halt_phase_read(HALT_EA, 0);
++    s_halt_put_phase_generation = 15;
++    s_halt_put_phase_qpc = 300;
++    gcm_halt_put_phase_wait(15, 290, 320, 1, 0, HALT_EA, HALT_JUMP);
++    gcm_halt_phase_read(HALT_EA, 0);
++    CHECK(s_halt_phase.paired == 2 && s_halt_phase.unpaired == 2);
++    CHECK(s_halt_phase.resumed == 2 && s_halt_phase.unchanged == 1 && s_halt_phase.unobserved == 1);
++    CHECK(s_halt_phase.wait_to_put == 10 && s_halt_phase.put_to_return == 65);
++    puts("PHASE188 PAIR=2 UNKNOWN=2 RESUME=2 STALE=1 REMAP=1 LOCK_BUSY=PASS");
++}
++
++int main(int argc, char** argv)
++{
++    CHECK(argc <= 2 && (argc == 1 || !strcmp(argv[1], "--screen")));
++    if (argc == 1) check_phase();
++    const unsigned iterations = argc == 2 ? 8192u : 1u;
++    const char* setting = getenv("GCM_HALT_READY_0188");
++    const int enabled = !(setting && *setting == '0');
++    CHECK(!_putenv_s("GCM_HALT_SPIN_US", "0"));
++    CHECK(!_putenv_s("GCM_WAIT_SPIN_US", "0"));
++    CHECK(!_putenv_s("GCM_BLOCKED_WRITE_KICK", "1"));
++    CHECK(!_putenv_s("GCM_BLOCKED_WRITE_KICK_LOG", "0"));
++    CHECK(!_putenv_s("GCM_FIFO_KICK", "1"));
++    CHECK(!_putenv_s("GCM_HALT_TRACE", "0"));
++    CHECK(((uintptr_t)(vm_base + HALT_EA) & 3u) == 0);
++    HANDLE event = (HANDLE)cellGcm_fifo_kick_event();
++    CHECK(event != NULL);
++    ULONG64 begin = 0, end = 0;
++    if (iterations > 1) CHECK(QueryThreadCycleTime(GetCurrentThread(), &begin));
++
++    for (unsigned i = 0; i != iterations; ++i) {
++        publish_halt();
++        complete_halt(HALT_JUMP);
++        CHECK(event_pending);
++        cellGcm_fifo_kick_wait(1); /* Same-value write must still park. */
++        CHECK(!event_pending);
++
++        publish_halt();
++        complete_halt(HALT_JUMP);
++        CHECK(event_pending);
++        CHECK(test_park(event, 0) == WAIT_OBJECT_0); /* Drain the stale hint. */
++        complete_halt(0);
++        CHECK(!event_pending); /* The earlier write already claimed this ticket. */
++        cellGcm_fifo_kick_wait(1);
++
++        cellGcm_fifo_kick_wait(1); /* The next wait cannot inherit HALT. */
++        CHECK(cellGcm_last_wait_class() == CELL_GCM_WAIT_OTHER);
++    }
++
++    if (iterations > 1) CHECK(QueryThreadCycleTime(GetCurrentThread(), &end));
++    cellGcm_kick_stats_t stats;
++    cellGcm_kick_stats_take(&stats);
++    CHECK(park_calls == (enabled ? 2u : 3u) * iterations);
++    CHECK(stats.calls == 3u * iterations && stats.halt_calls == 2u * iterations);
++    CHECK(stats.event_wakes == iterations);
++    CHECK(stats.early_returns == (enabled ? iterations : 0u));
++    CHECK(stats.halt_timeouts == (enabled ? 0u : iterations));
++    CHECK(stats.timeouts == (enabled ? iterations : 2u * iterations));
++    gcm_blocked_write_clear();
++    CHECK(CloseHandle(event));
++    printf("HALT LIVE 0188 PASS enabled=%d iterations=%u parks=%u early=%llu "
++           "halt_timeouts=%llu cycles=%llu\n", enabled, iterations, park_calls,
++           (unsigned long long)stats.early_returns,
++           (unsigned long long)stats.halt_timeouts, (unsigned long long)(end - begin));
++    return 0;
++}

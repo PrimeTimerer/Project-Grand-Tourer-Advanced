@@ -1,0 +1,2292 @@
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -1682,6 +1682,41 @@
+ /* rsx_live_draw.c: this thread wrote these guest bytes itself (see ld_ww_harvest: the pages are looked at again). */
+ extern void rsx_ww_note_write(u32 ea, u32 bytes);
+ 
++static atomic_int s_inline_fast_0185 = ATOMIC_VAR_INIT(-1);
++static atomic_int s_spu_put_fast_0185 = ATOMIC_VAR_INIT(-1);
++
++static int gcm_fast_0185_enabled(atomic_int* state, const char* name)
++{
++    int enabled = atomic_load_explicit(state, memory_order_relaxed);
++    if (enabled < 0) {
++        const char* value = getenv(name);
++        enabled = !(value && value[0] == '0' && value[1] == '\0');
++        atomic_store_explicit(state, enabled, memory_order_relaxed);
++    }
++    return enabled;
++}
++
++/* The scalar loop copies forward, so overlapping source/destination can feed
++ * subsequent reads. Leave that behavior and per-store watches in that loop. */
++static int gcm_inline_copy_0185(u32 dst, u32 src, u32 bytes)
++{
++    const u64 dst_end = (u64)dst + bytes, src_end = (u64)src + bytes;
++    if (bytes < 32u || ((dst | src) & 3u) || g_resv_store_active > 0 || g_ww_lo < g_ww_hi ||
++        dst_end > UINT32_MAX || src_end > UINT32_MAX ||
++        (ppu_vm_size && (dst_end > ppu_vm_size || src_end > ppu_vm_size)) ||
++        (dst_end > src && src_end > dst) ||
++        !gcm_fast_0185_enabled(&s_inline_fast_0185, "GCM_INLINE_FAST_0185"))
++        return 0;
++
++    /* The lock excludes first-time marks and PUTLLC. Re-reservations of
++     * marked lines stay covered by the post-copy notifier's ordering fence. */
++    spu_lockline_lock();
++    memcpy(vm_ptr8(dst), vm_ptr8(src), bytes);
++    vm_block_notify(dst, bytes);
++    spu_lockline_unlock();
++    return 1;
++}
++
+ /* The inline transfer remains ordered with both the register mirror and
+  * VM store hooks. No other method can observe a partial packet here.
+  * A discontinuity ends the notification before the next row is written. */
+@@ -1712,7 +1747,11 @@
+             bytes = 0;
+         }
+         if (!bytes) span = ea;
+-        for (u32 j = 0; j < n; ++j, ea += 4u) {
++        if (bpp == 4u && source && !raw && logged >= 6 && n <= UINT32_MAX / 4u &&
++            gcm_inline_copy_0185(ea, source, n * 4u)) {
++            s_gcm2d.inl_idx += n;
++            bytes += n * 4u;
++        } else for (u32 j = 0; j < n; ++j, ea += 4u) {
+             const u32 data = source ? vm_read32(source + j * 4u) : single;
+             if (raw) rsx_live_draw_method(raw + step * j, data);
+             ++s_gcm2d.inl_idx;
+@@ -2069,6 +2108,70 @@
+     atomic_flag_clear_explicit(&s_spu_blk_guard, memory_order_release);
+ }
+ 
++/* The ticket directly indexes the queue and preserves adjacency across
++ * producers. Each slot cycles through a free (even) and ready (odd) generation.
++ * The consumer alone updates the legacy coalescing state. */
++enum { GCM_PUT_RING_SIZE = 1024 };
++struct gcm_put_record {
++    _Alignas(64) atomic_uint generation;
++    u32 io, size;
++};
++static struct gcm_put_record s_put_ring[GCM_PUT_RING_SIZE];
++static _Alignas(64) _Atomic(u64) s_put_ticket;
++static _Alignas(64) u64 s_put_consumed;
++
++static void gcm_spu_record_locked(u32 io, u32 size)
++{
++    int prev = (s_spu_blk_w + GCM_SPU_BLK_N - 1) % GCM_SPU_BLK_N;
++    if (s_spu_blk[prev].io_end == io) s_spu_blk[prev].io_end = io + size;
++    else {
++        s_spu_blk[s_spu_blk_w].io_start = io;
++        s_spu_blk[s_spu_blk_w].io_end = io + size;
++        s_spu_blk_w = (s_spu_blk_w + 1) % GCM_SPU_BLK_N;
++    }
++}
++
++static void gcm_spu_drain_locked(u64 stop, int wait)
++{
++    while (s_put_consumed != stop) {
++        const u64 ticket = s_put_consumed;
++        struct gcm_put_record* item = &s_put_ring[ticket % GCM_PUT_RING_SIZE];
++        const unsigned ready = (unsigned)(ticket / GCM_PUT_RING_SIZE) * 2u + 1u;
++        if (atomic_load_explicit(&item->generation, memory_order_acquire) != ready) {
++            if (!wait) return;
++#ifdef _WIN32
++            YieldProcessor();
++#endif
++            continue;
++        }
++        gcm_spu_record_locked(item->io, item->size);
++        ++s_put_consumed;
++        atomic_store_explicit(&item->generation, ready + 1u, memory_order_release);
++    }
++}
++
++static void gcm_spu_record_0185(u32 io, u32 size)
++{
++    const u64 ticket = atomic_fetch_add_explicit(&s_put_ticket, 1, memory_order_relaxed);
++    struct gcm_put_record* item = &s_put_ring[ticket % GCM_PUT_RING_SIZE];
++    const unsigned free_generation = (unsigned)(ticket / GCM_PUT_RING_SIZE) * 2u;
++    while (atomic_load_explicit(&item->generation, memory_order_acquire) != free_generation) {
++        /* A full-ring writer may help drain older ready records. A resync may
++         * already hold the lock while waiting for this ticket, so never block
++         * on the lock between reserving a ticket and publishing its record. */
++        if (!atomic_flag_test_and_set_explicit(&s_spu_blk_guard, memory_order_acquire)) {
++            gcm_spu_drain_locked(ticket, 0);
++            gcm_spu_blocks_unlock();
++        }
++#ifdef _WIN32
++        YieldProcessor();
++#endif
++    }
++    item->io = io;
++    item->size = size;
++    atomic_store_explicit(&item->generation, free_generation + 1u, memory_order_release);
++}
++
+ /* EA -> IO through the mapping list (range lookup; the by-ea helper is exact). */
+ static u32 gcm_ea2io_range(u32 ea, u32* room)
+ {
+@@ -2105,6 +2208,7 @@
+ void gcm_forget_spu_blocks(void)
+ {
+     gcm_spu_blocks_lock();
++    gcm_spu_drain_locked(atomic_load_explicit(&s_put_ticket, memory_order_relaxed), 1);
+     memset(s_spu_blk, 0, sizeof s_spu_blk);
+     s_spu_blk_w = 0;
+     gcm_spu_blocks_unlock();
+@@ -2147,8 +2251,13 @@
+ 
+ static long gcm_label_bank_off(void)
+ {
+-    if (s_bank_off == -2) { const char* e = getenv("GCM_LABEL_BANK"); s_bank_off = (e && *e) ? strtol(e, NULL, 16) : -1; }
+-    return s_bank_off;
++    long off = __atomic_load_n(&s_bank_off, __ATOMIC_RELAXED);
++    if (off == -2) {
++        const char* e = getenv("GCM_LABEL_BANK");
++        off = e && *e ? strtol(e, NULL, 16) : -1;
++        __atomic_store_n(&s_bank_off, off, __ATOMIC_RELAXED);
++    }
++    return off;
+ }
+ static void gcm_bank_lock(void)   { while (__atomic_test_and_set(&s_bank_lock, __ATOMIC_ACQUIRE)) { } }
+ static void gcm_bank_unlock(void) { __atomic_clear(&s_bank_lock, __ATOMIC_RELEASE); }
+@@ -2212,15 +2321,13 @@
+         if (io != 0xFFFFFFFFu && size <= room) {
+             /* Coalesce with the previous block when an SPU emits one buffer
+              * in several transfers, so a resync sees the complete stream. */
+-            gcm_spu_blocks_lock();
+-            int prev = (s_spu_blk_w + GCM_SPU_BLK_N - 1) % GCM_SPU_BLK_N;
+-            if (s_spu_blk[prev].io_end == io) s_spu_blk[prev].io_end = io + size;
+-            else {
+-                s_spu_blk[s_spu_blk_w].io_start = io;
+-                s_spu_blk[s_spu_blk_w].io_end   = io + size;
+-                s_spu_blk_w = (s_spu_blk_w + 1) % GCM_SPU_BLK_N;
++            if (gcm_fast_0185_enabled(&s_spu_put_fast_0185, "GCM_SPU_PUT_FAST_0185")) {
++                gcm_spu_record_0185(io, size);
++            } else {
++                gcm_spu_blocks_lock();
++                gcm_spu_record_locked(io, size);
++                gcm_spu_blocks_unlock();
+             }
+-            gcm_spu_blocks_unlock();
+         }
+     }
+     /* Wake only after every consumer has recorded the completed write. The
+@@ -2239,6 +2346,7 @@
+ static u32 gcm_spu_block_for_put(u32 put)
+ {
+     gcm_spu_blocks_lock();
++    gcm_spu_drain_locked(atomic_load_explicit(&s_put_ticket, memory_order_relaxed), 1);
+     u32 best = 0xFFFFFFFFu, best_end = 0;
+     for (int i = 0; i < GCM_SPU_BLK_N; i++) {
+         u32 s = s_spu_blk[i].io_start, e = s_spu_blk[i].io_end;
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -187,9 +187,28 @@
+ #undef DG8
+ #undef DG4
+ #undef DG
+-static inline u32 rsx_dirty_change(const u32* regs, const u32* seen, u32 i, u32 arg)
+-{
+-    const u32 changed = (u32)(regs[i] != arg) | (u32)(seen[i] == 0u);
++/* Binding still observes all nine words. The shader uses FORMAT, ADDRESS
++ * (wrap/gamma/compare), CONTROL0, CONTROL1, FILTER and IMAGE_RECT.
++ * A volume with unnormalized coordinates also embeds CONTROL3 depth.
++ * BORDER_COLOR is sampler state. Static depth resolution still checks the
++ * full binding generation because OFFSET can select a different z surface. */
++static inline void rsx_pso_word85(rsx_dispatch* rsx, u32 i)
++{
++    const u32 tex = i - M_TEX_OFFSET / 4u;
++    if (tex < 16u * 8u) {
++        if ((tex & 7u) - 1u < 6u) ++rsx->tex_pso_gen[tex >> 3];
++    } else if (i - M_TEX_SIZE1 / 4u < 16u) {
++        const u32 u = i - M_TEX_SIZE1 / 4u;
++        const u32 fmt = rsx->regs[M_TEX_OFFSET / 4u + u*8u + 1u];
++        if (((fmt >> 4) & 15u) == 3u && (fmt & (RSX_TEX_FMT_UNNORM << 8)))
++            ++rsx->tex_pso_gen[u];
++    }
++}
++
++static inline u32 rsx_dirty_change(rsx_dispatch* rsx, u32 i, u32 arg)
++{
++    const u32 changed = (u32)(rsx->regs[i] != arg) | (u32)(rsx->seen[i] == 0u);
++    if (changed && i - M_TEX_SIZE1/4u < (0x1C00u - M_TEX_SIZE1)/4u) rsx_pso_word85(rsx, i);
+     return (0u - changed) & s_dirty_bit[i];
+ }
+ static inline void rsx_dirty_commit(rsx_dispatch* rsx, u32 mask)
+@@ -199,6 +218,7 @@
+ static void rsx_dirty_all(rsx_dispatch* rsx)
+ {
+     for (u32 i = 0; i < RSX_DG_COUNT; ++i) rsx->dirty_gen[i]++;
++    for (u32 i = 0; i < 16u; ++i) rsx->tex_pso_gen[i]++;
+ }
+ 
+ /* A raw upload still invalidates external observers. These per-instruction
+@@ -350,7 +370,7 @@
+ {
+     u32 w; memcpy(&w, &v, 4);
+     const u32 idx = (RSX_DSP_VTX_ATTR_4F + attr * 0x10 + c * 4) >> 2;
+-    *dirty |= rsx_dirty_change(rsx->regs, rsx->seen, idx, w);
++    *dirty |= rsx_dirty_change(rsx, idx, w);
+     rsx->regs[idx] = w;
+     /* Folded packed constants also have an explicit canonical value, even
+      * when every component is zero. Immediate snapshots need that presence. */
+@@ -419,7 +439,7 @@
+                     method, arg);
+         return;
+     }
+-    u32 dirty = idx < 0x800u ? rsx_dirty_change(rsx->regs, rsx->seen, idx, arg) : 0;
++    u32 dirty = idx < 0x800u ? rsx_dirty_change(rsx, idx, arg) : 0;
+     rsx->seen[idx]++;
+     rsx->regs[idx] = arg;
+     if ((method >= 0x1500 && method < 0x1A00) || (method >= 0x1E40 && method < 0x1E80) ||
+@@ -615,7 +635,7 @@
+         for (u32 j = 0; j < count; ++j) {
+             g_rsx_run_stat[rsx->in_begin_end ? 3 : 4]++;
+             const u32 arg = rsx_run_word(w, j);
+-            rsx_dirty_commit(rsx, rsx_dirty_change(rsx->regs, rsx->seen, method >> 2, arg));
++            rsx_dirty_commit(rsx, rsx_dirty_change(rsx, method >> 2, arg));
+             rsx->seen[method >> 2]++;
+             rsx->regs[method >> 2] = arg;
+             rsx_draw_word(rsx, method, arg);
+@@ -638,7 +658,7 @@
+             do {
+                 const u32 idx = m >> 2;
+                 const u32 arg = rsx_run_word(w, i);
+-                dirty |= rsx_dirty_change(rsx->regs, rsx->seen, idx, arg);
++                dirty |= rsx_dirty_change(rsx, idx, arg);
+                 rsx->seen[idx]++;
+                 rsx->regs[idx] = arg;
+                 i++; m += 4u;
+@@ -705,7 +725,7 @@
+ /* Four consecutive ordinary register stores. The lane mask captures both
+  * writes that change the value and first writes of the existing value. */
+ static inline u32 rsx_burst_store4(
+-    u32* regs, u32* seen, u32 mi, const u8* src)
++    rsx_dispatch* rsx, u32* regs, u32* seen, u32 mi, const u8* src)
+ {
+     typedef u8 bytes16 __attribute__((vector_size(16)));
+     typedef u32 words4 __attribute__((vector_size(16)));
+@@ -719,6 +739,10 @@
+     memcpy(&hits, seen + mi, 16);
+     memcpy(&groups, s_dirty_bit + mi, 16);
+     groups &= (words4)((arg != old) | (hits == (words4){0}));
++    if (mi + 3u >= M_TEX_SIZE1/4u && mi < 0x1C00u/4u) {
++        for (u32 j = 0; j < 4u; ++j)
++            if (groups[j]) rsx_pso_word85(rsx, mi + j);
++    }
+     hits += (words4){1, 1, 1, 1};
+     memcpy(regs + mi, &arg, 16);
+     memcpy(seen + mi, &hits, 16);
+@@ -784,7 +808,7 @@
+         if (count == 1u && !(top & ~0x40000000u) && s_bkind[m >> 2] == 1u) {
+             const u32 idx = m >> 2;
+             const u32 arg = rsx_run_word(d, 0);
+-            dirty |= rsx_dirty_change(regs, seen, idx, arg);
++            dirty |= rsx_dirty_change(rsx, idx, arg);
+             seen[idx]++;
+             regs[idx] = arg;
+         } else if (top == 0u) {                              /* incrementing, subchannel 0 */
+@@ -800,12 +824,12 @@
+ #if defined(__clang__) && (defined(__SSE2__) || defined(_M_X64))
+                     if (fast_store) {
+                         for (; j + 4u <= n; j += 4u)
+-                            dirty |= rsx_burst_store4(regs, seen, mi + j, d + (i + j) * 4u);
++                            dirty |= rsx_burst_store4(rsx, regs, seen, mi + j, d + (i + j) * 4u);
+                     }
+ #endif
+                     for (; j < n; j++) {
+                         const u32 arg = rsx_run_word(d, i + j);
+-                        dirty |= rsx_dirty_change(regs, seen, mi + j, arg);
++                        dirty |= rsx_dirty_change(rsx, mi + j, arg);
+                         seen[mi + j]++;
+                         regs[mi + j] = arg;
+                     }
+@@ -861,7 +885,7 @@
+             if (s_bkind[m >> 2] != 1) break;
+             const u32 idx = m >> 2;
+             const u32 arg = rsx_run_word(d, count - 1u);
+-            dirty |= rsx_dirty_change(regs, seen, idx, arg);
++            dirty |= rsx_dirty_change(rsx, idx, arg);
+             seen[idx] += count;
+             regs[idx] = arg;
+         } else
+diff --git a/libs/video/rsx_dispatch.h b/libs/video/rsx_dispatch.h
+--- a/libs/video/rsx_dispatch.h
++++ b/libs/video/rsx_dispatch.h
+@@ -144,6 +144,7 @@
+     u32 seen[RSX_DSP_NUM_REGS];       /* per-register write count           */
+     u8  klass[RSX_DSP_NUM_REGS];      /* RSX_DSP_CLASS_*                    */
+     u32 dirty_gen[RSX_DG_COUNT];      /* consumed at draw boundaries        */
++    u32 tex_pso_gen[16];             /* fragment texture shader state only */
+ 
+     /* INLINE_ARRAY accumulation, reset at every BEGIN_END(prim). A fixed
+      * buffer rather than a grown allocation because rsx_dispatch_init
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5713,13 +5713,19 @@
+ }
+ /* The last guest ranges this side wrote itself (blit destinations, surface downloads), for the surface guard's
+  * question "who wrote that page" [GT6 0049]. A record only: nothing is decided from it. */
+-static struct { u32 ea, bytes, frame; } g_ww_own_ring[32];
+-static u32 g_ww_own_n;
++static struct { _Atomic u32 ea, bytes, frame; } g_ww_own_ring[32];
++static _Atomic u32 g_ww_own_n;
++static inline void ld_ww_own_at85(u32 k, u32 ea, u32 bytes)
++{
++    atomic_store_explicit(&g_ww_own_ring[k].ea, ea, memory_order_relaxed);
++    atomic_store_explicit(&g_ww_own_ring[k].bytes, bytes, memory_order_relaxed);
++    atomic_store_explicit(&g_ww_own_ring[k].frame, g_ld_frames, memory_order_release);
++}
+ static void ld_ww_own_note(u32 ea, u32 bytes)
+ {
+     if (!bytes) return;
+-    const u32 k = g_ww_own_n++ & 31u;
+-    g_ww_own_ring[k].ea = ea; g_ww_own_ring[k].bytes = bytes; g_ww_own_ring[k].frame = g_ld_frames;
++    const u32 k = atomic_fetch_add_explicit(&g_ww_own_n, 1u, memory_order_relaxed);
++    ld_ww_own_at85(k & 31u, ea, bytes);
+ }
+ /* Separate publication of finished CPU writes from reservation of
+  * sequence numbers. Never acknowledge a partially stamped range. */
+@@ -5755,21 +5761,8 @@
+     return state == 2;
+ }
+ 
+-static void ld_note_bytes(u32 ea, u32 bytes)
+-{
+-    ld_ww_own_note(ea, bytes);
+-    if (!bytes) return;
+-    const u32 gen = atomic_fetch_add_explicit(&g_ld_2d_write_gen, 1u, memory_order_acq_rel) + 1u;
+-    {
+-        const u32 s0 = ea >> 16;
+-        u32 s1 = (u32)(((u64)ea + (u64)bytes - 1u) >> 16);
+-        if (s1 >= 65536u) s1 = 65535u;
+-        for (u32 sb = s0; sb <= s1; ++sb) {
+-            u32 was = atomic_load_explicit(&g_ld_2d_sub_gen[sb], memory_order_relaxed);
+-            while ((int32_t)(gen - was) > 0 && !atomic_compare_exchange_weak_explicit(
+-                &g_ld_2d_sub_gen[sb], &was, gen, memory_order_release, memory_order_relaxed)) {}
+-        }
+-    }
++static inline void ld_note_pages85(u32 ea, u32 bytes)
++{
+     if (g_ww_state == 0) return;
+     const u32 p0 = ea >> 12, p1 = (u32)(((u64)ea + bytes - 1u) >> 12);
+     /* A watched bit is sticky. The writer publishes dirt before checking
+@@ -5814,9 +5807,91 @@
+         }
+     ld_ww_end();
+ }
++static void ld_note_bytes(u32 ea, u32 bytes)
++{
++    ld_ww_own_note(ea, bytes);
++    if (!bytes) return;
++    const u32 gen = atomic_fetch_add_explicit(&g_ld_2d_write_gen, 1u, memory_order_acq_rel) + 1u;
++    {
++        const u32 s0 = ea >> 16;
++        u32 s1 = (u32)(((u64)ea + (u64)bytes - 1u) >> 16);
++        if (s1 >= 65536u) s1 = 65535u;
++        for (u32 sb = s0; sb <= s1; ++sb) {
++            u32 was = atomic_load_explicit(&g_ld_2d_sub_gen[sb], memory_order_relaxed);
++            while ((int32_t)(gen - was) > 0 && !atomic_compare_exchange_weak_explicit(
++                &g_ld_2d_sub_gen[sb], &was, gen, memory_order_release, memory_order_relaxed)) {}
++        }
++    }
++    ld_note_pages85(ea, bytes);
++}
++
++/* The FIFO and readback normally have a single owner. A second writer
++ * permanently switches the process back to the multi-writer protocol.
++ * On Windows the FIRST foreign writer completes a process-wide write
++ * buffer flush between revocation and testing active. This is the heavy
++ * half of an asymmetric barrier. The light half must keep publish-active
++ * before checking shared (compiler fence). If the owner still observed 0,
++ * its active store is visible by the end of the flush, or that publication
++ * has already finished. No writer enters the shared path before the first
++ * revoker sees inactive. The original SC watcher protocol is independent. */
++static _Atomic u32 g_note_owner85, g_note_active85, g_note_shared85;
++static inline int ld_note_enabled85(void)
++{
++    static _Atomic int cached;
++    int mode = atomic_load_explicit(&cached, memory_order_relaxed);
++    if (!mode) {
++        const char* opt = getenv("LD_WW_NOTE_FAST_0185");
++        mode = opt && *opt == '0' ? -1 : 1;
++        atomic_store_explicit(&cached, mode, memory_order_relaxed);
++    }
++    return mode > 0;
++}
++static inline int ld_note_exclusive85(void)
++{
++    if (!ld_note_enabled85()) return 0;
++    const u32 self = GetCurrentThreadId();
++    u32 owner = atomic_load_explicit(&g_note_owner85, memory_order_acquire);
++    if (!owner && atomic_compare_exchange_strong_explicit(&g_note_owner85, &owner, self,
++            memory_order_acq_rel, memory_order_acquire)) owner = self;
++    if (owner == self) {
++        if (atomic_load_explicit(&g_note_shared85, memory_order_acquire)) return 0;
++        atomic_store_explicit(&g_note_active85, 1u, memory_order_release);
++        atomic_signal_fence(memory_order_seq_cst);
++        if (!atomic_load_explicit(&g_note_shared85, memory_order_acquire)) return 1;
++        atomic_store_explicit(&g_note_active85, 0u, memory_order_release);
++    } else if (atomic_load_explicit(&g_note_shared85, memory_order_acquire) != 2u) {
++        /* Only the first revoker may publish 2. A third writer must not
++         * overtake the handoff while the revoker is still fencing. */
++        u32 expected = 0;
++        if (atomic_compare_exchange_strong_explicit(&g_note_shared85, &expected, 1u,
++                memory_order_acq_rel, memory_order_acquire)) {
++            FlushProcessWriteBuffers();
++            while (atomic_load_explicit(&g_note_active85, memory_order_acquire)) _mm_pause();
++            atomic_store_explicit(&g_note_shared85, 2u, memory_order_release);
++        } else {
++            while (atomic_load_explicit(&g_note_shared85, memory_order_acquire) != 2u) _mm_pause();
++        }
++    }
++    return 0;
++}
+ void rsx_ww_note_write(u32 ea, u32 bytes)
+ {
+     if (!bytes) return;
++    if (ld_note_exclusive85()) {
++        const u32 k = atomic_load_explicit(&g_ww_own_n, memory_order_relaxed);
++        atomic_store_explicit(&g_ww_own_n, k + 1u, memory_order_relaxed);
++        ld_ww_own_at85(k & 31u, ea, bytes);
++        const u32 gen = atomic_load_explicit(&g_ld_2d_write_gen, memory_order_relaxed) + 1u;
++        atomic_store_explicit(&g_ld_2d_write_gen, gen, memory_order_release);
++        const u64 last = ((u64)ea + bytes - 1u) >> 16;
++        const u32 hi = last > 65535u ? 65535u : (u32)last;
++        for (u32 sb = ea >> 16; sb <= hi; ++sb)
++            atomic_store_explicit(&g_ld_2d_sub_gen[sb], gen, memory_order_release);
++        ld_note_pages85(ea, bytes);
++        atomic_store_explicit(&g_ld_2d_done, gen, memory_order_release);
++        atomic_store_explicit(&g_note_active85, 0u, memory_order_release);
++        return;
++    }
+     ld_note_bytes(ea, bytes);
+     atomic_fetch_add_explicit(&g_ld_2d_done, 1u, memory_order_release);
+ }
+@@ -16454,12 +16529,20 @@
+     return h ^ (h >> 15);
+ }
+ 
+-static u32 ld_draw_hash(const ld_draw_key* k)
+-{
++static u32 ld_draw_hash_ex(const ld_draw_key* k, int* matched)
++{
++    if (matched) *matched = 0;
+     const int large = ld_draw_large();
+     if (!large || !ld_pso_fast84())
+         return (k->cfg + k->fp * 3u + k->render * 5u + k->surface * 7u +
+                 k->layout * 13u + k->mode * 11u + k->prim) & (large ? 511u : 63u);
++
++    if (g_ld_fp_owner && g_ld_fp_owner >= g_ld_draw_memo &&
++        g_ld_fp_owner < g_ld_draw_memo + LD_DRAW_SETS84 * LD_DRAW_WAYS84 &&
++        ld_key_equal(&g_ld_fp_owner->k, k, sizeof *k)) {
++        if (matched) *matched = 1;
++        return (u32)(g_ld_fp_owner - g_ld_draw_memo);
++    }
+ 
+     const u32 hash = ld_draw_tag84(k), set = hash & (LD_DRAW_SETS84 - 1u);
+     const u32 tag = hash | 1u;
+@@ -16468,10 +16551,18 @@
+         const u32 index = set + way * LD_DRAW_SETS84;
+         if (!g_ld_draw_tag[set][way] && empty == UINT32_MAX) empty = index;
+         if (g_ld_draw_tag[set][way] == tag &&
+-            ld_key_equal(&g_ld_draw_memo[index].k, k, sizeof *k)) return index;
++            ld_key_equal(&g_ld_draw_memo[index].k, k, sizeof *k)) {
++            if (matched) *matched = 1;
++            return index;
++        }
+     }
+     if (empty != UINT32_MAX) return empty;
+     return set + (g_ld_draw_next[set] & (LD_DRAW_WAYS84 - 1u)) * LD_DRAW_SETS84;
++}
++
++static inline __attribute__((unused)) u32 ld_draw_hash(const ld_draw_key* k)
++{
++    return ld_draw_hash_ex(k, NULL);
+ }
+ 
+ static void ld_draw_publish84(u32 index, const ld_draw_key* key)
+@@ -16528,18 +16619,44 @@
+     if (n == 1u) memcpy(dst, src, 16);
+     else if (n) memcpy(dst, src, (size_t)n * 16u);
+ }
+-static int ld_draw_key_matches(const ld_draw_memo* m, const ld_draw_key* key)
+-{
+-    if (!m->meta.valid || !ld_key_equal(&m->k, key, sizeof *key) ||
++static inline int ld_pso_tex_split85(void)
++{
++    static int state;
++    if (!state) {
++        const char* value = getenv("LD_PSO_TEX_SPLIT_0185");
++        state = value && *value == '0' ? -1 : 1;
++    }
++    return state > 0;
++}
++
++/* The split tracks descriptor words 1..6. ADDRESS participates in gamma
++ * and shadow compare. IMAGE_RECT and volume CONTROL3.depth can be baked
++ * into unnormalized coordinates. Static 2D depth selects a surface by
++ * OFFSET and therefore uses the full generation even on the fast path.
++ * BORDER_COLOR is sampler-only. FP program bytes are always rechecked. */
++static inline const u32* ld_pso_tex_gens85(const ld_draw_memo* m)
++{
++    return !m->static_depth && ld_pso_tex_split85() ? g.rsx.tex_pso_gen :
++           g.rsx.dirty_gen + RSX_DG_TEX0;
++}
++
++static int ld_draw_key_matches_ex(const ld_draw_memo* m, const ld_draw_key* key, int key_matched)
++{
++    if (!m->meta.valid || (!key_matched && !ld_key_equal(&m->k, key, sizeof *key)) ||
+         (m->static_depth && (m->zgen != g_ld_zdepth_gen || m->zwseq != g_zd_wseq ||
+                               m->surface_gen != g_ld_surface_table_gen)) ||
+         m->slot >= g.n_psos ||
+         g.psos[m->slot].key != m->meta.key || !g.psos[m->slot].pso || g_ld_ap_pending[m->slot]) return 0;
++    const u32* tex_gen = ld_pso_tex_gens85(m);
+     for (u32 mask = m->check; mask; mask &= mask - 1u) {
+         const u32 u = (u32)__builtin_ctz(mask);
+-        if (m->tex[u] != g.rsx.dirty_gen[RSX_DG_TEX0 + u]) return 0;
++        if (m->tex[u] != tex_gen[u]) return 0;
+     }
+     return 1;
++}
++static inline __attribute__((unused)) int ld_draw_key_matches(const ld_draw_memo* m, const ld_draw_key* key)
++{
++    return ld_draw_key_matches_ex(m, key, 0);
+ }
+ /* A value entry owns its program bytes and constant locations. No pointers
+  * into evictable FP, VP or PSO memo storage survive a lookup. */
+@@ -16690,11 +16807,15 @@
+     g.psos[m->slot].last_used = g_ld_frames;
+     return g.psos[m->slot].pso;
+ }
+-static ID3D12PipelineState* ld_draw_restore(u32 i, const ld_draw_key* key, const u8* fp)
++static ID3D12PipelineState* ld_draw_restore_ex(u32 i, const ld_draw_key* key, const u8* fp, int key_matched)
+ {
+     const ld_draw_memo* m = &g_ld_draw_memo[i];
+-    if (!fp || !ld_draw_key_matches(m, key) || !ld_program_equal(g_ld_fp_image[i].program, fp, m->meta.fp_size)) return NULL;
++    if (!fp || !ld_draw_key_matches_ex(m, key, key_matched) || !ld_program_equal(g_ld_fp_image[i].program, fp, m->meta.fp_size)) return NULL;
+     return ld_draw_apply(i, m);
++}
++static inline __attribute__((unused)) ID3D12PipelineState* ld_draw_restore(u32 i, const ld_draw_key* key, const u8* fp)
++{
++    return ld_draw_restore_ex(i, key, fp, 0);
+ }
+ static ID3D12PipelineState* ld_value_lookup(const ld_value_key* key, const ld_draw_key* current,
+                                             u32 index, const render_state_t* rs)
+@@ -16720,8 +16841,13 @@
+         for (; mask; mask &= mask - 1u) {
+             const u32 u = (u32)__builtin_ctz(mask);
+             const u32* words = &g.rsx.regs[0x1A00u / 4u + 8u*u];
+-            if (!ld_key_equal(v->texture[u] + first, words + first, (8u - first) * sizeof(u32)) ||
+-                v->texture[u][8] != rsx_dsp_reg(&g.rsx, 0x1840u + 4u*u)) break;
++            const int split = ld_pso_tex_split85();
++            const u32 end = split ? 7u : 8u;
++            if (!ld_key_equal(v->texture[u] + first, words + first, (end - first) * sizeof(u32))) break;
++            if (!split || (((words[1] >> 4) & 15u) == 3u && (words[1] & (TEX_FMT_UNNORM << 8)))) {
++                const u32 c3 = rsx_dsp_reg(&g.rsx, 0x1840u + 4u*u);
++                if ((v->texture[u][8] ^ c3) & (split ? 0xfff00000u : UINT32_MAX)) break;
++            }
+         }
+         if (mask) continue;
+         const u8* fp = guest_ptr(m->meta.fp_location, m->meta.fp_offset, m->meta.fp_size);
+@@ -16742,7 +16868,7 @@
+         const size_t off = offsetof(ld_draw_memo, check);
+         memcpy((u8*)dst + off, (const u8*)m + off, sizeof *m - off);
+         dst->k = *current;
+-        memcpy(dst->tex, g.rsx.dirty_gen + RSX_DG_TEX0, sizeof dst->tex);
++        memcpy(dst->tex, ld_pso_tex_gens85(dst), sizeof dst->tex);
+         dst->alpha = rsx_fp_alpha_ref(rs->alpha_ref_raw, rs->alpha_ref_format);
+         dst->bias = g_ld_draw_bias_on;
+         dst->slope = g_ld_draw_bias_slope; dst->offset = g_ld_draw_bias_units;
+@@ -16770,7 +16896,7 @@
+     m->check = check & 0xFFFFu;
+     m->static_depth = (u32)static_depth; m->zgen = g_ld_zdepth_gen;
+     m->zwseq = g_zd_wseq; m->surface_gen = g_ld_surface_table_gen;
+-    memcpy(m->tex, g.rsx.dirty_gen + RSX_DG_TEX0, sizeof m->tex);
++    memcpy(m->tex, ld_pso_tex_gens85(m), sizeof m->tex);
+     memcpy(m->const_mask, g_ld_draw_mask, sizeof g_ld_draw_mask);
+     m->lo = g_ld_draw_const_lo; m->hi = g_ld_draw_const_hi; m->rel = g_ld_draw_const_rel;
+     m->units = g_ld_fp_units; m->alpha = g.fp_alpha_ref;
+@@ -16874,12 +17000,13 @@
+     u32 draw_hash = 0, check_units = 0;
+     int static_depth = 0;
+     if (cache) {
++        int key_matched = 0;
+         draw_key = ld_make_draw_key(masked_layout, packed_payload, vertex_pull, up);
+-        draw_hash = ld_draw_hash(&draw_key);
++        draw_hash = ld_draw_hash_ex(&draw_key, &key_matched);
+         const ld_draw_memo* m = &g_ld_draw_memo[draw_hash];
+-        if (m->meta.valid && m->k.fp == draw_key.fp && m->k.epoch == draw_key.epoch) {
++        if (m->meta.valid && (key_matched || (m->k.fp == draw_key.fp && m->k.epoch == draw_key.epoch))) {
+             const u8* bytes = guest_ptr(m->meta.fp_location, m->meta.fp_offset, m->meta.fp_size);
+-            ID3D12PipelineState* hit = ld_draw_restore(draw_hash, &draw_key, bytes);
++            ID3D12PipelineState* hit = ld_draw_restore_ex(draw_hash, &draw_key, bytes, key_matched);
+             if (hit) return hit;
+         }
+     }
+@@ -19679,6 +19806,33 @@
+ } g_vs_chunk[LD_VS_MAX_CHUNKS];
+ static u32 g_vs_chunks, g_vs_live_chunks, g_vs_chunk_cap, g_vs_cur;
+ static ld_vs_slab** g_vs_bucket;
++static inline int ld_vs_find_fast85(void)
++{
++    static int state;
++    if (!state) {
++        const char* value = getenv("LD_VSLAB_FIND_0185");
++        state = value && *value == '0' ? -1 : 1;
++    }
++    return state > 0;
++}
++
++/* Buckets group all positions with one signature. Cache a complete query,
++ * including negative lookups and grow, without reordering overlaps. All
++ * list mutations invalidate their stripe before a slab can be freed. */
++typedef struct {
++    u64 sig, version;
++    u32 lo, hi;
++    ld_vs_slab *match, *grow;
++    int any;
++} ld_vs_query85;
++static ld_vs_query85 g_vs_queries85[512];
++static u64 g_vs_versions85[1024];
++static inline void ld_vs_change85(u64 sig)
++{
++    const u32 stripe = (u32)(sig ^ (sig >> 32)) & 1023u;
++    if (!++g_vs_versions85[stripe]) memset(g_vs_queries85, 0, sizeof g_vs_queries85);
++}
++
+ static ld_vs_sigstate* g_vs_sig;
+ /* Remember only the way of an existing negative entry, not a slab or
+  * guest pointer. A collision, expiry or a newly resident mesh must fall
+@@ -20016,7 +20170,7 @@
+ {
+     ld_vs_slab** pp = &g_vs_bucket[(u32)(s->sig ^ (s->sig >> 32)) & (LD_VS_BUCKETS - 1u)];
+     while (*pp && *pp != s) pp = &(*pp)->next;
+-    if (*pp) *pp = s->next;
++    if (*pp) { ld_vs_change85(s->sig); *pp = s->next; }
+     ld_vs_place_free(s->size, s->stride, s->chunk, s->offset, g.fence_value + 1u);
+     g_vs_live_bytes -= (u64)s->size * s->stride;
+     g_vs_slabs--;
+@@ -20162,7 +20316,7 @@
+ 
+ /* The signature's block that holds [vmin, vmax], or NULL; then *grow is its block that starts nearest below vmin
+  * (the one to make larger). *any says whether the signature has a block at all. */
+-static ld_vs_slab* ld_vs_find(u64 sig, u32 vmin, u32 vmax, ld_vs_slab** grow, int* any)
++static ld_vs_slab* ld_vs_walk85(u64 sig, u32 vmin, u32 vmax, ld_vs_slab** grow, int* any)
+ {
+     *grow = NULL;
+     for (ld_vs_slab* s = g_vs_bucket[(u32)(sig ^ (sig >> 32)) & (LD_VS_BUCKETS - 1u)]; s; s = s->next) {
+@@ -20173,6 +20327,23 @@
+         if (!*grow || s->lo > (*grow)->lo) *grow = s;
+     }
+     return NULL;
++}
++
++static ld_vs_slab* ld_vs_find(u64 sig, u32 vmin, u32 vmax, ld_vs_slab** grow, int* any)
++{
++    if (!ld_vs_find_fast85()) return ld_vs_walk85(sig, vmin, vmax, grow, any);
++    const u32 hash = (u32)(sig ^ (sig >> 32));
++    const u64 version = g_vs_versions85[hash & 1023u];
++    const u32 pos = (vmin * 0x9e3779b1u) ^ (vmax * 0x85ebca77u);
++    ld_vs_query85* q = g_vs_queries85 + ((hash ^ (pos >> 16)) & 511u);
++    if (q->version != version || q->sig != sig || q->lo != vmin || q->hi != vmax || !version) {
++        int found = 0;
++        q->match = ld_vs_walk85(sig, vmin, vmax, &q->grow, &found);
++        q->sig = sig; q->version = version; q->lo = vmin; q->hi = vmax; q->any = found;
++    }
++    *grow = q->grow;
++    if (q->any) *any = 1;
++    return q->match;
+ }
+ 
+ /* A new, empty block. The signature's blocks that lie wholly inside it hand over what they know of their
+@@ -20204,6 +20375,7 @@
+         }
+         o = next;
+     }
++    ld_vs_change85(sig);
+     s->next = *head;
+     *head = s;
+     g_vs_slabs++;
+@@ -20850,7 +21022,8 @@
+     }
+     const u32 tag = multi ? ld_fetch_tag(layout) : 0;
+     const u32 active = layout->mask & 0xffffu;
+-    const u32 seen = fast ? ld_fetch_defaults_seen() : 0;
++    int seen_ready = 0;
++    u32 seen = 0;
+     for (u32 way = 0; way < (multi ? 32u : 1u); ++way) {
+         const u32 i = (g_fetch_current - way) & 31u;
+         if (tag != g_fetch_tags[i]) continue;
+@@ -20863,6 +21036,7 @@
+             e->seen3 != seen3 ||
+             memcmp(layout, &saved->layout, sizeof *layout)) continue;
+         if (fast) {
++            if (!seen_ready) { seen = ld_fetch_defaults_seen(); seen_ready = 1; }
+             if ((e->defaults_seen ^ seen) & active) continue;
+             u32 mask = active;
+             for (; mask; mask &= mask - 1u) {
+@@ -20876,9 +21050,9 @@
+              * public all-attribute plan before promoting this entry to L1. */
+             if (active != 0xffffu &&
+                 (e->defaults_seen != seen ||
+-                 memcmp(e->offsets, r + 0x1680/4, sizeof e->offsets) ||
+-                 memcmp(e->formats, r + 0x1740/4, sizeof e->formats) ||
+-                 memcmp(e->defaults, r + 0x1c00/4, sizeof e->defaults))) {
++                 !ld_key_equal(e->offsets, r + 0x1680/4, sizeof e->offsets) ||
++                 !ld_key_equal(e->formats, r + 0x1740/4, sizeof e->formats) ||
++                 !ld_key_equal(e->defaults, r + 0x1c00/4, sizeof e->defaults))) {
+                 rsx_vertex_fetch_plan_init(&e->clean, &g.rsx, layout, saved->guest_ptr, saved->guest_user);
+                 ld_fetch_snapshot(e, r, seen);
+             }
+@@ -24355,6 +24529,7 @@
+ static ld_tex_set84 g_ld_set_cache84[16][4];
+ static u32 g_ld_set_tag84[16][4], g_ld_set_next84[16];
+ static ld_tex_set84* g_ld_set_recent84;
++static u32 g_ld_set_miss_tag84, g_ld_set_miss_mask84;
+ 
+ static inline u32 ld_tex_mix84(u32 h, u32 w)
+ {
+@@ -24409,13 +24584,20 @@
+         g_ld_set_recent84 = NULL;
+     }
+     if (ld_set_words84(g_ld_set_recent84, mask, k)) return g_ld_set_recent84;
+-    const u32 tag = ld_set_hash84(mask, k->target, k->mrt, k->zslot) | 0x80000000u;
++    const u32 tag = (save && g_ld_set_miss_tag84 && g_ld_set_miss_mask84 == mask)
++        ? g_ld_set_miss_tag84
++        : (ld_set_hash84(mask, k->target, k->mrt, k->zslot) | 0x80000000u);
+     const u32 bucket = tag & 15u;
+     for (u32 i = 0; i < 4u; ++i) {
+         ld_tex_set84* s = &g_ld_set_cache84[bucket][i];
+         if (g_ld_set_tag84[bucket][i] == tag && ld_set_words84(s, mask, k)) return s;
+     }
+-    if (!save) return NULL;
++    if (!save) {
++        g_ld_set_miss_tag84 = tag;
++        g_ld_set_miss_mask84 = mask;
++        return NULL;
++    }
++    g_ld_set_miss_tag84 = 0;
+     const u32 next = g_ld_set_next84[bucket]++ & 3u;
+     g_ld_set_tag84[bucket][next] = tag;
+     ld_tex_set84* s = &g_ld_set_cache84[bucket][next];
+@@ -24453,6 +24635,7 @@
+     ld_unit_key k = ld_set_key(mask, target, mrt, zslot);
+     g_last_set.candidate = k;
+     g_last_set.seq = seq;
++    g_ld_set_miss_tag84 = 0;
+     ld_tex_set84* set = ld_set_select84(mask, &k, 0);
+     if (!set || (ld_tex_fast84() && (g.surface_key_index_failed || g_ld_light_units ||
+         (set->cube && !__atomic_load_n(&g_ww_fast_ready, __ATOMIC_ACQUIRE))))) return 0;
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -4616,6 +4616,35 @@
+     }
+     return g_spu_job_stat ? 0 : allowed;
+ }
++static int spu_micro_ext_0185(void)
++{
++    static SPU_TLS int mode;
++    if (!mode) {
++        const char* value = getenv("SPU_MICRO_EXT_0185");
++        mode = value && !strcmp(value, "0") ? 1 : 2;
++    }
++    return mode == 2;
++}
++
++static int spu_micro_register_0185(u128* g, uint32_t w)
++{
++    const unsigned t = w & 127u, a = (w >> 7) & 127u, b = (w >> 14) & 127u;
++    const int32_t imm7 = (int32_t)(w << 11) >> 25;
++    switch (w >> 21) {
++    case 0x3C0: g[t] = spu_ceq(g[a], g[b]); return 1; /* 0x78028288 is RR CEQ */
++    case 0x049: g[t] = spu_nor(g[a], g[b]); return 1;
++    case 0x079: g[t] = spu_rotmi(g[a], imm7); return 1;
++    case 0x07B: g[t] = spu_shli(g[a], imm7); return 1;
++    default: break;
++    }
++    const int32_t imm10 = (int32_t)(w << 8) >> 22;
++    switch (w >> 24) {
++    case 0x0C: g[t] = spu_sfi(g[a], imm10); return 1;
++    case 0x14: g[t] = spu_andi(g[a], imm10); return 1;
++    default: return 0;
++    }
++}
++
+ static int spu_smc_microstep(spu_context* ctx)
+ {
+     uint32_t pc = ctx->pc & SPU_LS_MASK & ~3u;
+@@ -4629,17 +4658,33 @@
+      * below runs them. */
+     const int ldst_fast = g_spu_ls_watch_n == 0 && g_spu_ls_probe == 0 &&
+                           g_spu_smc_watch == 0 && ctx->image_id != 2;
++    const int guarded = ctx->image_id == 364260230 &&
++        (pc - 0xA00u <= 0x50u || pc - 0x2888u <= 0x48u) &&
++        spu_micro_mode() == 1 && spu_micro_ext_0185() && ctx->steps &&
++        !g_spu_ls_rdiag && !g_spu_ls_wdiag && !ctx->irq_frame && !ctx->irq_saved &&
++        !(__atomic_load_n(&ctx->event_status, __ATOMIC_ACQUIRE) & ctx->event_mask);
+     int extended = 0;
++    uint32_t w;
+     for (int steps = 0; steps < 4096; steps++) {
+-        if (extended) {
++        if (extended || guarded) {
+             pc &= SPU_LS_MASK & ~3u;
+             ctx->pc = pc;
+             if (ctx->drain_ret_pc && pc == ctx->drain_ret_pc && pc != 0xA70u) return 1;
+             if (pc == 0xA70u || ctx->stop_request || ctx->int_enable ||
+-                !(ctx->status & SPU_STATUS_RUNNING) || spu_entry_possible(pc)) goto interpret_resume;
++                !(ctx->status & SPU_STATUS_RUNNING) ||
++                ((extended || steps) && spu_entry_possible(pc) &&
++                 (!guarded || spu_lifted_lookup(ctx, pc)))) goto interpret_resume;
+         }
+         if (ldst_fast && !extended) {
+             for (; steps < 4096; steps++, pc = (pc + 4) & SPU_LS_MASK) {
++                if (guarded && (pc == 0xA70u || ctx->stop_request || ctx->int_enable ||
++                    (ctx->drain_ret_pc && pc == ctx->drain_ret_pc) ||
++                    (steps && spu_entry_possible(pc) && spu_lifted_lookup(ctx, pc)))) {
++                    ctx->pc = pc;
++                    if (pc != 0xA70u && ctx->drain_ret_pc && pc == ctx->drain_ret_pc)
++                        return 1;
++                    goto interpret_resume;
++                }
+                 uint32_t wf;
+                 memcpy(&wf, ctx->ls + pc, 4);
+                 wf = SPU_BSWAP32(wf);
+@@ -4666,9 +4711,10 @@
+             }
+             if (steps >= 4096) break;
+         }
+-        uint32_t w = ((uint32_t)ctx->ls[pc] << 24) | ((uint32_t)ctx->ls[pc+1] << 16) |
++        w = ((uint32_t)ctx->ls[pc] << 24) | ((uint32_t)ctx->ls[pc+1] << 16) |
+                      ((uint32_t)ctx->ls[pc+2] << 8) | ctx->ls[pc+3];
+-        if (extended && spu_micro_register(ctx->gpr, w)) {
++        if (extended && (spu_micro_register(ctx->gpr, w) ||
++                         (guarded && spu_micro_register_0185(ctx->gpr, w)))) {
+             pc = (pc + 4u) & 0x3fffcu;
+             continue;
+         }
+@@ -4841,7 +4887,8 @@
+                 if (dma < 0) { pc = ctx->pc; goto interpret_resume; }
+             }
+             if (pc == 0x7990u && w == 0x0b618488u) goto interpret_tail;
+-            if (mode == 1 && spu_micro_register(ctx->gpr, w)) {
++            if (mode == 1 && (spu_micro_register(ctx->gpr, w) ||
++                (guarded && direct && spu_micro_register_0185(ctx->gpr, w)))) {
+                 extended = 1;
+                 pc = (pc + 4u) & 0x3fffcu;
+                 continue;
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -58,7 +58,24 @@
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+ #include <windows.h>   /* SwitchToThread */
+-static volatile long g_lockline = 0;
++static _Alignas(64) struct {
++    volatile long word;
++    uint8_t padding[64 - sizeof(long)];
++} g_lockline;
++_Static_assert(sizeof(g_lockline) == 64, "lock word must occupy its own cache line");
++
++static int s_lockline_fast_0185 = -1;
++
++static inline int spu_lockline_fast_0185(void)
++{
++    int fast = __atomic_load_n(&s_lockline_fast_0185, __ATOMIC_RELAXED);
++    if (__builtin_expect(fast < 0, 0)) {
++        const char* opt = getenv("SPU_LOCKLINE_FAST_0185");
++        fast = !(opt && opt[0] == '0' && opt[1] == '\0');
++        __atomic_store_n(&s_lockline_fast_0185, fast, __ATOMIC_RELAXED);
++    }
++    return fast;
++}
+ /* Test-and-test-and-set: spin on a plain read (no cache-line ping-pong) with a
+  * pause, and yield after a long wait. The bare exchange loop let GH3's four
+  * idle job-policy pollers saturate the line and delay every other SPU atomic
+@@ -74,19 +91,34 @@
+ {
+     static int s_sleep = -1;
+     unsigned spins = 0, rounds = 0;
+-    while (_InterlockedExchange(&g_lockline, 1)) {
+-        if (s_sleep < 0) { const char* e = getenv("SPU_LOCKLINE_SLEEP"); s_sleep = (e && e[0] == '1'); }
++    const int fast = spu_lockline_fast_0185();
++    while ((fast && __atomic_load_n(&g_lockline.word, __ATOMIC_RELAXED)) ||
++           _InterlockedExchange(&g_lockline.word, 1)) {
++        int sleep_enabled = __atomic_load_n(&s_sleep, __ATOMIC_RELAXED);
++        if (sleep_enabled < 0) {
++            const char* e = getenv("SPU_LOCKLINE_SLEEP");
++            sleep_enabled = (e && e[0] == '1');
++            __atomic_store_n(&s_sleep, sleep_enabled, __ATOMIC_RELAXED);
++        }
+         do {
+             _mm_pause();
+             if (++spins >= 4096) {
+                 spins = 0;
+-                if (rounds++ < 6 || !ps3_ab_on(PS3_AB_LOCKLINE, s_sleep)) SwitchToThread(); else Sleep(1);
++                if (rounds++ < 6 || !ps3_ab_on(PS3_AB_LOCKLINE, sleep_enabled)) SwitchToThread(); else Sleep(1);
+             }
+-        } while (g_lockline);
++        } while (__atomic_load_n(&g_lockline.word, __ATOMIC_RELAXED));
+     }
+     spu_lockline_seq_enter();
+ }
+-void spu_lockline_unlock(void) { spu_lockline_seq_leave(); _InterlockedExchange(&g_lockline, 0); }
++void spu_lockline_unlock(void)
++{
++    spu_lockline_seq_leave();
++    /* Publish the even sequence and all protected stores before releasing.
++     * Only the holder can clear the word. The next successful exchange has
++     * acquire semantics; another locked exchange on release buys no exclusion. */
++    if (spu_lockline_fast_0185()) __atomic_store_n(&g_lockline.word, 0, __ATOMIC_RELEASE);
++    else _InterlockedExchange(&g_lockline.word, 0);
++}
+ #elif defined(_WIN32)
+ /* Non-MSVC Windows keeps the plain spin, without a pthread dependency. */
+ #include <stdatomic.h>
+diff --git a/runtime/spu/spu_context.h b/runtime/spu/spu_context.h
+--- a/runtime/spu/spu_context.h
++++ b/runtime/spu/spu_context.h
+@@ -874,6 +874,8 @@
+ #if !defined(SPU_NO_LS_DIAG) || !SPU_NO_LS_DIAG
+     if (__builtin_expect(g_spu_ls_rdiag != 0, 0))
+         spu_ls_read_diag(ctx, lsa);
++#else
++    (void)ctx;
+ #endif
+     lsa &= SPU_LS_MASK & ~0xFu;
+     const uint8_t* p = &ls[lsa];
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -384,7 +384,6 @@
+             "SPU_H2LSRC",
+             "SPU_LLARWATCH",
+             "SPU_LOCKGUARD",
+-            "SPU_MFC_LOOKUP_CACHE",
+             "SPU_MFC_TRACE",
+             "SPU_OVL_DIAG",
+             "SPU_POISON_DMA_WATCH",
+@@ -409,6 +408,9 @@
+         };
+         uint64_t flags=MFC_READY80;
+         const char* opt=getenv("SPU_MFC_FASTPATH");
++        if (opt && !strcmp(opt,"0")) flags|=MFC_OLD80;
++        /* Only an explicit cache opt-out needs the legacy resolver. */
++        opt=getenv("SPU_MFC_LOOKUP_CACHE");
+         if (opt && !strcmp(opt,"0")) flags|=MFC_OLD80;
+         for (unsigned i=0;i<sizeof(names)/sizeof(names[0]);++i)
+             if (getenv(names[i])) flags|=1ull<<i;
+diff --git a/tests/build_gcm_0185.cmd b/tests/build_gcm_0185.cmd
+new file mode 100644
+--- /dev/null
++++ b/tests/build_gcm_0185.cmd
+@@ -0,0 +1,16 @@
++@echo off
++setlocal
++if "%~1"=="" exit /b 2
++set "GCM_OUT=%~f1"
++set "GCM_ROOT=%~dp0.."
++set "TMP=%GCM_OUT%"
++set "TEMP=%GCM_OUT%"
++pushd "%GCM_OUT%" || exit /b 1
++call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
++set "GCM_FLAGS=/nologo /std:c11 /O2 /W4 /WX /Gy /Gw /arch:AVX2 /D_CRT_SECURE_NO_WARNINGS"
++set GCM_INC=/I "%GCM_ROOT%\include" /I "%GCM_ROOT%\runtime" /I "%GCM_ROOT%\runtime\spu" /I "%GCM_ROOT%\runtime\ppu" /I "%GCM_ROOT%\libs\video" /I "%GCM_ROOT%\runtime\platform"
++clang-cl %GCM_FLAGS% %GCM_INC% "%~dp0test_gcm_0185.c" /Fetest_gcm_0185.exe /Fotest_gcm_0185.obj /link /OPT:REF || exit /b 1
++clang-cl %GCM_FLAGS% %GCM_INC% /DGCM_0185_FIFO_COMPAT /c "%~dp0test_gcm_0185.c" /Fogcm_0185_fifo_compat.obj || exit /b 1
++clang-cl %GCM_FLAGS% %GCM_INC% /c "%~dp0test_gcm_fifo_resync.c" /Fotest_gcm_fifo_resync.obj || exit /b 1
++clang-cl /nologo test_gcm_fifo_resync.obj gcm_0185_fifo_compat.obj /Fetest_gcm_fifo_resync.exe /link /OPT:REF
++exit /b %ERRORLEVEL%
+diff --git a/tests/build_spu_lockline_0185.cmd b/tests/build_spu_lockline_0185.cmd
+new file mode 100644
+--- /dev/null
++++ b/tests/build_spu_lockline_0185.cmd
+@@ -0,0 +1,14 @@
++@echo off
++setlocal
++if "%~1"=="" exit /b 2
++call "C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Auxiliary\Build\vcvars64.bat" >nul || exit /b 1
++set "ROOT=%~dp0.."
++set "OUT=%~f1"
++set "TEMP=%OUT%"
++set "TMP=%OUT%"
++cd /d "%OUT%" || exit /b 1
++set "CC=C:\Program Files\Microsoft Visual Studio\2022\Community\VC\Tools\Llvm\x64\bin\clang-cl.exe"
++set FLAGS=/nologo /TC /std:c11 /O2 /W4 /WX /D_CRT_SECURE_NO_WARNINGS /I "%ROOT%\runtime\spu" /I "%ROOT%\include" /I "%ROOT%\runtime\platform" /I "%ROOT%\runtime"
++"%CC%" %FLAGS% /c "%ROOT%\runtime\spu\spu_coherency.c" /Fospu_coherency.obj || exit /b 1
++"%CC%" %FLAGS% "%ROOT%\tests\test_spu_lockline_0185.c" /Fetest_spu_lockline_0185.exe /link /OPT:REF || exit /b 1
++"%CC%" %FLAGS% "%ROOT%\tests\test_ppu_stdcx_spu_putllc_race.c" /Fetest_ppu_stdcx_spu_putllc_race.exe /link /OPT:REF || exit /b 1
+diff --git a/tests/run_0185.py b/tests/run_0185.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_0185.py
+@@ -0,0 +1,143 @@
++"""0185 standalone correctness gates. No timing by default.
++Use an empty output directory in an x64 Visual Studio shell.
++"""
++from pathlib import Path
++import os
++import subprocess
++import sys
++import run_0184 as prior
++import run_0183 as base
++
++T = Path(__file__).resolve().parent
++SWITCHES = ('LD_WW_NOTE_FAST_0185', 'LD_PSO_TEX_SPLIT_0185', 'LD_VSLAB_FIND_0185')
++
++
++def generate(src):
++    text = prior.generate(src)
++    mark = 'static void warp70(void)'
++    assert text.count(mark) == 1
++    text = text.replace(mark, '#include "test_rsx_0185.h"\n#include "test_pso_warp_0185.h"\n' + mark)
++    mark = '    if (!strcmp(argv[1], "pso84"))'
++    assert text.count(mark) == 1
++    return text.replace(mark, '''    if (!strcmp(argv[1], "pso85")) { livery85(timing); return 0; }
++    if (!strcmp(argv[1], "slab85")) { slabs85(timing); return 0; }
++    if (!strcmp(argv[1], "note85")) { ww85(timing); return 0; }
++    if (!strcmp(argv[1], "warp-pso85")) { warp_pso85(); return 0; }
++''' + mark)
++
++
++def build(out, fx, env):
++    source = generate((fx / 'draw.c').read_text(encoding='utf8'))
++    (out / 'draw85.c').write_text(source, encoding='utf8', newline='\n')
++    src = (T/'test_ww_0178.c').read_text()
++    assert src.count('TILE78,0,0') == 1
++    src = src.replace('TILE78,0,0', 'TILE78,0,1')
++    mark = '    free(g.vb_mapped);'
++    assert src.count(mark) == 1
++    src = src.replace(mark, '''    CHECK151(g_ld_2d_write_gen == 2u*RUNS78 && g_ld_2d_done == 2u*RUNS78);
++    CHECK151(!ld_note_enabled85() || g_note_shared85 == 2u);
++''' + mark)
++    (out/'writers85.c').write_text(src, encoding='utf8', newline='\n')
++    inc = [base.V, base.E/'runtime/spu', T, fx/'fixtures'] + [base.E/n for n in
++        ('include', 'runtime', 'libs/input', '.', 'runtime/ppu', 'libs/video/rsx',
++         'libs/sys', 'libs', 'runtime/platform', 'libs/system', 'runtime/syscalls',
++         'libs/sync', 'runtime/spu/tests', 'libs/misc', 'runtime/memory')]
++    cc = base.shutil.which('clang-cl', path=env['PATH'])
++    flags = [cc, '/nologo', '/std:c11', '/O2', '/W4', '/WX', '/Gy', '/Gw',
++             '/D_CRT_SECURE_NO_WARNINGS=', '/arch:AVX2', *('/I'+str(p) for p in inc)]
++    link = [*('rsx_'+k+'.obj' for k in ('dispatch', 'vertex_compact', 'vp_decompiler',
++            'fp_decompiler', 'texture_layout')), 'd3d12.lib', 'dxgi.lib', 'd3dcompiler.lib',
++            'dxguid.lib', 'user32.lib', 'ole32.lib', 'synchronization.lib', 'uuid.lib',
++            'advapi32.lib', 'gdi32.lib', 'shlwapi.lib', 'winmm.lib', 'psapi.lib',
++            'ws2_32.lib', 'dbghelp.lib', '/link', '/opt:ref', '/incremental:no']
++    for src, objs in [('draw85', [fx/'idle.obj', fx/'fixtures/put.obj', fx/'fixtures/sample.obj']),
++                      ('writers85', [])]:
++        subprocess.run([*flags, src+'.c', *objs, '/Fe:'+src+'.exe', *link], cwd=out,
++                       env=env, check=True, timeout=140)
++
++
++def check(out, env):
++    def invoke(exe, args, label, opts):
++        cmd = [out / (exe+'.exe'), *args]
++        p = subprocess.run(cmd, cwd=out, env={**env, **opts}, stdout=subprocess.PIPE,
++                           stderr=subprocess.STDOUT, timeout=65)
++        (out/(label+'.log')).write_bytes(p.stdout)
++        log = p.stdout.decode(errors='replace')
++        assert p.returncode == 0, (label, p.returncode, log[-600:])
++        print(label, log.strip().splitlines()[-1], flush=True)
++        return log
++    for flag in ('0','1'):
++        opts = dict.fromkeys(SWITCHES, flag)
++        for mode in ('pso85', 'slab85', 'note85'):
++            invoke('draw85', [mode], mode+'-'+flag, opts)
++        s = invoke('writers85', [], 'writers85-'+flag, opts)
++        assert 'writes=48000 missed=0 stale=0 torn=0' in s
++    import re
++    reference = {}
++    for mask in range(8):
++        opts = {n:str((mask >> i)&1) for i,n in enumerate(SWITCHES)}
++        for mode in ('warp-pso85','W'):
++            tag = 'warp85-'+mode+'-'+str(mask)
++            s = invoke('draw85', [mode], tag, opts)
++            assert 'WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0' in s
++            assert 'PIXEL_DIFFS=0' in s
++            fnv = re.findall('fnv=([0-9a-f]+)',s)
++            assert fnv and fnv == reference.setdefault(mode,fnv)
++    for flag in ('0', '1'):
++        s = invoke('draw85', ['warp-pso85'], 'warp-static85-'+flag,
++                   dict(LD_FP_DYN_B6='0', LD_PSO_TEX_SPLIT_0185=flag))
++        assert 'WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0' in s
++        assert 'PIXEL_DIFFS=0' in s
++        fnv = re.findall('fnv=([0-9a-f]+)', s)
++        assert fnv and fnv == reference.setdefault('static', fnv)
++    print('WARP 0185 PASS', reference)
++
++
++def main():
++    import argparse
++    parser = argparse.ArgumentParser()
++    parser.add_argument('out', type=Path)
++    parser.add_argument('--baseline', type=Path, help='clean 0184 engine for negative tests')
++    parser.add_argument('--registration', type=Path, help='optional generated SPU registration source')
++    parser.add_argument('--fixtures', type=Path, help='existing run_0175 --build-only directory')
++    args = parser.parse_args()
++    out = args.out.resolve()
++    out.mkdir(exist_ok=True)
++    if any(out.iterdir()):
++        parser.error('output directory must be empty')
++    env = {k:v for k,v in os.environ.items() if not k.startswith(
++        ('LD_', 'SPU_', 'GT6_', 'GCM_', 'RSX_', 'LLVM_PROFILE', 'PIXELS151'))}
++    env.update(TMP=str(out), TEMP=str(out), TMPDIR=str(out), LD_WW_SUB='3',
++               LD_GPU_VERTEX_PULL='1', LD_VTX_SLAB='1', LD_NO_PSO_LIBRARY='1')
++
++    def call(cmd, wd=out, **extra):
++        subprocess.run(cmd, cwd=wd, check=True, timeout=260, env={**env, **extra})
++
++    python = [sys.executable, '-B']
++    baseline = ['--baseline', args.baseline.resolve()] if args.baseline else []
++    registration = ['--registration', args.registration.resolve()] if args.registration else []
++    call([*python, T/'run_mfc_micro_0185.py', out/'mfc', *baseline, *registration])
++    for kind in ('gcm', 'spu_lockline'):
++        wd = out/kind
++        wd.mkdir()
++        call(['cmd.exe', '/d', '/c', T/('build_'+kind+'_0185.cmd'), wd])
++        if kind == 'gcm':
++            call([wd/'test_gcm_0185.exe'], wd)
++            call([wd/'test_gcm_fifo_resync.exe'], wd)
++        else:
++            for flag in ('0', '1'):
++                opts = dict(SPU_LOCKLINE_FAST_0185=flag)
++                call([wd/'test_spu_lockline_0185.exe'], wd, **opts)
++                call([wd/'test_ppu_stdcx_spu_putllc_race.exe'], wd, **opts)
++    if args.fixtures:
++        fx = args.fixtures.resolve()
++    else:
++        fx = out/'fixtures'
++        call([*python, T/'run_0175.py', fx, '--build-only'])
++    base.build(out, fx, env)
++    build(out, fx, env)
++    check(out, env)
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/run_mfc_micro_0185.py b/tests/run_mfc_micro_0185.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_mfc_micro_0185.py
+@@ -0,0 +1,122 @@
++"""Build and run standalone E1/E2a parity. Optional baseline and ABBA cycles."""
++import argparse
++import os
++from pathlib import Path
++import shutil
++import subprocess
++
++TESTS = Path(__file__).resolve().parent
++ROOT = TESTS.parent
++VS = Path(r"C:\Program Files\Microsoft Visual Studio\2022\Community\VC")
++CC = VS / "Tools/Llvm/x64/bin/clang-cl.exe"
++
++
++def run(work, name, command, env, expect=0):
++    result = subprocess.run(command, cwd=work, env=env, timeout=45,
++                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++    (work / (name + ".log")).write_bytes(result.stdout)
++    output = result.stdout.decode(errors="replace")
++    print(output, end="")
++    if result.returncode != expect:
++        raise RuntimeError(f"{name}: expected {expect}, received {result.returncode}")
++
++
++def extract_windows(source, work):
++    # Only consume the caller-supplied registration text, never ship its bytes.
++    import re
++    text = source.read_text(encoding='utf8')
++    body, = re.findall(r'\bcode_load\[\d+\]\s*=\s*\{([^}]+)\}', text)
++    data = bytes(int(v, 16) for v in re.findall(r'0x([0-9a-fA-F]{1,2})\b', body))
++    result = ''
++    for name, address, pc, word in (('a', 0xa00, 0xa40, 0x04000283),
++                                    ('b', 0x2880, 0x28bc, 0x78028288)):
++        raw = data[address-0xa00:address-0xa00+100]
++        if len(raw) != 100 or raw[pc-address:pc-address+4] != word.to_bytes(4, 'big'):
++            raise ValueError('unexpected microstep input window')
++        values = ','.join(hex(v) for v in raw)
++        result += f'static const uint8_t window_{name}_0185[] = {{{values}}};\n'
++    (work / 'sysrv_0185.inc').write_text(result, encoding='ascii', newline='\n')
++
++
++def build(work, env, source_root, registration):
++    work.mkdir(exist_ok=True)
++    if registration:
++        extract_windows(registration, work)
++    spu = source_root / "runtime/spu"
++    src = (spu / "spu_channels.c").read_text(encoding="utf8")
++    mark = "static MFC_NI80 mfc_engine* mfc_claim81(spu_context* ctx)\n{"
++    assert src.count(mark) == 1
++    src = src.replace(mark, mark + "\n    ++mfc_claims_0185;")
++    mark = "        uint32_t result = spu_interp_run_until(ctx, pc, return_pc);"
++    assert src.count(mark) == 1
++    src = src.replace(mark, "        ++interp_entries_0185;\n" + mark)
++    (work / "spu_channels.c").write_text(src, encoding="utf8")
++    shutil.copyfile(spu / "spu_dma.h", work / "spu_dma.h")
++    includes = [work, spu, source_root / "include", source_root / "runtime",
++                source_root / "runtime/platform", source_root / "libs", TESTS]
++    flags = ["/nologo", "/std:c11", "/O2", "/W4", "/WX", "/Gy", "/Gw",
++             "/arch:AVX2", "/D_CRT_SECURE_NO_WARNINGS", *["/I" + str(p) for p in includes]]
++    command = subprocess.list2cmdline([str(CC), *flags])
++    source = subprocess.list2cmdline([str(spu / "spu_channels.c")])
++    fixture = subprocess.list2cmdline([str(TESTS / "test_mfc_micro_0185.c")])
++    names = ("spu_drain", "spu_lockstep", "spurs_policy", "spurs_job",
++             "spu_tsp_weak", "spurs_policy_blob_weak", "spu_workload")
++    support = subprocess.list2cmdline([str(spu / (name + ".c")) for name in names])
++    objects = " ".join(name + ".obj" for name in names)
++    script = work / "build.cmd"
++    script.write_text(
++        f'@echo off\ncall "{VS / "Auxiliary/Build/vcvars64.bat"}" >nul || exit /b 1\n'
++        f'{command} /c {source} /Fostrict.obj || exit /b 1\n'
++        f'{command} /clang:-Wno-misleading-indentation /clang:-Wno-unused-but-set-variable '
++        f'/c {support} || exit /b 1\n'
++        f'{command} {fixture} {objects} /Fetest_mfc_micro_0185.exe synchronization.lib '
++        '/link /OPT:REF /INCREMENTAL:NO || exit /b 1\n', encoding="ascii")
++    run(work, "build", ["cmd", "/d", "/c", str(script)], env)
++    return work / "test_mfc_micro_0185.exe"
++
++
++def main():
++    p = argparse.ArgumentParser()
++    p.add_argument("out", type=Path)
++    p.add_argument("--baseline", type=Path)
++    p.add_argument("--bench", action="store_true")
++    p.add_argument("--reuse", action="store_true")
++    p.add_argument("--registration", type=Path, help="optional generated SPU registration source")
++    p.add_argument("--production-env", type=Path)
++    args = p.parse_args()
++    out = args.out.resolve()
++    out.mkdir(exist_ok=True)
++    env = {k: v for k, v in os.environ.items()
++           if not k.startswith(("SPU_", "YDKJ_", "LBP_", "SAKA_", "GH3_"))}
++    env.update(TMP=str(out), TEMP=str(out), SPU_MFC_LOOKUP_CACHE="1")
++    if args.production_env:
++        env.update(dict(line.rstrip("\r\n").split("=", 1)
++                        for line in args.production_env.read_text().splitlines() if line))
++    after = out / "after" / "test_mfc_micro_0185.exe"
++    before = None
++    if not args.reuse:
++        after = build(after.parent, env, ROOT, args.registration)
++    if args.baseline:
++        before = out / "before" / after.name
++        if not args.reuse:
++            before = build(before.parent, env, args.baseline.resolve(), args.registration)
++    if args.bench:
++        if before is None:
++            p.error("--bench requires --baseline")
++        for kind in ("mfc", "micro"):
++            for i, binary in enumerate((before, after, after, before)):
++                expected = int(binary == after)
++                run(out, f"bench-{kind}-{i}", [binary, kind, str(expected), "--bench"], env)
++        return
++    if before:
++        for kind in ("mfc", "micro"):
++            run(out, "before-fail-" + kind, [before, kind, "1"], env, expect=1)
++    for kind in ("mfc", "micro"):
++        run(out, "after-" + kind, [after, kind, "1"], env)
++    for key in ("SPU_MFC_LOOKUP_CACHE", "SPU_MFC_FASTPATH"):
++        run(out, "rollback-" + key, [after, "mfc", "0"], {**env, key: "0"})
++    run(out, "rollback-micro", [after, "micro", "0"], {**env, "SPU_MICRO_EXT_0185": "0"})
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_gcm_0185.c b/tests/test_gcm_0185.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_gcm_0185.c
+@@ -0,0 +1,271 @@
++#include "../libs/video/rsx_live_draw.h"
++int rsx_live_draw_is_gpu_depth_ex(u32 a0,u32 a1,u32 a2,u32 a3,u32 a4,u32 a5,u32 a6)
++{ (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;return 0; }
++
++int rsx_live_draw_depth_resolve_blit(u32 a0,u32 a1,u32 a2,u32 a3,u32 a4,u32 a5,u32 a6,u32 a7,u32 a8,u32 a9,u32 a10,u32 a11)
++{ (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8;(void)a9;(void)a10;(void)a11;return 0; }
++
++int rsx_live_draw_resolve_blit_ex(u32 a0,u32 a1,u32 a2,u32 a3,u32 a4,u32 a5,u32 a6,u32 a7,u32 a8,u32 a9,u32 a10,u32 a11,u32 a12)
++{ (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8;(void)a9;(void)a10;(void)a11;(void)a12;return 0; }
++
++int rsx_live_draw_blit_ex(u32 a0,u32 a1,u32 a2,u32 a3,u32 a4,u32 a5,u32 a6,u32 a7,u32 a8)
++{ (void)a0;(void)a1;(void)a2;(void)a3;(void)a4;(void)a5;(void)a6;(void)a7;(void)a8;return 0; }
++
++void rsx_live_draw_set_display_buffer(u32 id, u32 l, u32 o, u32 p, u32 w, u32 h)
++{ (void)id; (void)l; (void)o; (void)p; (void)w; (void)h; }
++unsigned long long g_rsx_run_stat[6];
++
++#ifndef GCM_0185_FIFO_COMPAT
++#include "../libs/video/cellGcmSys.c"
++#include <inttypes.h>
++
++enum { WRITERS = 6, WRITES = 8192, IO_EA = 0x100000, IO_BASE = 0x2000 };
++static u8 guest[0x200000], original[4096], expected[4096];
++static uint64_t reservation_bits[256];
++static unsigned reserve_calls, reserve_writes, lock_calls, watch_calls, ppu_breaks;
++static unsigned spans, span_size, raw_calls;
++
++uint8_t* vm_base = guest;
++uint32_t ppu_vm_size = sizeof guest;
++int g_resv_store_active;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_resv_break_store(uint64_t ea) { (void)ea; ++ppu_breaks; }
++void ps3_ww_report_inline(uint32_t ea, uint64_t value, int width)
++{ (void)ea; (void)value; (void)width; ++watch_calls; }
++int spu_coh_is_reserved(uint32_t ea) { ++reserve_calls; return spu_coh_line_reserved(ea); }
++void spu_coh_notify_write(uint32_t ea)
++{
++    ++reserve_writes;
++    const u32 line = ea >> 7;
++    reservation_bits[line >> 6] &= ~(UINT64_C(1) << (line & 63));
++}
++static volatile LONG test_line_lock;
++void spu_lockline_lock(void)
++{
++    ++lock_calls;
++    while (InterlockedExchange(&test_line_lock, 1)) YieldProcessor();
++}
++void spu_lockline_unlock(void) { InterlockedExchange(&test_line_lock, 0); }
++void rsx_ww_note_write(u32 ea, u32 bytes) { (void)ea; ++spans; span_size += bytes; }
++void rsx_live_draw_method(u32 method, u32 arg) { (void)method; (void)arg; ++raw_calls; }
++
++ps3_guest_caller_fn g_ps3_guest_caller;
++volatile unsigned g_ps3_ab_mask, g_ps3_ab_on_bits;
++PPU_THREAD_LOCAL ppu_context* g_active_ctx;
++u32 g_rsx_last_reference;
++void (*g_spu_put_hook)(uint32_t ea, uint32_t size);
++void ppu_dump_bctrl_ring(uint32_t n, const char* why) { (void)n; (void)why; }
++void ppu_dump_guest_stack(ppu_context* c, const char* why) { (void)c; (void)why; }
++void rsx_state_init(rsx_state* state) { (void)state; }
++
++static u32 g_seen_m[64], g_seen_v[64], g_seen_n;
++int rsx_process_method(rsx_state* state, u32 method, u32 data)
++{
++    (void)state;
++    if (method == 0x0050u) g_rsx_last_reference = data;
++    if (g_seen_n < 64u) {
++        g_seen_m[g_seen_n] = method;
++        g_seen_v[g_seen_n] = data;
++        g_seen_n++;
++    }
++    return 0;
++}
++int rsx_process_vp_run(rsx_state* state, u32 method, const u8* src, u32 count)
++{ (void)state; (void)method; (void)src; (void)count; return 0; }
++int rsx_draw_engine_enabled(void) { return 0; }
++rsx_backend* rsx_get_backend(void) { return NULL; }
++void rsx_draw_engine_method(u32 method, u32 arg) { (void)method; (void)arg; }
++void rsx_draw_engine_note_flip(u32 buffer_id) { (void)buffer_id; }
++void rsx_draw_engine_set_display_buffer(u32 id, u32 location, u32 offset, u32 pitch, u32 width, u32 height)
++{ (void)id; (void)location; (void)offset; (void)pitch; (void)width; (void)height; }
++void rsx_draw_engine_guest_read(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++void rsx_draw_engine_guest_wrote(u32 l, u32 o, u32 p, u32 w, u32 h) { (void)l; (void)o; (void)p; (void)w; (void)h; }
++int rsx_live_draw_enabled(void) { return 0; }
++int rsx_live_draw_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 w, u32 h)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)w; (void)h; return 0; }
++void rsx_live_draw_note_resolve(u32 a, u32 b, u32 c, u32 d) { (void)a; (void)b; (void)c; (void)d; }
++int rsx_live_draw_resolve_blit(u32 a, u32 b, u32 c, u32 d, u32 e, u32 f, u32 g, u32 h,
++                               u32 i, u32 j, u32 k, u32 l)
++{ (void)a; (void)b; (void)c; (void)d; (void)e; (void)f; (void)g; (void)h; (void)i; (void)j; (void)k; (void)l; return 0; }
++
++static u32 g_lv2_user_args[16], g_lv2_user_n;
++void rsx_raise_user_cmd(uint32_t arg)
++{
++    if (g_lv2_user_n < 16u) g_lv2_user_args[g_lv2_user_n++] = arg;
++}
++
++
++#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line=%d %s\n", __LINE__, #expr); exit(1); } } while (0)
++
++static void pipeline(u32 dst, unsigned words, unsigned pitch, unsigned width, int fast, u32 raw)
++{
++    s_gcm2d.dst_offset = dst;
++    s_gcm2d.pitch = pitch << 16;
++    s_gcm2d.color_fmt = 6;
++    s_gcm2d.size_in = s_gcm2d.size_out = width;
++    s_gcm2d.inl_idx = 0;
++    atomic_store_explicit(&s_inline_fast_0185, fast, memory_order_relaxed);
++    gcm_inline_color_run(0x100, words, raw, 4, 0);
++    CHECK(s_gcm2d.inl_idx == words);
++}
++
++static void reserve(u32 ea)
++{
++    const u32 line = ea >> 7;
++    reservation_bits[line >> 6] |= UINT64_C(1) << (line & 63);
++}
++
++static void inline_checks(void)
++{
++    static const u32 destinations[] = {0x500, 0x104, 0x80, 0x584, 0x501};
++    for (unsigned i = 0; i < sizeof original; ++i)
++        original[i] = (u8)((i >> 3) ^ (i * 57u));
++    memcpy(guest, original, sizeof original);
++    pipeline(0x500, 8, 32, 8, 0, 0);
++    for (unsigned i = 0; i < _countof(destinations); ++i) {
++        spans = span_size = 0;
++        memcpy(guest, original, sizeof original);
++        pipeline(destinations[i], 72, 144, 32, 0, 0);
++        CHECK(spans == 3 && span_size == 288);
++        memcpy(expected, guest, sizeof expected);
++        spans = span_size = lock_calls = 0;
++        memcpy(guest, original, sizeof original);
++        pipeline(destinations[i], 72, 144, 32, 1, 0);
++        CHECK(!memcmp(expected, guest, sizeof expected));
++        CHECK(spans == 3 && span_size == 288);
++        if (i == 0 || i == 3) CHECK(lock_calls == 3);
++        if (i == 1 || i == 4) CHECK(lock_calls <= 2);
++    }
++    g_spu_coh_bits = (const unsigned char*)reservation_bits;
++    reserve(0x500);
++    reserve(0x580);
++    lock_calls = reserve_calls = reserve_writes = 0;
++    pipeline(0x500, 48, 192, 48, 1, 0);
++    CHECK(lock_calls == 1 && reserve_calls == 2 && reserve_writes == 2);
++    CHECK(!spu_coh_line_reserved(0x500) && !spu_coh_line_reserved(0x580));
++    g_ww_lo = 0x500;
++    g_ww_hi = 0x504;
++    g_resv_store_active = 1;
++    lock_calls = 0;
++    pipeline(0x500, 8, 32, 8, 1, 0);
++    CHECK(watch_calls == 1 && ppu_breaks == 8 && !lock_calls);
++    g_ww_lo = g_ww_hi = 0;
++    g_resv_store_active = 0;
++    pipeline(0x500, 8, 32, 8, 1, 0x400);
++    CHECK(raw_calls == 8 && !lock_calls);
++    g_spu_coh_bits = NULL;
++    puts("GCM_INLINE_0185 ALIAS=PASS ENDIAN=PASS RESERVATIONS=PASS WATCH=PASS RAW=PASS");
++}
++
++static atomic_uint turn, done, bulk_done, launch, bad;
++static ULONG64 cycles[WRITERS];
++static unsigned run_bench, samples = WRITES;
++
++static DWORD WINAPI writer(LPVOID opaque)
++{
++    const unsigned id = (unsigned)(uintptr_t)opaque;
++    for (unsigned pass = 0; pass < (run_bench ? 8u : 1u); ++pass) {
++        while (atomic_load_explicit(&launch, memory_order_acquire) <= pass) Sleep(0);
++        ULONG64 start = 0, end;
++        if (run_bench) CHECK(QueryThreadCycleTime(GetCurrentThread(), &start));
++        for (unsigned i = 0; i < samples; ++i)
++            gcm_note_spu_put(IO_EA + 0x1000u + (id << 9) + ((i & 15u) << 4), 4);
++        if (run_bench) {
++            CHECK(QueryThreadCycleTime(GetCurrentThread(), &end));
++            cycles[id] = end - start;
++        } else {
++            atomic_fetch_add_explicit(&bulk_done, 1, memory_order_release);
++            while (atomic_load_explicit(&bulk_done, memory_order_acquire) != WRITERS) Sleep(0);
++            while (atomic_load_explicit(&turn, memory_order_acquire) != id) Sleep(0);
++            gcm_note_spu_put(IO_EA + 4u + id * 4u, 4);
++            atomic_fetch_add_explicit(&turn, 1, memory_order_release);
++        }
++        atomic_fetch_add_explicit(&done, 1, memory_order_release);
++    }
++    return 0;
++}
++
++static void put_checks(int benchmark)
++{
++    static const unsigned order[] = {0, 1, 1, 0, 0, 1, 1, 0};
++    HANDLE workers[WRITERS];
++    run_bench = benchmark != 0;
++    if (benchmark) samples = 120000;
++    s_io_mappings[0].ea = IO_EA;
++    s_io_mappings[0].io = IO_BASE;
++    s_io_mappings[0].size = 0x10000;
++    s_io_mappings[0].active = 1;
++    s_ea_page_slot[IO_EA >> 20] = 1;
++    for (unsigned i = 0; i < WRITERS; ++i) {
++        workers[i] = CreateThread(NULL, 0, writer, (LPVOID)(uintptr_t)i, 0, NULL);
++        CHECK(workers[i]);
++    }
++    for (unsigned pass = 0; pass < (benchmark ? _countof(order) : 1u); ++pass) {
++        gcm_forget_spu_blocks();
++        const u64 tickets_before = atomic_load_explicit(&s_put_ticket, memory_order_relaxed);
++        atomic_store_explicit(&s_spu_put_fast_0185, benchmark ? (int)order[pass] : 1, memory_order_relaxed);
++        atomic_store_explicit(&done, 0, memory_order_relaxed);
++        atomic_store_explicit(&launch, pass + 1, memory_order_release);
++        while (atomic_load_explicit(&done, memory_order_acquire) != WRITERS) {
++            if (benchmark) Sleep(0);
++            else {
++                const u32 found = gcm_spu_block_for_put(IO_BASE + 0x1000u + 4u);
++                if (found != UINT32_MAX && found != IO_BASE + 0x1000u)
++                    atomic_fetch_add_explicit(&bad, 1, memory_order_relaxed);
++            }
++        }
++        if (benchmark) {
++            ULONG64 total = 0;
++            for (unsigned i = 0; i < WRITERS; ++i) total += cycles[i];
++            const u64 issued = atomic_load_explicit(&s_put_ticket, memory_order_relaxed) - tickets_before;
++            CHECK(issued == (order[pass] ? (u64)samples * WRITERS : 0));
++            printf("GCM_PUT_0185 PASS=%u FAST=%u WRITERS=%u PUTS=%u TICKETS=%" PRIu64 " CYCLES=%" PRIu64 "\n",
++                   pass, order[pass], WRITERS, samples * WRITERS, (uint64_t)issued, (uint64_t)total);
++        }
++    }
++    CHECK(WaitForMultipleObjects(WRITERS, workers, TRUE, 10000) == WAIT_OBJECT_0);
++    for (unsigned i = 0; i < WRITERS; ++i) CloseHandle(workers[i]);
++    if (!benchmark) {
++        CHECK(!atomic_load_explicit(&bad, memory_order_relaxed));
++        CHECK(gcm_spu_block_for_put(IO_BASE + 4u + WRITERS * 4u) == IO_BASE + 4u);
++        gcm_forget_spu_blocks();
++        CHECK(gcm_spu_block_for_put(IO_BASE + 4u + WRITERS * 4u) == UINT32_MAX);
++        /* Fill and wrap twice without a reader. The producer must help drain. */
++        const unsigned spill_writes = 2u * GCM_PUT_RING_SIZE + 2u;
++        for (unsigned i = 0; i < spill_writes; ++i)
++            gcm_note_spu_put(IO_EA + 0x80u + i * 4u, 4u);
++        CHECK(gcm_spu_block_for_put(IO_BASE + 0x80u + spill_writes * 4u) ==
++              IO_BASE + 0x80u);
++        printf("GCM_PUT_0185 WRITERS=%u WRITES=%u TORN=0 MISSED=0 CROSS_WRITER_COALESCE=PASS RESET=PASS SPILL=PASS\n",
++               WRITERS, WRITERS * (samples + 1) + spill_writes);
++    }
++}
++
++static void inline_bench(void)
++{
++    static const int order[] = {0, 1, 1, 0, 0, 1, 1, 0};
++    memcpy(guest, original, sizeof original);
++    pipeline(0x500, 8, 32, 8, 0, 0);
++    for (unsigned pass = 0; pass < _countof(order); ++pass) {
++        ULONG64 start, end;
++        reserve_calls = lock_calls = 0;
++        CHECK(QueryThreadCycleTime(GetCurrentThread(), &start));
++        for (unsigned n = 0; n < 240000; ++n) pipeline(0x500, 48, 192, 48, order[pass], 0);
++        CHECK(QueryThreadCycleTime(GetCurrentThread(), &end));
++        const unsigned line_checks = order[pass] ? reserve_calls : 11520000;
++        CHECK(order[pass] ? lock_calls == 240000 && reserve_calls == 480000 : lock_calls == 0);
++        printf("GCM_INLINE_0185 PASS=%u FAST=%d PACKETS=240000 WORDS=11520000 LOCKS=%u LINE_CHECKS=%u CYCLES=%" PRIu64 "\n",
++               pass, order[pass], lock_calls, line_checks, (uint64_t)(end - start));
++    }
++}
++
++int main(int argc, char** argv)
++{
++    if (argc == 1) { inline_checks(); put_checks(0); }
++    else if (argc == 2 && !strcmp(argv[1], "--bench-put")) put_checks(1);
++    else if (argc == 2 && !strcmp(argv[1], "--bench-inline")) inline_bench();
++    else return 2;
++    return 0;
++}
++
++#endif
+diff --git a/tests/test_mfc_micro_0185.c b/tests/test_mfc_micro_0185.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_mfc_micro_0185.c
+@@ -0,0 +1,228 @@
++/* Gate E1 and E2a against actual channel and SPU interpreter code. */
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++static unsigned mfc_claims_0185;
++static unsigned interp_entries_0185;
++static uint8_t guest_0185[1u << 20];
++uint8_t* vm_base = guest_0185;
++uint32_t ppu_vm_size = sizeof guest_0185;
++#include "spu_channels.c"
++#include "spu_coherency.c"
++#include "spu_vm_pagemap.c"
++#define spu_trace_pc interp_trace_0185
++#include "spu_interp.c"
++#undef spu_trace_pc
++
++volatile unsigned g_ps3_ab_mask, g_ps3_ab_gen, g_ps3_ab_on_bits;
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span;
++uint32_t g_barrier_sync_watch, g_ydkj_real_taskset_ea, g_ydkj_real_taskid, g_ydkj_real_spurs_ea;
++unsigned long long ps3_ms_now(void) { return GetTickCount64(); }
++int ps3_mmapper_page_fault(uint32_t ea, int wr) { (void)ea; (void)wr; abort(); }
++void ppu_resv_break_line(uint32_t ea) { (void)ea; }
++uint32_t cellGcm_ea_to_io(uint32_t ea) { (void)ea; return UINT32_MAX; }
++uint32_t cellGcm_flip_request_count(void) { return 0; }
++void spurs_ef_set_from_spu(uint32_t ea, uint16_t bits) { (void)ea; (void)bits; abort(); }
++void ydkj_wake_all_event_flags(void) { abort(); }
++uint64_t spurs_pm_build_context(uint8_t* p, uint32_t a, uint32_t b, uint32_t c, uint32_t d)
++{ (void)p; (void)a; (void)b; (void)c; (void)d; abort(); }
++
++#define MUST74(x) do { if (!(x)) { fprintf(stderr, "FAIL line=%d %s\n", __LINE__, #x); exit(3); } } while (0)
++static spu_context mfc_ctx_0185;
++
++static void transfer_0185(spu_context* c, unsigned op, unsigned ls)
++{
++    spu_wrch(c, MFC_LSA, spu_make_preferred_u32(ls));
++    spu_wrch(c, MFC_EAH, spu_make_preferred_u32(0));
++    spu_wrch(c, MFC_EAL, spu_make_preferred_u32(0x20000));
++    spu_wrch(c, MFC_Size, spu_make_preferred_u32(128));
++    spu_wrch(c, MFC_TagID, spu_make_preferred_u32(1));
++    spu_wrch(c, MFC_Cmd, spu_make_preferred_u32(op));
++}
++static void mfc_work_0185(spu_context* c, unsigned count)
++{
++    for (unsigned i = 0; i < count; ++i) {
++        transfer_0185(c, MFC_PUT_CMD, 0x6000);
++        transfer_0185(c, MFC_GET_CMD, 0x7000);
++    }
++}
++static int mfc_0185(int ready, int bench)
++{
++    spu_context* c = &mfc_ctx_0185;
++    spu_context_init(c, 0);
++    c->spu_id = 1;
++    memset(c->ls + 0x6000, 0x53, 128);
++    mfc_work_0185(c, 1);
++    mfc_claims_0185 = 0;
++    const unsigned count = bench ? 50000 : 1024;
++    ULONG64 start = 0, end = 0;
++    if (bench) MUST74(QueryThreadCycleTime(GetCurrentThread(), &start));
++    mfc_work_0185(c, count);
++    if (bench) MUST74(QueryThreadCycleTime(GetCurrentThread(), &end));
++    MUST74(!memcmp(c->ls + 0x6000, c->ls + 0x7000, 128));
++    MUST74(!memcmp(c->ls + 0x6000, vm_base + 0x20000, 128));
++    const int observed = mfc_flags80() == MFC_READY80;
++    printf("E1 READY=%d CLAIMS=%u DMA=%u WRCH=%u BYTES=%u",
++           observed, mfc_claims_0185, count * 2, count * 12, count * 256);
++    if (bench) printf(" CYCLES=%llu", (unsigned long long)(end - start));
++    puts("");
++    spu_mfc_release(c);
++    return observed != ready || (mfc_claims_0185 == 0) != ready;
++}
++
++static void put_0185(spu_context* c, unsigned at, unsigned word)
++{
++    word = SPU_BSWAP32(word);
++    memcpy(c->ls + at, &word, 4);
++}
++static void lifted_0185(spu_context* c) { (void)c; abort(); }
++enum { IMAGE_0185 = 364260230 };
++static spu_context micro_a_0185, micro_b_0185;
++#if __has_include("sysrv_0185.inc")
++#include "sysrv_0185.inc" /* Private extraction from the generated code_load array. */
++#define HAVE_SYSRV_0185 1
++#else
++#define HAVE_SYSRV_0185 0
++#endif
++static void setup_micro_0185(spu_context* c, unsigned kind, unsigned edge, unsigned seed)
++{
++    spu_context_init(c, 0);
++    c->pc = kind ? 0x288c : 0xa00;
++    c->drain_ret_pc = kind ? 0x28d4 : 0xa50;
++    c->image_id = IMAGE_0185;
++    c->steps = 1;
++    c->status = SPU_STATUS_RUNNING;
++    for (unsigned r = 0; r < 128; ++r)
++        for (unsigned j = 0; j < 4; ++j)
++            c->gpr[r]._u32[j] = seed = seed * 1664525u + 1013904223u;
++    /* Preserve observed words and addresses. Fill the remaining ranges
++     * with synthetic transfer/register instructions for independent parity. */
++    const unsigned ori = kind ? 0x2890 : 0xa40;
++    const unsigned ceq = kind ? 0x28bc : 0xa44;
++    for (unsigned at = c->pc; at < c->drain_ret_pc; at += 4)
++        put_0185(c, at, 0x30880000u | ((at >> 2) & 127u)); /* lqa */
++    if (kind) put_0185(c, 0x288c, 0x3ec02804u);
++    put_0185(c, ori, kind ? 0x04000185u : 0x04000283u);
++    put_0185(c, ceq, 0x78028288u);
++    put_0185(c, ceq + 4, 0x14ffc288u);  /* andi */
++    put_0185(c, ceq + 8, 0x0f664408u);  /* shli with a signed RI7 */
++    if (kind) put_0185(c, ceq + 12, 0x0f3e0408u); /* rotmi */
++    if (edge == 1) c->drain_ret_pc = kind ? 0x289c : 0xa14;
++    if (edge == 2) c->drain_ret_pc = 0; /* registered lifted target at 0x28d4 */
++    if (edge == 3) g_spu_ls_rdiag = 1;
++    if (edge == 4) c->int_enable = 1;
++    if (edge == 5) c->stop_request = 1;
++    if (edge == 6) {
++        c->pc = 0xa6c;
++        c->drain_ret_pc = 0xa74;
++        c->gpr[0]._u32[0] = 0xa74;
++        c->gpr[3]._u32[0] = 3;
++        put_0185(c, 0xa6c, 0x04000283u);
++        put_0185(c, 0xa70, 0x32800005u);
++    }
++#if HAVE_SYSRV_0185
++    if (kind >= 2) {
++        memcpy(c->ls + 0xa00, window_a_0185, sizeof window_a_0185);
++        memcpy(c->ls + 0x2880, window_b_0185, sizeof window_b_0185);
++        if (kind == 2) {
++            c->pc = 0xa00;
++            c->drain_ret_pc = 0x1230;
++            c->gpr[3]._u32[0] = 0x1000;
++            spu_ls_write128(c, 0x10d0, spu_splat_u32(32));
++        } else {
++            c->pc = 0x28a8;
++            c->drain_ret_pc = edge == 2 ? 0 : 0x28d4;
++            c->gpr[1]._u32[0] = 0x2000;
++            spu_ls_write128(c, 0x2040, spu_link(0x28d4));
++            spu_ls_write128(c, 0x1d0, spu_splat_u32(seed & 1u ? 0 : 32));
++            c->gpr[5] = spu_splat_u32(seed & 2u ? 0 : 32);
++        }
++    }
++#endif
++}
++static unsigned micro_pair_0185(unsigned kind, unsigned edge, unsigned seed)
++{
++    spu_context* a = &micro_a_0185;
++    spu_context* b = &micro_b_0185;
++    setup_micro_0185(a, kind, edge, seed);
++    *b = *a;
++    b->ls = b->ls_store;
++    spu_interp_run_until(b, b->pc, b->drain_ret_pc);
++    if (edge == 3) g_spu_ls_rdiag = 1;
++    interp_entries_0185 = 0;
++    g_spu_trampoline_fn = NULL;
++    spu_smc_microstep(a);
++    if (edge == 2) MUST74(g_spu_trampoline_fn == spu_indirect_branch);
++    g_spu_ls_rdiag = 0;
++    b->dcache_id = a->dcache_id;
++    b->ls = a->ls;
++    if (memcmp(a, b, sizeof *a)) fprintf(stderr, "E2a PC %x vs %x kind=%u edge=%u\n", a->pc, b->pc, kind, edge);
++    MUST74(!memcmp(a, b, sizeof *a));
++    return interp_entries_0185;
++}
++static int micro_0185(int fast, int bench)
++{
++    spu_begin_image(IMAGE_0185);
++    spu_register_function(0x28d4, lifted_0185);
++    spu_ls_diag_settle();
++    if (bench) {
++        spu_context* c = &micro_a_0185;
++        const unsigned count = 200000;
++        for (unsigned kind = 0; kind < 2; ++kind) {
++            setup_micro_0185(c, kind, 0, 1);
++            const unsigned pc = c->pc;
++            interp_entries_0185 = 0;
++            ULONG64 start, end;
++            MUST74(QueryThreadCycleTime(GetCurrentThread(), &start));
++            for (unsigned i = 0; i < count; ++i) {
++                c->pc = pc;
++                spu_smc_microstep(c);
++            }
++            MUST74(QueryThreadCycleTime(GetCurrentThread(), &end));
++            printf("E2a KIND=%u CALLS=%u INSN=%u INTERP=%u CYCLES=%llu\n",
++                   kind, count, count * ((c->drain_ret_pc - pc) / 4u),
++                   interp_entries_0185, (unsigned long long)(end - start));
++        }
++        return 0;
++    }
++    unsigned fallbacks = 0;
++    for (unsigned kind = 0; kind < 2; ++kind)
++        for (unsigned seed = 0; seed < 256; ++seed)
++            fallbacks += micro_pair_0185(kind, 0, seed);
++#if HAVE_SYSRV_0185
++    unsigned exact_entries = 0;
++    for (unsigned kind = 2; kind <= 3; ++kind)
++        for (unsigned seed = 0; seed < 128; ++seed)
++            exact_entries += micro_pair_0185(kind, 0, seed);
++    printf("E2a EXACT_VECTORS=256 BIT_DIFFS=0 INTERP=%u\n", exact_entries);
++    if (fast && exact_entries) return 1;
++    MUST74(micro_pair_0185(3, 2, 33) == (unsigned)!fast);
++    MUST74(micro_pair_0185(3, 3, 51) == 1);
++    if (fast) MUST74(micro_pair_0185(3, 4, 73) == 1);
++    MUST74(micro_pair_0185(3, 5, 91) == 1);
++#endif
++    if (fast && fallbacks) {
++        printf("E2a VECTORS=512 BIT_DIFFS=0 INTERP=%u EXPECTED=0\n", fallbacks);
++        return 1;
++    }
++    MUST74(micro_pair_0185(1, 2, 33) == (unsigned)!fast);
++    if (fast) MUST74(!micro_pair_0185(0, 1, 27));
++    MUST74(micro_pair_0185(1, 3, 51) == 1);
++    if (fast) MUST74(micro_pair_0185(1, 4, 73) == 1);
++    MUST74(micro_pair_0185(1, 5, 91) == 1);
++    MUST74(micro_pair_0185(0, 6, 111) == 1);
++    printf("E2a VECTORS=512 BIT_DIFFS=0 INTERP=%u REJOIN=1 DRAIN=%d\n", fallbacks, fast);
++    return (!!fallbacks) == fast;
++}
++int main(int argc, char** argv)
++{
++    setvbuf(stdout, NULL, _IONBF, 0);
++    if (argc != 3 && argc != 4) return 2;
++    const int enabled = atoi(argv[2]);
++    const int bench = argc == 4 && !strcmp(argv[3], "--bench");
++    if (!strcmp(argv[1], "mfc")) return mfc_0185(enabled, bench);
++    if (!strcmp(argv[1], "micro")) return micro_0185(enabled, bench);
++    return 2;
++}
+diff --git a/tests/test_pso_warp_0185.h b/tests/test_pso_warp_0185.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pso_warp_0185.h
+@@ -0,0 +1,134 @@
++/* Included by the 0185 standalone draw fixture, in a fresh WARP process. */
++static void warp_pso85(void)
++{
++    static const struct {
++        const char* name;
++        u32 method, value;
++        int key_changes;  /* -1 permits state that the shader consumes dynamically. */
++    } cases[] = {
++        {"base",      0x1a00, 0x00200000, 0},
++        {"offset",    0x1a00, 0x00210000, 0},
++        {"cube",      0x1a04, 0x00018525, 1},
++        {"cube_move", 0x1a00, 0x00220000, 0},
++        {"color",     0x1a04, 0x00018521, 1},
++        {"unnorm",    0x1a04, 0x0001c521, 1},
++        {"rect",      0x1a18, 0x00200080, 1},
++        {"volume",    0x1a04, 0x0001c531, 1},
++        {"control3",  0x1840, 0x00300080, 1},
++        {"depth",     0x1a04, 0x00019021, 1},
++        {"filter",    0x1a14, 0x01010000, -1},
++        {"shadow",    0x1a08, 0x20000000, -1},
++        {"shadow_linear", 0x1a14, 0x02020000, -1},
++        {"address",   0x1a08, 0x30000000, -1},
++        {"control0",  0x1a0c, 0x80000004, -1},
++        {"remap",     0x1a10, 0x0000e4e4, -1},
++        {"border",    0x1a1c, 0x12345678, 0},
++        {"enable",    0x1a0c, 0x00000000, -1},
++        {"revisit",   0x1a0c, 0x80000000, -1},
++    };
++    enum { N = sizeof cases / sizeof cases[0] };
++    init70();
++    init151(N, 2);
++    prepare151();
++    const char* vs = "float4 main(uint i:SV_VertexID):SV_Position"
++                     "{return float4(i==2?3:-1,i==1?-3:1,0,1);}";
++    ID3D12RootSignature* root = root151(NULL, 0);
++    LDL_SetGraphicsRootSignature(root);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    ID3D12PipelineState* pipelines[N] = {0};
++    u64 keys[N] = {0};
++    u32 unique = 0, hits = 0, offset_hits = 0;
++    float pixels[2][N][4], expected[N][4];
++    u64 previous = 0;
++    u32 shadow_steps = 0;
++    const int dynamic_shadow = ld_dyn_b6_on();
++    CHECK151(ld_draw_dirty_on());
++    CHECK151(!g.n_psos && !g_ld_la_busy);
++
++    for (u32 i = 0; i < N; i++) {
++        const u32 old_gen = g.rsx.tex_pso_gen[0];
++        rsx_dispatch_method(&g.rsx, cases[i].method, cases[i].value);
++        const int is_nonstructural = cases[i].method == 0x1a00 || cases[i].method == 0x1a1c;
++        CHECK151((old_gen == g.rsx.tex_pso_gen[0]) == is_nonstructural);
++
++        /* Obtain an independent reference by bypassing both draw memo levels.
++         * The resident PSO cache still resolves the full structural key. */
++        g_ld_la_busy = 1;
++        ID3D12PipelineState* reference = get_pso_ex(NULL, 1, 0, 0);
++        g_ld_la_busy = 0;
++        CHECK151(g_ld_current_pso.valid && g_ld_current_pso.key);
++        const u64 key = g_ld_current_pso.key;
++        u32 dynamic_payload[sizeof g_ld_current_pso.dyn76 / sizeof g_ld_current_pso.dyn76[0]];
++        memcpy(dynamic_payload, g_ld_current_pso.dyn76, sizeof dynamic_payload);
++        const int is_shadow_step = !strcmp(cases[i].name, "shadow") ||
++            !strcmp(cases[i].name, "shadow_linear") || !strcmp(cases[i].name, "address") ||
++            !strcmp(cases[i].name, "control0");
++        if (is_shadow_step) {
++            CHECK151(dynamic_shadow || key != previous);
++            ++shadow_steps;
++        }
++        if (i && cases[i].key_changes >= 0 && (key != previous) != cases[i].key_changes) {
++            fprintf(stderr, "%s unexpected structural transition %016llx -> %016llx\n",
++                    cases[i].name, previous, key);
++            CHECK151(0);
++        }
++        previous = key;
++        u32 slot = 0;
++        while (slot < unique && keys[slot] != key)
++            ++slot;
++        if (!reference) {
++            CHECK151(slot == unique);
++            char ps[128];
++            snprintf(ps, sizeof ps, "float4 main():SV_Target{return float4(%u,%u,%u,1);}",
++                     slot + 1, slot + 23, slot + 47);
++            reference = pipelines[slot] = pipeline151(root, vs, ps, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++            keys[slot] = key;
++            resident151(key, reference);
++            ++unique;
++        }
++        CHECK151(slot < unique && reference == pipelines[slot]);
++        expected[i][0] = (float)(slot + 1);
++        expected[i][1] = (float)(slot + 23);
++        expected[i][2] = (float)(slot + 47);
++        expected[i][3] = 1.0f;
++
++        const ld_draw_key warm = ld_make_draw_key(NULL, 1, 0, ld_draw_target_upscaled());
++        const u32 memo = ld_draw_hash(&warm);
++        const int hit = ld_draw_key_matches(&g_ld_draw_memo[memo], &warm);
++        if (i) {
++            CHECK151(!hit || is_nonstructural);
++            hits += (u32)hit;
++            if (cases[i].method == 0x1a00) {
++                CHECK151(hit == ld_pso_tex_split85());
++                offset_hits += (u32)hit;
++            }
++        }
++        ID3D12PipelineState* cached = get_pso_ex(NULL, 1, 0, 0);
++        CHECK151(cached && get_pso_ex(NULL, 1, 0, 0) == cached);
++        CHECK151(!memcmp(dynamic_payload, g_ld_current_pso.dyn76, sizeof dynamic_payload));
++        for (LONG y = 0; y < 2; y++) {
++            const D3D12_RECT scissor = {(LONG)i, y, (LONG)i + 1, y + 1};
++            LDL_RSSetScissorRects(1, &scissor);
++            LDL_SetPipelineState(y ? reference : cached);
++            g.list->lpVtbl->DrawInstanced(g.list, 3, 1, 0, 0);
++        }
++        printf("E4A %s slot=%u memo=%d key=%016llx\n", cases[i].name, slot, hit, key);
++    }
++    CHECK151(unique >= (dynamic_shadow ? 6u : 9u) && shadow_steps == 4);
++    pixels151(pixels);
++    CHECK151(!memcmp(pixels[0], pixels[1], sizeof pixels[0]));
++    CHECK151(!memcmp(pixels[1], expected, sizeof expected));
++    CHECK151(offset_hits == (ld_pso_tex_split85() ? 2u : 0u));
++
++    for (u32 i = 0; i < unique; i++) {
++        g.psos[i].pso = NULL;
++        DROP151(pipelines[i]);
++    }
++    g.n_psos = 0;
++    DROP151(root);
++    finish151();
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    vm_base = NULL;
++    printf("E4A WARP PIPELINES=%u CASES=%u MEMO_HITS=%u OFFSET_HITS=%u PIXEL_DIFFS=0\n",
++           unique, (u32)N, hits, offset_hits);
++}
+diff --git a/tests/test_rsx_0151_dirty_state.c b/tests/test_rsx_0151_dirty_state.c
+--- a/tests/test_rsx_0151_dirty_state.c
++++ b/tests/test_rsx_0151_dirty_state.c
+@@ -83,10 +83,12 @@
+     CHECK151(!ld_draw_restore(h,&key,program151));
+     program151[6]^=1;
+     ++g.rsx.dirty_gen[RSX_DG_TEX15];
++    ++g.rsx.tex_pso_gen[15];
+     const int all = (g_ld_draw_memo[h].check & (1u<<15)) != 0;
+     CHECK151(ld_draw_restore(h,&key,program151)==(all ? NULL : token));
+     CHECK151(get_pso_ex(NULL,1,0,0)==token);
+     ++g.rsx.dirty_gen[RSX_DG_TEX0];
++    ++g.rsx.tex_pso_gen[0];
+     CHECK151(!ld_draw_restore(h,&key,program151));
+     CHECK151(get_pso_ex(NULL,1,0,0)==token);
+     ++g_ld_pso_epoch;
+diff --git a/tests/test_rsx_0185.h b/tests/test_rsx_0185.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0185.h
+@@ -0,0 +1,168 @@
++/* Standalone checks for the live PSO, write publication and slab paths. */
++static void methods85(void)
++{
++    static rsx_dispatch scalar, run, fifo;
++    rsx_dispatch_init(&scalar, NULL);
++    rsx_dispatch_init(&run, NULL);
++    rsx_dispatch_init(&fifo, NULL);
++    for (u32 u = 0; u < 16; ++u) {
++        const u32 base = 0x1a00u + 32u*u;
++        u32 packet[9] = {0};
++        packet[0] = _byteswap_ulong((8u << 18) | base);
++        for (u32 n = 0; n < 12; ++n) {
++            const u32 prev = scalar.tex_pso_gen[u];
++            const u32 dirty = scalar.dirty_gen[RSX_DG_TEX0 + u];
++            const u32 word = n < 2 ? 0 : (n - 2u) & 7u;
++            if (n >= 2) packet[word+1] ^= _byteswap_ulong(1u << ((n+4u)%27u));
++            for (u32 j = 0; j < 8; ++j)
++                rsx_dispatch_method(&scalar, base + j*4, _byteswap_ulong(packet[j+1]));
++            rsx_dispatch_run(&run, base, 1, packet+1, 8);
++            rsx_fifo_burst burst = {0};
++            burst.max_headers = 2;
++            CHECK151(rsx_dispatch_fifo_burst(&fifo, packet, sizeof packet, &burst) == sizeof packet);
++            const u32 inc = n == 0 ? 6u : (u32)(word > 0 && word < 7);
++            CHECK151(scalar.tex_pso_gen[u] == prev + inc);
++            CHECK151(run.tex_pso_gen[u] == prev + inc && fifo.tex_pso_gen[u] == prev + inc);
++            CHECK151((dirty != scalar.dirty_gen[RSX_DG_TEX0 + u]) == (n != 1));
++        }
++        const u32 c3 = 0x1840u + 4u*u;
++        rsx_dispatch_method(&scalar, base+4, 0x00018521u);
++        const u32 saved = scalar.tex_pso_gen[u];
++        rsx_dispatch_method(&scalar, c3, 1u << 20);
++        CHECK151(scalar.tex_pso_gen[u] == saved);
++        rsx_dispatch_method(&scalar, base+4, 0x0001c531u);
++        rsx_dispatch_method(&scalar, c3, 2u << 20);
++        CHECK151(scalar.tex_pso_gen[u] == saved + 2u);
++    }
++    const u32 prior = run.tex_pso_gen[0];
++    u32 seed[8] = {0};
++    rsx_dispatch_seed_registers(&run, seed, 8);
++    CHECK151(run.tex_pso_gen[0] != prior);
++}
++
++static void livery85(int timing)
++{
++    methods85();
++    init70();
++    prepare151();
++    ID3D12PipelineState token = {0};
++    resident151(cold151(NULL, 0), &token);
++    CHECK151(get_pso_ex(NULL, 1, 0, 0) == &token);
++    const u32 n = timing ? 240000u : 1024u;
++    const u32 bind = g.rsx.dirty_gen[RSX_DG_TEX0];
++    const u32 psogen = g.rsx.tex_pso_gen[0];
++    const u64 v0 = g_ld_value_hits;
++    const u64 begin = timing ? ticks183() : 0;
++    u32 hits = 0;
++    for (u32 i = 0; i < n; ++i) {
++        const u32 car = i & 15u, layer = (i / 16u) & 3u;
++        rsx_dispatch_method(&g.rsx, 0x1a00u, 0x100000u + (car*4u + layer)*4096u);
++        const u32 misses = g_ld_memo_stats[2] + g_ld_memo_stats[3];
++        const u64 count = g_ld_value_hits;
++        CHECK151(get_pso_ex(NULL, 1, 0, 0) == &token);
++        hits += (u32)(g_ld_value_hits == count && misses == g_ld_memo_stats[2] + g_ld_memo_stats[3]);
++    }
++    const u64 elapsed = timing ? ticks183()-begin : 0;
++    CHECK151(g.rsx.dirty_gen[RSX_DG_TEX0] - bind == n && g.rsx.tex_pso_gen[0] == psogen);
++    const u64 l2 = g_ld_value_hits - v0;
++    CHECK151(hits == (ld_pso_tex_split85() ? n : 0u));
++    const ld_draw_key key = ld_make_draw_key(NULL, 1, 0, 0);
++    ld_draw_memo* m = &g_ld_draw_memo[ld_draw_hash(&key)];
++    CHECK151(ld_draw_key_matches(m, &key) && (m->check & 1u));
++    for (u32 j = 1; j <= 6; ++j) {
++        const u32 address = 0x1a00u + 4u*j;
++        const u32 saved = rsx_dsp_reg(&g.rsx, address);
++        rsx_dispatch_method(&g.rsx, address, saved ^ (j == 3 ? 0x80000000u : 4u));
++        CHECK151(!ld_draw_key_matches(m, &key));
++        rsx_dispatch_method(&g.rsx, address, saved);
++        CHECK151(get_pso_ex(NULL, 1, 0, 0) == &token);
++    }
++    m->static_depth = 1;
++    m->tex[0] = g.rsx.dirty_gen[RSX_DG_TEX0];
++    CHECK151(ld_draw_key_matches(m, &key));
++    rsx_dispatch_method(&g.rsx, 0x1a00u, 0);
++    CHECK151(!ld_draw_key_matches(m, &key));
++    printf("LIVERY fast=%d draws=%u bind_updates=%u L1=%u L2=%llu stale=0 cycles=%llu\n",
++           ld_pso_tex_split85(), n, n, hits, (unsigned long long)l2, elapsed);
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++}
++
++static void ww85(int timing)
++{
++    init70();
++    const u32 ea = 40u * MB70;
++    const u32 n = timing ? 800000u : 10000u;
++    rsx_ww_note_write(ea, 16);
++    const u32 old = g_ld_2d_write_gen;
++    const u64 begin = timing ? ticks183() : 0;
++    for (u32 i = 0; i < n; ++i) rsx_ww_note_write(ea + (i & 127u)*16u, 16u);
++    const u64 elapsed = timing ? ticks183()-begin : 0;
++    CHECK151(g_ld_2d_write_gen - old == n && g_ld_2d_done == g_ld_2d_write_gen);
++    CHECK151(g_ld_2d_sub_gen[ea >> 16] == old+n);
++    CHECK151(!g_note_shared85 && !g_note_active85);
++    CHECK151(!!g_note_owner85 == ld_note_enabled85());
++    rsx_ww_note_write(ea-1, 2);
++    CHECK151(g_ld_2d_sub_gen[(ea>>16)-1] == old+n+1 && g_ld_2d_sub_gen[ea>>16] == old+n+1);
++    rsx_ww_note_write(UINT32_MAX-7u, 32);
++    CHECK151(g_ld_2d_sub_gen[65535] == old+n+2 && g_ld_2d_done == old+n+2);
++    printf("NOTE fast=%d writes=%u writes_per_frame=10000 generation_rmw=%u cycles=%llu\n",
++        ld_note_enabled85(), n, ld_note_enabled85() ? 0 : n*3u, elapsed);
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++}
++
++static void slabs85(int timing)
++{
++    enum { COUNT = 12000, SPANS = 48, QUERIES = 30000 };
++    ld_vs_slab* all = calloc(COUNT, sizeof *all);
++    g_vs_bucket = calloc(LD_VS_BUCKETS, sizeof *g_vs_bucket);
++    CHECK151(all && g_vs_bucket);
++    for (u32 i = 0; i < COUNT; ++i) {
++        ld_vs_slab* cur = all + i;
++        cur->sig = 1u + i/SPANS;
++        cur->lo = (i%SPANS) * 4096u;
++        cur->size = 2048u;
++        cur->next = g_vs_bucket[cur->sig];
++        g_vs_bucket[cur->sig] = cur;
++        ld_vs_change85(cur->sig);
++    }
++    u64 probes=0, walks=0;
++    for (u32 i=0; i<QUERIES; ++i) {
++        const u64 sig = (i/120u)%250u + 1u;
++        const u32 x = ((i/4u)*19u)%SPANS;
++        const u32 lo = x*4096u + ((i/12u)%3u == 0 ? 2560u : 128u);
++        const u32 hi = lo + 101u;
++        int a=0, b=0;
++        ld_vs_slab *g1, *g2;
++        ld_vs_slab* want=ld_vs_walk85(sig,lo,hi,&g1,&a);
++        ld_vs_slab* got=ld_vs_find(sig,lo,hi,&g2,&b);
++        CHECK151(got==want && g1==g2 && a==b);
++        const u32 chain = want ? SPANS-x : SPANS;
++        probes += chain;
++        if (!(i&3u)) walks += chain;
++    }
++    /* A new overlapping range must take precedence, then disappear. */
++    ld_vs_slab *g0, top={0}; int seen=0;
++    ld_vs_slab* prior = ld_vs_find(1, 128, 199, &g0, &seen);
++    CHECK151(prior && seen);
++    top.sig=1; top.lo=64; top.size=1024; top.next=g_vs_bucket[1];
++    ld_vs_change85(1);g_vs_bucket[1]=&top;
++    CHECK151(ld_vs_find(1, 128, 199, &g0, &seen)==&top);
++    ld_vs_change85(1);g_vs_bucket[1]=top.next;
++    CHECK151(ld_vs_find(1, 128, 199, &g0, &seen)==prior);
++    u64 checksum = 0;
++    const u32 loops=timing ? 16u : 1u;
++    const u64 start = timing ? ticks183() : 0;
++    for (u32 j=0; j<loops; ++j) for (u32 i=0; i<QUERIES; ++i) {
++        const u64 sig = (i/120u)%250u + 1u;
++        const u32 x = ((i/4u)*19u)%SPANS;
++        const u32 lo = x*4096u + ((i/12u)%3u == 0 ? 2560u : 128u);
++        seen=0;
++        ld_vs_slab* h=ld_vs_find(sig, lo, lo+101u, &g0, &seen);
++        checksum += (u64)(h ? h->lo : g0->size) + (u32)seen;
++    }
++    const u64 elapsed=timing ? ticks183()-start : 0;
++    printf("SLAB fast=%d slabs=%d queries=%u walk_bound=%llu checksum=%llu cycles=%llu\n",
++           ld_vs_find_fast85(), COUNT, loops*QUERIES,
++           (ld_vs_find_fast85()?walks:probes)*loops, checksum, elapsed);
++    free(all);free(g_vs_bucket);g_vs_bucket=NULL;
++}
+diff --git a/tests/test_spu_lockline_0185.c b/tests/test_spu_lockline_0185.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_spu_lockline_0185.c
+@@ -0,0 +1,151 @@
++/* Windows lock-line contention and real reservation invalidation stress. */
++#include <windows.h>
++#include <inttypes.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../runtime/spu/spu_coherency.c"
++
++enum { THREADS = 8, PHASES = 512, WORDS = 16, BENCH_OPS = 125000 };
++enum { EA = 0x40000 };
++volatile unsigned g_ps3_ab_mask;
++volatile unsigned g_ps3_ab_on_bits;
++static spu_context contexts[THREADS];
++static unsigned wakes[THREADS];
++static uint64_t data[WORDS];
++static SYNCHRONIZATION_BARRIER barrier;
++static unsigned missed, stale, torn;
++static int bench;
++
++typedef struct {
++    unsigned id;
++    uint64_t cycles;
++} Worker;
++
++unsigned long long ps3_ms_now(void) { return GetTickCount64(); }
++void ppu_resv_break_line(uint32_t ea) { (void)ea; }
++void spu_ch_wake(spu_context* ctx) { wakes[ctx - contexts]++; }
++
++#define CHECK(condition) do { \
++    if (!(condition)) { \
++        fprintf(stderr, "FAIL line=%d %s\n", __LINE__, #condition); \
++        fflush(stderr); \
++        exit(1); \
++    } \
++} while (0)
++
++static void rendezvous(void)
++{
++    EnterSynchronizationBarrier(&barrier, SYNCHRONIZATION_BARRIER_FLAGS_BLOCK_ONLY);
++}
++
++static uint64_t thread_cycles(void)
++{
++    ULONG64 cycles = 0;
++    CHECK(QueryThreadCycleTime(GetCurrentThread(), &cycles));
++    return cycles;
++}
++
++static DWORD WINAPI worker_main(void* opaque)
++{
++    Worker* worker = opaque;
++    const unsigned id = worker->id;
++    spu_context* ctx = &contexts[id];
++    if (bench) {
++        rendezvous();
++        const uint64_t start = thread_cycles();
++        for (unsigned i = 0; i < BENCH_OPS; i++) {
++            spu_lockline_lock();
++            data[0]++;
++            spu_lockline_unlock();
++        }
++        worker->cycles = thread_cycles() - start;
++        return 0;
++    }
++
++    for (unsigned phase = 0; phase < PHASES; phase++) {
++        spu_lockline_lock();
++        if (data[0] != (uint64_t)phase * THREADS)
++            stale++;
++        for (unsigned n = 1; n < WORDS; n++)
++            if (data[0] != data[n])
++                torn++;
++        __atomic_store_n(&ctx->resv_ea, EA, __ATOMIC_RELAXED);
++        __atomic_store_n(&ctx->event_status, 0, __ATOMIC_RELEASE);
++        __atomic_store_n(&ctx->resv_valid, 1, __ATOMIC_RELEASE);
++        spu_coh_reserve(ctx, EA);
++        spu_lockline_unlock();
++        rendezvous();
++
++        spu_lockline_lock();
++        const uint64_t seq = spu_lockline_seq();
++        if (!(seq & 1))
++            missed++;
++        const uint64_t updated = data[0] + 1;
++        for (unsigned n = 0; n < WORDS; n++)
++            data[n] = updated;
++        spu_coh_notify_write_except(EA, NULL);
++        spu_lockline_unlock();
++        rendezvous();
++
++        CHECK(__atomic_load_n(&ctx->resv_valid, __ATOMIC_ACQUIRE) == 0);
++        CHECK(__atomic_load_n(&ctx->event_status, __ATOMIC_ACQUIRE) & SPU_EVENT_LR);
++        rendezvous();
++    }
++    return 0;
++}
++
++static uint64_t run(void)
++{
++    HANDLE handles[THREADS];
++    Worker workers[THREADS];
++    const uint64_t before = spu_lockline_seq();
++    memset(data, 0, sizeof data);
++    CHECK((before & 1u) == 0);
++    CHECK(InitializeSynchronizationBarrier(&barrier, THREADS, -1));
++    for (unsigned i = 0; i < THREADS; i++) {
++        workers[i] = (Worker){i, 0};
++        handles[i] = CreateThread(NULL, 0, worker_main, &workers[i], 0, NULL);
++        CHECK(handles[i] != NULL);
++    }
++    CHECK(WaitForMultipleObjects(THREADS, handles, TRUE, 60000) == WAIT_OBJECT_0);
++    CHECK(DeleteSynchronizationBarrier(&barrier));
++    uint64_t cycles = 0;
++    for (unsigned i = 0; i < THREADS; i++) {
++        CloseHandle(handles[i]);
++        cycles += workers[i].cycles;
++    }
++    const uint64_t writes = (uint64_t)THREADS * (bench ? BENCH_OPS : PHASES);
++    const uint64_t acquisitions = bench ? writes : 2 * writes;
++    CHECK(spu_lockline_seq() - before == acquisitions * 2);
++    CHECK(data[0] == writes);
++    return cycles;
++}
++
++int main(int argc, char** argv)
++{
++    CHECK(((uintptr_t)&g_lockline & 63u) == 0);
++    if (argc == 2 && !strcmp(argv[1], "--bench")) {
++        bench = 1;
++        static const int order[] = {0, 1, 1, 0};
++        for (unsigned i = 0; i < sizeof order / sizeof order[0]; i++) {
++            __atomic_store_n(&s_lockline_fast_0185, order[i], __ATOMIC_RELAXED);
++            const uint64_t cycles = run();
++            printf("%c THREADS=%u ACQUIRES=%u CYCLES=%" PRIu64 "\n", 'A' + order[i],
++                   THREADS, THREADS * BENCH_OPS, cycles);
++        }
++        return 0;
++    }
++    CHECK(argc == 1);
++    run();
++    unsigned lost_wakeups = 0;
++    for (unsigned i = 0; i < THREADS; i++) {
++        lost_wakeups += (wakes[i] != PHASES);
++        spu_coh_unregister(&contexts[i]);
++    }
++    CHECK(!missed && !stale && !torn && !lost_wakeups);
++    printf("LOCKLINE_FAST=%d THREADS=%u PHASES=%u ACQUIRES=%u MISSED=%u STALE=%u TORN=%u LOST_ATOMICS=0 LOST_WAKEUPS=%u\n",
++           spu_lockline_fast_0185(), THREADS, PHASES, THREADS * PHASES * 2, missed, stale, torn, lost_wakeups);
++    return 0;
++}

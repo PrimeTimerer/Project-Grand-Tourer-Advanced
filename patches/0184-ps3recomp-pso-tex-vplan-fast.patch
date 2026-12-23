@@ -1,0 +1,2048 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -157,6 +157,7 @@
+ #define WIN32_LEAN_AND_MEAN
+ #endif
+ #include <windows.h>
++#include <intrin.h>
+ #include <initguid.h>
+ #include <d3d12.h>
+ #include "rsx_live_addresses.h"
+@@ -872,6 +873,7 @@
+ LD_OPT_167(ld_vs_dyn183, "LD_VSLAB_DYN_BACKOFF")
+ LD_OPT_167(ld_vs_volatile_fast, "LD_VS_VOLATILE_FAST")
+ LD_OPT_167(ld_set_range_fast, "LD_SET_RANGE_FAST")
++LD_OPT_167(ld_tex_fast84, "LD_TEX_FAST_0184")
+ LD_OPT_167(ld_short_packet, "LD_SHORT_PACKET")
+ LD_OPT_167(ld_draw_reuse, "LD_DRAW_REUSE")
+ LD_OPT_167(ld_vs_spatial, "LD_VS_SPATIAL")
+@@ -1216,6 +1218,155 @@
+         rsx_present_record_copy(g.list, a->dst, a->src, a->plan);
+     }
+ }
++/* Opt-in per-stage wall-clock profiler (LD_STAGE_XRAY=1; default OFF, zero cost when OFF). */
++typedef struct {
++    u64 burst;
++    u64 method_tot;
++    u64 draw_tot;
++    u64 clear_tot;
++    u64 vtx_plan;
++    u64 vtx_copy;
++    u64 pso;
++    u64 surf_z;
++    u64 tex_bind;
++    u64 ps_cb;
++    u64 desc_vcb;
++    u64 rec_emit;
++    u64 rec_thr;
++} ld_sx_cnt;
++
++static int g_ld_sx_on = -1;
++static ld_sx_cnt g_ld_sx_cur;
++static ld_sx_cnt g_ld_sx_fprev;
++static ld_sx_cnt g_ld_sx_all;
++static ld_sx_cnt g_ld_sx_heavy;
++static volatile u64 g_ld_sx_rec_tsc;
++static u32 g_ld_sx_all_f = 0, g_ld_sx_all_maxd = 0;
++static u32 g_ld_sx_heavy_f = 0, g_ld_sx_heavy_maxd = 0;
++static u64 g_ld_sx_all_draws = 0, g_ld_sx_heavy_draws = 0;
++static LONGLONG g_ld_sx_q0 = 0, g_ld_sx_qpf = 0;
++static u64 g_ld_sx_tsc0 = 0;
++
++#define LD_SX_ON() (__builtin_expect(g_ld_sx_on == 1, 0))
++#define LD_SX_MARK(on, t, field) do { if (__builtin_expect((on), 0)) { \
++    const u64 _sx_n = __rdtsc(); g_ld_sx_cur.field += _sx_n - (t); (t) = _sx_n; } } while (0)
++
++static int ld_sx_init_check(void)
++{
++    int v = g_ld_sx_on;
++    if (__builtin_expect(v < 0, 0)) {
++        const char* e = getenv("LD_STAGE_XRAY");
++        v = (e && *e && *e != '0') ? 1 : 0;
++        g_ld_sx_on = v;
++        if (v) {
++            LARGE_INTEGER q, qf;
++            QueryPerformanceFrequency(&qf);
++            QueryPerformanceCounter(&q);
++            g_ld_sx_qpf = qf.QuadPart;
++            g_ld_sx_q0 = q.QuadPart;
++            g_ld_sx_tsc0 = __rdtsc();
++            fprintf(stderr, "[stage-xray] enabled (LD_STAGE_XRAY=1, heavy>=5000 draws)\n");
++        }
++    }
++    return v;
++}
++
++static u64 ld_sx_sub0(u64 a, u64 b) { return a > b ? a - b : 0u; }
++
++static void ld_sx_accum(ld_sx_cnt* dst, const ld_sx_cnt* d)
++{
++    dst->burst      += d->burst;
++    dst->method_tot += d->method_tot;
++    dst->draw_tot   += d->draw_tot;
++    dst->clear_tot  += d->clear_tot;
++    dst->vtx_plan   += d->vtx_plan;
++    dst->vtx_copy   += d->vtx_copy;
++    dst->pso        += d->pso;
++    dst->surf_z     += d->surf_z;
++    dst->tex_bind   += d->tex_bind;
++    dst->ps_cb      += d->ps_cb;
++    dst->desc_vcb   += d->desc_vcb;
++    dst->rec_emit   += d->rec_emit;
++    dst->rec_thr    += d->rec_thr;
++}
++
++static void ld_sx_print_line(const char* tag, u32 frames, u64 sum_draws, u32 max_draws,
++                             const ld_sx_cnt* c, double ms_per_tsc)
++{
++    const double inv_f = frames ? (ms_per_tsc / (double)frames) : 0.0;
++    const u64 fifo_only = ld_sx_sub0(c->method_tot, c->draw_tot + c->clear_tot);
++    const u64 draw_parts = c->vtx_plan + c->vtx_copy + c->pso + c->surf_z +
++                           c->tex_bind + c->ps_cb + c->desc_vcb + c->rec_emit;
++    const u64 draw_early = ld_sx_sub0(c->draw_tot, draw_parts);
++    const u64 tot = c->burst + fifo_only + c->draw_tot + c->clear_tot;
++    fprintf(stderr,
++            "[%s] f=%u avgD=%.0f maxD=%u tot=%.2fms | burst=%.2f fifo=%.2f "
++            "vplan=%.2f vcopy=%.2f pso=%.2f surfZ=%.2f tex=%.2f pscb=%.2f descVcb=%.2f emit=%.2f early=%.2f clr=%.2f | recThr=%.2fms\n",
++            tag, frames, frames ? (double)sum_draws / (double)frames : 0.0, max_draws,
++            (double)tot * inv_f,
++            (double)c->burst * inv_f, (double)fifo_only * inv_f,
++            (double)c->vtx_plan * inv_f, (double)c->vtx_copy * inv_f,
++            (double)c->pso * inv_f, (double)c->surf_z * inv_f,
++            (double)c->tex_bind * inv_f, (double)c->ps_cb * inv_f,
++            (double)c->desc_vcb * inv_f, (double)c->rec_emit * inv_f,
++            (double)draw_early * inv_f, (double)c->clear_tot * inv_f,
++            (double)c->rec_thr * inv_f);
++}
++
++static void ld_sx_frame_end(u32 frame_draws)
++{
++    ld_sx_cnt snap = g_ld_sx_cur;
++    snap.rec_thr = __atomic_load_n(&g_ld_sx_rec_tsc, __ATOMIC_RELAXED);
++    ld_sx_cnt d;
++    d.burst      = ld_sx_sub0(snap.burst,      g_ld_sx_fprev.burst);
++    d.method_tot = ld_sx_sub0(snap.method_tot, g_ld_sx_fprev.method_tot);
++    d.draw_tot   = ld_sx_sub0(snap.draw_tot,   g_ld_sx_fprev.draw_tot);
++    d.clear_tot  = ld_sx_sub0(snap.clear_tot,  g_ld_sx_fprev.clear_tot);
++    d.vtx_plan   = ld_sx_sub0(snap.vtx_plan,   g_ld_sx_fprev.vtx_plan);
++    d.vtx_copy   = ld_sx_sub0(snap.vtx_copy,   g_ld_sx_fprev.vtx_copy);
++    d.pso        = ld_sx_sub0(snap.pso,        g_ld_sx_fprev.pso);
++    d.surf_z     = ld_sx_sub0(snap.surf_z,     g_ld_sx_fprev.surf_z);
++    d.tex_bind   = ld_sx_sub0(snap.tex_bind,   g_ld_sx_fprev.tex_bind);
++    d.ps_cb      = ld_sx_sub0(snap.ps_cb,      g_ld_sx_fprev.ps_cb);
++    d.desc_vcb   = ld_sx_sub0(snap.desc_vcb,   g_ld_sx_fprev.desc_vcb);
++    d.rec_emit   = ld_sx_sub0(snap.rec_emit,   g_ld_sx_fprev.rec_emit);
++    d.rec_thr    = ld_sx_sub0(snap.rec_thr,    g_ld_sx_fprev.rec_thr);
++    g_ld_sx_fprev = snap;
++
++    ld_sx_accum(&g_ld_sx_all, &d);
++    g_ld_sx_all_f++;
++    g_ld_sx_all_draws += frame_draws;
++    if (frame_draws > g_ld_sx_all_maxd) g_ld_sx_all_maxd = frame_draws;
++    if (frame_draws >= 5000u) {
++        ld_sx_accum(&g_ld_sx_heavy, &d);
++        g_ld_sx_heavy_f++;
++        g_ld_sx_heavy_draws += frame_draws;
++        if (frame_draws > g_ld_sx_heavy_maxd) g_ld_sx_heavy_maxd = frame_draws;
++    }
++
++    LARGE_INTEGER q;
++    QueryPerformanceCounter(&q);
++    const LONGLONG dq = q.QuadPart - g_ld_sx_q0;
++    if (g_ld_sx_qpf > 0 && dq >= 5 * g_ld_sx_qpf) {
++        const u64 tsc1 = __rdtsc();
++        const u64 dtsc = ld_sx_sub0(tsc1, g_ld_sx_tsc0);
++        const double win_ms = 1000.0 * (double)dq / (double)g_ld_sx_qpf;
++        const double ms_per_tsc = dtsc ? (win_ms / (double)dtsc) : 0.0;
++        if (g_ld_sx_all_f)
++            ld_sx_print_line("stage-xray", g_ld_sx_all_f, g_ld_sx_all_draws, g_ld_sx_all_maxd,
++                             &g_ld_sx_all, ms_per_tsc);
++        if (g_ld_sx_heavy_f)
++            ld_sx_print_line("stage-xray-HEAVY", g_ld_sx_heavy_f, g_ld_sx_heavy_draws, g_ld_sx_heavy_maxd,
++                             &g_ld_sx_heavy, ms_per_tsc);
++        memset(&g_ld_sx_all, 0, sizeof g_ld_sx_all);
++        memset(&g_ld_sx_heavy, 0, sizeof g_ld_sx_heavy);
++        g_ld_sx_all_f = 0; g_ld_sx_all_maxd = 0; g_ld_sx_all_draws = 0;
++        g_ld_sx_heavy_f = 0; g_ld_sx_heavy_maxd = 0; g_ld_sx_heavy_draws = 0;
++        g_ld_sx_q0 = q.QuadPart;
++        g_ld_sx_tsc0 = tsc1;
++    }
++}
++
+ static DWORD WINAPI ldr_thread(LPVOID unused)
+ {
+     (void)unused;
+@@ -1232,6 +1383,8 @@
+                 continue;
+             }
+         }
++        const int sx_rec = LD_SX_ON();
++        const u64 sx_r0 = sx_rec ? __rdtsc() : 0u;
+         while (r != w) {
+             const ldr_hdr* h = (const ldr_hdr*)(g_ldr_ring + (u32)(r % LDR_RING_BYTES));
+             /* Acquire the batch once. Common draw records need no visit to
+@@ -1248,6 +1401,7 @@
+             } else if (h->op) ldr_exec_call(h->op, h + 1);
+             r += h->size;
+         }
++        if (sx_rec) __atomic_fetch_add(&g_ld_sx_rec_tsc, __rdtsc() - sx_r0, __ATOMIC_RELAXED);
+         __atomic_store_n(&g_ldr_rpos, r, __ATOMIC_RELEASE);
+     }
+     return 0;
+@@ -5040,15 +5194,16 @@
+     u32 n_mips = t->mipmaps ? t->mipmaps : 1;
+     if (n_mips > 14) n_mips = 14;
+     if (texel_size && ld_cube_border_texels(t)) {       /* see ld_cube_border_texels */
+-        u32 bw = t->width, bh = t->height, face = 0;
++        u32 bw = t->width, bh = t->height;
++        u64 face = 0;
+         for (u32 m = 0; m < n_mips; m++) {
+-            face += linear ? t->pitch * (bh + 2u) : ld_next_pow2(bw + 8u) * ld_next_pow2(bh + 8u) * texel_size;
++            face += linear ? (u64)t->pitch * (bh + 2u) : (u64)ld_next_pow2(bw + 8u) * ld_next_pow2(bh + 8u) * texel_size;
+             if (bw == 1 && bh == 1) break;
+             bw = bw > 1 ? bw >> 1 : 1;
+             bh = bh > 1 ? bh >> 1 : 1;
+         }
+-        if (!linear) face = (face + 127u) & ~127u;
+-        return face * 6u;
++        if (!linear) face = (face + 127u) & ~127ull;
++        return face <= UINT32_MAX / 6u ? (u32)face * 6u : 0;
+     }
+     /* A pitch-linear (LN) texture cannot carry a mip chain -- the RSX samples
+      * only its base level and ignores the mipmap count in SET_TEXTURE_FORMAT.
+@@ -5071,16 +5226,17 @@
+             n_mips = t->mipmaps;
+         if (n_mips > 14) n_mips = 14;
+     }
+-    u32 mw = t->width, mh = t->height, span = 0;
++    u32 mw = t->width, mh = t->height;
++    u64 span = 0;
+     for (u32 m = 0; m < n_mips; m++) {
+         if (block_size) {
+             const u32 rb = ((mw + 3u) / 4u) * block_size;
+             const u32 sp = (m == 0u && linear && t->pitch > rb) ? t->pitch : rb;
+-            span += sp * ((mh + 3u) / 4u);
++            span += (u64)sp * ((mh + 3u) / 4u);
+         } else {
+             const u32 pitch = (m == 0 && linear && t->pitch)
+                 ? t->pitch : mw * texel_size;
+-            span += pitch * mh;
++            span += (u64)pitch * mh;
+         }
+         if (mw == 1 && mh == 1) break;
+         mw = mw > 1 ? mw >> 1 : 1;
+@@ -5090,8 +5246,9 @@
+      * 32x32 DXT5 environment maps use 0x580 bytes per face, not 0x550.
+      * Reading the padding as blocks produced zero-alpha reflection samples
+      * and NaNs in the game's RGB/alpha decode (black spots on the skin). */
+-    if (t->cubemap && !linear) span = (span + 127u) & ~127u;
+-    return t->cubemap ? span * 6 : span;
++    if (t->cubemap && !linear) span = (span + 127u) & ~127ull;
++    if (t->cubemap) span *= 6u;
++    return span <= UINT32_MAX ? (u32)span : 0u;
+ }
+ 
+ static u64 texture_content_hash_impl(const rsx_dsp_texture* t, int* readable);
+@@ -7970,8 +8127,17 @@
+             else
+                 entry->last_2d_gen = cur_2d_gen;
+         }
++        /* A rejected binding may reflect a notified write within this
++         * FIFO. Check the actual six-face span before reusing its SRV. */
++        int cube_dirty = 0;
++        if (t->cubemap && ld_tex_fast84() && entry->ww_gen && entry->ww_gen != g_ww_gen &&
++            entry->last_hash_frame == g_ld_frames && entry->last_fifo == fifo) {
++            const u32 span = texture_source_span(t);
++            const u8* p = span ? guest_ptr(t->location, t->offset, span) : NULL;
++            cube_dirty = !p || !ld_ww_clean_since(p, span, entry->ww_gen);
++        }
+         if (refresh_enabled && entry->tex &&
+-            (entry->last_hash_frame != g_ld_frames || same_frame_2d || entry->last_fifo != fifo)) {
++            (entry->last_hash_frame != g_ld_frames || same_frame_2d || cube_dirty || entry->last_fifo != fifo)) {
+             const int same_frame = entry->last_hash_frame == g_ld_frames;
+             /* Write watch (ld_ww_*): skip the hash when none of the
+              * texture's pages were written since its last hash. */
+@@ -7998,6 +8164,7 @@
+                 g_ww_checks++;
+                 ld_ww_stats();
+             }
++            if (t->cubemap && ld_tex_fast84() && (cube_dirty || same_frame_2d)) ww_clean = 0;
+             if (ww_clean && (same_frame || entry->ww_skips < ld_tex_ww_max_skips())) {
+                 if (adaptive && !same_frame) ld_tex_ww_adaptive_note(entry, RSX_TEX_WATCH_CLEAN, 0);
+                 if (!same_frame) entry->ww_skips++;
+@@ -11845,7 +12012,8 @@
+                 zdepth_grow_snapshot(i, rt_w, rt_h);
+                 z->last_bind_frame = g_ld_frames;
+                 if (z->gbpp != gbpp || (guest_z_pitch && z->gpitch != guest_z_pitch) ||
+-                    guest_w > z->gw || guest_h > z->gh || !z->gpitch) ld_depth_table_changed();
++                    guest_w > z->gw || guest_h > z->gh || !z->gpitch ||
++                    (!guest_z_pitch && z->gpitch < z->gw * gbpp)) ld_depth_table_changed();
+                 if (z->gbpp != gbpp || (guest_z_pitch && z->gpitch != guest_z_pitch)) {
+                     z->gbpp = gbpp;
+                     z->gpitch = gpitch;
+@@ -15787,7 +15955,13 @@
+ /* ld_layout_plan_get consumes only the input mask. Vertex fetch formats
+  * are resolved later and have no bearing on this compact layout. */
+ typedef struct { u32 generation, start; int signature, valid; rsx_vertex_layout_plan layout; } ld_layout_value;
+-static ld_layout_value g_ld_layout_value[16];
++static int ld_vplan_fast_0184(void)
++{
++    static int on = -1;
++    if (on < 0) { const char* p = getenv("LD_VPLAN_FAST_0184"); on = !(p && *p == '0'); }
++    return on;
++}
++static ld_layout_value g_ld_layout_value[64];
+ static u64 g_ld_layout_skips;
+ static int ld_current_vertex_layout(rsx_vertex_layout_plan* layout)
+ {
+@@ -15798,7 +15972,7 @@
+     }
+     const int memo = ld_draw_dirty_on() && ld_program_memo_enabled() && !g_ld_la_busy && !g_ld_la_mode;
+     const int signature = ld_vertex_mask_signature();
+-    ld_layout_value* v = &g_ld_layout_value[start & 15u];
++    ld_layout_value* v = &g_ld_layout_value[start & (ld_vplan_fast_0184() ? 63u : 15u)];
+     if (memo && v->valid && v->generation == g_rsx_vp_upload_gen &&
+         v->start == start && v->signature == signature) {
+         *layout = v->layout;
+@@ -16077,7 +16251,17 @@
+ 
+ /* [GT6 0102] the colour target of the draw being set up is upscaled: decided from the surface registers - the guest
+  * size the surface is keyed by (surface_get) - without making the surface. */
+-static int ld_draw_target_upscaled(void)
++static int g_ld_pso_fast84 = -1;
++static inline int ld_pso_fast84(void)
++{
++    if (g_ld_pso_fast84 < 0) {
++        const char* e = getenv("LD_PSO_FAST_0184");
++        g_ld_pso_fast84 = !(e && *e == '0');
++    }
++    return g_ld_pso_fast84;
++}
++
++static int ld_draw_target_upscaled_uncached(void)
+ {
+     if (g_up_x == 1.0f && g_up_y == 1.0f) return 0;
+     rsx_dsp_surface usf;
+@@ -16117,6 +16301,30 @@
+     return 0;
+ }
+ 
++static int ld_draw_target_upscaled(void)
++{
++    if (g_up_x == 1.0f && g_up_y == 1.0f) return 0;
++    if (!ld_pso_fast84() || g_ld_la_mode || g_ld_la_busy)
++        return ld_draw_target_upscaled_uncached();
++
++    /* Display registrations advance surface_table_gen. Zeta write order
++     * cannot change the existence of a match. The size list is append-only. */
++    static struct {
++        u32 key[9];
++        float x, y;
++        int valid, up;
++    } last;
++    const u32 key[] = { g.rsx.dirty_gen[RSX_DG_SURFACE], g_ld_surface_table_gen,
++                        g_ld_zdepth_gen, g_ld_pso_epoch, g_up_n, g.width, g.height,
++                        g.n_surfaces, g.n_zdepths };
++    if (last.valid && g_up_x == last.x && g_up_y == last.y &&
++        !memcmp(last.key, key, sizeof key)) return last.up;
++    last.up = ld_draw_target_upscaled_uncached();
++    memcpy(last.key, key, sizeof key);
++    last.x = g_up_x; last.y = g_up_y; last.valid = 1;
++    return last.up;
++}
++
+ static void ld_ap_finish_sync(u32 slot);
+ 
+ static ID3D12PipelineState* ld_pso_cached(u32 slot)
+@@ -16154,18 +16362,26 @@
+     if (on < 0) { const char* p = getenv("LD_DRAW_MEMO_LARGE"); on = !(p && *p == '0'); }
+     return on;
+ }
+-static ld_draw_memo g_ld_draw_memo[512];
++enum { LD_DRAW_SETS84 = 512, LD_DRAW_WAYS84 = 4 };
++static ld_draw_memo g_ld_draw_memo[LD_DRAW_SETS84 * LD_DRAW_WAYS84];
++static u32 g_ld_draw_tag[LD_DRAW_SETS84][LD_DRAW_WAYS84];
++static u8 g_ld_draw_next[LD_DRAW_SETS84];
++static const ld_draw_memo* g_ld_fp_owner;
+ static ld_byte_pool g_ld_draw_pool;
+ typedef struct { u8* program; u8* constants; u32 capacity; } ld_draw_image;
+-static ld_draw_image g_ld_fp_image[512];
++static ld_draw_image g_ld_fp_image[LD_DRAW_SETS84 * LD_DRAW_WAYS84];
+ static int ld_draw_reserve(u32 i, u32 bytes, u32 n)
+ {
+     ld_draw_image* a = &g_ld_fp_image[i];
+-    const u32 need = bytes + n * 16u, limit = 4u << 20;
++    const u32 need = bytes + n * 16u;
++    const u32 limit = (ld_pso_fast84() && ld_draw_large() ? 12u : 4u) << 20;
+     if (need > a->capacity) {
+         if (need > limit - g_ld_draw_pool.used) {
+             memset(g_ld_draw_memo, 0, sizeof g_ld_draw_memo);
++            memset(g_ld_draw_tag, 0, sizeof g_ld_draw_tag);
++            memset(g_ld_draw_next, 0, sizeof g_ld_draw_next);
+             memset(g_ld_fp_image, 0, sizeof g_ld_fp_image);
++            g_ld_fp_owner = NULL;
+             g_ld_draw_pool.used = 0;
+         }
+         a->program = ld_pool_take(&g_ld_draw_pool, limit, need);
+@@ -16175,7 +16391,6 @@
+     a->constants = a->program + bytes;
+     return 1;
+ }
+-static const ld_draw_memo* g_ld_fp_owner;
+ static inline u32 ld_draw_vp_identity(void)
+ {
+     if (!ld_vp_content_memo() || !ld_program_memo_enabled()) return g_rsx_vp_upload_gen;
+@@ -16209,11 +16424,6 @@
+     };
+     return key;
+ }
+-static u32 ld_draw_hash(const ld_draw_key* k)
+-{
+-    return (k->cfg + k->fp * 3u + k->render * 5u + k->surface * 7u +
+-            k->layout * 13u + k->mode * 11u + k->prim) & (ld_draw_large() ? 511u : 63u);
+-}
+ /* Unaligned fixed-size comparisons, including the padding and float
+  * representations used by the existing byte keys. Never overread an FP. */
+ static inline int ld_key_equal(const void* lhs, const void* rhs, size_t size)
+@@ -16233,8 +16443,78 @@
+ #endif
+     return !memcmp(lhs, rhs, size);
+ }
++static u32 ld_draw_tag84(const ld_draw_key* k)
++{
++    u32 h = k->upload * 0x9e3779b1u + k->cfg * 0x85ebca77u +
++            k->fp * 0xc2b2ae3du + k->render * 0x27d4eb2fu +
++            k->surface * 0x165667b1u + k->layout * 0xd3a2646du +
++            k->mode * 0xfd7046c5u + k->prim * 0xb55a4f09u;
++    h ^= h >> 16;
++    h *= 0x7feb352du;
++    return h ^ (h >> 15);
++}
++
++static u32 ld_draw_hash(const ld_draw_key* k)
++{
++    const int large = ld_draw_large();
++    if (!large || !ld_pso_fast84())
++        return (k->cfg + k->fp * 3u + k->render * 5u + k->surface * 7u +
++                k->layout * 13u + k->mode * 11u + k->prim) & (large ? 511u : 63u);
++
++    const u32 hash = ld_draw_tag84(k), set = hash & (LD_DRAW_SETS84 - 1u);
++    const u32 tag = hash | 1u;
++    u32 empty = UINT32_MAX;
++    for (u32 way = 0; way < LD_DRAW_WAYS84; ++way) {
++        const u32 index = set + way * LD_DRAW_SETS84;
++        if (!g_ld_draw_tag[set][way] && empty == UINT32_MAX) empty = index;
++        if (g_ld_draw_tag[set][way] == tag &&
++            ld_key_equal(&g_ld_draw_memo[index].k, k, sizeof *k)) return index;
++    }
++    if (empty != UINT32_MAX) return empty;
++    return set + (g_ld_draw_next[set] & (LD_DRAW_WAYS84 - 1u)) * LD_DRAW_SETS84;
++}
++
++static void ld_draw_publish84(u32 index, const ld_draw_key* key)
++{
++    if (ld_pso_fast84() && ld_draw_large()) {
++        const u32 hash = ld_draw_tag84(key), set = index & (LD_DRAW_SETS84 - 1u);
++        g_ld_draw_tag[set][index / LD_DRAW_SETS84] = hash | 1u;
++        g_ld_draw_next[set] = (u8)(index / LD_DRAW_SETS84 + 1u);
++    }
++}
++
++#if defined(LD_HASH_AVX2)
++#if defined(__clang__)
++__attribute__((target("avx2")))
++#endif
++static int ld_program_equal_avx84(const u8* a, const u8* b, u32 n)
++{
++    while (n >= 64u) {
++        const __m256i x = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)a),
++                                            _mm256_loadu_si256((const __m256i*)b));
++        const __m256i y = _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(a + 32u)),
++                                            _mm256_loadu_si256((const __m256i*)(b + 32u)));
++        const __m256i diff = _mm256_or_si256(x, y);
++        if (!_mm256_testz_si256(diff, diff)) return 0;
++        a += 64u; b += 64u; n -= 64u;
++    }
++    return ld_key_equal(a, b, n);
++}
++#endif
++
+ static inline int ld_program_equal(const u8* a, const u8* b, u32 n)
+ {
++#if defined(LD_HASH_AVX2)
++    if (n >= 64u && ld_pso_fast84()) {
++#if defined(__AVX2__)
++        return ld_program_equal_avx84(a, b, n);
++#else
++        static _Thread_local int avx2 = -1;
++        if (avx2 < 0) avx2 = IsProcessorFeaturePresent(PF_AVX2_INSTRUCTIONS_AVAILABLE);
++        if (avx2) return ld_program_equal_avx84(a, b, n);
++#endif
++    }
++#endif
+     switch (n) {
+     case 16: return ld_key_equal(a, b, 16);
+     case 32: return ld_key_equal(a, b, 32);
+@@ -16396,10 +16676,11 @@
+         g.fp_constants.count = m->count;
+         ld_copy_literals(g.fp_constants.values, g_ld_fp_image[i].constants, m->count);
+         g_ld_current_pso = m->meta;
++        if (ld_pso_fast84()) memcpy(g_ld_draw_mask, m->const_mask, sizeof g_ld_draw_mask);
+         g_ld_fp_owner = m;
+     }
+     if (m->meta.txl_mask && !(m->meta.txl_mask & m->meta.vtex_mask)) ++g_ld_vtex_missing_for_txl;
+-    memcpy(g_ld_draw_mask, m->const_mask, sizeof g_ld_draw_mask);
++    if (!ld_pso_fast84()) memcpy(g_ld_draw_mask, m->const_mask, sizeof g_ld_draw_mask);
+     g_ld_draw_const_lo = m->lo; g_ld_draw_const_hi = m->hi; g_ld_draw_const_rel = m->rel;
+     g_ld_fp_units = m->units; g.fp_alpha_ref = m->alpha;
+     g_ld_draw_bias_on = m->bias;
+@@ -16469,6 +16750,7 @@
+         else memcpy(g_ld_fp_image[index].program, fp, m->meta.fp_size);
+         ld_copy_literals(g_ld_fp_image[index].constants, v->constants, m->count);
+         g_ld_fp_owner = NULL;
++        ld_draw_publish84(index, current);
+         ++g_ld_value_hits;
+         return ld_draw_apply(index, dst);
+     }
+@@ -16497,6 +16779,7 @@
+     memcpy(g_ld_fp_image[i].program, fp, m->meta.fp_size);
+     memcpy(g_ld_fp_image[i].constants, g.fp_constants.values, count * 16u);
+     g_ld_fp_owner = m;
++    ld_draw_publish84(i, key);
+     if (value) ld_value_store(value, m, fm, fp);
+ }
+ static int ld_vpull_direct_on(void)
+@@ -17384,6 +17667,7 @@
+     g_ld_current_pso=saved_metadata; g_ld_draw_bias_on=saved_bias;
+     g_ld_draw_bias_slope=saved_slope; g_ld_draw_bias_units=saved_units;
+     memcpy(g_ld_draw_mask, saved_mask, sizeof saved_mask);
++    g_ld_fp_owner = NULL;
+     g_ld_draw_const_lo=saved_lo; g_ld_draw_const_hi=saved_hi; g_ld_draw_const_rel=saved_rel;
+     g_ld_fp_units=saved_fp_units;
+     ++g_rsx_vp_upload_gen; /* predictions must never authorize a stale VP memo */
+@@ -20497,10 +20781,41 @@
+     rsx_vertex_fetch_plan clean;
+     u32 offsets[16], formats[16], defaults[64];
+     int seen3, uses_default;
++    u32 defaults_seen;
+     u64 sig;
+ } ld_plan_entry;
+ static ld_plan_entry g_fetch_cache[32];
+ static u32 g_fetch_tags[32], g_fetch_current, g_fetch_next;
++static u32 g_fetch_attr_gen, g_fetch_vp_gen;
++static int g_fetch_l1_valid;
++static u32 ld_fetch_defaults_seen(void)
++{
++    u32 mask = 0;
++    for (u32 a = 0; a < 16u; ++a)
++        mask |= (u32)rsx_dsp_vertex_default_written(&g.rsx, a) << a;
++    return mask;
++}
++static void sink_end(void* user, const rsx_dispatch* r);
++static int ld_fetch_generation_trusted(void)
++{
++    /* Only the real dispatcher sink owns generation-tracked draw state.
++     * Standalone callers can seed their register words directly. */
++    return g.rsx.sink.end == sink_end && !g_ld_la_busy && !g_ld_la_mode;
++}
++static void ld_fetch_stamp(void)
++{
++    g_fetch_attr_gen = g.rsx.dirty_gen[RSX_DG_VTX_ATTR];
++    g_fetch_vp_gen = g_rsx_vp_upload_gen;
++    g_fetch_l1_valid = ld_fetch_generation_trusted();
++}
++static void ld_fetch_snapshot(ld_plan_entry* e, const u32* r, u32 seen)
++{
++    memcpy(e->offsets, r + 0x1680/4, sizeof e->offsets);
++    memcpy(e->formats, r + 0x1740/4, sizeof e->formats);
++    memcpy(e->defaults, r + 0x1c00/4, sizeof e->defaults);
++    e->defaults_seen = seen;
++}
++
+ static u32 ld_fetch_tag(const rsx_vertex_layout_plan* layout)
+ {
+     const u32* r = g.rsx.regs;
+@@ -20516,21 +20831,61 @@
+     if (!ld_plan_reuse()) return 0;
+     const u32* r = g.rsx.regs;
+     const int multi = ld_fetch_multi();
++    const int fast = ld_vplan_fast_0184();
++    const u32 base = rsx_dsp_vertex_data_base_offset(&g.rsx);
++    const int seen3 = rsx_dsp_vertex_default_written(&g.rsx, 3);
++    const ld_plan_entry* current = &g_fetch_cache[g_fetch_current];
++    const rsx_vertex_fetch_plan* last = &current->clean;
++    /* Dispatch tracks all array/format/default writes, including first
++     * writes of zero. Immediate format overrides also advance this bucket. */
++    if (fast && g_fetch_l1_valid && ld_fetch_generation_trusted() &&
++        g_fetch_attr_gen == g.rsx.dirty_gen[RSX_DG_VTX_ATTR] &&
++        g_fetch_vp_gen == g_rsx_vp_upload_gen && current->sig &&
++        last->guest_ptr == (rsx_vertex_guest_ptr_fn)g.guest_ptr &&
++        last->guest_user == g.guest_user && last->base_offset == base &&
++        last->divider_mask == r[0x1fc0/4] && current->seen3 == seen3 &&
++        !memcmp(layout, &last->layout, sizeof *layout)) {
++        *pl = *last;
++        return 1;
++    }
+     const u32 tag = multi ? ld_fetch_tag(layout) : 0;
++    const u32 active = layout->mask & 0xffffu;
++    const u32 seen = fast ? ld_fetch_defaults_seen() : 0;
+     for (u32 way = 0; way < (multi ? 32u : 1u); ++way) {
+         const u32 i = (g_fetch_current - way) & 31u;
+         if (tag != g_fetch_tags[i]) continue;
+-        const ld_plan_entry* e = &g_fetch_cache[i];
++        ld_plan_entry* e = &g_fetch_cache[i];
+         const rsx_vertex_fetch_plan* saved = &e->clean;
+         if (!e->sig || saved->guest_ptr != (rsx_vertex_guest_ptr_fn)g.guest_ptr ||
+             saved->guest_user != g.guest_user ||
+-            saved->base_offset != rsx_dsp_vertex_data_base_offset(&g.rsx) ||
++            saved->base_offset != base ||
+             saved->divider_mask != r[0x1fc0/4] ||
+-            e->seen3 != rsx_dsp_vertex_default_written(&g.rsx, 3) ||
+-            memcmp(layout, &saved->layout, sizeof *layout) ||
+-            memcmp(e->offsets, r + 0x1680/4, sizeof e->offsets) ||
+-            memcmp(e->formats, r + 0x1740/4, sizeof e->formats)) continue;
+-        if (!multi || e->uses_default) {
++            e->seen3 != seen3 ||
++            memcmp(layout, &saved->layout, sizeof *layout)) continue;
++        if (fast) {
++            if ((e->defaults_seen ^ seen) & active) continue;
++            u32 mask = active;
++            for (; mask; mask &= mask - 1u) {
++                const u32 a = (u32)__builtin_ctz(mask);
++                if (e->offsets[a] != r[0x1680/4+a] ||
++                    e->formats[a] != r[0x1740/4+a] ||
++                    !ld_key_equal(e->defaults + 4u*a, r + 0x1c00/4 + 4u*a, 16)) break;
++            }
++            if (mask) continue;
++            /* Inactive attributes are outside the cache key. Refresh the
++             * public all-attribute plan before promoting this entry to L1. */
++            if (active != 0xffffu &&
++                (e->defaults_seen != seen ||
++                 memcmp(e->offsets, r + 0x1680/4, sizeof e->offsets) ||
++                 memcmp(e->formats, r + 0x1740/4, sizeof e->formats) ||
++                 memcmp(e->defaults, r + 0x1c00/4, sizeof e->defaults))) {
++                rsx_vertex_fetch_plan_init(&e->clean, &g.rsx, layout, saved->guest_ptr, saved->guest_user);
++                ld_fetch_snapshot(e, r, seen);
++            }
++        } else if (memcmp(e->offsets, r + 0x1680/4, sizeof e->offsets) ||
++                   memcmp(e->formats, r + 0x1740/4, sizeof e->formats)) {
++            continue;
++        } else if (!multi || e->uses_default) {
+             if (memcmp(e->defaults, r + 0x1c00/4, sizeof e->defaults)) continue;
+         } else {
+             /* Enabled arrays still use fallback values on a mapping failure.
+@@ -20544,6 +20899,7 @@
+         }
+         *pl = *saved;
+         g_fetch_current = i;
++        if (fast) ld_fetch_stamp();
+         return 1;
+     }
+     return 0;
+@@ -20563,9 +20919,9 @@
+         if (!f->desc.type || !f->desc.size) e->uses_default = 1;
+     }
+     e->seen3 = rsx_dsp_vertex_default_written(&g.rsx, 3);
+-    memcpy(e->offsets, g.rsx.regs + 0x1680/4, sizeof e->offsets);
+-    memcpy(e->formats, g.rsx.regs + 0x1740/4, sizeof e->formats);
+-    memcpy(e->defaults, g.rsx.regs + 0x1c00/4, sizeof e->defaults);
++    const int fast = ld_vplan_fast_0184();
++    ld_fetch_snapshot(e, g.rsx.regs, fast ? ld_fetch_defaults_seen() : 0);
++    if (fast) ld_fetch_stamp();
+ }
+ static int ld_vs_prepare_inner(const rsx_vertex_layout_plan* layout, u32 prim, ld_vs_draw* out, int* plan_made)
+ {
+@@ -23769,15 +24125,29 @@
+     const u32 mixed = ((offset >> 6) * 0x9e3779b9u) >> 26;
+     return &g_ld_binds[u][ld_bind_spatial() ? mixed : page & 15u];
+ }
+-static ld_unit_key ld_unit_key_for(u32 u, u32 target, u32 mrt, u32 zslot)
++typedef struct { u64 seq; u32 fifo, mapping, ready; } ld_tex_epoch84;
++static inline ld_tex_epoch84 ld_tex_read84(void)
++{
++    ld_tex_epoch84 a;
++    a.seq = __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE);
++    a.fifo = __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE);
++    a.mapping = cellGcm_iomap_generation();
++    a.ready = __atomic_load_n(&g_ww_fast_ready, __ATOMIC_ACQUIRE);
++    return a;
++}
++static inline ld_unit_key ld_unit_key84(u32 u, u32 target, u32 mrt, u32 zslot, const ld_tex_epoch84* a)
+ {
+     ld_unit_key k = {
+-        g.rsx.regs[0x1840/4 + u], __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE),
++        g.rsx.regs[0x1840/4 + u], a ? a->fifo : __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE),
+         g_ld_2d_write_gen, g_ld_surface_table_gen, g_ld_tex_cache_gen, target, mrt, zslot,
+-        (g_ld_current_pso.gamma_view_units >> u) & 1u, cellGcm_iomap_generation(), g_ld_frames, g_ww_gen,
++        (g_ld_current_pso.gamma_view_units >> u) & 1u, a ? a->mapping : cellGcm_iomap_generation(), g_ld_frames, g_ww_gen,
+         g.rsx.dirty_gen[RSX_DG_SURFACE], g_ld_smp_cache_gen, g_ld_bind_srv_gen
+     };
+     return k;
++}
++static ld_unit_key ld_unit_key_for(u32 u, u32 target, u32 mrt, u32 zslot)
++{
++    return ld_unit_key84(u, target, mrt, zslot, NULL);
+ }
+ static int ld_unit_matches(const ld_unit_tex* t, const ld_unit_key* k, u32 depth)
+ {
+@@ -23825,7 +24195,7 @@
+         if (g_ld_bind_alias.bits[t->location][i >> 6] & (1ull << (i & 63))) return 0;
+     return bytes;
+ }
+-/* Only previously admitted, non-aliased 2D resources can reach this path.
++/* Only previously admitted, non-aliased 2D and cube resources reach this path.
+  * Never relax view, sampler, mapping or surface table generations. */
+ /* A harvest can legitimately change both sequence and generation. After
+  * it, validate the bytes against the image's own stamp in a stable window. */
+@@ -23870,7 +24240,7 @@
+     tex->last_fifo = k->fifo;
+     tex->last_2d_gen = k->writes;
+ }
+-static const ld_unit_tex* ld_bind_find(u32 u, const ld_unit_key* k, u32 dynamic_uv)
++static const ld_unit_tex* ld_bind_find84(u32 u, const ld_unit_key* k, u32 dynamic_uv, const ld_tex_epoch84* a)
+ {
+     if (!ld_bind_memo_on() || dynamic_uv) return NULL;
+     const u32* regs = &g.rsx.regs[0x1a00/4 + 8u*u];
+@@ -23889,7 +24259,7 @@
+         const ld_unit_key* prev = &e->value.key;
+         const u32 since = prev->writes;
+         const int spatial = ld_bind_spatial() && e->value.index < g.n_textures &&
+-            g.textures[e->value.index].ww_gen && __atomic_load_n(&g_ww_fast_ready, __ATOMIC_ACQUIRE);
++            g.textures[e->value.index].ww_gen && (a ? a->ready : __atomic_load_n(&g_ww_fast_ready, __ATOMIC_ACQUIRE));
+         check.writes = since;
+         if (spatial) {
+             check.fifo = prev->fifo; check.frame = prev->frame; check.ww = prev->ww;
+@@ -23898,6 +24268,20 @@
+         }
+         if (!ld_unit_matches(&e->value, &check, dynamic_uv) ||
+             memcmp(e->words, regs, sizeof e->words)) continue;
++        const texcache_t* image = &g.textures[e->value.index];
++        if (a && (a->mapping != cellGcm_iomap_generation() || !e->span || g.surface_key_index_failed ||
++                  (image->cubemap && (!a->ready || !image->ww_gen || g_ld_light_units)))) return NULL;
++        /* An unchanged publication needs no page walk. The sequence and
++         * FIFO are read again after checking the descriptor and mirrors.
++         * A racing write takes the fully validated path below. */
++        if (a && !(a->seq & 1u) && prev->fifo == k->fifo && prev->frame == k->frame &&
++            prev->ww == k->ww && k->ww == g_ww_gen && prev->writes == k->writes &&
++            !(g_ld_mirror_pending && ld_mirror_overlap(image->location, image->offset, e->span)) &&
++            ld_bind_stable(k, a->seq)) {
++            g_ld_bound_span[u] = e->span;
++            if (n) set->recent = i;
++            return &e->value;
++        }
+         const u64 seq = __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE);
+         if (!ld_bind_clean(e->value.index, e->span, prev, k)) return NULL;
+         const u64 post = __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE);
+@@ -23921,13 +24305,27 @@
+     }
+     return NULL;
+ }
++static const ld_unit_tex* ld_bind_find(u32 u, const ld_unit_key* k, u32 dynamic_uv)
++{
++    if (!ld_tex_fast84()) return ld_bind_find84(u, k, dynamic_uv, NULL);
++    const ld_tex_epoch84 a = ld_tex_read84();
++    return ld_bind_find84(u, k, dynamic_uv, &a);
++}
+ static void ld_bind_store(u32 u, const rsx_dsp_texture* t, const ld_unit_tex* value)
+ {
+-    if (!ld_bind_memo_on() || t->cubemap || t->dimension != 2u || t->width < 2u || t->height < 2u ||
++    if (!ld_bind_memo_on() || t->dimension != 2u || t->width < 2u || t->height < 2u ||
+         ld_tex_reads_depth(t->format) || g.surface_key_index_failed ||
+         value->smp >= SMP_TRANSIENT_BASE || value->index >= g.n_textures ||
+         !g.textures[value->index].tex || value->key.views != g_ld_bind_srv_gen ||
+         value->key.textures != g_ld_tex_cache_gen) return;
++    /* The only caller admits guest uploads, never a surface/depth
++     * snapshot. A cube also requires a live WW stamp for all six faces. */
++    if (t->cubemap) {
++        const texcache_t* image = &g.textures[value->index];
++        if (!ld_tex_fast84() || g_ld_light_units || !image->cubemap || !image->ww_gen ||
++            !__atomic_load_n(&g_ww_fast_ready, __ATOMIC_ACQUIRE) ||
++            image->location != t->location || image->offset != t->offset) return;
++    }
+     const u32 span = ld_bind_clear_span(t);
+     if (!span || ld_mirror_overlap(t->location, t->offset, span)) return;
+     const u32* regs = &g.rsx.regs[0x1a00/4 + 8u*u];
+@@ -23941,61 +24339,144 @@
+     set->tag[i] = regs[0] ^ regs[4];
+     set->recent = i;
+ }
+-/* One immutable set for consecutive submeshes. Admit only draws where
++/* Cache complete resolved bindings. Admit only draws where
+  * all units already passed ld_bind_find. Compare complete register words,
+  * not just dirty counters. Never admit aliases, transient samplers or
+  * dynamic depth scale. Keep texture eviction order identical. */
+-static struct {
++typedef struct {
+     ld_unit_key key, candidate;
+     u32 mask, count, gamma, words[128], control[16], slots[16], samplers[16], index[16];
+     u32 span[16], colors, depths;
+     u32 lo[2], hi[2];
+     u64 seq;
+-} g_last_set;
++    u32 cube;
++} ld_tex_set84;
++static ld_tex_set84 g_last_set;
++static ld_tex_set84 g_ld_set_cache84[16][4];
++static u32 g_ld_set_tag84[16][4], g_ld_set_next84[16];
++static ld_tex_set84* g_ld_set_recent84;
++
++static inline u32 ld_tex_mix84(u32 h, u32 w)
++{
++#if defined(__SSE4_2__)
++    return _mm_crc32_u32(h, w);
++#else
++    return (h ^ w) * 0x01000193u;
++#endif
++}
++static u32 ld_set_hash84(u32 mask, u32 target, u32 mrt, u32 zslot)
++{
++    u32 h = ld_tex_mix84(ld_tex_mix84(ld_tex_mix84(mask, target), mrt), zslot);
++    for (u32 m = mask; m; m &= m - 1u) {
++        const u32 u = (u32)__builtin_ctz(m);
++        const u32* p = g.rsx.regs + 0x1a00/4 + 8u*u;
++#if defined(__SSE4_2__) && defined(_M_X64)
++        for (u32 j = 0; j < 8; j += 2) {
++            u64 pair;
++            memcpy(&pair, p + j, sizeof pair);
++            h = (u32)_mm_crc32_u64(h, pair);
++        }
++#else
++        for (u32 j = 0; j < 8; ++j) h = ld_tex_mix84(h, p[j]);
++#endif
++        h = ld_tex_mix84(h, g.rsx.regs[0x1840/4 + u]);
++    }
++    return h ^ (h >> 16);
++}
++static int ld_set_words84(const ld_tex_set84* s, u32 mask, const ld_unit_key* k)
++{
++    if (!s || s->mask != mask || s->key.target != k->target || s->key.mrt != k->mrt ||
++        s->key.zslot != k->zslot) return 0;
++    const u32* regs = g.rsx.regs + 0x1a00/4;
++    const u32* control = g.rsx.regs + 0x1840/4;
++    if (mask == 65535u)
++        return !memcmp(s->words, regs, sizeof s->words) && !memcmp(s->control, control, sizeof s->control);
++    for (u32 m = mask; m; m &= m - 1u) {
++        const u32 u = (u32)__builtin_ctz(m);
++        if (s->control[u] != control[u] ||
++            memcmp(s->words + 8u*u, regs + 8u*u, 8u * sizeof(u32))) return 0;
++    }
++    return 1;
++}
++static ld_tex_set84* ld_set_select84(u32 mask, const ld_unit_key* k, int save)
++{
++    if (!ld_tex_fast84()) return &g_last_set;
++    if (!mask || (mask & ~65535u)) return NULL;
++    /* A repeated submesh needs only an exact compare. Zeroing the
++     * public last mask remains an explicit invalidation of all ways. */
++    if (!g_last_set.mask && g_ld_set_recent84) {
++        memset(g_ld_set_tag84, 0, sizeof g_ld_set_tag84);
++        g_ld_set_recent84 = NULL;
++    }
++    if (ld_set_words84(g_ld_set_recent84, mask, k)) return g_ld_set_recent84;
++    const u32 tag = ld_set_hash84(mask, k->target, k->mrt, k->zslot) | 0x80000000u;
++    const u32 bucket = tag & 15u;
++    for (u32 i = 0; i < 4u; ++i) {
++        ld_tex_set84* s = &g_ld_set_cache84[bucket][i];
++        if (g_ld_set_tag84[bucket][i] == tag && ld_set_words84(s, mask, k)) return s;
++    }
++    if (!save) return NULL;
++    const u32 next = g_ld_set_next84[bucket]++ & 3u;
++    g_ld_set_tag84[bucket][next] = tag;
++    ld_tex_set84* s = &g_ld_set_cache84[bucket][next];
++    s->mask = 0;
++    return s;
++}
+ /* Same set, same view generation. Test both guest memory spaces before
+  * considering a per-unit walk. Unknown/overflowing intervals never qualify. */
+-static inline int ld_set_disjoint(void)
++static inline int ld_set_disjoint84(const ld_tex_set84* set)
+ {
+     if (!ld_set_range_fast() || g.surface_key_index_failed) return 0;
+     for (u32 l = 0; l < 2; ++l)
+-        if (g_last_set.hi[l] > g_ld_mirror_lo[l] && g_last_set.lo[l] < g_ld_mirror_hi[l])
++        if (set->hi[l] > g_ld_mirror_lo[l] && set->lo[l] < g_ld_mirror_hi[l])
+             return 0;
+     return 1;
+ }
+-static ld_unit_key ld_set_key(u32 target, u32 mrt, u32 zslot)
++static inline int ld_set_disjoint(void)
++{
++    return ld_set_disjoint84(ld_tex_fast84() && g_ld_set_recent84 ? g_ld_set_recent84 : &g_last_set);
++}
++static ld_unit_key ld_set_key(u32 mask, u32 target, u32 mrt, u32 zslot)
+ {
+     ld_unit_key k = ld_unit_key_for(0, target, mrt, zslot);
+     k.gamma = g_ld_current_pso.gamma_view_units;
++    if (ld_tex_fast84()) {
++        if (!(mask & 1u)) k.control3 = 0;
++        k.gamma &= mask;
++    }
+     return k;
+ }
+ static int ld_set_hit(u32 mask, u32 target, u32 mrt, u32 zslot, u32* slots, u32* smp, u32* active, u32* gamma)
+ {
+     if (!ld_draw_reuse() || (g_ld_mirror_pending && !ld_set_spatial())) return 0;
+     const u64 seq = __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE);
+-    ld_unit_key k = ld_set_key(target, mrt, zslot);
++    ld_unit_key k = ld_set_key(mask, target, mrt, zslot);
+     g_last_set.candidate = k;
+     g_last_set.seq = seq;
++    ld_tex_set84* set = ld_set_select84(mask, &k, 0);
++    if (!set || (ld_tex_fast84() && (g.surface_key_index_failed || g_ld_light_units ||
++        (set->cube && !__atomic_load_n(&g_ww_fast_ready, __ATOMIC_ACQUIRE))))) return 0;
+     ld_unit_key check = k;
+     const int spatial = ld_set_spatial();
+     if (spatial) {
+-        check.ww = g_last_set.key.ww;
+-        check.writes = g_last_set.key.writes;
+-        check.fifo = g_last_set.key.fifo;
+-        check.frame = g_last_set.key.frame;
+-    }
+-    if (g_last_set.mask != mask || g_last_set.count != g.n_textures || (seq & 1u) ||
+-        g_last_set.colors != g.n_surfaces || g_last_set.depths != g.n_zdepths ||
+-        memcmp(&g_last_set.key, &check, sizeof k) ||
+-        memcmp(g_last_set.words, g.rsx.regs + 0x1a00/4, sizeof g_last_set.words) ||
+-        memcmp(g_last_set.control, g.rsx.regs + 0x1840/4, sizeof g_last_set.control) ||
++        check.ww = set->key.ww;
++        check.writes = set->key.writes;
++        check.fifo = set->key.fifo;
++        check.frame = set->key.frame;
++    }
++    if (set->mask != mask || set->count != g.n_textures || (seq & 1u) ||
++        set->colors != g.n_surfaces || set->depths != g.n_zdepths ||
++        memcmp(&set->key, &check, sizeof k) ||
++        (!ld_tex_fast84() && (memcmp(set->words, g.rsx.regs + 0x1a00/4, sizeof set->words) ||
++          memcmp(set->control, g.rsx.regs + 0x1840/4, sizeof set->control))) ||
+         k.writes != g_ld_2d_done || seq != __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE) ||
+         k.fifo != __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE)) return 0;
+     const int advance = k.frame != check.frame || k.fifo != check.fifo;
+     if (spatial && (advance || k.writes != check.writes || k.ww != check.ww ||
+-                    (g_ld_mirror_pending && !ld_set_disjoint()))) {
++                    (g_ld_mirror_pending && !(set == g_ld_set_recent84 ? ld_set_disjoint() : ld_set_disjoint84(set))))) {
+         for (u32 m = mask; m; m &= m - 1u) {
+             const u32 u = (u32)__builtin_ctz(m);
+-            if (!ld_bind_clean(g_last_set.index[u], g_last_set.span[u], &check, &k)) return 0;
++            if (!ld_bind_clean(set->index[u], set->span[u], &check, &k)) return 0;
+         }
+         const u64 post = __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE);
+         k.ww = g_ww_gen;
+@@ -24005,21 +24486,22 @@
+             check.frame = k.frame; check.fifo = k.fifo;
+             for (u32 m = mask; m; m &= m - 1u) {
+                 const u32 u = (u32)__builtin_ctz(m);
+-                if (!ld_bind_clean(g_last_set.index[u], g_last_set.span[u], &check, &k)) return 0;
++                if (!ld_bind_clean(set->index[u], set->span[u], &check, &k)) return 0;
+             }
+         }
+         if (!ld_bind_stable(&k, post)) return 0;
+-        g_last_set.key = k;
++        set->key = k;
+     }
+     for (u32 m = mask; m; m &= m - 1u) {
+         const u32 u = (u32)__builtin_ctz(m);
+-        slots[u] = g_last_set.slots[u];
+-        smp[u] = g_last_set.samplers[u];
+-        if (advance) ld_bind_advance(&g.textures[g_last_set.index[u]], &k);
+-        g.textures[g_last_set.index[u]].last_use_serial = ++g_ld_texture_use_serial;
+-    }
++        slots[u] = set->slots[u];
++        smp[u] = set->samplers[u];
++        if (advance) ld_bind_advance(&g.textures[set->index[u]], &k);
++        g.textures[set->index[u]].last_use_serial = ++g_ld_texture_use_serial;
++    }
++    if (ld_tex_fast84()) g_ld_set_recent84 = set;
+     *active |= mask;
+-    *gamma |= g_last_set.gamma;
++    *gamma |= set->gamma;
+     g_ld_bind_fast += (u32)__builtin_popcount(mask);
+     return 1;
+ }
+@@ -24027,9 +24509,12 @@
+                         const u32* smp, const u32* indices, u32 gamma)
+ {
+     if (!ld_draw_reuse() || (g_ld_mirror_pending && !ld_set_spatial())) return;
+-    const ld_unit_key k = ld_set_key(target, mrt, zslot);
++    const ld_unit_key k = ld_set_key(mask, target, mrt, zslot);
+     if (memcmp(&k, &g_last_set.candidate, sizeof k) || k.writes != g_ld_2d_done ||
+         (g_last_set.seq & 1u) || g_last_set.seq != __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE)) return;
++    if (ld_tex_fast84() && (g_ld_light_units || g.surface_key_index_failed)) return;
++    ld_tex_set84* set = ld_set_select84(mask, &k, 1);
++    if (!set) return;
+     if (ld_set_spatial()) {
+         u32 lo[2] = {UINT32_MAX, UINT32_MAX}, hi[2] = {0, 0};
+         for (u32 m = mask; m; m &= m - 1u) {
+@@ -24042,26 +24527,51 @@
+             if (a + n > hi[l]) hi[l] = a + n;
+         }
+         if (!ld_bind_stable(&k, g_last_set.seq)) return;
+-        memcpy(g_last_set.lo, lo, sizeof lo);
+-        memcpy(g_last_set.hi, hi, sizeof hi);
+-        memcpy(g_last_set.span, g_ld_bound_span, sizeof g_last_set.span);
+-    }
+-    g_last_set.key = k;
+-    g_last_set.mask = mask;
+-    g_last_set.count = g.n_textures;
+-    g_last_set.colors = g.n_surfaces; g_last_set.depths = g.n_zdepths;
+-    g_last_set.gamma = gamma;
+-    memcpy(g_last_set.words, g.rsx.regs + 0x1a00/4, sizeof g_last_set.words);
+-    memcpy(g_last_set.control, g.rsx.regs + 0x1840/4, sizeof g_last_set.control);
++        memcpy(set->lo, lo, sizeof lo);
++        memcpy(set->hi, hi, sizeof hi);
++        memcpy(set->span, g_ld_bound_span, sizeof set->span);
++    }
++    set->key = k;
++    set->mask = mask;
++    set->count = g.n_textures;
++    set->colors = g.n_surfaces; set->depths = g.n_zdepths;
++    set->gamma = gamma;
++    set->cube = 0;
++    if (ld_tex_fast84()) {
++        g_ld_set_recent84 = set;
++        g_last_set.mask = mask;
++    } else {
++        memcpy(set->words, g.rsx.regs + 0x1a00/4, sizeof set->words);
++        memcpy(set->control, g.rsx.regs + 0x1840/4, sizeof set->control);
++    }
+     for (u32 m = mask; m; m &= m - 1u) {
+         const u32 u = (u32)__builtin_ctz(m);
+-        g_last_set.index[u] = indices[u];
+-        g_last_set.slots[u] = slots[u];
+-        g_last_set.samplers[u] = smp[u];
++        if (ld_tex_fast84()) {
++            memcpy(set->words + 8u*u, g.rsx.regs + 0x1a00/4 + 8u*u, 8u * sizeof(u32));
++            set->control[u] = g.rsx.regs[0x1840/4 + u];
++            set->cube |= g.textures[indices[u]].cubemap;
++        }
++        set->index[u] = indices[u];
++        set->slots[u] = slots[u];
++        set->samplers[u] = smp[u];
+     }
+ }
+ static inline int ld_pull_equal(const u8* a, const u8* b, u32 n)
+ {
++#if defined(__AVX2__)
++    if (n >= 128u && ld_vplan_fast_0184()) {
++        do {
++#define LD_PULL_DIFF256(k) _mm256_xor_si256(_mm256_loadu_si256((const __m256i*)(a + (k))), \
++                                           _mm256_loadu_si256((const __m256i*)(b + (k))))
++            const __m256i lo = _mm256_or_si256(LD_PULL_DIFF256(0), LD_PULL_DIFF256(32));
++            const __m256i hi = _mm256_or_si256(LD_PULL_DIFF256(64), LD_PULL_DIFF256(96));
++#undef LD_PULL_DIFF256
++            const __m256i diff = _mm256_or_si256(lo, hi);
++            if (!_mm256_testz_si256(diff, diff)) return 0;
++            a += 128; b += 128; n -= 128;
++        } while (n >= 128u);
++    }
++#endif
+ #if defined(__SSE2__) || defined(_M_X64)
+     /* Compare normal memory in parallel. No reads from the upload heap. */
+     __m128i x = _mm_setzero_si128(), y = x, z = x, w = x;
+@@ -24104,7 +24614,7 @@
+ static u8 g_pull_next[256];
+ static u8* g_pull_pool;
+ 
+-static ld_pull_entry* ld_pull_upload(const rsx_vertex_pull_plan* plan, int* reuse)
++static ld_pull_entry* ld_pull_upload_min(const rsx_vertex_pull_plan* plan, int* reuse, u32 hot_min)
+ {
+     *reuse = 0;
+     if (!plan->range_count || plan->range_count > 16u || !plan->bytes || plan->bytes > 32768u ||
+@@ -24124,7 +24634,7 @@
+     const int wide = ld_pull_arena();
+     /* A miss for a large, freshly rewritten stream already has a safe
+      * direct snapshot path. Never turn this hint into proof of reuse. */
+-    if (wide && ld_vs_volatile_fast() && plan->bytes >= 8192u &&
++    if (wide && ld_vs_volatile_fast() && plan->bytes >= hot_min &&
+         atomic_load_explicit(&g_hot_stamp[((uintptr_t)ranges[0].p - (uintptr_t)vm_base) >> 18],
+                              memory_order_relaxed) == g_ld_frames + 1u) return NULL;
+     const u32 gen = wide ? g_ww_gen : ld_ww_harvest_ranges(ranges, plan->range_count, __LINE__);
+@@ -24188,6 +24698,11 @@
+     return e;
+ }
+ 
++static ld_pull_entry* ld_pull_upload(const rsx_vertex_pull_plan* plan, int* reuse)
++{
++    return ld_pull_upload_min(plan, reuse, ld_vplan_fast_0184() ? 1024u : 8192u);
++}
++
+ static u32 ld_vertex_cb(const float xf[8])
+ {
+     static struct {
+@@ -24231,13 +24746,17 @@
+     ++g_ld_smp_cache_gen;
+     ld_depth_table_changed();
+     memset(g_ld_draw_memo, 0, sizeof g_ld_draw_memo);
++    memset(g_ld_draw_tag, 0, sizeof g_ld_draw_tag);
++    memset(g_ld_draw_next, 0, sizeof g_ld_draw_next);
+     memset(g_vc_recent, 0, sizeof g_vc_recent);
+     memset(g_ld_unit_smp, 0, sizeof g_ld_unit_smp);
+     memset(g_ld_binds, 0, sizeof g_ld_binds);
+     memset(g_ld_bind_watch, 0, sizeof g_ld_bind_watch);
+     memset(&g_ld_bind_alias, 0, sizeof g_ld_bind_alias);
++    g_last_set.mask = 0;
+     memset(g_ld_layout_value, 0, sizeof g_ld_layout_value);
+     memset(g_fetch_cache, 0, sizeof g_fetch_cache);
++    g_fetch_l1_valid = 0;
+     memset(g_ld_val_next, 0, sizeof g_ld_val_next);
+     memset(g_ld_value_tag, 0, sizeof g_ld_value_tag);
+     memset(g_ld_fp_image, 0, sizeof g_ld_fp_image);
+@@ -24305,6 +24824,8 @@
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
++    const int sx_on = LD_SX_ON();
++    u64 sx_t = sx_on ? __rdtsc() : 0u;
+     if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) return;
+     if (!dc.n_packets) { g_ld_stats.groups_empty++; return; }
+     g_ld_stats.groups_seen++;
+@@ -24405,7 +24926,9 @@
+             /* vs_on == 2 fixes n_tri to vs.n_index. Check both rings before
+              * writing either. A miss must freeze guest bytes before compile. */
+             if (vertex_pull && ld_vpull_direct_on() && ld_pull_fits(pull_plan.bytes, vs.n_index)) {
++                LD_SX_MARK(sx_on, sx_t, vtx_plan);
+                 pull_pso = get_pso_ex(&used_layout, 1, 1, 0);
++                LD_SX_MARK(sx_on, sx_t, pso);
+                 if (pull_pso) pulled = ld_pull_upload(&pull_plan, &reused);
+                 pull_vb_direct = pulled != NULL || ld_pull_snapshot_direct(&pull_plan, vs.n_index, pull_pso);
+             }
+@@ -24420,7 +24943,9 @@
+                 rsx_vertex_pull_snapshot(&pull_plan, dc.compact_verts);
+                 /* Compile failure must retain the established CPU draw, not
+                  * introduce a dropped group. No draw/upload side effects yet. */
++                LD_SX_MARK(sx_on, sx_t, vtx_plan);
+                 pull_pso = get_pso(&used_layout, 1, 1);
++                LD_SX_MARK(sx_on, sx_t, pso);
+                 if (!pull_pso && g_ld_ap_last_pending) {
+                     /* being made (LD_ASYNC_PSO): leave the draw out now, before the CPU path fetches its
+                      * vertices and asks for a second pipeline that would only be thrown away */
+@@ -24541,6 +25066,7 @@
+         return;
+     }
+ 
++    LD_SX_MARK(sx_on, sx_t, vtx_plan);
+     live_a010_geom_trace(prim, n_tri);
+ 
+     const u32 vertex_stride =
+@@ -24633,6 +25159,7 @@
+           memset(wn, 0, sizeof wn); memset(wv, 0, sizeof wv); memset(pn, 0, sizeof pn); memset(pv, 0, sizeof pv);
+           memset(n, 0, sizeof n); memset(v, 0, sizeof v); at = g_ld_frames;
+       } }
++    LD_SX_MARK(sx_on, sx_t, vtx_copy);
+     ID3D12PipelineState* pso = pull_pso ? pull_pso : get_pso(
+         ld_vertex_mask_signature() ? &used_layout : NULL,
+         ld_vertex_compact_payload(), 0);
+@@ -24657,6 +25184,7 @@
+         g_ld_stats.group_drop_pso++;
+         return;   /* no fallback in live path */
+     }
++    LD_SX_MARK(sx_on, sx_t, pso);
+     /* this draw's polygon offset, when it goes to the command list (LD_DYN_BIAS_MARK) */
+     const int draw_bias_on = g_ld_draw_bias_on;
+     const float draw_bias_units = g_ld_draw_bias_units, draw_bias_slope = g_ld_draw_bias_slope;
+@@ -24950,6 +25478,7 @@
+               }
+           }
+       } }
++    LD_SX_MARK(sx_on, sx_t, surf_z);
+     g_ld_fb_bound_n = 0;
+     ++g.depth_bind_serial;
+     const u32 depth_unnorm_mask = g_ld_current_pso.depth_unnorm_mask;
+@@ -24964,6 +25493,9 @@
+     const u32 set_mask = unit_cache && ld_draw_reuse() && ld_bind_memo_on() && !ld_bind_all_units() &&
+         !(depth_unnorm_mask | shadow_unnorm_mask) && (!g_ld_mirror_pending || ld_set_spatial()) ? g_ld_fp_units & 0xffffu : 0u;
+     u32 found_mask = 0, indices[16];
++    const int fast_tex84 = unit_cache && ld_bind_memo_on() && ld_tex_fast84();
++    ld_tex_epoch84 epoch84 = {0};
++    if (fast_tex84) epoch84 = ld_tex_read84();
+     if (!set_mask || !ld_set_hit(set_mask, target, n_mrt, current_zslot, slots, smp_slots, &texture_mask, &gamma_views))
+     for (u32 u = 0; u < SRV_TABLE_SIZE; u++) {
+         if (!((g_ld_fp_units >> u) & 1u) && !ld_bind_all_units()) continue;
+@@ -24973,8 +25505,9 @@
+         const u32 dynamic_uv = (depth_unnorm_mask | shadow_unnorm_mask) & (1u << u);
+         ld_unit_key uk = {0};
+         if (unit_cache && ld_bind_memo_on()) {
+-            uk = ld_unit_key_for(u, target, n_mrt, current_zslot);
+-            const ld_unit_tex* tm = ld_bind_find(u, &uk, dynamic_uv);
++            uk = ld_unit_key84(u, target, n_mrt, current_zslot, fast_tex84 ? &epoch84 : NULL);
++            const ld_unit_tex* tm = fast_tex84 ? ld_bind_find84(u, &uk, dynamic_uv, &epoch84) :
++                                                ld_bind_find(u, &uk, dynamic_uv);
+             if (tm) {
+                 found_mask |= 1u << u;
+                 indices[u] = tm->index;
+@@ -25528,6 +26061,7 @@
+     for (u32 u = 0; u < SMP_TABLE_SIZE; u++)
+         if (!((smp_active_mask >> u) & 1u))
+             smp_slots[u] = SMP_DEFAULT;
++    LD_SX_MARK(sx_on, sx_t, tex_bind);
+     const int have_vertex_table = vtex_mask != 0 || vertex_pull;
+     const u32 required_srv_tables = 1u + have_vertex_table;
+     const int srv_full = g.srv_ring_used + required_srv_tables > SRV_RING_TABLES;
+@@ -25628,6 +26162,7 @@
+     }
+     ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
+     ld_draw_heaps(ls_ok, heaps);
++    LD_SX_MARK(sx_on, sx_t, ps_cb);
+     const D3D12_GPU_DESCRIPTOR_HANDLE table = srv_table(slots);
+     const D3D12_GPU_DESCRIPTOR_HANDLE stbl = sampler_table(smp_slots, smp_active_mask);
+     D3D12_GPU_DESCRIPTOR_HANDLE vtex_table = {0};
+@@ -25734,6 +26269,7 @@
+     if (ld_up76.plugin && current_zslot && n_tri>6u && !split_sub)
+         ld_up_scene76(&sf, target, current_zslot, xf);
+     const u32 vertex_cb = ld_vertex_cb(xf);
++    LD_SX_MARK(sx_on, sx_t, desc_vcb);
+ 
+     const int line_draw = ld_prim_is_line(prim) && ld_line_quads_on();
+     const int seq_feedback = prim != PRIM_POINTS && !line_draw && g_ld_fb_bound_n &&
+@@ -26058,6 +26594,7 @@
+     g.ib_used += (u32)draw_ib_bytes;
+     if (ld_ss_on() && g_ld_ss_active) ld_ss_post_draw(target, &sc);      /* LD_SHOWROOM_STEPS */
+     ld_profile_note_ring_highwater();
++    LD_SX_MARK(sx_on, sx_t, rec_emit);
+ }
+ 
+ /* LD_IMM_LOG=1 [GT6 0148]: while the frame-dump gate is open, every group of immediate vertices is written out with
+@@ -26141,7 +26678,9 @@
+     /* ZPASS pixel count [GT6 0056]: a group that is left out while the title counts makes the count worthless */
+     const u32 zq_issued = zq.issued;
+     const int zq_counting = zq.mode != 0 && dc.n_packets && (g.rsx.regs[0x17CCu >> 2] & 1u);
++    const u64 sx_d0 = LD_SX_ON() ? __rdtsc() : 0u;
+     sink_end_impl(user, r);
++    if (LD_SX_ON()) g_ld_sx_cur.draw_tot += __rdtsc() - sx_d0;
+     if (zq_counting && zq.issued == zq_issued) { zq.epoch_unsure = 1; zq.st_left_out++; }
+     if (imm) for (u32 attr = 0; attr < 16; attr++) g.rsx.regs[(0x1740u >> 2) + attr] = imm_fmt[attr];
+     if (imm) ++g.rsx.dirty_gen[RSX_DG_VTX_ATTR];
+@@ -26151,7 +26690,7 @@
+ #endif
+ }
+ 
+-static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
++static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask)
+ {
+     (void)user; (void)r;
+     if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) return;
+@@ -26330,6 +26869,13 @@
+     }
+ }
+ 
++static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
++{
++    const u64 sx_c0 = LD_SX_ON() ? __rdtsc() : 0u;
++    sink_clear_impl(user, r, mask);
++    if (LD_SX_ON()) g_ld_sx_cur.clear_tot += __rdtsc() - sx_c0;
++}
++
+ static void sink_flip(void* user, const rsx_dispatch* r, u32 arg)
+ {
+     (void)user; (void)r;
+@@ -26758,6 +27304,7 @@
+     if (g.ready) return 0;
+     s_ld_hwnd = (HWND)hwnd;
+     ld_present_measure_init();
++    ld_sx_init_check();
+ #if defined(YZ_PERF_PROFILE)
+     memset(&g_ld_profile, 0, sizeof(g_ld_profile));
+     {
+@@ -27391,7 +27938,13 @@
+             g_ld_movie_track_rsx = getenv("RSX_MOVIE_TRACK") ? 1 : 0;
+         if (!g_ld_movie_track_rsx) return;
+     }
+-    rsx_dispatch_method(&g.rsx, method, arg);
++    if (LD_SX_ON()) {
++        const u64 sx_m0 = __rdtsc();
++        rsx_dispatch_method(&g.rsx, method, arg);
++        g_ld_sx_cur.method_tot += __rdtsc() - sx_m0;
++    } else {
++        rsx_dispatch_method(&g.rsx, method, arg);
++    }
+ }
+ 
+ /* A run of method words from the FIFO walker (cellGcmSys.c, g_gcm_live_method_run) [GT6 0036, block 5]: what
+@@ -27427,7 +27980,13 @@
+                 if (n > count - i) n = count - i;
+             }
+         }
+-        rsx_dispatch_run(&g.rsx, m, incrementing, w + (size_t)i * 4u, n);
++        if (LD_SX_ON()) {
++            const u64 sx_r0 = __rdtsc();
++            rsx_dispatch_run(&g.rsx, m, incrementing, w + (size_t)i * 4u, n);
++            g_ld_sx_cur.method_tot += __rdtsc() - sx_r0;
++        } else {
++            rsx_dispatch_run(&g.rsx, m, incrementing, w + (size_t)i * 4u, n);
++        }
+         i += n;
+     }
+ }
+@@ -27444,6 +28003,12 @@
+         ld_movie_composite_ui_enabled()) {
+         b->headers = 0; b->last = 0;
+         return 0;
++    }
++    if (LD_SX_ON()) {
++        const u64 sx_b0 = __rdtsc();
++        const u32 got = rsx_dispatch_fifo_burst(&g.rsx, be, max_bytes, b);
++        g_ld_sx_cur.burst += __rdtsc() - sx_b0;
++        return got;
+     }
+     return rsx_dispatch_fifo_burst(&g.rsx, be, max_bytes, b);
+ }
+@@ -28597,6 +29162,7 @@
+     { static unsigned long long packets_at_last_frame = 0;
+       g_ld_last_frame_draws = (u32)(g_ld_stats.packets_seen - packets_at_last_frame);
+       packets_at_last_frame = g_ld_stats.packets_seen; }
++    if (LD_SX_ON()) ld_sx_frame_end(g_ld_last_frame_draws);
+     if (ld_sb_on()) {      /* LD_SHOWROOM_BINDS: the frame's lines go out for the first 2 frames of each display buffer */
+         if (g_ld_sb_len && buffer_id < 8u && g_ld_sb_done[buffer_id] < 2u && g_ld_sb_total < 4000u) {
+             g_ld_sb_done[buffer_id]++;
+diff --git a/libs/video/tests/test_rsx_0132_fixes.c b/libs/video/tests/test_rsx_0132_fixes.c
+--- a/libs/video/tests/test_rsx_0132_fixes.c
++++ b/libs/video/tests/test_rsx_0132_fixes.c
+@@ -695,7 +695,11 @@
+                 check_true("groupE_21_upload_pixel_constants_extracted", 0);
+             }
+ 
++            /* Verify the sink_clear entry and inspect its implementation. */
+             const char* sc = strstr(src, "static void sink_clear(");
++            check_true("entry_sink_clear_delegates", sc && blk &&
++                       extract_brace_block(sc, blk, 131072u) && strstr(blk, "sink_clear_impl("));
++            sc = strstr(src, "static void sink_clear_impl(");
+             if (sc && blk && extract_brace_block(sc, blk, 131072u)) {
+                 check_str("groupE_21_sink_clear_sub_y", blk, "sf.clip_y + z_sub_y * z_aa_sy");
+                 check_str("groupE_21_sink_clear_ux_update", blk,
+diff --git a/libs/video/tests/test_rsx_0135_fixes.c b/libs/video/tests/test_rsx_0135_fixes.c
+--- a/libs/video/tests/test_rsx_0135_fixes.c
++++ b/libs/video/tests/test_rsx_0135_fixes.c
+@@ -2075,7 +2075,11 @@
+             }
+ 
+             /* sink_clear mirror step & dirty rect */
++            /* Verify the sink_clear entry and inspect its implementation. */
+             const char* sc = strstr(src, "static void sink_clear(");
++            check_true("entry_sink_clear_delegates", sc && blk &&
++                       extract_brace_block(sc, blk, 131072u) && strstr(blk, "sink_clear_impl("));
++            sc = strstr(src, "static void sink_clear_impl(");
+             if (sc && blk && extract_brace_block(sc, blk, 131072u)) {
+                 const char* step_p = strstr(blk, "ld_surface_mirror_step(slot);");
+                 const char* clr_p  = strstr(blk, "LDL_ClearRenderTargetView(");
+@@ -2107,7 +2111,11 @@
+             }
+ 
+             /* ld_draw_target_upscaled Pass 1 exact match */
++            /* Verify the ld_draw_target_upscaled entry and inspect its implementation. */
+             const char* dtu = strstr(src, "static int ld_draw_target_upscaled(");
++            check_true("entry_ld_draw_target_upscaled_delegates", dtu && blk &&
++                       extract_brace_block(dtu, blk, 131072u) && strstr(blk, "ld_draw_target_upscaled_uncached("));
++            dtu = strstr(src, "static int ld_draw_target_upscaled_uncached(");
+             if (dtu && blk && extract_brace_block(dtu, blk, 131072u)) {
+                 const char* p1_pos = strstr(blk, "s->gw == want_w && s->gh == want_h");
+                 const char* p2_pos = strstr(blk, "s->gw >= want_w && s->gh >= want_h");
+diff --git a/tests/run_0184.py b/tests/run_0184.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_0184.py
+@@ -0,0 +1,120 @@
++"""Standalone 0184 checks. Use a new isolated directory in an x64 VS shell."""
++from pathlib import Path
++import os
++import subprocess
++import sys
++import re
++
++import run_0183 as base
++
++T = Path(__file__).resolve().parent
++OPTS = ("LD_PSO_FAST_0184", "LD_TEX_FAST_0184", "LD_VPLAN_FAST_0184")
++
++
++def generate(src):
++    src = base.generate(src)
++
++    def sub(key, value):
++        nonlocal src
++        assert src.count(key) == 1, key
++        src = src.replace(key, value)
++
++    key = '#include "test_rsx_0183.h"'
++    sub(key, key + """
++#include "test_pso_0184.h"
++#include "test_vplan_0184.h"
++#include "test_cube_0184.h"
++#include "test_tex_0184.h"
++""")
++    key = '    g.textures[0].tex=NULL;g.n_textures=g.n_surfaces=g_ld_mirror_pending=g.n_psos=0;'
++    sub(key, key + '\n    cube_warp84();')
++    key = '    if(test183(argc,argv))return 0;'
++    sub(key, key + r"""
++    const int timing = argc == 3 && !strcmp(argv[2], "bench");
++    if (!strcmp(argv[1], "pso84")) { test_pso84(timing); return 0; }
++    if (!strcmp(argv[1], "vplan84")) { test_vplan84(timing); return 0; }
++    if (!strcmp(argv[1], "tex84")) { test_tex84(timing); return 0; }
++    if (!strcmp(argv[1], "xray84")) {
++        ld_sx_init_check();
++        const int on = LD_SX_ON();
++        u64 start = on ? __rdtsc() : 0;
++        LD_SX_MARK(on, start, draw_tot);
++        CHECK151(on == (getenv("LD_STAGE_XRAY") && *getenv("LD_STAGE_XRAY") == '1'));
++        CHECK151((g_ld_sx_cur.draw_tot > 0) == on);
++        printf("XRAY enabled=%d samples=%d\n", on, !!g_ld_sx_cur.draw_tot);
++        return 0;
++    }
++""")
++    return src
++
++
++def switches(mask):
++    return {k: str((mask >> i) & 1) for i, k in enumerate(OPTS)}
++
++
++def check(out, env):
++    exe = out / 'draw84.exe'
++
++    def invoke(label, mode, flags):
++        p = subprocess.run([exe, mode], cwd=out, env={**env, **flags},
++                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=45)
++        (out / (label + '.log')).write_bytes(p.stdout)
++        text = p.stdout.decode(errors='replace')
++        assert p.returncode == 0, (label, p.returncode, text[-550:])
++        return text
++
++    for mask in (7, 0):
++        for mode in ('pso84', 'tex84', 'vplan84'):
++            print(invoke(mode + str(mask), mode, switches(mask)).strip().splitlines()[-1])
++    invoke('small', 'pso84', dict(switches(7), LD_DRAW_MEMO_LARGE="0"))
++    for i in (0, 1):
++        invoke('xray' + str(i), 'xray84', dict(LD_STAGE_XRAY=str(i)))
++    pixels = []
++    for mask in range(8):
++        data = invoke('warp84-' + str(mask), 'W', switches(mask))
++        assert 'WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0' in data
++        assert 'PIXEL_DIFFS=0' in data
++        if mask & 2:
++            assert 'CUBE_GPU_LAST_FACE=3/3' in data
++        pixels.append(re.findall(r'fnv=([a-f0-9]+)', data))
++    assert pixels[0] and all(x == pixels[0] for x in pixels)
++    print('PASS WARP=8 PIXEL_DIFFS=0', pixels[0])
++
++
++def build(out, fx, env):
++    source = generate((fx / 'draw.c').read_text(encoding='utf8'))
++    (out / 'draw84.c').write_text(source, encoding='utf8', newline='\n')
++    inc = [base.V, base.E / 'runtime/spu', T, fx / 'fixtures'] + [base.E / n for n in
++        ('include', 'runtime', 'libs/input', '.', 'runtime/ppu', 'libs/video/rsx',
++         'libs/sys', 'libs', 'runtime/platform', 'libs/system', 'runtime/syscalls',
++         'libs/sync', 'runtime/spu/tests', 'libs/misc', 'runtime/memory')]
++    args = [base.shutil.which('clang-cl', path=env['PATH']), '/nologo', '/std:c11', '/O2', '/W4', '/WX', '/Gy', '/Gw',
++            '/D_CRT_SECURE_NO_WARNINGS=', '/arch:AVX2', *('/I'+str(p) for p in inc),
++            'draw84.c', fx / 'idle.obj', fx / 'fixtures/put.obj', fx / 'fixtures/sample.obj',
++            '/Fe:draw84.exe', *('rsx_' + k + '.obj' for k in
++              ('dispatch', 'vertex_compact', 'vp_decompiler', 'fp_decompiler', 'texture_layout')),
++            'd3d12.lib', 'dxgi.lib', 'd3dcompiler.lib', 'dxguid.lib', 'user32.lib', 'ole32.lib',
++            'synchronization.lib', 'uuid.lib', 'advapi32.lib', 'gdi32.lib', 'shlwapi.lib',
++            'winmm.lib', 'psapi.lib', 'ws2_32.lib', 'dbghelp.lib', '/link', '/opt:ref',
++            '/incremental:no']
++    subprocess.run(args, cwd=out, env=env, check=True, timeout=120)
++
++
++def main():
++    out = Path(sys.argv[1]).resolve()
++    out.mkdir(exist_ok=True)
++    assert not any(out.iterdir())
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ('LD_', 'SPU_', 'GT6_', 'GCM_', 'RSX_', 'LLVM_PROFILE', 'PIXELS151'))}
++    env.update(TMP=str(out), TEMP=str(out), TMPDIR=str(out), LD_WW_SUB="3",
++               LD_GPU_VERTEX_PULL="1", LD_VTX_SLAB="1", LD_NO_PSO_LIBRARY="1")
++    fx = out / 'fx'
++    subprocess.run([sys.executable, '-B', T/'run_0175.py', fx, '--build-only'],
++                   cwd=out, env=env, check=True, timeout=320)
++    base.build(out, fx, env)
++    build(out, fx, env)
++    check(out, env)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_cube_0184.h b/tests/test_cube_0184.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_cube_0184.h
+@@ -0,0 +1,107 @@
++/* Included by the cumulative D3D12 WARP fixture after its helper definitions. */
++static void cube_warp84(void)
++{
++    if (!ld_tex_fast84())
++        return;
++
++    enum { SIDE = 128, FACE_BYTES = SIDE * SIDE * 4, CUBE_BYTES = 6 * FACE_BYTES };
++    const u32 base = 64u * MB70;
++    const u32 last_face = base + 5u * FACE_BYTES;
++    const u8 guest_colors[3][4] = {
++        {255, 24, 52, 80}, {255, 91, 123, 151}, {255, 160, 191, 221}
++    };
++    const u8 expected[3][4] = {
++        {24, 52, 80, 255}, {91, 123, 151, 255}, {160, 191, 221, 255}
++    };
++    CHECK151(!g.n_textures && !g.n_retired_textures && !g_tex_pool_n &&
++             !g.upload && !g.srv_cpu_heap && !g_ld_rec_on && !g_ph.count);
++    const int placed = g_ph.on;
++    g_ph.on = -1;
++    const u32 upload_bytes = g_ld_upload_bytes;
++    g_ld_upload_bytes = 4u * CUBE_BYTES;
++    g.upload = upload151(g_ld_upload_bytes, &g.upload_mapped);
++    g.upload_used = 0;
++    g.srv_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_CPU_HEAP_SLOTS, 0);
++    g.srv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(
++        g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    memset(&g.srv_cpu_base, 0, sizeof g.srv_cpu_base);
++    ID3D12Resource* read = res151(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
++                                  3u * FACE_BYTES, 0, 1, 0);
++
++    rsx_dsp_texture texture = {0};
++    texture.offset = base;
++    texture.width = texture.height = SIDE;
++    texture.pitch = SIDE * 4u;
++    texture.dimension = 2;
++    texture.format = TEX_FMT_A8R8G8B8 | TEX_FMT_LINEAR;
++    texture.mipmaps = texture.cubemap = texture.border_type = 1;
++    CHECK151(texture_source_span(&texture) == CUBE_BYTES);
++    memset(vm_base + base, 0, CUBE_BYTES);
++    u64 hash = 0;
++    for (u32 phase = 0; phase < 3; ++phase) {
++        memcpy(vm_base + last_face, guest_colors[phase], sizeof guest_colors[phase]);
++        if (phase == 1) {
++            /* Host store observed across FIFO publications by GetWriteWatch. */
++            ++g_gcm_ww_epoch;
++        } else if (phase == 2) {
++            /* Mid-FIFO 2D write, with the publication hook used by the renderer. */
++            rsx_ww_note_write(last_face, sizeof guest_colors[phase]);
++        }
++        const u32 generation = g_ld_tex_cache_gen;
++        CHECK151(texture_srv_slot(&texture) == SRV_TEXTURE_BASE && g.n_textures == 1);
++        const texcache_t* entry = &g.textures[0];
++        CHECK151(entry->tex && entry->cubemap && entry->content_hash != hash);
++        CHECK151(!phase || g_ld_tex_cache_gen == generation + 1u);
++        hash = entry->content_hash;
++
++        D3D12_RESOURCE_DESC desc;
++        entry->tex->lpVtbl->GetDesc(entry->tex, &desc);
++        CHECK151(desc.DepthOrArraySize == 6 && desc.MipLevels == 1);
++        D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
++        from.pResource = entry->tex;
++        from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++        from.SubresourceIndex = 5;
++        to.pResource = read;
++        to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++        to.PlacedFootprint.Offset = phase * FACE_BYTES;
++        to.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){
++            desc.Format, SIDE, SIDE, 1, SIDE * 4u
++        };
++        const D3D12_BOX texel = {0, 0, 0, 1, 1, 1};
++        barrier151(entry->tex, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
++                   D3D12_RESOURCE_STATE_COPY_SOURCE);
++        g.list->lpVtbl->CopyTextureRegion(g.list, &to, 0, 0, 0, &from, &texel);
++        barrier151(entry->tex, D3D12_RESOURCE_STATE_COPY_SOURCE,
++                   D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    }
++
++    tex_hash_unlink(0);
++    retire_texture(g.textures[0].tex);
++    memset(&g.textures[0], 0, sizeof g.textures[0]);
++    g.n_textures = 0;
++    ld_flush(LD_FLUSH_READBACK);
++    CHECK151(g.ready && !g.n_retired_textures && !g_ldr_failures);
++    const u8* result = NULL;
++    OK151(read->lpVtbl->Map(read, 0, NULL, (void**)&result));
++    for (u32 phase = 0; phase < 3; ++phase)
++        CHECK151(!memcmp(result + phase * FACE_BYTES, expected[phase], sizeof expected[phase]));
++    const D3D12_RANGE no_writes = {0, 0};
++    read->lpVtbl->Unmap(read, 0, &no_writes);
++    DROP151(read);
++    while (g_tex_pool_n) {
++        --g_tex_pool_n;
++        ld_ph_release(g_tex_pool[g_tex_pool_n].r);
++        memset(&g_tex_pool[g_tex_pool_n], 0, sizeof g_tex_pool[0]);
++    }
++    g_tex_pool_bytes = 0;
++    g.upload->lpVtbl->Unmap(g.upload, 0, NULL);
++    DROP151(g.upload);
++    g.upload = NULL;
++    g.upload_mapped = NULL;
++    DROP151(g.srv_cpu_heap);
++    g.srv_cpu_heap = NULL;
++    memset(&g.srv_cpu_base, 0, sizeof g.srv_cpu_base);
++    g_ld_upload_bytes = upload_bytes;
++    g_ph.on = placed;
++    puts("CUBE_GPU_LAST_FACE=3/3 WW_REFRESH=1 MID_FIFO_2D_REFRESH=1 PIXEL_DIFFS=0");
++}
+diff --git a/tests/test_pso_0184.h b/tests/test_pso_0184.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pso_0184.h
+@@ -0,0 +1,125 @@
++/* Standalone PSO fixture. All resources are inert tokens. */
++static void test_pso84(int timing)
++{
++    static ID3D12PipelineState pipeline;
++    static ID3D12Resource resource;
++    const int fast = ld_pso_fast84(), ways = fast && ld_draw_large() ? 4 : 1;
++    const int expected = !(getenv("LD_PSO_FAST_0184") && *getenv("LD_PSO_FAST_0184") == '0');
++    CHECK151(fast == expected);
++
++    rsx_dispatch_init(&g.rsx, NULL);
++    g.width = g.height = 64;
++    g_up_x = g_up_y = 2.0f;
++    rsx_dispatch_method(&g.rsx, 0x0208u, 8u);
++    rsx_dispatch_method(&g.rsx, 0x0220u, 1u);
++    rsx_dispatch_method(&g.rsx, 0x0210u, 0x40000u);
++    g.n_surfaces = MAX_SURFACES < 128u ? MAX_SURFACES : 128u;
++    surface_t* color = &g.surfaces[g.n_surfaces - 1u];
++    *color = (surface_t){0};
++    color->tex = &resource; color->offset = 0x40000u;
++    color->fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
++    color->gw = color->gh = 64;
++    ++g_ld_surface_table_gen;
++    CHECK151(!ld_draw_target_upscaled());
++    color->ux = 2.0f;
++    ++g_ld_surface_table_gen;
++    CHECK151(ld_draw_target_upscaled());
++    g_up_x = g_up_y = 1.0f;
++    CHECK151(!ld_draw_target_upscaled());
++    g_up_x = g_up_y = 2.0f;
++    CHECK151(ld_draw_target_upscaled());
++    rsx_dispatch_method(&g.rsx, 0x0220u, 0u);
++    rsx_dispatch_method(&g.rsx, 0x0214u, 0x80000u);
++    g.n_zdepths = 1;
++    g.zdepths[0] = (zdepth_t){0};
++    g.zdepths[0].tex = &resource; g.zdepths[0].offset = 0x80000u;
++    g.zdepths[0].gw = g.zdepths[0].gh = 64;
++    CHECK151(!ld_draw_target_upscaled());
++    g.zdepths[0].kx = 2.0f;
++    ld_depth_table_changed();
++    CHECK151(ld_draw_target_upscaled());
++    rsx_dispatch_method(&g.rsx, 0x0214u, 0x90000u);
++    CHECK151(!ld_draw_target_upscaled());
++    rsx_live_draw_upscale_size(64, 64);
++    CHECK151(ld_draw_target_upscaled());
++    g_up_n = 0;
++    rsx_dispatch_method(&g.rsx, 0x0220u, 1u);
++    CHECK151(ld_draw_target_upscaled() == ld_draw_target_upscaled_uncached());
++
++    u8 fp[277] = {0}, alternate[277] = {0};
++    for (u32 n = 0; n <= sizeof fp; ++n) {
++        CHECK151(ld_program_equal(fp, alternate, n));
++        if (!n) continue;
++        for (u32 i = 0; i < n; ++i) {
++            alternate[i] ^= 1;
++            CHECK151(!ld_program_equal(fp, alternate, n));
++            alternate[i] ^= 1;
++        }
++    }
++
++    ld_draw_key keys[5] = {0};
++    const u32 set = ld_draw_tag84(&keys[0]) & 511u;
++    u32 nkeys = 1;
++    for (u32 upload = 1; nkeys < 5u; ++upload) {
++        ld_draw_key key = {0};
++        key.upload = upload;
++        if ((ld_draw_tag84(&key) & 511u) == set) keys[nkeys++] = key;
++    }
++    g.n_psos = 1;
++    g.psos[0].pso = &pipeline; g.psos[0].key = 84;
++    g_ld_current_pso = (ld_pso_metadata){0};
++    g_ld_current_pso.valid = 1; g_ld_current_pso.key = 84;
++    g_ld_current_pso.fp_size = (u32)sizeof fp;
++    g.fp_constants.count = 1;
++    g_ld_draw_mask[0] = 84;
++    for (u32 i = 0; i < 4u; ++i)
++        ld_draw_save(ld_draw_hash(&keys[i]), &keys[i], 0, fp, 0, 0, NULL, NULL);
++    for (u32 i = 0; i < 4u; ++i)
++        CHECK151((ld_draw_restore(ld_draw_hash(&keys[i]), &keys[i], fp) != NULL) ==
++                 (ways == 4 || i == 3u));
++    const u32 last = ld_draw_hash(&keys[3]);
++    fp[sizeof fp - 1u] ^= 1;
++    CHECK151(!ld_draw_restore(last, &keys[3], fp));
++    fp[sizeof fp - 1u] ^= 1;
++    CHECK151(ld_draw_restore(last, &keys[3], fp) == &pipeline && g_ld_draw_mask[0] == 84);
++    ld_draw_save(ld_draw_hash(&keys[4]), &keys[4], 0, fp, 0, 0, NULL, NULL);
++    CHECK151(!ld_draw_restore(ld_draw_hash(&keys[0]), &keys[0], fp));
++    CHECK151(ld_draw_restore(ld_draw_hash(&keys[4]), &keys[4], fp) == &pipeline);
++
++    if (timing) {
++        memset(g_ld_draw_tag, 0, sizeof g_ld_draw_tag);
++        for (u32 i = 0; i < 4u; ++i)
++            ld_draw_save(ld_draw_hash(&keys[i]), &keys[i], 0, fp, 0, 0, NULL, NULL);
++        u32 hits = 0, misses = 0, up = 0;
++        const u32 draws = 200000u;
++        const u64 start = ticks183();
++        for (u32 i = 0; i < draws; ++i) {
++            const ld_draw_key* key = &keys[i & 3u];
++            const u32 index = ld_draw_hash(key);
++            up += (u32)ld_draw_target_upscaled();
++            if (ld_draw_restore(index, key, fp)) ++hits;
++            else {
++                ++misses;
++                ld_draw_save(index, key, 0, fp, 0, 0, NULL, NULL);
++            }
++        }
++        const u64 cycles = ticks183() - start;
++        CHECK151(up == draws && hits + misses == draws);
++        CHECK151(ways == 4 ? misses == 0u : misses == draws);
++        printf("R1 fast=%d ways=%d draws=%u hits=%u misses=%u upscale=%u cycles=%llu\n",
++               fast, ways, draws, hits, misses, up, (unsigned long long)cycles);
++    }
++    printf("R1 fast=%d ways=%d upscale=PASS eviction=PASS fp_exact=PASS\n", fast, ways);
++    g.n_psos = g.n_surfaces = g.n_zdepths = 0;
++    g.psos[0].pso = NULL;
++    color->tex = g.zdepths[0].tex = NULL;
++    g_up_x = g_up_y = 1.0f;
++    ++g_ld_surface_table_gen; ++g_ld_zdepth_gen;
++    g_ld_fp_owner = NULL;
++    memset(g_ld_draw_memo, 0, sizeof g_ld_draw_memo);
++    memset(g_ld_draw_tag, 0, sizeof g_ld_draw_tag);
++    memset(g_ld_draw_next, 0, sizeof g_ld_draw_next);
++    memset(g_ld_fp_image, 0, sizeof g_ld_fp_image);
++    free(g_ld_draw_pool.data);
++    g_ld_draw_pool = (ld_byte_pool){0};
++}
+diff --git a/tests/test_tex_0184.h b/tests/test_tex_0184.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_tex_0184.h
+@@ -0,0 +1,181 @@
++/* Inserted into the 0175 draw harness. No guest data or live GPU needed. */
++static DWORD WINAPI writer84(void* arg)
++{
++    const u32 ea = *(const u32*)arg;
++    vm_base[ea] ^= 1;
++    rsx_ww_note_write(ea, 1);
++    __atomic_add_fetch(&g_gcm_ww_epoch, 1u, __ATOMIC_RELEASE);
++    return 0;
++}
++
++static void test_tex84(int timing)
++{
++    init70();
++    static ID3D12Resource resource;
++    enum { UNIT = 3, MASK = 1 << UNIT, SIDE = 128, FACE = SIDE * SIDE * 4 };
++    u32 slots[16] = {0}, smp[16] = {0}, ids[16] = {0};
++    u32 active = 0, gamma = 0;
++    const int fast = ld_tex_fast84();
++    const u32 off = 64u * MB70;
++    u32 last = off + 6u * FACE - 1u;
++    rsx_dsp_texture q = {0};
++    q.offset = off;
++    q.width = q.height = SIDE;
++    q.format = TEX_FMT_A8R8G8B8 | TEX_FMT_LINEAR;
++    q.pitch = SIDE * 4;
++    q.dimension = 2;
++    q.mipmaps = q.cubemap = q.border_type = 1;
++    CHECK151(texture_source_span(&q) == 6u * FACE);
++    q.pitch = 0x40000000u;
++    CHECK151(!texture_source_span(&q));
++    q.pitch = SIDE * 4;
++    g.n_surfaces = g.n_zdepths = 0;
++    g_ld_mirror_pending = 0;
++    g.n_textures = 1;
++    texcache_t* image = g.textures;
++    memset(image, 0, sizeof *image);
++    image->tex = &resource;
++    image->offset = off;
++    image->cubemap = 1;
++    image->last_hash_frame = g_ld_frames;
++    image->ww_gen = ld_ww_harvest(vm_base + off, FACE * 6u);
++    CHECK151(image->ww_gen && g_ww_fast_ready);
++    u32* words = g.rsx.regs + 0x1a00/4 + 8u * UNIT;
++    words[0] = off;
++    ld_unit_key key = ld_unit_key_for(UNIT, 0, 1, 4);
++    ld_unit_tex binding = {key, SRV_TEXTURE_BASE, 0, 0, 0, 1};
++    slots[UNIT] = binding.srv;
++    g_ld_light_units = 1;
++    ld_bind_store(UNIT, &q, &binding);
++    CHECK151(!ld_bind_find(UNIT, &key, 0));
++    g_ld_light_units = 0;
++    /* Reject the last face of a cube even if the first five are clear. */
++    surface_t* s = &g.surfaces[0];
++    memset(s, 0, sizeof *s);
++    s->offset = off + 5u * FACE;
++    s->gw = s->gx1 = s->gh = s->gy1 = SIDE;
++    s->pitch = SIDE * 4;
++    s->fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
++    g.n_surfaces = 1;
++    ++g_ld_surface_table_gen;
++    binding.key = key = ld_unit_key_for(UNIT, 0, 1, 4);
++    CHECK151(!ld_bind_clear_span(&q));
++    ld_bind_store(UNIT, &q, &binding);
++    CHECK151(!ld_bind_find(UNIT, &key, 0));
++    g.n_surfaces = 0;
++    g.n_zdepths = 1;
++    g.zdepths[0] = (zdepth_t){0};
++    g.zdepths[0].offset = s->offset;
++    g.zdepths[0].gw = g.zdepths[0].gh = SIDE;
++    ld_depth_table_changed();
++    CHECK151(!ld_bind_clear_span(&q));
++    g.n_zdepths = 0;
++    g.n_surfaces = 1;
++    s->offset = off + 7u * FACE;
++    ld_depth_table_changed();
++    binding.key = key = ld_unit_key_for(UNIT, 0, 1, 4);
++    CHECK151(ld_bind_clear_span(&q) == FACE * 6u);
++    ld_bind_store(UNIT, &q, &binding);
++    CHECK151(!!ld_bind_find(UNIT, &key, 0) == fast);
++    if (fast) {
++        CHECK151(!ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma));
++        ld_set_save(MASK, 0, 1, 4, slots, smp, ids, 0);
++        CHECK151(ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma));
++        g_ld_mirror_pending = 1;
++        g_ld_pending_index[0] = 0;
++        g_ld_mirror_lo[0] = s->offset = off + 5u * FACE;
++        g_ld_mirror_hi[0] = off + 6u * FACE;
++        CHECK151(ld_mirror_overlap(0, off, 6u * FACE));
++        CHECK151(!ld_bind_find(UNIT, &key, 0));
++        CHECK151(!ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma));
++        g_ld_mirror_pending = 0;
++        s->offset = off + 7u * FACE;
++        const ld_tex_epoch84 snap = ld_tex_read84();
++        ld_ww_begin();
++        const ld_unit_tex* odd = ld_bind_find84(UNIT, &key, 0, &snap);
++        ld_ww_end();
++        CHECK151(!odd);
++        const ld_tex_epoch84 before = ld_tex_read84();
++        HANDLE writer = CreateThread(NULL, 0, writer84, &last, 0, NULL);
++        CHECK151(writer && WaitForSingleObject(writer, 5000) == WAIT_OBJECT_0);
++        CloseHandle(writer);
++        CHECK151(!ld_bind_find84(UNIT, &key, 0, &before));
++        key = ld_unit_key_for(UNIT, 0, 1, 4);
++        CHECK151(!ld_bind_find(UNIT, &key, 0));
++        CHECK151(!ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma));
++        image->ww_gen = ld_ww_harvest(vm_base + off, FACE * 6u);
++        binding.key = key = ld_unit_key_for(UNIT, 0, 1, 4);
++        ld_bind_store(UNIT, &q, &binding);
++        CHECK151(ld_bind_find(UNIT, &key, 0));
++        /* Isolate an in-FIFO 2D generation change from WW and FIFO changes. */
++        g_ld_2d_sub_gen[last >> 16] = ++g_ld_2d_write_gen;
++        ++g_ld_2d_done;
++        key = ld_unit_key_for(UNIT, 0, 1, 4);
++        CHECK151(!ld_bind_find(UNIT, &key, 0));
++    }
++    memset(g_ld_binds, 0, sizeof g_ld_binds);
++    g_last_set.mask = 0;
++    image->cubemap = q.cubemap = 0;
++    image->ww_gen = ld_ww_harvest(vm_base + off, FACE);
++    key = ld_unit_key_for(UNIT, 0, 1, 4);
++    binding.key = key;
++    ld_bind_store(UNIT, &q, &binding);
++    CHECK151(ld_bind_find(UNIT, &key, 0));
++    CHECK151(!ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma));
++    ld_set_save(MASK, 0, 1, 4, slots, smp, ids, 0);
++    CHECK151(ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma));
++    g.rsx.regs[0x1840/4] ^= 9;
++    g.rsx.regs[0x1a00/4] ^= 1;
++    CHECK151(ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma) == fast);
++    g.rsx.regs[0x1840/4] ^= 9;
++    g.rsx.regs[0x1a00/4] ^= 1;
++    g.rsx.regs[0x1840/4 + UNIT] ^= 3;
++    CHECK151(!ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma));
++    g.rsx.regs[0x1840/4 + UNIT] ^= 3;
++    for (u32 i = 0; i < 8u; ++i) {
++        words[i] ^= 1;
++        CHECK151(!ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma));
++        words[i] ^= 1;
++    }
++    /* Fill every way with a different active descriptor, including
++     * deliberate bucket collisions. Use real admitted per-unit hits. */
++    u32 count[16] = {0}, values[64] = {0}, total = 0;
++    for (u32 j = 1; total < 64u && j < 65536u; ++j) {
++        words[4] = j;
++        const u32 bucket = ld_set_hash84(MASK, 0, 1, 4) & 15u;
++        if (count[bucket] == 4u) continue;
++        values[count[bucket]++ * 16u + bucket] = j;
++        ++total;
++    }
++    CHECK151(total == 64u);
++    g_last_set.mask = 0;
++    for (u32 i = 0; i < 64u; ++i) {
++        words[4] = values[i];
++        ld_bind_store(UNIT, &q, &binding);
++        CHECK151(ld_bind_find(UNIT, &key, 0));
++        CHECK151(!ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma));
++        ld_set_save(MASK, 0, 1, 4, slots, smp, ids, 0);
++    }
++    const u32 rounds = timing ? 300000u : 64u;
++    u32 hits = 0, resolves = 0;
++    const u64 start = timing ? ticks183() : 0;
++    for (u32 j = 0; j < rounds; ++j) {
++        words[4] = values[j & 63u];
++        if (ld_set_hit(MASK, 0, 1, 4, slots, smp, &active, &gamma)) {
++            ++hits;
++        } else {
++            ++resolves;
++            if (!ld_bind_find(UNIT, &key, 0)) ld_bind_store(UNIT, &q, &binding);
++            CHECK151(ld_bind_find(UNIT, &key, 0));
++            ld_set_save(MASK, 0, 1, 4, slots, smp, ids, 0);
++        }
++    }
++    const u64 cycles = timing ? ticks183() - start : 0;
++    CHECK151(hits == (fast ? rounds : 0u));
++    CHECK151(!g_ww_misses && !g_ww_fails);
++    printf("R2 fast=%d sets=64 draws=%u hits=%u resolves=%u stale=0 cycles=%llu\n",
++           fast, rounds, hits, resolves, cycles);
++    image->tex = NULL;
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    vm_base = NULL;
++}
+diff --git a/tests/test_vplan_0184.h b/tests/test_vplan_0184.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_vplan_0184.h
+@@ -0,0 +1,153 @@
++static u32 pull84(u32 minimum, u32 bytes, u32 rounds, int timing, int dispatch, int hot)
++{
++    u8* src = vm_base + 40u * MB70;
++    rsx_vertex_pull_plan plan = {0};
++    plan.bytes = bytes;
++    plan.range_count = 1;
++    const u32 header = (u32)sizeof plan.attr;
++    CHECK151(bytes >= header && !(bytes & 15u));
++    plan.ranges[0] = (rsx_vertex_pull_range){src, bytes - header, header};
++    plan.attr[0].offset = header;
++    atomic_store_explicit(&g_hot_stamp[(40u * MB70) >> 18], hot ? g_ld_frames + 1u : 0u,
++                          memory_order_relaxed);
++    ld_upload_reset();
++    u32 direct = 0, witnessed = 0;
++    const u32 pool_before = g_pull_used;
++    const u64 start = timing ? ticks183() : 0;
++    for (u32 j = 0; j < rounds; ++j) {
++        int reuse = 0;
++        src[0] = (u8)j;
++        ld_pull_entry* entry = dispatch ? ld_pull_upload(&plan, &reuse) :
++                              ld_pull_upload_min(&plan, &reuse, minimum);
++        CHECK151(!reuse);
++        if (!entry) {
++            ++direct;
++            rsx_vertex_pull_snapshot(&plan, g.vb_mapped);
++        } else {
++            witnessed += bytes;
++        }
++    }
++    const u64 cycles = timing ? ticks183() - start : 0;
++    CHECK151(!memcmp(g.vb_mapped, plan.attr, header));
++    CHECK151(!memcmp(g.vb_mapped + header, src, bytes - header));
++    CHECK151(direct == (hot && bytes >= minimum ? rounds : 0u));
++    CHECK151(witnessed == (rounds - direct) * bytes);
++    CHECK151(g_pull_used - pool_before == witnessed);
++    printf("VPLAN_PULL min=%u bytes=%u rounds=%u direct=%u witness_bytes=%u cycles=%llu\n",
++           minimum, bytes, rounds, direct, witnessed, cycles);
++    return direct;
++}
++
++static void test_vplan84(int timing)
++{
++    init70();
++    const int fast = ld_vplan_fast_0184();
++    rsx_vertex_layout_plan layout;
++    rsx_vertex_layout_plan_init(&layout, 9u);
++    rsx_vertex_fetch_plan saved, got;
++    g.guest_ptr = guest70;
++    const rsx_dispatch_sink old_sink = g.rsx.sink;
++    g.rsx.sink.end = sink_end;
++    const u32 method[] = {0x1680u, 0x1740u, 0x1c00u, 0x1fc0u, 0x1738u, 0x1c30u,
++                          0x1684u, 0x1744u, 0x1c10u};
++    const u32 value[] = {128u, 0x2042u, 0x3f800000u, 1u, 16u, 0u, 256u, 0x1042u, 0u};
++    for (u32 i = 0; i < sizeof method / sizeof *method; ++i) {
++        rsx_vertex_fetch_plan_init(&saved, &g.rsx, &layout, g.guest_ptr, g.guest_user);
++        memset(g_fetch_cache, 0, sizeof g_fetch_cache);
++        ld_fetch_save(&saved, 1);
++        CHECK151(ld_fetch_reuse(&got, &layout));
++        CHECK151(!memcmp(&got, &saved, sizeof got));
++        const u32 before = g.rsx.dirty_gen[RSX_DG_VTX_ATTR];
++        rsx_dispatch_method(&g.rsx, method[i], value[i]);
++        CHECK151(g.rsx.dirty_gen[RSX_DG_VTX_ATTR] != before);
++        if (i < 6u || (!fast && i < 8u)) {
++            CHECK151(!ld_fetch_reuse(&got, &layout));
++        } else if (fast) {
++            CHECK151(ld_fetch_reuse(&got, &layout));
++            rsx_vertex_fetch_plan_init(&saved, &g.rsx, &layout, g.guest_ptr, g.guest_user);
++            CHECK151(!memcmp(&got, &saved, sizeof got));
++            CHECK151(ld_fetch_reuse(&got, &layout));
++            CHECK151(!memcmp(&got, &saved, sizeof got));
++            rsx_dispatch_method(&g.rsx, method[i], 0);
++            CHECK151(ld_fetch_reuse(&got, &layout));
++            rsx_vertex_fetch_plan_init(&saved, &g.rsx, &layout, g.guest_ptr, g.guest_user);
++            CHECK151(!memcmp(&got, &saved, sizeof got));
++        }
++    }
++    rsx_vertex_fetch_plan_init(&saved, &g.rsx, &layout, g.guest_ptr, g.guest_user);
++    memset(g_fetch_cache, 0, sizeof g_fetch_cache);
++    ld_fetch_save(&saved, 1);
++    g.guest_user = &got;
++    CHECK151(!ld_fetch_reuse(&got, &layout));
++    g.guest_user = saved.guest_user;
++    g.guest_ptr = NULL;
++    CHECK151(!ld_fetch_reuse(&got, &layout));
++    g.guest_ptr = guest70;
++    rsx_vertex_layout_plan other;
++    rsx_vertex_layout_plan_init(&other, 1u);
++    CHECK151(!ld_fetch_reuse(&got, &other));
++    ++g_rsx_vp_upload_gen;
++    CHECK151(ld_fetch_reuse(&got, &layout));
++    if (fast) CHECK151(g_fetch_vp_gen == g_rsx_vp_upload_gen);
++
++    const u32 rounds = timing ? 200000u : 1u;
++    const u64 start = timing ? ticks183() : 0;
++    u32 hits = 0;
++    for (u32 j = 0; j < rounds; ++j)
++        hits += (u32)ld_fetch_reuse(&got, &layout);
++    const u64 cycles = timing ? ticks183() - start : 0;
++    CHECK151(hits == rounds);
++    g.rsx.sink = old_sink;
++    /* A standalone caller can change registers directly. */
++    g.rsx.regs[0x1680/4] ^= 4u;
++    CHECK151(!ld_fetch_reuse(&got, &layout));
++    g.rsx.regs[0x1680/4] ^= 4u;
++    printf("VPLAN_FETCH fast=%d hits=%u cycles=%llu\n", fast, hits, cycles);
++
++    u8 a[4097], b[4099];
++    memset(a, 0x5a, sizeof a);
++    memset(b, 0x5a, sizeof b);
++    for (u32 n = 0; n <= 4096u; ++n) {
++        CHECK151(ld_pull_equal(a + 1, b + 3, n));
++        if (!n) continue;
++        const u32 positions[] = {0, n / 2u, n - 1u};
++        for (u32 k = 0; k < 3u; ++k) {
++            b[3 + positions[k]] ^= 1;
++            CHECK151(!ld_pull_equal(a + 1, b + 3, n));
++            b[3 + positions[k]] ^= 1;
++        }
++    }
++    const u32 cmp_rounds = timing ? 100000u : 1u;
++    const u64 cmp_start = timing ? ticks183() : 0;
++    u32 mismatches = 0;
++    for (u32 j = 0; j < cmp_rounds; ++j) {
++        b[3 + (j & 63u)] ^= 1;
++        mismatches += (u32)!ld_pull_equal(a + 1, b + 3, 4096u);
++        b[3 + (j & 63u)] ^= 1;
++    }
++    const u64 cmp_cycles = timing ? ticks183() - cmp_start : 0;
++    CHECK151(mismatches == cmp_rounds);
++    printf("VPLAN_COMPARE fast=%d mismatches=%u cycles=%llu\n", fast, mismatches, cmp_cycles);
++
++    CHECK151(ld_pull_arena() && ld_vs_volatile_fast());
++    g.vb_mapped = VirtualAlloc(NULL, 16384, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE);
++    CHECK151(g.vb_mapped);
++    g_pull_mapping = cellGcm_iomap_generation();
++    const u32 min = fast ? 1024u : 8192u;
++    const u32 paths = timing ? 8000u : 1u;
++    pull84(min, min - 16u, 1, 0, 1, 1);
++    pull84(min, min, 1, 0, 1, 1);
++    pull84(min, min, 1, 0, 1, 0);
++    pull84(1024u, 1024u, paths, timing, 0, 1);
++    pull84(2048u, 1024u, paths, timing, 0, 1);
++    pull84(1024u, 2048u, paths, timing, 0, 1);
++    pull84(2048u, 2048u, paths, timing, 0, 1);
++    atomic_store_explicit(&g_hot_stamp[(40u * MB70) >> 18], 0, memory_order_relaxed);
++    free(g_pull_pool);
++    g_pull_pool = NULL;
++    ld_upload_reset();
++    CHECK151(VirtualFree(g.vb_mapped, 0, MEM_RELEASE));
++    g.vb_mapped = NULL;
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    vm_base = NULL;
++}

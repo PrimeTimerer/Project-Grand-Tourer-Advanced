@@ -1,0 +1,57 @@
+# Only specialize the exact verified 0207 output. Keep its original routine
+# for non-model callers, rollback and unrecognized index conventions.
+function(gt6_stage_head208 input output result)
+    set(${result} FALSE PARENT_SCOPE)
+    if(NOT EXISTS "${input}")
+        return()
+    endif()
+    get_filename_component(src "${input}" REALPATH)
+    get_filename_component(dst "${output}" REALPATH)
+    file(SHA256 "${input}" pin)
+    if(src STREQUAL dst OR NOT pin STREQUAL "fd45e9df49d2560c2ef6dd2c8d3477160ba463b0ba3d0f90c34241bcc897e0ac")
+        return()
+    endif()
+    file(READ "${input}" text)
+    set(entry "void func_00B32998(ppu_context* ctx) {")
+    string(FIND "${text}" "${entry}" start)
+    if(start LESS 0)
+        return()
+    endif()
+    string(SUBSTRING "${text}" ${start} -1 tail)
+    string(FIND "${tail}" "\n}" end)
+    if(end LESS 0)
+        return()
+    endif()
+    math(EXPR size "${end}+2")
+    string(SUBSTRING "${tail}" 0 ${size} body)
+    string(REPLACE "${entry}" "static __declspec(noinline) void gt6_queue_legacy208(ppu_context* ctx) {" old "${body}")
+    string(REPLACE "${entry}" "template<bool Trace, bool UseHead = true> static __declspec(noinline) void gt6_model208(ppu_context* ctx) {" fast "${body}")
+    string(REPLACE "gt6_request206::Queue trace206(ctx->lr);" "gt6_audit208<Trace> trace206(ctx);" fast "${fast}")
+    set(probe "gt6_publish_probe207(ctx,_mm,_scans203)")
+    string(REPLACE "${probe}" "(UseHead ? gt6_first208(ctx,_mm,_scans203) : ${probe})" fast "${fast}")
+    string(REPLACE "commit207:\n" "commit207:\n        trace206.before();\n" fast "${fast}")
+    string(REPLACE "trace206.commit(_retries203);" "trace206.commit(_retries203,(uint32_t)ctx->gpr[5]-_start203);" fast "${fast}")
+    string(REPLACE "gt6_req_note203(" "if constexpr (Trace) gt6_req_note203(" fast "${fast}")
+    set(dispatch [=[void func_00B32998(ppu_context* ctx) {
+    if (ctx->lr==0x008EB19Cu && ctx->gpr[5]==0 && gt6_head_mode208) {
+        if (gt6_head_mode208==1u) return gt6_model208<false>(ctx);
+        return gt6_model208<true>(ctx);
+    }
+    // Explicit attribution is also available when the fast head is off.
+    if (ctx->lr==0x008EB19Cu && ctx->gpr[5]==0 && gt6_post208::active())
+        return gt6_model208<true,false>(ctx);
+    return gt6_queue_legacy208(ctx);
+}]=])
+    string(REPLACE "${body}" "#include \"gt6_head_0208.h\"\n${old}\n${fast}\n${dispatch}" text "${text}")
+    string(SHA256 expected "${text}")
+    set(prior "")
+    if(EXISTS "${output}")
+        file(SHA256 "${output}" prior)
+    endif()
+    if(NOT expected STREQUAL prior)
+        get_filename_component(directory "${dst}" DIRECTORY)
+        file(MAKE_DIRECTORY "${directory}")
+        file(WRITE "${output}" "${text}")
+    endif()
+    set(${result} TRUE PARENT_SCOPE)
+endfunction()

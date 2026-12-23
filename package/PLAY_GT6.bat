@@ -38,6 +38,7 @@ set "GT6_AUDIO_FIFO_WAIT=1"
 set "LD_PIPELINE_LOOKAHEAD=1"
 set "GT6_NATIVE_PDI_IRQ=1"
 set "GT6_NATIVE_PDI_LEAVES=1"
+if not defined LD_TEX_WW_MAX_SKIPS set "LD_TEX_WW_MAX_SKIPS=2048"
 set "PS3_MUTE=0"
 set "PS3_VERBOSE=0"
 rem Remove automated-input, capture, profiling and unaccepted timing experiments.

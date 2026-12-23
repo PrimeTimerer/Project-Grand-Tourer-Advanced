@@ -4,7 +4,7 @@
  * functions a leaf transfers to). No game, device or user data.
  *   prepare: python tools\optimize_pdi_leaves.py --fixture <dir>      (writes <dir>\pdi_leaves_cases.inc)
  *   build:   tools\tests\build_pdi_leaves.cmd <dir>                   (the flags of the lifted SPU sources)
- *   run:     <dir>\test_pdi_leaves.exe [--bench]
+ *   run:     <dir>\test_pdi_leaves.exe [--bench | --bench-0183 00008EF8|00014210]
  */
 #include <windows.h>
 #include <stdio.h>
@@ -37,6 +37,7 @@ static unsigned long long checks, pairs;
 static const char* now_case = "";
 #define CHECK(x) do { checks++; if (!(x)) { fprintf(stderr, "FAIL %s line %d: %s\n", now_case, __LINE__, #x); exit(1); } } while (0)
 static spu_context initial_ctx, old_ctx, new_ctx;
+static uint8_t old_raw_ls[SPU_LS_SIZE], new_raw_ls[SPU_LS_SIZE];
 static uint32_t rng = 0x9039B3CCu;
 static uint32_t random_word(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
 static const uint32_t edges[] = {
@@ -117,12 +118,20 @@ static unsigned short control_word(void) { unsigned short cw; __asm__("fnstcw %0
 static void compare_one(unsigned c, unsigned rz, unsigned flags, unsigned budget)
 {
     copy_ctx(&old_ctx, &initial_ctx); configure(&old_ctx, rz, flags);
+    if (flags & 8u) {
+        memcpy(old_raw_ls, old_ctx.ls, SPU_LS_SIZE);
+        old_ctx.ls = old_raw_ls;
+    }
     test_budget = budget;
     leaf_cases[c].original(&old_ctx);
     const unsigned old_fp = _mm_getcsr(), old_cw = control_word(), old_calls = trace_calls;
     const uint64_t old_hash = trace_hash;
     void (*old_trampoline)(spu_context*) = g_spu_trampoline_fn;
     copy_ctx(&new_ctx, &initial_ctx); configure(&new_ctx, rz, flags);
+    if (flags & 8u) {
+        memcpy(new_raw_ls, new_ctx.ls, SPU_LS_SIZE);
+        new_ctx.ls = new_raw_ls;
+    }
     test_budget = budget;
     leaf_cases[c].native(&new_ctx);
     CHECK(old_fp == _mm_getcsr()); CHECK(old_cw == control_word());
@@ -148,16 +157,100 @@ static double bench(void (*fn)(spu_context*), unsigned reps)
     }
     return (double)ticks * 1e9 / (double)freq.QuadPart / reps;
 }
+static uint64_t bench_cycles(void (*fn)(spu_context*), unsigned reps)
+{
+    uint64_t total = 0;
+    for (unsigned i = 0; i < reps; ++i) {
+        ULONG64 start, end;
+        copy_ctx(&new_ctx, &initial_ctx);
+        configure(&new_ctx, 1, 0);
+        CHECK(QueryThreadCycleTime(GetCurrentThread(), &start));
+        fn(&new_ctx);
+        CHECK(QueryThreadCycleTime(GetCurrentThread(), &end));
+        total += end - start;
+    }
+    return total;
+}
+static int bench_0183(const char* pc)
+{
+    const int fill = !strcmp(pc, "00008EF8");
+    if (!fill && strcmp(pc, "00014210")) return 2;
+    void (*original)(spu_context*) = fill ? bench_original_00008EF8 : bench_original_00014210;
+    void (*native)(spu_context*) = fill ? bench_native_00008EF8 : bench_native_00014210;
+    static const unsigned counts[] = { 3, 31, 256, 1024 };
+    const unsigned reps = 300;
+    for (unsigned i = 0; i < sizeof counts / sizeof counts[0]; ++i) {
+        seed(17, 2, counts[i], fill ? 4 : 8, pc);
+        uint64_t a = 0, b = 0;
+        for (unsigned pair = 0; pair < 4; ++pair) {
+            if (pair & 1) {
+                b += bench_cycles(native, reps);
+                a += bench_cycles(original, reps);
+            } else {
+                a += bench_cycles(original, reps);
+                b += bench_cycles(native, reps);
+            }
+        }
+        printf("%s count=%u calls=%u iterations=%u lifted_cycles=%llu fast_cycles=%llu speedup=%.3f\n",
+               pc, counts[i], 4 * reps, 4 * reps * counts[i], (unsigned long long)a,
+               (unsigned long long)b, (double)a / (double)b);
+    }
+    return 0;
+}
 int main(int argc, char** argv)
 {
     const unsigned saved = _mm_getcsr(); const unsigned short saved_cw = control_word();
     const unsigned ncases = (unsigned)(sizeof leaf_cases / sizeof leaf_cases[0]);
     _putenv_s("GT6_NATIVE_PDI_LEAVES", "1");
     CHECK(gt6_pdi_leaves2_enabled() == 1);
+    if (argc == 3 && !strcmp(argv[1], "--bench-0183")) return bench_0183(argv[2]);
     static const unsigned lengths[] = { 1, 2, 3, 7, 16, 31, 64, 129 };
     for (unsigned c = 0; c < ncases; c++) {
         now_case = leaf_cases[c].name;
         const unsigned long long before = pairs;
+        if (!strcmp(now_case, "00008EF8")) {
+            seed(17, 2, 31, 4, now_case);
+            CHECK(!_putenv_s("GT6_SPU_8EF8_FAST", "1"));
+            gt6_pdi_8ef8_fast = -1;
+            compare_one(c, 1, 8, 0x40000000u);
+            CHECK(gt6_pdi_8ef8_fast == -1);
+            for (unsigned count = 0; count <= 3; ++count) {
+                initial_ctx.gpr[4]._u32[0] = count;
+                compare_one(c, 1, 0, count ? 0x40000000u : 17u);
+                CHECK(gt6_pdi_8ef8_fast == -1);
+            }
+            initial_ctx.gpr[4]._u32[0] = 31;
+            compare_one(c, 1, 0, 0x40000000u);
+            CHECK(gt6_pdi_8ef8_fast == 1);
+            static const unsigned spans[][2] = {
+                { 0, 16384 }, { 0x3ffe0, 2 }, { 0x3ffe0, 3 }, { 0x3ffff, 3 },
+                { 0xfffffff0, 2 }, { 0x3f0, 3 }, { 0xfff0, 3 }, { 0xffff0000, 129 },
+            };
+            for (unsigned i = 0; i < sizeof spans / sizeof spans[0]; ++i) {
+                seed(i, 1, spans[i][1], 4, now_case);
+                initial_ctx.gpr[3]._u32[0] = spans[i][0];
+                initial_ctx.gpr[5]._u32[0] = UINT32_MAX;
+                initial_ctx.gpr[5]._u32[1] = 0x7fffffffu;
+                initial_ctx.gpr[5]._u32[2] = 0x80000000u;
+                initial_ctx.gpr[5]._u32[3] = UINT32_MAX - 1;
+                compare_one(c, 1, 0, 0x40000000u);
+                initial_ctx.resident_code_pages[0] = UINT64_C(1) << 1;
+                initial_ctx.resident_code_pages[1] = UINT64_C(1);
+                compare_one(c, 1, 0, 0x40000000u);
+            }
+        }
+        if (!strcmp(now_case, "00008EF8") || !strcmp(now_case, "00014210")) {
+            int fill = !strcmp(now_case, "00008EF8");
+            const char* env = fill ? "GT6_SPU_8EF8_FAST" : "GT6_SPU_14210_FAST";
+            int* flag = fill ? &gt6_pdi_8ef8_fast : &gt6_pdi_14210_fast;
+            CHECK(!_putenv_s(env, "0"));
+            *flag = -1;
+            seed(17, 2, 31, leaf_cases[c].counter, now_case);
+            compare_one(c, 1, 0, 0x40000000u);
+            CHECK(*flag == 0);
+            CHECK(!_putenv_s(env, "1"));
+            *flag = -1;
+        }
         /* to the natural end: the counter is the pass count */
         for (unsigned id = 0; id < 96; id++) {
             seed(id, id % 3, lengths[id % 8], leaf_cases[c].counter, leaf_cases[c].name);

@@ -5,6 +5,7 @@
  */
 
 #include "ppu_recomp.h"     /* ppu_context, the lifted prototypes, gt6_recomp_hooks.h */
+#include "gt6_owner_trace_0190.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -19,6 +20,9 @@ extern "C" PPU_THREAD_LOCAL void (*g_trampoline_fn)(void*);
 extern "C" int* ps3_ppu_dispatch_depth_slot(void);
 extern "C" int* ps3_ppu_vcall_sp_slot(void);
 extern "C" uint8_t* vm_base;
+extern "C" void spu_lockline_lock(void);
+extern "C" void spu_lockline_unlock(void);
+extern "C" void spu_coh_notify_write(uint32_t ea);
 
 /* Diagnostic gate is zero outside the selected recording window. */
 extern "C" int g_cell_audio_flow_trace_on;
@@ -476,8 +480,67 @@ extern "C" void gt6_scene_copy_done(ppu_context* ctx)
 
 /* The race's driver-change step: tools/post_lift.py renames the lifted body to func_00482914_guest, a host hook point. */
 void func_00482914_guest(ppu_context* ctx);
+static void gt6_owner190_race_tick(ppu_context* ctx)
+{
+    if (!gt6_owner190_is_active()) return;
+    const uint32_t ctl = (uint32_t)ctx->gpr[3];
+    if (!gt6_owner190_vm_readable(vm_base, ctl, 0x770u)) return;
+    const uint32_t race = vm_read32(ctl + 0x10u);
+    const uint32_t mgr = vm_read32(ctl + 0x230u);
+    if (!gt6_owner190_vm_readable(vm_base, race, 0xA60u) ||
+        !gt6_owner190_vm_readable(vm_base, mgr, 0x250u) ||
+        vm_read32(mgr) != GT6_OWNER_VT_DRIVER_CTL)
+        return;
+    const uint32_t arr = vm_read32(race + 0xA10u);
+    if (!gt6_owner190_vm_readable(vm_base, arr, 0x40u)) return;
+    const uint32_t first = vm_read32(arr + 0x04u);
+    const uint32_t cnt_obj = vm_read32(arr + 0x34u);
+    if (!gt6_owner190_vm_readable(vm_base, cnt_obj, 0x20u)) return;
+    uint32_t n = vm_read32(cnt_obj + 0x18u);
+    if (n > 32u) n = 32u;
+
+    static uint32_t s_last_ctl = 0u;
+    static uint32_t s_race_gen = 0u;
+    static uint32_t s_player_owned_mask = 0u;
+    if (ctl != s_last_ctl) {
+        s_last_ctl = ctl;
+        s_race_gen = gt6_owner190_bump_race_gen();
+        s_player_owned_mask = 0u;
+    }
+    const uint32_t rg = s_race_gen ? s_race_gen : gt6_owner190_current_race_gen();
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t e = first + i * 0x6D0u;
+        if (!gt6_owner190_vm_readable(vm_base, e, 0x6D0u)) continue;
+        if (vm_read32(e) != GT6_OWNER_VT_ENTRY) continue;
+        const uint32_t idx = vm_read32(e + 0x10u) & 0x1Fu;
+        const uint32_t car_slot_ea = vm_read32(e + 0x28u);
+        const uint32_t drv = vm_read32(e + 0x2Cu);
+        uint32_t drv_vt = 0u;
+        uint32_t ctl_ai_flag = 0u;
+        if (drv && gt6_owner190_vm_readable(vm_base, drv, 0x28u)) {
+            drv_vt = vm_read32(drv);
+            if (drv_vt == GT6_OWNER_VT_GROVE)
+                ctl_ai_flag = vm_read32(drv + 0x24u);
+        }
+        if (drv_vt == GT6_OWNER_VT_HUMAN)
+            s_player_owned_mask |= (1u << idx);
+        const uint32_t bspec_active = (vm_read32(e + 0x4F4u) == 1u) ? 1u : 0u;
+        const uint32_t player_hint = (s_player_owned_mask & (1u << idx)) ? 1u : 0u;
+        uint32_t sim_obj_ea = 0u;
+        if (car_slot_ea && gt6_owner190_vm_readable(vm_base, car_slot_ea + 0x20u, 0x18u) &&
+            vm_read32(car_slot_ea + 0x20u) == 0x015953C8u) {
+            sim_obj_ea = vm_read32(car_slot_ea + 0x34u);
+        }
+        const int alive = (drv != 0u && car_slot_ea != 0u) ? 1 : 0;
+        gt6_owner190_sync_entry(rg, e, car_slot_ea, idx, sim_obj_ea, 0u,
+                                drv, drv_vt, mgr, ctl_ai_flag, bspec_active,
+                                player_hint, alive);
+    }
+}
+
 void func_00482914(ppu_context* ctx)
 {
+    gt6_owner190_race_tick(ctx);
     func_00482914_guest(ctx);
 }
 
@@ -994,21 +1057,160 @@ static int gt6_spurs_bg_slots(void)
     return v;
 }
 
+/* GT6_SPURS_BG_RACE_MAXCONT=<0..5> (default 0 = off; opt-in diagnostic): dynamically caps maxContention of workload
+ * header 0x0170F180 (job 44ed3fe39dae) ONLY during active 3D racing frames while keeping all priority[0..4] SPU lanes
+ * eligible, restoring original maxContention immediately on !in_race, low-draw loading/menu screens, or any >=250 ms
+ * flip stall. Live Motegi/Indianapolis X-Ray (2026-12-18) proved 44ed3fe39dae is on the critical path before gt6_pm:
+ * capping 5 -> 2 doubled kick.h (3.4 -> 6.7..10.6 ms/f) while leaving 3 SPUs idle waiting on it, so default stays 0. */
+static SRWLOCK  s_bg_race_lock = SRWLOCK_INIT;
+static uint32_t s_bg_spurs_ea = 0;
+static uint32_t s_bg_wid_ea = 0;
+static uint32_t s_bg_attr_minc = 0;
+static uint32_t s_bg_attr_maxc = 0;
+static uint32_t s_bg_orig_maxc = 0;
+static int      s_bg_registered = 0;
+static int      s_bg_orig_captured = 0;
+static int      s_bg_is_capped = 0;
+static int      s_bg_race_flips = 0;
+
+static int gt6_spurs_bg_race_cap(void)
+{
+    static const int v = []() {
+        if (gt6_spurs_bg_slots() > 0) return 0;
+        const char* e = getenv("GT6_SPURS_BG_RACE_MAXCONT");
+        if (!e || !*e) return 0;
+        if (_stricmp(e, "off") == 0 || _stricmp(e, "disabled") == 0) return 0;
+        int k = atoi(e);
+        if (k <= 0) return 0;
+        if (k > 5) k = 5;
+        return k;
+    }();
+    return v;
+}
+
+extern "C" void gt6_spurs_bg_race_tick(int in_race, unsigned draws, int flip_advanced, int flip_stalled)
+{
+    const int cap = gt6_spurs_bg_race_cap();
+    if (cap <= 0) return;
+
+    AcquireSRWLockExclusive(&s_bg_race_lock);
+    if (!s_bg_registered || !s_bg_spurs_ea || !s_bg_wid_ea) {
+        ReleaseSRWLockExclusive(&s_bg_race_lock);
+        return;
+    }
+
+    int want_cap = 0;
+    if (flip_stalled || !in_race || draws < 800u) {
+        s_bg_race_flips = 0;
+        want_cap = 0;
+    } else {
+        if (flip_advanced && s_bg_race_flips < 30) s_bg_race_flips++;
+        want_cap = (s_bg_race_flips >= 30) ? 1 : 0;
+    }
+
+    if (want_cap == s_bg_is_capped) {
+        ReleaseSRWLockExclusive(&s_bg_race_lock);
+        return;
+    }
+
+    const uint32_t spurs_ea = s_bg_spurs_ea;
+    const uint32_t wid_ea = s_bg_wid_ea;
+    if (!peek_ok(spurs_ea, 0x1000u) || !peek_ok(wid_ea, 4u)) {
+        if (!want_cap) s_bg_is_capped = 0;
+        ReleaseSRWLockExclusive(&s_bg_race_lock);
+        return;
+    }
+
+    const bool two = (vm_base[spurs_ea + 0x74u] & 0x40u) != 0 && peek_ok(spurs_ea + 0x1000u, 0x1000u);
+    const uint32_t max_wkl = two ? 32u : 16u;
+    const uint32_t wid = peek32(wid_ea);
+    if (wid >= max_wkl) {
+        if (!want_cap) s_bg_is_capped = 0;
+        ReleaseSRWLockExclusive(&s_bg_race_lock);
+        return;
+    }
+
+    const uint32_t idx = wid & 15u;
+    const uint32_t hi = wid >> 4;
+    const uint32_t state_ea = spurs_ea + (hi ? 0xD0u : 0x80u) + idx;
+    const uint32_t info_ea  = spurs_ea + (hi ? 0x1000u : 0xB00u) + idx * 0x20u;
+    if (!peek_ok(info_ea, 0x20u) || vm_base[state_ea] != 2u || peek32(info_ea + 0x0Cu) != 0x0170F180u) {
+        if (!want_cap) s_bg_is_capped = 0;
+        ReleaseSRWLockExclusive(&s_bg_race_lock);
+        return;
+    }
+
+    const uint8_t min_byte = vm_base[spurs_ea + 0x40u + idx];
+    const uint32_t minc = hi ? ((min_byte >> 4) & 0x0Fu) : (min_byte & 0x0Fu);
+    const uint32_t mc_ea = spurs_ea + 0x50u + idx;
+
+    spu_lockline_lock();
+    const uint8_t cur_byte = vm_base[mc_ea];
+    const uint32_t cur_nibble = hi ? ((cur_byte >> 4) & 0x0Fu) : (cur_byte & 0x0Fu);
+    if (!s_bg_orig_captured && cur_nibble > 0u) {
+        s_bg_orig_maxc = cur_nibble;
+        s_bg_orig_captured = 1;
+    }
+    const uint32_t base_maxc = s_bg_orig_captured ? s_bg_orig_maxc
+                                                  : (s_bg_attr_maxc ? s_bg_attr_maxc : 5u);
+    uint32_t target = want_cap ? (uint32_t)cap : base_maxc;
+    if (target < minc) target = minc;
+    if (target > base_maxc) target = base_maxc;
+    if (target > 15u) target = 15u;
+    int changed = 0;
+    if (target != cur_nibble) {
+        vm_base[mc_ea] = hi
+            ? (uint8_t)((cur_byte & 0x0Fu) | ((target & 0x0Fu) << 4))
+            : (uint8_t)((cur_byte & 0xF0u) | (target & 0x0Fu));
+        spu_coh_notify_write(mc_ea);
+        changed = 1;
+    }
+    spu_lockline_unlock();
+
+    s_bg_is_capped = want_cap;
+    ReleaseSRWLockExclusive(&s_bg_race_lock);
+
+    if (changed) {
+        static LONG logged = 0;
+        if (InterlockedIncrement(&logged) <= 32) {
+            fprintf(stderr, "[gt6-spurs] race bg cap %s: wid=%u maxContention %u -> %u (min=%u orig=%u draws=%u stalled=%d)\n",
+                    want_cap ? "ON" : "OFF", wid, cur_nibble, target, minc, base_maxc, draws, flip_stalled);
+        }
+    }
+}
+
 /* After _cellSpursWorkloadAttributeInitialize in func_00B31A00: r29 = the CellSpursWorkloadAttribute on the caller's
  * stack (priority[8] at +0x18, minContention at +0x20, maxContention at +0x24, all big-endian), r3 = its result. */
 void gt6_spurs_joblist(ppu_context* ctx)
 {
-    const int n = gt6_spurs_spus(), bgSlots = gt6_spurs_bg_slots();
-    if (n <= 5 && !bgSlots) return;
     const uint32_t attr = (uint32_t)ctx->gpr[29];
     if ((int32_t)ctx->gpr[3] != 0 || !peek_ok(attr, 0x30) || peek32(attr) != 1) return;
     const bool bgList = peek32(attr + 0x14) == 0x0170F180u;
+    const uint32_t maxc = peek32(attr + 0x24);
+    if (bgList) {
+        const uint32_t spurs_ea = (uint32_t)ctx->gpr[27];
+        const uint32_t wid_ea = (uint32_t)ctx->gpr[28] + 8u;
+        if (spurs_ea && (spurs_ea & 0x7Fu) == 0 && peek_ok(spurs_ea, 0x1000u)) {
+            AcquireSRWLockExclusive(&s_bg_race_lock);
+            s_bg_spurs_ea = spurs_ea;
+            s_bg_wid_ea = wid_ea;
+            s_bg_attr_minc = peek32(attr + 0x20);
+            s_bg_attr_maxc = maxc;
+            s_bg_orig_maxc = 0;
+            s_bg_orig_captured = 0;
+            s_bg_is_capped = 0;
+            s_bg_race_flips = 0;
+            s_bg_registered = 1;
+            ReleaseSRWLockExclusive(&s_bg_race_lock);
+        }
+    }
+    const int n = gt6_spurs_spus(), bgSlots = gt6_spurs_bg_slots();
+    if (n <= 5 && !bgSlots) return;
     if (n <= 5 && !bgList) return;
     uint8_t* const a = vm_base + attr;
     uint8_t* const t = a + 0x18;
     uint8_t before[8];
     memcpy(before, t, 8);
-    const uint32_t maxc = peek32(attr + 0x24);
     uint32_t now = maxc;
     /* The list whose job list header is the static one at 0x0170F180 (priority 7, the lowest; its table names six
      * SPUs in the game itself) takes every SPU it is offered: with six SPUs it had 2.6 of them on average instead
@@ -1035,6 +1237,11 @@ void gt6_spurs_joblist(ppu_context* ctx)
         else fprintf(stderr, "[gt6-spurs] background list: %d slot(s), contention %u under its minimum %u - the game's table stays\n", kept, want, minc);
     }
     a[0x24] = (uint8_t)(now >> 24); a[0x25] = (uint8_t)(now >> 16); a[0x26] = (uint8_t)(now >> 8); a[0x27] = (uint8_t)now;
+    if (bgList) {
+        AcquireSRWLockExclusive(&s_bg_race_lock);
+        s_bg_attr_maxc = now;
+        ReleaseSRWLockExclusive(&s_bg_race_lock);
+    }
     static LONG said;
     if (InterlockedIncrement(&said) <= 24)
         fprintf(stderr, "[gt6-spurs] job list: priority %u %u %u %u %u %u %u %u -> %u %u %u %u %u %u %u %u, contention %u..%u -> %u\n",

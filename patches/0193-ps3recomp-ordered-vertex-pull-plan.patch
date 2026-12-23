@@ -1,0 +1,374 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -22017,6 +22017,18 @@
+     g_ld_bind_stats.hits = g_ld_bind_stats.misses = g_ld_bind_stats.uploads = 0;
+ }
+ 
++static _Thread_local int g_ld_pull_plan193 = -1;
++static inline int ld_pull_plan193(rsx_vertex_pull_plan* plan,
++    const rsx_vertex_fetch_plan* fetch, u32 first, u32 span)
++{
++    if (g_ld_pull_plan193 < 0) {
++        const char* e = getenv("LD_PULL_PLAN_0193");
++        g_ld_pull_plan193 = !(e && !strcmp(e, "0"));
++    }
++    return g_ld_pull_plan193 ? rsx_vertex_pull_plan_dense193(plan, fetch, first, span)
++                             : rsx_vertex_pull_plan_init(plan, fetch, first, span);
++}
++
+ static int ld_vertex_pull_prepare(rsx_vertex_pull_plan* plan, const ld_vs_draw* d)
+ {
+     if (!ld_vertex_pull_on()) return 0;
+@@ -22037,7 +22049,7 @@
+             }
+         }
+     }
+-    if (!rsx_vertex_pull_plan_init(plan, &dc.fetch_plan, d->vmin, d->span)) {
++    if (!ld_pull_plan193(plan, &dc.fetch_plan, d->vmin, d->span)) {
+         g_vpull.bounds++; return 0;
+     }
+     /* Don't turn sparse/padded arrays into greater upload bandwidth. */
+diff --git a/libs/video/rsx_vertex_pull.h b/libs/video/rsx_vertex_pull.h
+--- a/libs/video/rsx_vertex_pull.h
++++ b/libs/video/rsx_vertex_pull.h
+@@ -29,13 +29,14 @@
+ /* first already includes the guest base index. The native IB is rebased to
+  * zero, so SV_VertexID needs neither guest base nor first added a second time.
+  * Return zero BEFORE upload/recording for any unsupported or invalid range. */
+-static inline int rsx_vertex_pull_plan_init(rsx_vertex_pull_plan* out,
+-    const rsx_vertex_fetch_plan* pl, u32 first, u32 count)
++static inline int rsx_vertex_pull_plan_impl193(rsx_vertex_pull_plan* out,
++    const rsx_vertex_fetch_plan* pl, u32 first, u32 count, int ordered)
+ {
+     if (!out || !pl || !pl->guest_ptr || pl->inline_data || !count ||
+-        (u64)first + count > 0x100000ull) return 0;
++        pl->layout.count > 16u || (u64)first + count > 0x100000ull) return 0;
+     memset(out, 0, sizeof(*out));
+     const u8* sources[16] = {0};
++    u64 cursor = sizeof(out->attr);
+     for (u32 slot = 0; slot < pl->layout.count; ++slot) {
+         const u32 a = pl->layout.attrs[slot];
+         if (a >= 16) return 0;
+@@ -56,11 +57,47 @@
+         d->stride = f->stride; d->type = f->desc.type; d->size = f->desc.size;
+         sources[a] = p;
+         rsx_vertex_pull_range r = { p, (u32)(end - start), 0 };
++        /* Interleaved attributes usually extend the most recent span.
++         * Its base offset is final while addresses remain ordered. A
++         * backwards jump can bridge spans: keep the union of the prefix
++         * and finish with the general merge, without remapping anything. */
++        if (ordered) {
++            rsx_vertex_pull_range* tail = out->range_count ?
++                &out->ranges[out->range_count - 1u] : NULL;
++            if (tail && (uintptr_t)p < (uintptr_t)tail->source) {
++                ordered = 0;
++            } else {
++                const uintptr_t delta = tail ? (uintptr_t)p - (uintptr_t)tail->source : 0;
++                if (tail && delta <= tail->bytes) {
++                    const u64 limit = (u64)delta + r.bytes;
++                    if (limit <= UINT32_MAX) {
++                        if (limit > tail->bytes) {
++                            tail->bytes = (u32)limit;
++                            cursor = tail->offset + ((limit + 7u) & ~3ull);
++                        }
++                        d->offset = tail->offset + (u32)delta;
++                        continue;
++                    }
++                } else if (cursor <= UINT32_MAX) {
++                    d->offset = r.offset = (u32)cursor;
++                    cursor += ((u64)r.bytes + 7u) & ~3ull;
++                    out->ranges[out->range_count++] = r;
++                    continue;
++                }
++                ordered = 0;
++            }
++        }
+         u32 at = out->range_count++;
+         while (at && (uintptr_t)out->ranges[at - 1].source > (uintptr_t)p) {
+             out->ranges[at] = out->ranges[at - 1]; --at;
+         }
+         out->ranges[at] = r;
++    }
++    if (ordered) {
++        cursor = (cursor + 15u) & ~15ull;
++        if (cursor > UINT32_MAX) return 0;
++        out->bytes = (u32)cursor;
++        return out->range_count != 0;
+     }
+     u32 merged = 0;
+     for (u32 i = 0; i < out->range_count; ++i) {
+@@ -96,6 +133,18 @@
+     if (bytes > UINT32_MAX) return 0;
+     out->bytes = (u32)bytes;
+     return merged != 0;
++}
++
++static inline int rsx_vertex_pull_plan_init(rsx_vertex_pull_plan* out,
++    const rsx_vertex_fetch_plan* pl, u32 first, u32 count)
++{
++    return rsx_vertex_pull_plan_impl193(out, pl, first, count, 0);
++}
++
++static inline int rsx_vertex_pull_plan_dense193(rsx_vertex_pull_plan* out,
++    const rsx_vertex_fetch_plan* pl, u32 first, u32 count)
++{
++    return rsx_vertex_pull_plan_impl193(out, pl, first, count, 1);
+ }
+ 
+ static inline void rsx_vertex_pull_snapshot(const rsx_vertex_pull_plan* pl, u8* destination)
+diff --git a/tests/test_plan_0193.h b/tests/test_plan_0193.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_plan_0193.h
+@@ -0,0 +1,250 @@
++/* Included in the live-draw fixture after CHECK151 and the pull planners. */
++enum { PLAN193_MEMORY = 4096, PLAN193_OUTPUT = 16384, PLAN193_CALLS = 32 };
++
++typedef struct {
++    u32 location, offset, bytes;
++} plan193_call;
++
++typedef struct {
++    u8 memory[2][PLAN193_MEMORY];
++    plan193_call calls[PLAN193_CALLS];
++    u32 called, fail_at, mismatch_at;
++} plan193_guest;
++
++static const u8* plan_guest193(void* user, u32 location, u32 offset, u32 bytes)
++{
++    plan193_guest* guest = user;
++    CHECK151(guest->called < PLAN193_CALLS);
++    guest->calls[guest->called++] = (plan193_call){location, offset, bytes};
++    if (guest->called == guest->fail_at || location >= 2u ||
++        (u64)offset + bytes > PLAN193_MEMORY) return NULL;
++    if (guest->called == guest->mismatch_at) return guest->memory[location];
++    return guest->memory[location] + offset;
++}
++
++static u32 plan_random193(u32* state)
++{
++    *state = *state * 1664525u + 1013904223u;
++    return *state >> 8;
++}
++
++static int plan_check193(rsx_vertex_fetch_plan* fetch, plan193_guest* guest, u32 first, u32 count)
++{
++    rsx_vertex_pull_plan expected, actual;
++    plan193_call expected_calls[PLAN193_CALLS];
++    guest->called = 0;
++    const int want = rsx_vertex_pull_plan_init(&expected, fetch, first, count);
++    const u32 calls = guest->called;
++    memcpy(expected_calls, guest->calls, calls * sizeof expected_calls[0]);
++    guest->called = 0;
++    const int got = rsx_vertex_pull_plan_dense193(&actual, fetch, first, count);
++    CHECK151(want == got && calls == guest->called);
++    for (u32 i = 0; i < calls; ++i) {
++        CHECK151(expected_calls[i].location == guest->calls[i].location &&
++                 expected_calls[i].offset == guest->calls[i].offset &&
++                 expected_calls[i].bytes == guest->calls[i].bytes);
++    }
++    if (!want) return 0;
++    CHECK151(expected.range_count == actual.range_count && expected.bytes == actual.bytes &&
++             !memcmp(expected.attr, actual.attr, sizeof expected.attr));
++    for (u32 i = 0; i < expected.range_count; ++i) {
++        const rsx_vertex_pull_range* a = &expected.ranges[i];
++        const rsx_vertex_pull_range* b = &actual.ranges[i];
++        CHECK151(a->source == b->source && a->bytes == b->bytes && a->offset == b->offset);
++    }
++    u8 a[PLAN193_OUTPUT], b[PLAN193_OUTPUT];
++    CHECK151(expected.bytes <= sizeof a);
++    memset(a, 0x5a, sizeof a);
++    memset(b, 0xa5, sizeof b);
++    rsx_vertex_pull_snapshot(&expected, a);
++    rsx_vertex_pull_snapshot(&actual, b);
++    CHECK151(!memcmp(a, b, expected.bytes));
++    return 1;
++}
++
++static void plan193(void)
++{
++    plan193_guest guest = {0};
++    /* A corrupt count must fail before the very first map callback. */
++    rsx_vertex_fetch_plan malformed = {0};
++    malformed.guest_ptr = plan_guest193;
++    malformed.guest_user = &guest;
++    malformed.layout.count = 17;
++    malformed.attr[0].desc.type = 2;
++    malformed.attr[0].desc.size = 1;
++    malformed.attr[0].desc.frequency = 1;
++    malformed.attr[0].stride = malformed.attr[0].elem_size = 4;
++    guest.fail_at = 1;
++    CHECK151(!plan_check193(&malformed, &guest, 0, 4) && !guest.called);
++    puts("PLAN193 INVALID_COUNT=REJECTED CALLBACKS=0");
++    u32 seed = 193u;
++    for (u32 loc = 0; loc < 2u; ++loc)
++        for (u32 p = 0; p < PLAN193_MEMORY; ++p) guest.memory[loc][p] = (u8)plan_random193(&seed);
++    u32 accepted = 0, rejected = 0;
++    for (u32 run = 0; run < 4096u; ++run) {
++        rsx_vertex_fetch_plan fetch = {0};
++        fetch.guest_ptr = plan_guest193;
++        fetch.guest_user = &guest;
++        const u32 n = run % 16u + 1u;
++        const u32 shape = (run / 16u) % 8u;
++        u32 first = shape == 7u ? plan_random193(&seed) % 5u : 0u;
++        u32 count = shape == 7u ? plan_random193(&seed) % 17u + 1u : 4u;
++        fetch.layout.count = (u8)n;
++        for (u32 slot = 0; slot < n; ++slot) {
++            const u32 attr = (slot * 5u + run / 128u) & 15u;
++            rsx_vertex_fetch_attr* f = &fetch.attr[attr];
++            fetch.layout.attrs[slot] = (u8)attr;
++            f->desc.type = 2;
++            f->desc.size = 1;
++            f->desc.frequency = 1;
++            f->elem_size = f->stride = 4;
++            switch (shape) {
++            case 0: f->desc.offset = 64u + slot * 16u; break;
++            case 1: f->desc.offset = 64u + (n - slot) * 16u; break;
++            case 2: f->desc.offset = 64u + slot * 3u; break;
++            case 3: f->desc.offset = 64u + slot * 32u; break;
++            case 4: f->desc.offset = 64u + (slot & 1u) * 32u; break;
++            case 5: f->desc.offset = 64u + (slot & 3u) * 16u; f->stride += slot & 7u; break;
++            case 6: f->desc.type = 0; break;
++            default:
++                f->desc.location = plan_random193(&seed) & 1u;
++                f->desc.offset = 16u + plan_random193(&seed) % 1500u;
++                f->elem_size = 1u + plan_random193(&seed) % 16u;
++                f->stride = f->elem_size + plan_random193(&seed) % 16u;
++                if ((plan_random193(&seed) & 3u) == 0u) f->desc.size = 0;
++                break;
++            }
++            for (u32 k = 0; k < 4u; ++k) f->default_value[k] = (float)(attr * 4u + k + run);
++        }
++        guest.fail_at = guest.mismatch_at = 0;
++        if (run >= 128u) {
++            rsx_vertex_fetch_attr* last = &fetch.attr[fetch.layout.attrs[n - 1u]];
++            switch ((run / 128u) % 16u) {
++            case 1: guest.fail_at = 1; break;
++            case 2: guest.fail_at = 2; break;
++            case 3: guest.mismatch_at = 2; break;
++            case 4: last->desc.type = 8; break;
++            case 5: last->desc.size = 5; break;
++            case 6: last->elem_size = 0; break;
++            case 7: last->stride = 0; break;
++            case 8: last->desc.frequency = 3; break;
++            case 9: last->desc.offset = PLAN193_MEMORY - 1u; break;
++            case 10: last->desc.offset = 0x0fffffffu; break;
++            case 11: fetch.layout.attrs[n - 1u] = 16; break;
++            case 12: fetch.inline_data = guest.memory[0]; break;
++            case 13: count = 0; break;
++            case 14: first = 0x100000u; break;
++            default: break;
++            }
++        }
++        const int valid = plan_check193(&fetch, &guest, first, count);
++        accepted += (u32)valid;
++        rejected += (u32)!valid;
++    }
++    CHECK151(accepted && rejected && accepted + rejected == 4096u);
++    guest.fail_at = guest.mismatch_at = 0;
++    /* A descending last attribute can join two already folded ranges.
++     * Make every case valid so rejection paths cannot hide a mismatch. */
++    for (u32 run = 0; run < 2048u; ++run) {
++        rsx_vertex_fetch_plan f = {0};
++        f.guest_ptr = plan_guest193;
++        f.guest_user = &guest;
++        f.layout.count = (u8)(4u + run % 13u);
++        const u32 width = 1u + plan_random193(&seed) % 127u;
++        for (u32 i = 0; i < f.layout.count; ++i) {
++            const u32 a = (i * 7u + run) & 15u;
++            f.layout.attrs[i] = (u8)a;
++            rsx_vertex_fetch_attr* x = &f.attr[a];
++            x->desc.type = 2;
++            x->desc.size = x->desc.frequency = 1;
++            x->elem_size = x->stride = 4;
++            x->desc.offset = i < 2u ? i * width : i == 2u ? 8u * width :
++                i == 3u ? 4u * width : plan_random193(&seed) % 3000u;
++        }
++        CHECK151(plan_check193(&f, &guest, 0, width));
++    }
++    printf("PLAN193 CASES=6144 ACCEPTED=%u REJECTED=%u DIFFS=0\n", accepted + 2048u, rejected);
++}
++
++static void plan_layout193(rsx_vertex_fetch_plan* fetch, u32 streams, u32 attributes,
++                           u32 spacing, u32 order)
++{
++    memset(fetch, 0, sizeof *fetch);
++    fetch->guest_ptr = mix_guest192;
++    fetch->layout.count = (u8)attributes;
++    for (u32 i = 0; i < attributes; ++i) {
++        const u32 slot = order == 1 ? attributes - 1u - i : i;
++        const u32 stream = order == 2 ? slot % streams : slot * streams / attributes;
++        rsx_vertex_fetch_attr* f = &fetch->attr[i];
++        fetch->layout.attrs[i] = (u8)i;
++        f->desc.type = 2;
++        f->desc.size = 4;
++        f->desc.frequency = 1;
++        f->desc.offset = stream * spacing + (slot & 3u) * 16u;
++        f->stride = 64;
++        f->elem_size = 16;
++    }
++}
++
++static void warp_plan193(rsx_vertex_pull_plan* manual, u32 span, u32 spacing)
++{
++    rsx_vertex_fetch_plan fetch;
++    rsx_vertex_pull_plan reference;
++    const u32 streams = manual->range_count;
++    plan_layout193(&fetch, streams, 2u * streams, spacing, 2);
++    /* Slot 2 must retain its zero fallback in the two-stream row. */
++    for (u32 i = 0; i < streams * 2u; ++i) {
++        const u32 a = i < streams ? i : i + 6u;
++        fetch.layout.attrs[i] = (u8)a;
++        if (a != i) fetch.attr[a] = fetch.attr[i];
++        rsx_vertex_fetch_attr* f = &fetch.attr[a];
++        f->stride = 16;
++        f->desc.offset = (streams == 2u && i >= streams ? streams - 1u : i % streams) * spacing;
++    }
++    CHECK151(rsx_vertex_pull_plan_init(&reference, &fetch, 0, span / 16u));
++    CHECK151(reference.range_count == streams && reference.bytes == manual->bytes);
++    CHECK151(!memcmp(reference.attr, manual->attr, sizeof manual->attr[0] * streams));
++    CHECK151(ld_pull_plan193(manual, &fetch, 0, span / 16u));
++    CHECK151(manual->range_count == streams && reference.bytes == manual->bytes &&
++             !memcmp(reference.attr, manual->attr, sizeof manual->attr) &&
++             !memcmp(reference.ranges, manual->ranges, streams * sizeof manual->ranges[0]));
++    printf("WARP_PLAN193 MODE=%d STREAMS=%u DIFFS=0\n", g_ld_pull_plan193, streams);
++}
++
++/* Explicit opt-in screen. Build the descriptors outside the timed interval.
++ * 32/52/16 gives 1.84 source spans per request. The order mix is synthetic. */
++static void screen_plan193(void)
++{
++    enum { PLANS = 100, ROUNDS = 600 };
++    rsx_vertex_fetch_plan* fetch = calloc(PLANS, sizeof *fetch);
++    CHECK151(fetch);
++    page_setup189();
++    for (u32 order = 0; order < 3u; ++order) {
++        for (u32 k = 0; k < PLANS; ++k) {
++            const u32 streams = k < 32u ? 1u : k < 84u ? 2u : 3u;
++            plan_layout193(&fetch[k], streams, 4u + (k % 9u), 16384u, order);
++        }
++        for (u32 turn = 0; turn < 4u; ++turn) {
++            g_ld_pull_plan193 = turn == 1u || turn == 2u;
++            u64 sum = 0, spans = 0;
++            rsx_vertex_pull_plan out;
++            for (u32 k = 0; k < PLANS; ++k)
++                CHECK151(ld_pull_plan193(&out, &fetch[k], 0, 96u));
++            ULONG64 c0, c1;
++            CHECK151(QueryThreadCycleTime(GetCurrentThread(), &c0));
++            for (u32 i = 0; i < ROUNDS; ++i) {
++                for (u32 k = 0; k < PLANS; ++k) {
++                    CHECK151(ld_pull_plan193(&out, &fetch[k], i & 7u, 80u + (k & 31u)));
++                    sum += out.bytes + out.attr[k & 3u].offset + out.ranges[0].bytes;
++                    spans += out.range_count;
++                }
++            }
++            CHECK151(QueryThreadCycleTime(GetCurrentThread(), &c1));
++            CHECK151(spans == 184ull * ROUNDS);
++            printf("SCREEN_PLAN193 ORDER=%u MODE=%d CALLS=%u SPANS=%llu SUM=%llu QTC=%llu\n",
++                   order, g_ld_pull_plan193, PLANS * ROUNDS, spans, sum, c1 - c0);
++        }
++    }
++    page_end189();
++    free(fetch);
++}

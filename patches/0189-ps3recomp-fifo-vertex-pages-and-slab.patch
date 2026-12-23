@@ -1,0 +1,1062 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5616,8 +5616,31 @@
+     return on;
+ }
+ /* Only the locked publisher grants a full-tile certificate. Invalidation
+- * precedes dirty page publication. Partial ranges always use page stamps. */
++ * precedes dirty page publication. A reader can consume a subset of a
++ * certificate, but can never create a certificate from a subset. */
+ static _Atomic u32 g_ww_sub_max_gen[LD_WW_SUB_COUNT], g_ww_sub_clean_epoch[LD_WW_SUB_COUNT];
++/* [0189] Never extend the reset range. A tile maximum is an upper bound
++ * on every subset. A newer neighbour only forces an exact fallback. */
++static _Atomic int g_ww_partial189 = -1;
++static inline int ld_ww_partial189(void)
++{
++    int on = atomic_load_explicit(&g_ww_partial189, memory_order_relaxed);
++    if (on < 0) {
++        const char* opt = getenv("LD_WW_PARTIAL_0189");
++        on = !(opt && *opt == '0');
++        atomic_store_explicit(&g_ww_partial189, on, memory_order_relaxed);
++    }
++    return on;
++}
++static inline u32 ld_ww_span189(u32 pg, u32 hi)
++{
++    const u32 left = LD_WW_SUB_PAGES - (pg & (LD_WW_SUB_PAGES - 1u));
++    return hi - pg < left ? hi - pg : left;
++}
++static inline int ld_ww_summary189(u32 count)
++{
++    return count >= 4u && (count == LD_WW_SUB_PAGES || ld_ww_partial189()) && ld_ww_summary();
++}
+ static void ld_ww_certify(u32 sub, u32 ep)
+ {
+     if (ld_ww_summary() &&
+@@ -5978,10 +6001,13 @@
+     }
+     u32 good_sub = UINT32_MAX;
+     for (u32 pg = lo; pg < hi; ++pg) {
+-        if (!(pg & 63u) && hi - pg >= 64u && ld_ww_summary() &&
+-            atomic_load_explicit(&g_ww_sub_clean_epoch[pg >> 6], memory_order_acquire) == ep) {
+-            pg += 63u;
+-            continue;
++        if (pg == lo || !(pg & 63u)) {
++            const u32 span = ld_ww_span189(pg, hi);
++            if (ld_ww_summary189(span) &&
++                atomic_load_explicit(&g_ww_sub_clean_epoch[pg >> 6], memory_order_acquire) == ep) {
++                pg += span - 1u;
++                continue;
++            }
+         }
+         const u32 seen = __atomic_load_n(&g_ww_page_epoch[pg], __ATOMIC_RELAXED);
+         if (!seen || !ld_ww_watched(pg)) return 0;
+@@ -6513,13 +6539,16 @@
+ {
+     const u32 p0 = (u32)(((uintptr_t)p - (uintptr_t)vm_base) >> 12);
+     const u32 p1 = (u32)(((uintptr_t)p + n - 1u - (uintptr_t)vm_base) >> 12);
+-    for (u32 i = p0; i <= p1; i++) {
+-        if (!(i & 63u) && p1 - i >= 63u && ld_ww_summary() &&
++    for (u32 i = p0; i <= p1;) {
++        const u32 end = i + ld_ww_span189(i, p1 + 1u);
++        if (ld_ww_summary189(end - i) &&
+             atomic_load_explicit(&g_ww_sub_max_gen[i >> 6], memory_order_acquire) <= since) {
+-            i += 63u;
++            i = end;
+             continue;
+         }
+-        if (__atomic_load_n(&g_ww_page_gen[i], __ATOMIC_ACQUIRE) > since) return 0;
++        do {
++            if (__atomic_load_n(&g_ww_page_gen[i], __ATOMIC_ACQUIRE) > since) return 0;
++        } while (++i < end);
+     }
+     return 1;
+ }
+@@ -21058,6 +21087,29 @@
+     if (on < 0) { const char* e = getenv("LD_VS_ARRAYS"); on = e && *e == '1'; }
+     return on;
+ }
++static int g_ld_slab_189 = -1;
++static int ld_vs_bitmap_fast189(void)
++{
++    if (g_ld_slab_189 < 0) {
++        const char* opt = getenv("LD_SLAB_FAST_0189");
++        g_ld_slab_189 = !(opt && *opt == '0');
++    }
++    return g_ld_slab_189;
++}
++
++/* Locate a set bit (or a hole) inside the inclusive requested window.
++ * The two endpoint masks prevent bits outside the draw from affecting it. */
++static inline u32 ld_vs_bitmap_first189(const u64* words, u32 first, u32 last, u64 invert)
++{
++    for (u32 word = first >> 6; word <= last >> 6; ++word) {
++        u64 bits = words[word] ^ invert;
++        if (word == first >> 6) bits &= UINT64_MAX << (first & 63u);
++        if (word == last >> 6) bits &= UINT64_MAX >> (63u - (last & 63u));
++        if (bits) return word * 64u + (u32)__builtin_ctzll(bits);
++    }
++    return last + 1u;
++}
++
+ /* A draw waiting on any requested block cannot use this slab. Do not
+  * consume write-watch state or certify the epoch here: a later draw, even
+  * one using a different block this frame, still needs full validation. */
+@@ -21066,6 +21118,14 @@
+     if (!s->wait_fence || !s->n_conv || s->n_conv == LD_VS_NSUB(s)) return 0;
+     const u32 first = (vmin - s->lo) / LD_VS_SUB;
+     const u32 last = (vmax - s->lo) / LD_VS_SUB;
++    if (ld_vs_bitmap_fast189()) {
++        for (u32 c = ld_vs_bitmap_first189(s->wait, first, last, 0); c <= last; ) {
++            if ((int)(frame - LD_VS_WHEN(s)[c]) < 0) return 1;
++            if (c == last) break;
++            c = ld_vs_bitmap_first189(s->wait, c + 1u, last, 0);
++        }
++        return 0;
++    }
+     for (u32 c = first; c <= last; ++c) {
+         if ((s->wait[c >> 6] & (1ull << (c & 63u))) &&
+             (int)(frame - LD_VS_WHEN(s)[c]) < 0) return 1;
+@@ -21571,7 +21631,9 @@
+         return LD_VS_DIRECT();
+     }
+     const u32 c0 = (vmin - s->lo) / LD_VS_SUB, c1 = (vmax - s->lo) / LD_VS_SUB;
+-    for (u32 c = c0; c <= c1; c++) {
++    const u32 first_missing = ld_vs_bitmap_fast189()
++        ? ld_vs_bitmap_first189(s->conv, c0, c1, UINT64_MAX) : c0;
++    for (u32 c = first_missing; c <= c1; c++) {
+         const u64 bit = 1ull << (c & 63u);
+         if (s->conv[c >> 6] & bit) continue;
+         if (s->refuse[c >> 6] & bit) { g_vss.f_shape++; return LD_VS_DIRECT(); }
+diff --git a/libs/video/rsx_vertex_compact.c b/libs/video/rsx_vertex_compact.c
+--- a/libs/video/rsx_vertex_compact.c
++++ b/libs/video/rsx_vertex_compact.c
+@@ -413,6 +413,56 @@
+     const __m128 m = _mm_loadu_ps((const float*)keep[n]);
+     return _mm_or_ps(_mm_and_ps(m, v), _mm_andnot_ps(m, _mm_set_ps(1.0f, 0.0f, 0.0f, 0.0f)));
+ }
++/* Fixed-width calls let the compiler fold the load dispatch and lane mask
++ * outside the vertex loop. The 3-wide FLOAT path still reads exactly 12 bytes.
++ * Keep dynamic widths for narrow integer and half attributes. */
++static atomic_int rsx_vertex_convert_mode_0189;
++
++#ifdef LD_189_FIXTURE
++int rsx_vertex_fixture_0189(int enabled)
++{
++    const int mode = enabled < 0 ? 0 : (enabled ? 1 : -1);
++    const int previous = atomic_exchange_explicit(
++        &rsx_vertex_convert_mode_0189, mode, memory_order_relaxed);
++    return previous ? previous > 0 : -1;
++}
++#endif
++
++static int rsx_vertex_convert_0189(void)
++{
++    int mode = atomic_load_explicit(&rsx_vertex_convert_mode_0189,
++                                    memory_order_relaxed);
++    if (!mode) {
++        const char* env = getenv("LD_VERTEX_CONVERT_0189");
++        mode = env && strcmp(env, "0") == 0 ? -1 : 1;
++        atomic_store_explicit(&rsx_vertex_convert_mode_0189, mode,
++                              memory_order_relaxed);
++    }
++    return mode > 0;
++}
++
++#define RSX_FETCH_FIXED_WIDTH(loop)                                            \
++    if ((type == RSX_VTX_TYPE_FLOAT || (n == 4 &&                               \
++         type != RSX_VTX_TYPE_CMP32)) && rsx_vertex_convert_0189()) {            \
++        switch (type) {                                                       \
++        case RSX_VTX_TYPE_FLOAT:                                              \
++            switch (n) {                                                      \
++            case 1: loop(rsx_v_float(src, 1)) break;                           \
++            case 2: loop(rsx_v_float(src, 2)) break;                           \
++            case 3: loop(rsx_v_float(src, 3)) break;                           \
++            default: loop(rsx_v_float(src, 4)) break;                         \
++            }                                                                 \
++            break;                                                            \
++        case RSX_VTX_TYPE_HALF:    loop(rsx_v_half(src, 4)) break;              \
++        case RSX_VTX_TYPE_UNORM8:  loop(rsx_v_u8(src, 4, 1)) break;             \
++        case RSX_VTX_TYPE_UINT8:   loop(rsx_v_u8(src, 4, 0)) break;             \
++        case RSX_VTX_TYPE_SNORM16: loop(rsx_v_s16(src, 4, 1)) break;            \
++        case RSX_VTX_TYPE_SINT16:  loop(rsx_v_s16(src, 4, 0)) break;            \
++        default: break;                                                       \
++        }                                                                     \
++        continue;                                                             \
++    }
++
+ static inline __m128 rsx_v_float(const u8* src, u32 n) {
+     return rsx_v_defaults(_mm_castsi128_ps(rsx_v_bswap32(rsx_v_load(src, n * 4))), n);
+ }
+@@ -511,6 +561,7 @@
+         if (rsx_fetch_simd_on()) {
+             static int prefetch = -1;
+             if (prefetch < 0) { const char* e = getenv("LD_FETCH_PREFETCH"); prefetch = !(e && *e == '0'); }
++            RSX_FETCH_FIXED_WIDTH(RSX_FETCH_LOOP_V)
+             switch (type) {
+             case RSX_VTX_TYPE_FLOAT:   RSX_FETCH_LOOP_V(rsx_v_float(src, n)) continue;
+             case RSX_VTX_TYPE_HALF:    RSX_FETCH_LOOP_V(rsx_v_half(src, n)) continue;
+@@ -639,6 +690,7 @@
+                 _mm_storeu_ps((float*)v, (decodev));                            \
+                 v += stride; src += fstride;                                    \
+             }
++            RSX_FETCH_FIXED_WIDTH(RSX_FETCH_RUN_V)
+             switch (type) {
+             case RSX_VTX_TYPE_FLOAT:   RSX_FETCH_RUN_V(rsx_v_float(src, n)) continue;
+             case RSX_VTX_TYPE_HALF:    RSX_FETCH_RUN_V(rsx_v_half(src, n)) continue;
+@@ -661,6 +713,8 @@
+     }
+     return 1;
+ }
++
++#undef RSX_FETCH_FIXED_WIDTH
+ 
+ static u64 rsx_vertex_remap_hash(u64 value)
+ {
+diff --git a/tests/test_mix_0189.h b/tests/test_mix_0189.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_mix_0189.h
+@@ -0,0 +1,207 @@
++/* Include after test_12k_0188.h with LD_189_FIXTURE on the vertex object. */
++#ifndef MIX_VERTEX189
++#define MIX_VERTEX189 1
++#endif
++#ifndef MIX_PAGE189
++#define MIX_PAGE189 1
++#endif
++#ifndef MIX_SLAB189
++#define MIX_SLAB189 1
++#endif
++
++int rsx_vertex_fixture_0189(int enabled);
++static void page_setup189(void);
++static uint64_t page_frame189(unsigned frame, unsigned count, int fast);
++static void page_end189(void);
++
++enum { MIX189_FRAMES = 120, MIX189_MAX = 15000, MIX189_STRIDE = 64 };
++
++static void mix_vertex_plan189(rsx_vertex_fetch_plan* plan, const u8* source)
++{
++    static const u32 types[] = {
++        RSX_VTX_TYPE_FLOAT, RSX_VTX_TYPE_FLOAT,
++        RSX_VTX_TYPE_HALF, RSX_VTX_TYPE_UNORM8
++    };
++    static const u32 sizes[] = {3, 2, 4, 4};
++    memset(plan, 0, sizeof(*plan));
++    rsx_vertex_layout_plan_init(&plan->layout, 15);
++    for (u32 i = 0; i < 4; ++i) {
++        rsx_vertex_fetch_attr* attr = &plan->attr[i];
++        attr->desc.type = types[i];
++        attr->desc.size = sizes[i];
++        attr->stable_base = source + i * 16u;
++        attr->stable_last = MIX189_MAX - 1u;
++        attr->stride = MIX189_STRIDE;
++    }
++}
++
++static u64 mix_slab189(const ld_vs_slab* slab, u32 queries, u32 frame)
++{
++    u64 hash = 1u;
++    for (u32 q = 0; q < queries; ++q) {
++        const u32 first = (q + frame) & 15u;
++        const u32 last = 255u;
++        u32 hole = first;
++        if (ld_vs_bitmap_fast189()) {
++            hole = ld_vs_bitmap_first189(slab->conv, first, last, UINT64_MAX);
++        } else {
++            while (hole <= last && (slab->conv[hole >> 6] & (1ull << (hole & 63u))))
++                ++hole;
++        }
++        const int pending = ld_vs_pending(slab, first * LD_VS_SUB,
++                                           last * LD_VS_SUB, frame & 1u);
++        hash = hash * 1099511628211ull + hole * 2u + (u32)pending;
++    }
++    return hash;
++}
++
++static u64 mix_vertex_hash189(const u8* bytes, size_t count)
++{
++    u64 hash = 14695981039346656037ull;
++    for (size_t i = 0; i < count; i += sizeof(u64)) {
++        u64 item;
++        memcpy(&item, bytes + i, sizeof(item));
++        hash = (hash ^ item) * 1099511628211ull;
++    }
++    return hash;
++}
++
++typedef struct {
++    u64 draw, cpu, page, slab, vertex;
++} mix189_digest;
++
++typedef struct {
++    mix189_digest hash;
++    u64 cycles, full, rebind, hit;
++    double us;
++} mix189_row;
++
++static void mix189(void)
++{
++    static const u32 tiers[] = {6000, 10000, 12000, 15000};
++    const size_t capacity = (size_t)MIX189_MAX * MIX189_STRIDE;
++    u8* source = malloc(capacity);
++    u8* output = malloc(capacity);
++    rsx_vertex_ref* refs = malloc((size_t)MIX189_MAX * sizeof(*refs));
++    const u32 blocks = LD_VS_MAX_BLOCK / LD_VS_SUB;
++    ld_vs_slab* slab = calloc(1, sizeof(*slab) + (size_t)blocks * 9u);
++    CHECK151(source && output && refs && slab && blocks == 256u);
++    u32 state = 189u;
++    for (size_t i = 0; i < capacity; ++i) {
++        state = state * 1664525u + 1013904223u;
++        source[i] = (u8)(state >> 24);
++    }
++    for (u32 i = 0; i < MIX189_MAX; ++i)
++        refs[i] = (rsx_vertex_ref){(i * 421u) % MIX189_MAX, 0};
++    rsx_vertex_fetch_plan plan;
++    mix_vertex_plan189(&plan, source);
++    slab->size = LD_VS_MAX_BLOCK;
++    slab->wait_fence = 1;
++    slab->n_conv = blocks - 2u;
++    for (u32 i = 0; i < LD_VS_WORDS; ++i)
++        slab->conv[i] = UINT64_MAX;
++    slab->conv[3] &= ~((1ull << 59) | (1ull << 63));
++    slab->wait[3] = 1ull << 63;
++    LD_VS_WHEN(slab)[255] = 1u;
++
++    fixture86_begin();
++    const fixture188_state saved = fixture188_begin();
++    const int old_slab = g_ld_slab_189;
++    const int old_vertex = rsx_vertex_fixture_0189(0);
++    page_setup189();
++    LARGE_INTEGER hz;
++    CHECK151(QueryPerformanceFrequency(&hz));
++    const ULONGLONG deadline = GetTickCount64() + 120000u;
++    for (u32 pair = 0; pair < 4; ++pair) {
++        mix189_digest reference[MIX189_FRAMES];
++        for (u32 side = 0; side < 2; ++side) {
++            const u32 arm = (pair + side) & 1u;
++            const int vertex = arm && MIX_VERTEX189;
++            const int page = arm && MIX_PAGE189;
++            const int slab_fast = arm && MIX_SLAB189;
++            fixture188_reset(0); /* The 0188 rebind candidate is opt-in. */
++            rsx_vertex_fixture_0189(vertex);
++            g_ld_slab_189 = slab_fast;
++            for (u32 f = 0; f < 4; ++f) {
++                (void)draw187(tiers[f], f);
++                (void)fixture86_cpu(f, 0);
++                CHECK151(rsx_vertex_fetch_many(&plan, refs, tiers[f], output));
++                (void)mix_slab189(slab, tiers[f] / 64u, f);
++                (void)page_frame189(f, tiers[f], page);
++            }
++            u64 full = g_ld_fifo_188_work.full;
++            u64 rebind = g_ld_fifo_188_work.rebind;
++            u64 hit = g_ld_187.counts[LD_187_VERTEX].hit;
++            mix189_row rows[MIX189_FRAMES];
++            for (u32 f = 0; f < MIX189_FRAMES; ++f) {
++                CHECK151(GetTickCount64() < deadline);
++                const u32 n = tiers[f & 3u];
++                LARGE_INTEGER begin, end;
++                ULONG64 ca, cb;
++                mix189_row* row = &rows[f];
++                memset(output, arm ? 0xa5 : 0x5a, (size_t)n * MIX189_STRIDE);
++                QueryPerformanceCounter(&begin);
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &ca));
++                row->hash.draw = draw187(n, f);
++                row->hash.cpu = fixture86_cpu(f, 0);
++                CHECK151(rsx_vertex_fetch_many(&plan, refs, n, output));
++                row->hash.slab = mix_slab189(slab, n / 64u, f);
++                row->hash.page = page_frame189(f, n, page);
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &cb));
++                QueryPerformanceCounter(&end);
++                row->cycles = cb - ca;
++                row->us = 1000000.0 * (end.QuadPart - begin.QuadPart) / hz.QuadPart;
++                row->hash.vertex = mix_vertex_hash189(output, (size_t)n * MIX189_STRIDE);
++                row->full = g_ld_fifo_188_work.full - full;
++                row->rebind = g_ld_fifo_188_work.rebind - rebind;
++                row->hit = g_ld_187.counts[LD_187_VERTEX].hit - hit;
++                CHECK151(row->full + row->rebind + row->hit == n);
++                full = g_ld_fifo_188_work.full;
++                rebind = g_ld_fifo_188_work.rebind;
++                hit = g_ld_187.counts[LD_187_VERTEX].hit;
++                if (side) {
++                    const mix189_digest* expected = &reference[f];
++                    if (row->hash.draw != expected->draw || row->hash.cpu != expected->cpu ||
++                        row->hash.page != expected->page || row->hash.slab != expected->slab ||
++                        row->hash.vertex != expected->vertex) {
++                        fprintf(stderr, "MIX189 mismatch pair=%u frame=%u draw=%d cpu=%d page=%d slab=%d vertex=%d\n",
++                                pair, f, row->hash.draw != expected->draw,
++                                row->hash.cpu != expected->cpu, row->hash.page != expected->page,
++                                row->hash.slab != expected->slab, row->hash.vertex != expected->vertex);
++                        CHECK151(0);
++                    }
++                } else {
++                    reference[f] = row->hash;
++                }
++            }
++            for (u32 f = 0; f < MIX189_FRAMES; ++f) {
++                const mix189_row* row = &rows[f];
++                const u32 n = tiers[f & 3u];
++                const u32 windows = n / 64u;
++                u32 slab_blocks = 0;
++                if (!slab_fast)
++                    for (u32 q = 0; q < windows; ++q)
++                        slab_blocks += 508u - 2u * ((q + f) & 15u);
++                printf("MIX189 PAIR=%u ARM=%c F=%u D=%u C=%llu US=%.3f "
++                       "FULL=%llu REBIND=%llu HIT=%llu CPU_CALLS=24 "
++                       "VERT_ATTR=%u VERT_DYNAMIC_WIDTH=%u SLAB_BLOCKS=%u SLAB_WORDS=%u PAGE_INPUT=%u "
++                       "VD=%llx SD=%llx PD=%llx DD=%llx CD=%llx MOD=%d%d%d\n",
++                       pair, (int)('A' + arm), f, n, row->cycles, row->us,
++                       row->full, row->rebind, row->hit, n * 4u,
++                       vertex ? 0u : n * 4u, slab_blocks, slab_fast ? windows * 8u : 0u, n,
++                       row->hash.vertex, row->hash.slab, row->hash.page,
++                       row->hash.draw, row->hash.cpu, vertex, slab_fast, page);
++            }
++        }
++    }
++    page_end189();
++    rsx_vertex_fixture_0189(old_vertex);
++    g_ld_slab_189 = old_slab;
++    fixture188_end(saved);
++    fixture86_end();
++    free(slab);
++    free(refs);
++    free(output);
++    free(source);
++    puts("MIX189 PAIRS=4 FRAMES=120 CHECKSUM_DIFFS=0");
++}
+diff --git a/tests/test_page_0189.h b/tests/test_page_0189.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_page_0189.h
+@@ -0,0 +1,240 @@
++/* Include in the live-draw fixture after CHECK151 is available. */
++enum { PAGE189_SIZE = 4096, PAGE189_TILES = 4, PAGE189_N = 256 };
++static u8 page189_bytes[PAGE189_N * PAGE189_SIZE];
++static u32 page189_gen[PAGE189_N], page189_epoch[PAGE189_N];
++static struct {
++    u8* base;
++    u32 *gen_ptr, *epoch_ptr;
++    u32 gen, epoch, mask_frame;
++    u16 mask;
++    int partial, ready, sub_mode;
++    u64 seq, calls;
++    u32 watched[PAGE189_TILES * 2], max_gen[PAGE189_TILES], cert[PAGE189_TILES];
++    u32 clean_frame[PAGE189_TILES], seen_frame[PAGE189_TILES];
++    u8 clean_run[PAGE189_TILES];
++} page189_saved;
++
++static void page_setup189(void)
++{
++    page189_saved.base = vm_base;
++    page189_saved.gen_ptr = g_ww_page_gen;
++    page189_saved.epoch_ptr = g_ww_page_epoch;
++    page189_saved.gen = g_ww_gen;
++    page189_saved.epoch = g_gcm_ww_epoch;
++    page189_saved.partial = g_ww_partial189;
++    page189_saved.ready = g_ww_fast_ready;
++    page189_saved.sub_mode = g_ld_wwsub_ab;
++    page189_saved.seq = g_ww_seq;
++    page189_saved.calls = g_ww_fast_calls;
++    page189_saved.mask = g_ww_mask_cur[0];
++    page189_saved.mask_frame = g_ww_mask_frame[0];
++
++    vm_base = page189_bytes;
++    g_ww_page_gen = page189_gen;
++    g_ww_page_epoch = page189_epoch;
++    g_ww_gen = 9;
++    g_gcm_ww_epoch = 6;
++    g_ww_fast_ready = 1;
++    g_ld_wwsub_ab = 0;
++    g_ww_seq = 2;
++    for (u32 i = 0; i < PAGE189_N; ++i) {
++        page189_gen[i] = 4;
++        page189_epoch[i] = 7;
++    }
++    for (u32 i = 0; i < PAGE189_TILES; ++i) {
++        page189_saved.watched[i * 2] = g_ww_watched_page[i * 2];
++        page189_saved.watched[i * 2 + 1] = g_ww_watched_page[i * 2 + 1];
++        page189_saved.max_gen[i] = g_ww_sub_max_gen[i];
++        page189_saved.cert[i] = g_ww_sub_clean_epoch[i];
++        page189_saved.clean_frame[i] = g_ww_sub_clean_frame[i];
++        page189_saved.seen_frame[i] = g_ww_sub_seen_frame[i];
++        page189_saved.clean_run[i] = g_ww_sub_clean_run[i];
++        g_ww_watched_page[i * 2] = UINT32_MAX;
++        g_ww_watched_page[i * 2 + 1] = UINT32_MAX;
++        g_ww_sub_max_gen[i] = 4;
++        g_ww_sub_clean_epoch[i] = 7;
++    }
++}
++
++static void page_end189(void)
++{
++    for (u32 i = 0; i < PAGE189_TILES; ++i) {
++        g_ww_watched_page[i * 2] = page189_saved.watched[i * 2];
++        g_ww_watched_page[i * 2 + 1] = page189_saved.watched[i * 2 + 1];
++        g_ww_sub_max_gen[i] = page189_saved.max_gen[i];
++        g_ww_sub_clean_epoch[i] = page189_saved.cert[i];
++        g_ww_sub_clean_frame[i] = page189_saved.clean_frame[i];
++        g_ww_sub_seen_frame[i] = page189_saved.seen_frame[i];
++        g_ww_sub_clean_run[i] = page189_saved.clean_run[i];
++    }
++    g_ww_mask_cur[0] = page189_saved.mask;
++    g_ww_mask_frame[0] = page189_saved.mask_frame;
++    g_ww_fast_calls = page189_saved.calls;
++    g_ww_seq = page189_saved.seq;
++    g_ld_wwsub_ab = page189_saved.sub_mode;
++    g_ww_fast_ready = page189_saved.ready;
++    g_ww_partial189 = page189_saved.partial;
++    g_gcm_ww_epoch = page189_saved.epoch;
++    g_ww_gen = page189_saved.gen;
++    g_ww_page_epoch = page189_saved.epoch_ptr;
++    g_ww_page_gen = page189_saved.gen_ptr;
++    vm_base = page189_saved.base;
++}
++
++static void page_expect189(u32 lo, u32 n, int clean, u32 hit)
++{
++    const u8* p = page189_bytes + lo * PAGE189_SIZE + 17u;
++    const u32 bytes = (n - 1u) * PAGE189_SIZE + 19u;
++    for (int arm = 0; arm < 2; ++arm) {
++        g_ww_partial189 = arm;
++        CHECK151(ld_ww_clean_since(p, bytes, 4) == clean);
++        CHECK151(ld_ww_try_hit(p, bytes) == hit);
++    }
++}
++
++static void page189(void)
++{
++    page_setup189();
++    const u32 edge[] = {0, 17, 60, 61, 63, 64, 124, 189, 252};
++    for (u32 i = 0; i < sizeof(edge) / sizeof(edge[0]); ++i)
++        for (u32 span = 1; span <= 65 && edge[i] + span <= PAGE189_N; ++span)
++            page_expect189(edge[i], span, 1, 9);
++
++    /* A newer neighbour forces fallback. The two byte edges are included. */
++    g_ww_sub_max_gen[1] = 9;
++    page189_gen[64] = 9;
++    page_expect189(65, 12, 1, 9);
++    page_expect189(60, 5, 0, 9);
++    page_expect189(64, 12, 0, 9);
++    page189_gen[64] = 4;
++    g_ww_sub_max_gen[1] = 4;
++
++    /* An incomplete published mask or stale frame rejects even certified tiles. */
++    g_ld_wwsub_ab = 3;
++    g_ww_mask_frame[0] = (u32)g_ld_frames + 1u;
++    g_ww_mask_cur[0] = 1;
++    page_expect189(60, 8, 1, 0);
++    g_ww_mask_cur[0] = 3;
++    page_expect189(60, 8, 1, 9);
++    --g_ww_mask_frame[0];
++    page_expect189(60, 8, 1, 0);
++    g_ld_wwsub_ab = 0;
++
++    g_ww_seq = 3;
++    page_expect189(60, 8, 1, 0);
++    g_ww_seq = 4;
++    g_gcm_ww_epoch = UINT_MAX;
++    page_expect189(252, 4, 1, 0);
++    g_gcm_ww_epoch = 7;
++    page_expect189(60, 8, 1, 0);
++    g_gcm_ww_epoch = 6;
++
++    /* Invalidate before publishing missing page credit and the newer write. */
++    ld_ww_sub_dirty(1);
++    page189_epoch[67] = 0;
++    page_expect189(60, 8, 1, 0);
++    page189_gen[67] = 9;
++    g_ww_sub_max_gen[1] = 9;
++    page_expect189(60, 8, 0, 0);
++    page_expect189(68, 8, 1, 9);
++    page189_epoch[67] = 7;
++    page_expect189(60, 8, 0, 9);
++    page_end189();
++    puts("PAGE189 EXACT_EDGES=1 SPLIT=1 EPOCH_WRAP=1 PUBLICATION=1 CHECKSUM_DIFFS=0");
++}
++
++static void page_pattern189(u32 frame, u32 i, u32* lo, u32* span)
++{
++    const u32 item = (i + frame * 7u) & 127u;
++    const u32 tile = frame & 1u ? item & 3u : (item >> 5);
++    const u32 offset = frame & 1u ? ((item >> 2) * 13u & 31u) : item & 31u;
++    *lo = offset + tile * LD_WW_SUB_PAGES;
++    *span = 4u + (item * 17u % 45u);
++    if (*span > PAGE189_N - *lo)
++        *span = PAGE189_N - *lo;
++}
++
++static uint64_t page_frame189(unsigned frame, unsigned count, int fast)
++{
++    g_ww_partial189 = fast;
++    const u32 dirty = !(frame & 7u);
++    page189_gen[64] = dirty ? 9u : 4u;
++    g_ww_sub_max_gen[1] = page189_gen[64];
++    u64 hash = 1;
++    for (u32 i = 0; i < count; ++i) {
++        u32 lo, span;
++        page_pattern189(frame, i, &lo, &span);
++        const u8* p = page189_bytes + lo * PAGE189_SIZE + 19u;
++        const u32 bytes = (span - 1u) * PAGE189_SIZE + 23u;
++        const int clean = ld_ww_clean_since(p, bytes, 4);
++        const u32 hit = ld_ww_try_hit(p, bytes);
++        hash = hash * 1099511628211ull + lo + (u32)clean * 257u + hit * 1024u;
++    }
++    return hash;
++}
++
++/* Each query does a generation scan and an epoch scan. Model their loads on
++ * the known synthetic input after timing has ended. */
++static void page_work189(u32 frame, u32 count, int fast, u64* pages, u64* summaries)
++{
++    const int enabled = fast && ld_ww_summary();
++    const int dirty = !(frame & 7u);
++    for (u32 i = 0; i < count; ++i) {
++        u32 lo, span;
++        page_pattern189(frame, i, &lo, &span);
++        const u32 limit = lo + span;
++        int scanning = 1;
++        while (lo < limit) {
++            const u32 boundary = ((lo >> 6) + 1u) << 6;
++            const u32 end = limit < boundary ? limit : boundary;
++            const u32 n = end - lo;
++            const int summary = enabled && n >= 4;
++            *summaries += summary ? 1u : 0u;
++            *pages += summary ? 0u : n;
++            if (scanning) {
++                *summaries += summary ? 1u : 0u;
++                if (!summary || (dirty && (lo >> 6) == 1u)) {
++                    if (dirty && lo == 64u) {
++                        ++*pages;
++                        scanning = 0;
++                    } else {
++                        *pages += n;
++                    }
++                }
++            }
++            lo = end;
++        }
++    }
++}
++
++static void page_screen189(void)
++{
++    enum { QUERIES = 12000 };
++    page_setup189();
++    const ULONGLONG deadline = GetTickCount64() + 5000u;
++    for (u32 pair = 0; pair < 4; ++pair) {
++        u64 expected = 0;
++        for (u32 side = 0; side < 2; ++side) {
++            const int arm = (int)((pair + side) & 1u);
++            CHECK151(GetTickCount64() < deadline);
++            (void)page_frame189(pair, 128, arm);
++            ULONG64 ca, cb;
++            CHECK151(QueryThreadCycleTime(GetCurrentThread(), &ca));
++            const u64 ascending = page_frame189(pair * 2u, QUERIES, arm);
++            const u64 alternating = page_frame189(pair * 2u + 1u, QUERIES, arm);
++            CHECK151(QueryThreadCycleTime(GetCurrentThread(), &cb));
++            CHECK151(GetTickCount64() < deadline);
++            const u64 hash = ascending * 1099511628211ull + alternating;
++            if (side) CHECK151(hash == expected);
++            else expected = hash;
++            u64 pages = 0, summaries = 0;
++            page_work189(pair * 2u, QUERIES, arm, &pages, &summaries);
++            page_work189(pair * 2u + 1u, QUERIES, arm, &pages, &summaries);
++            printf("PAGE_SCREEN189 PAIR=%u ARM=%c N=%u C=%llu HASH=%llx "
++                   "PAGE_TESTS=%llu SUMMARY_TESTS=%llu\n",
++                   pair, 'A' + arm, 2u * QUERIES, cb - ca, hash, pages, summaries);
++        }
++    }
++    page_end189();
++    puts("PAGE_SCREEN189 PAIRS=4 CHECKSUM_DIFFS=0");
++}
+diff --git a/tests/test_slab_0189.h b/tests/test_slab_0189.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_slab_0189.h
+@@ -0,0 +1,84 @@
++/* Included after test_12k_0188.h. */
++static void slab189(void)
++{
++    const int saved = g_ld_slab_189;
++    const u32 blocks = LD_VS_MAX_BLOCK / LD_VS_SUB;
++    ld_vs_slab* slab = calloc(1, sizeof *slab + (size_t)blocks * 9u);
++    CHECK151(slab != NULL);
++    slab->lo = 32768u;
++    slab->size = LD_VS_MAX_BLOCK;
++    slab->wait_fence = 1;
++    slab->n_conv = 1;
++    for (u32 i = 0; i < LD_VS_WORDS; ++i) {
++        slab->conv[i] = UINT64_MAX;
++        slab->wait[i] = 0x8000000000000001ull;
++    }
++    slab->conv[1] &= ~1ull;
++    slab->conv[2] &= ~(1ull << 63);
++    for (u32 c = 0; c < blocks; ++c) LD_VS_WHEN(slab)[c] = c & 64u ? 2u : UINT32_MAX;
++    for (u32 first = 0; first < blocks; ++first) {
++        u32 missing = blocks;
++        for (u32 last = first; last < blocks; ++last) {
++            if (missing == blocks && !(slab->conv[last >> 6] & (1ull << (last & 63u))))
++                missing = last;
++            CHECK151(ld_vs_bitmap_first189(slab->conv, first, last, UINT64_MAX) ==
++                     (missing == blocks ? last + 1u : missing));
++            const u32 lo = slab->lo + first * LD_VS_SUB;
++            const u32 hi = slab->lo + (last + 1u) * LD_VS_SUB - 1u;
++            const u32 frame = first & 1u ? 0u : UINT32_MAX;
++            g_ld_slab_189 = 0;
++            const int pending = ld_vs_pending(slab, lo, hi, frame);
++            g_ld_slab_189 = 1;
++            CHECK151(ld_vs_pending(slab, lo, hi, frame) == pending);
++        }
++    }
++    free(slab);
++    g_ld_slab_189 = saved;
++    puts("SLAB189 WINDOWS=32896 CHECKSUM_DIFFS=0");
++}
++
++static void slab_screen189(void)
++{
++    const int saved = g_ld_slab_189;
++    const u32 blocks = LD_VS_MAX_BLOCK / LD_VS_SUB;
++    const u32 count = 24000u;
++    ld_vs_slab* slab = calloc(1, sizeof *slab + (size_t)blocks * 9u);
++    CHECK151(slab != NULL);
++    slab->size = LD_VS_MAX_BLOCK;
++    slab->wait_fence = 1;
++    slab->n_conv = 1;
++    slab->wait[3] = 1ull << 63;
++    LD_VS_WHEN(slab)[255] = 2u;
++    const ULONGLONG deadline = GetTickCount64() + 4500u;
++    for (unsigned pair = 0; pair < 4; ++pair) {
++        u64 reference = 0;
++        for (unsigned side = 0; side < 2; ++side) {
++            CHECK151(GetTickCount64() < deadline);
++            const int arm = (int)((pair + side) & 1u);
++            g_ld_slab_189 = arm;
++            u64 hash = 1u;
++            ULONG64 before, after;
++            CHECK151(QueryThreadCycleTime(GetCurrentThread(), &before));
++            for (u32 i = 0; i < count; ++i) {
++                const u32 first = i & 15u;
++                const u32 last = 254u + (i & 1u);
++                const int pending = ld_vs_pending(slab, first * LD_VS_SUB, last * LD_VS_SUB, i & 2u);
++                hash = hash * 1099511628211ull + (u32)pending;
++            }
++            CHECK151(QueryThreadCycleTime(GetCurrentThread(), &after));
++            CHECK151(GetTickCount64() < deadline);
++            if (side) CHECK151(hash == reference);
++            else reference = hash;
++            /* Each scalar search visits every requested block. The word
++             * search visits four words and only matching wait bits. */
++            const u64 block_tests = arm ? 0ull : (u64)count * 248u;
++            const u64 word_tests = arm ? (u64)count * 4u : 0ull;
++            const u64 frame_tests = count / 2u;
++            printf("SLAB_SCREEN189 PAIR=%u ARM=%c N=%u C=%llu HASH=%llx BLOCK_TESTS=%llu WORD_TESTS=%llu FRAME_TESTS=%llu\n",
++                   pair, 'A' + arm, count, after - before, hash, block_tests, word_tests, frame_tests);
++        }
++    }
++    free(slab);
++    g_ld_slab_189 = saved;
++    puts("SLAB_SCREEN189 PAIRS=4 CHECKSUM_DIFFS=0");
++}
+diff --git a/tests/test_vertex_0189.c b/tests/test_vertex_0189.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_vertex_0189.c
+@@ -0,0 +1,202 @@
++/* Standalone x64 CPU test. Link rsx_dispatch.c and include the project
++ * include and libs/video directories. Pass --screen for four QTC pairs. */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <stdio.h>
++
++#include "../libs/video/rsx_vertex_compact.c"
++
++enum { VERTICES = 513, GUEST_STRIDE = 160, SLOT_COUNT = 10 };
++static u8 guest[VERTICES * GUEST_STRIDE + 1];
++static rsx_vertex_ref refs[VERTICES];
++__declspec(align(16)) static u8 baseline[VERTICES * SLOT_COUNT * 16 + 16];
++__declspec(align(16)) static u8 candidate[sizeof(baseline)];
++
++static const u8* guest_resolve(void* user, u32 location, u32 offset, u32 bytes)
++{
++    (void)user;
++    if (location || (u64)offset + bytes > sizeof(guest) - 1)
++        return NULL;
++    return guest + 1 + offset;
++}
++
++static void select_mode(int mode)
++{
++    atomic_store_explicit(&rsx_vertex_convert_mode_0189, mode,
++                          memory_order_relaxed);
++}
++
++static void setup(rsx_vertex_fetch_plan* plan, u32 slots)
++{
++    memset(plan, 0, sizeof(*plan));
++    rsx_vertex_layout_plan_init(&plan->layout, (1u << slots) - 1u);
++    plan->guest_ptr = guest_resolve;
++    for (u32 slot = 0; slot < slots; slot++) {
++        rsx_vertex_fetch_attr* attr = &plan->attr[slot];
++        attr->desc.offset = slot * 16u;
++        attr->desc.stride = GUEST_STRIDE;
++        attr->stride = GUEST_STRIDE;
++        attr->default_value[3] = 1.0f;
++    }
++}
++
++static void format(rsx_vertex_fetch_attr* attr, u32 type, u32 size)
++{
++    attr->desc.type = type;
++    attr->desc.size = size;
++    attr->elem_size = rsx_vertex_attrib_size(type, size);
++}
++
++static int compare(rsx_vertex_fetch_plan* plan, u32 first, u32 count, int run)
++{
++    memset(baseline, 0xA5, sizeof(baseline));
++    memset(candidate, 0xA5, sizeof(candidate));
++    select_mode(-1);
++    const int old = run ? rsx_vertex_fetch_run(plan, first, count, baseline + 4)
++                        : rsx_vertex_fetch_many(plan, refs, count, baseline + 4);
++    select_mode(1);
++    const int current = run ? rsx_vertex_fetch_run(plan, first, count, candidate + 4)
++                            : rsx_vertex_fetch_many(plan, refs, count, candidate + 4);
++    return old == current && memcmp(baseline, candidate, sizeof(baseline)) == 0;
++}
++
++static int check_formats(unsigned* cases)
++{
++    for (u32 type = 0; type <= RSX_VTX_TYPE_UINT8 + 1u; type++) {
++        for (u32 size = 0; size <= 6; size++) {
++            rsx_vertex_fetch_plan plan;
++            setup(&plan, 2);
++            format(&plan.attr[0], RSX_VTX_TYPE_FLOAT, 3);
++            format(&plan.attr[1], type, size);
++            for (u32 mode = 0; mode < 5; mode++) {
++                plan.attr[1].desc.frequency = mode == 1 || mode == 2 ? 3u : 0u;
++                plan.divider_mask = mode == 2 ? 2u : 0u;
++                plan.inline_data = mode == 3 ? guest + 1 : NULL;
++                plan.inline_stride = GUEST_STRIDE;
++                plan.inline_off[1] = 16;
++                plan.inline_bytes = 300u * GUEST_STRIDE;
++                rsx_vertex_fetch_plan_prepare(&plan, refs, VERTICES);
++                if (mode == 4)
++                    plan.attr[0].stable_last = 255;
++                if (!compare(&plan, 0, VERTICES, 0) ||
++                    !compare(&plan, mode == 4 ? 0xFFFFEu : 3u, 127, 1)) {
++                    printf("mismatch type=%u size=%u mode=%u\n",
++                           type, size, mode);
++                    return 0;
++                }
++                *cases += 2;
++            }
++        }
++    }
++    return 1;
++}
++
++/* Place the last valid FLOAT element against a no-access page. */
++static int check_cutoffs(unsigned* cases)
++{
++    SYSTEM_INFO system;
++    GetSystemInfo(&system);
++    const SIZE_T page = system.dwPageSize;
++    u8* memory = VirtualAlloc(NULL, page * 2, MEM_RESERVE | MEM_COMMIT,
++                              PAGE_READWRITE);
++    if (!memory)
++        return 0;
++    DWORD previous;
++    int ok = VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0;
++    for (u32 size = 1; ok && size <= 4; size++) {
++        rsx_vertex_fetch_plan plan;
++        setup(&plan, 1);
++        format(&plan.attr[0], RSX_VTX_TYPE_FLOAT, size);
++        plan.attr[0].stable_base = memory + page - size * 4u;
++        plan.attr[0].stable_first = 0;
++        plan.attr[0].stable_last = 0;
++        const rsx_vertex_ref saved = refs[0];
++        refs[0] = (rsx_vertex_ref){0, 0};
++        ok = compare(&plan, 0, 1, 0);
++        refs[0] = saved;
++        (*cases)++;
++    }
++    return VirtualFree(memory, 0, MEM_RELEASE) && ok;
++}
++
++static u64 output_hash(const u8* out)
++{
++    u64 hash = 14695981039346656037ull;
++    for (size_t i = 0; i < VERTICES * SLOT_COUNT * 16u; i++)
++        hash = (hash ^ out[i]) * 1099511628211ull;
++    return hash;
++}
++
++static int screen_one(const rsx_vertex_fetch_plan* plan, int mode, u8* out,
++                      u64* cycles, u64* hash)
++{
++    enum { DRAWS = 360 };
++    ULONG64 begin, end;
++    select_mode(mode);
++    if (!rsx_vertex_fetch_many(plan, refs, VERTICES, out) ||
++        !QueryThreadCycleTime(GetCurrentThread(), &begin))
++        return 0;
++    for (u32 i = 0; i < DRAWS; i++)
++        if (!rsx_vertex_fetch_many(plan, refs, VERTICES, out))
++            return 0;
++    if (!QueryThreadCycleTime(GetCurrentThread(), &end))
++        return 0;
++    *cycles = end - begin;
++    *hash = output_hash(out);
++    return 1;
++}
++
++static int screen(void)
++{
++    const u32 types[SLOT_COUNT] = {
++        RSX_VTX_TYPE_FLOAT, RSX_VTX_TYPE_FLOAT, RSX_VTX_TYPE_FLOAT,
++        RSX_VTX_TYPE_FLOAT, RSX_VTX_TYPE_HALF, RSX_VTX_TYPE_UNORM8,
++        RSX_VTX_TYPE_SNORM16, RSX_VTX_TYPE_SINT16, RSX_VTX_TYPE_UINT8,
++        RSX_VTX_TYPE_CMP32
++    };
++    const u32 sizes[SLOT_COUNT] = {3, 4, 2, 2, 4, 4, 4, 4, 4, 3};
++    rsx_vertex_fetch_plan plan;
++    setup(&plan, SLOT_COUNT);
++    for (u32 slot = 0; slot < SLOT_COUNT; slot++)
++        format(&plan.attr[slot], types[slot], sizes[slot]);
++    rsx_vertex_fetch_plan_prepare(&plan, refs, VERTICES);
++    for (u32 pair = 0; pair < 4; pair++) {
++        u64 cycles[2], hash[2];
++        for (u32 turn = 0; turn < 2; turn++) {
++            const u32 which = turn ^ (pair & 1u);
++            if (!screen_one(&plan, which ? 1 : -1,
++                            which ? candidate : baseline,
++                            &cycles[which], &hash[which]))
++                return 0;
++        }
++        if (hash[0] != hash[1])
++            return 0;
++        printf("pair=%u order=%s old=%llu new=%llu hash=%016llx "
++               "elements=1846800 dynamic_width_old=1662120 dynamic_width_new=0\n",
++               pair + 1, pair & 1u ? "BA" : "AB", cycles[0], cycles[1], hash[0]);
++    }
++    return 1;
++}
++
++int main(int argc, char** argv)
++{
++    const int do_screen = argc == 2 && strcmp(argv[1], "--screen") == 0;
++    if (argc > 1 && !do_screen)
++        return 2;
++    if (!rsx_fetch_simd_on()) {
++        puts("SSE2 fetch is disabled by LD_FETCH_SCALAR");
++        return 2;
++    }
++    u32 state = 971u;
++    for (size_t i = 0; i < sizeof(guest); i++) {
++        state = state * 1664525u + 1013904223u;
++        guest[i] = (u8)(state >> 24);
++    }
++    for (u32 i = 0; i < VERTICES; i++)
++        refs[i] = (rsx_vertex_ref){(i * 263u) % VERTICES, 0};
++    unsigned cases = 0;
++    if (!check_formats(&cases) || !check_cutoffs(&cases))
++        return 1;
++    printf("byte_exact_cases=%u\n", cases);
++    return !(!do_screen || screen());
++}
+diff --git a/tests/test_warp_0189.h b/tests/test_warp_0189.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_warp_0189.h
+@@ -0,0 +1,88 @@
++/* Route a converted big-endian FLOAT3 through root constants and an actual
++ * RGBA32F WARP readback. The second row changes after CPU write notification.
++ * Each draw consumes the first missing block in a 256-block slab. */
++static void warp_data189(void)
++{
++    static const u32 holes[] = {0, 1, 62, 63, 64, 127, 128, 192, 254, 255};
++    enum { N = sizeof holes / sizeof holes[0], OFF = 16 * MB70 };
++    init70();
++    init151(N, 2);
++    D3D12_ROOT_PARAMETER param = {0};
++    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    param.Constants.Num32BitValues = 4;
++    ID3D12RootSignature* root = root151(&param, 1);
++    ID3D12PipelineState* pipeline = pipeline151(root,
++        "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==2?3:-1,i==1?-3:1,0,1);}",
++        "cbuffer C:register(b0){float4 color;} float4 main():SV_Target{return color;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    LDL_SetGraphicsRootSignature(root);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_SetPipelineState(pipeline);
++    float pixels[2][N][4], expected[2][N][4];
++    u8* src = vm_base + OFF + 60u * 4096u;
++    rsx_vertex_fetch_plan plan = {0};
++    rsx_vertex_layout_plan_init(&plan.layout, 1);
++    plan.attr[0].desc.type = RSX_VTX_TYPE_FLOAT;
++    plan.attr[0].desc.size = 3;
++    plan.attr[0].stable_base = src;
++    plan.attr[0].stable_last = 255;
++    plan.attr[0].stride = 128;
++    plan.attr[0].elem_size = 12;
++    ld_vs_slab* slab = calloc(1, sizeof(*slab) + 256u * 9u);
++    CHECK151(slab);
++    slab->size = LD_VS_MAX_BLOCK;
++    slab->n_conv = 255;
++    slab->wait_fence = 1;
++    CHECK151(ld_ww_harvest(vm_base + OFF, 128u * 4096u));
++    for (LONG y = 0; y < 2; ++y) {
++        const u32 gen = g_ww_gen;
++        CHECK151(ld_ww_clean_since(src, 8u * 4096u, gen));
++        for (LONG x = 0; x < N; ++x) {
++            const u32 vertex = holes[x];
++            u8* p = src + vertex * 128u;
++            for (u32 k = 0; k < 3; ++k) {
++                const float value = (float)(vertex + 3u * k + (u32)y * 300u + 1u);
++                expected[y][x][k] = value;
++                u32 bits;
++                memcpy(&bits, &value, 4);
++                bits = _byteswap_ulong(bits);
++                memcpy(p + k * 4u, &bits, 4);
++            }
++            expected[y][x][3] = 1.0f;
++            ld_note_pages85((u32)(p - vm_base), 12);
++            CHECK151(!ld_ww_clean_since(src, 8u * 4096u, gen));
++            memset(slab->conv, 0xff, sizeof slab->conv);
++            memset(slab->wait, 0, sizeof slab->wait);
++            const u64 bit = 1ull << (vertex & 63u);
++            slab->conv[vertex >> 6] &= ~bit;
++            slab->wait[vertex >> 6] |= bit;
++            LD_VS_WHEN(slab)[vertex] = 12;
++            CHECK151(ld_vs_pending(slab, 0, LD_VS_MAX_BLOCK - 1, 11));
++            CHECK151(!ld_vs_pending(slab, 0, LD_VS_MAX_BLOCK - 1, 12));
++            u32 first = 0;
++            if (ld_vs_bitmap_fast189())
++                first = ld_vs_bitmap_first189(slab->conv, 0, 255, UINT64_MAX);
++            else
++                while (first < 256 && (slab->conv[first >> 6] & (1ull << (first & 63u)))) ++first;
++            CHECK151(first == vertex);
++            const rsx_vertex_ref ref = {first, 0};
++            float converted[4] = {0};
++            CHECK151(rsx_vertex_fetch_many(&plan, &ref, 1, (u8*)converted));
++            CHECK151(!memcmp(converted, expected[y][x], 16));
++            const D3D12_RECT rect = {x, y, x + 1, y + 1};
++            LDL_RSSetScissorRects(1, &rect);
++            g.list->lpVtbl->SetGraphicsRoot32BitConstants(g.list, 0, 4, converted, 0);
++            LDL_DrawInstanced(3, 1, 0, 0);
++        }
++    }
++    pixels151(pixels);
++    CHECK151(!memcmp(pixels, expected, sizeof expected));
++    free(slab);
++    DROP151(pipeline);
++    DROP151(root);
++    finish151();
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    vm_base = NULL;
++    printf("WARP189 VERTEX=%d PAGE=%d SLAB=%d CASES=%u PIXEL_DIFFS=0\n",
++           rsx_vertex_fixture_0189(-1), ld_ww_partial189(), ld_vs_bitmap_fast189(), 2u * N);
++}

@@ -1,0 +1,1019 @@
+diff --git a/include/gcm_queue_hint_0210.h b/include/gcm_queue_hint_0210.h
+new file mode 100644
+--- /dev/null
++++ b/include/gcm_queue_hint_0210.h
+@@ -0,0 +1,24 @@
++#ifndef GCM_QUEUE_HINT_0210_H
++#define GCM_QUEUE_HINT_0210_H
++#include <stdint.h>
++
++/* Optional process-local hint. No ticket ownership passes to the caller.
++ * A scheduling decision can race a completed wait; it cannot satisfy it. */
++#ifdef __cplusplus
++extern "C" {
++#endif
++typedef uint64_t (*gcm_wait_query210_fn)(uint32_t);
++#ifdef _MSC_VER
++__declspec(selectany) gcm_wait_query210_fn gcm_wait_query210 = 0;
++#else
++__attribute__((weak)) gcm_wait_query210_fn gcm_wait_query210 = 0;
++#endif
++static inline uint64_t gcm_wait_priority210(uint32_t address)
++{
++    const gcm_wait_query210_fn query = __atomic_load_n(&gcm_wait_query210, __ATOMIC_ACQUIRE);
++    return query && address && !(address & 3u) ? query(address) : 0;
++}
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2767,7 +2767,14 @@
+ #include "gcm_halt_0196.h"
+ #include "gcm_put_trace_0196.h"
+ #include "gcm_halt_chain_0199.h"
++#include "../../include/gcm_queue_hint_0210.h"
+ static gcm_blocked_write_watch s_gcm_blocked_write;
++static uint64_t gcm_query_fifo210(uint32_t address)
++{
++    gcm_blocked_write_ticket t;
++    return gcm_bww_snapshot(&s_gcm_blocked_write, &t) && t.kind == 2u &&
++        t.address == address ? t.generation : 0;
++}
+ #include "gcm_halt_flow_0202.h"
+ static w2_put_fn s_w2_put;
+ static int s_halt_phase_enabled;
+@@ -3121,6 +3128,9 @@
+     static atomic_int cached = -1;
+     int flags = atomic_load_explicit(&cached, memory_order_relaxed);
+     if (flags < 0) {
++        // Install once from the existing wait-policy initialization. The
++        // priority hint does not require full wait tracing or a host sink.
++        __atomic_store_n(&gcm_wait_query210, gcm_query_fifo210, __ATOMIC_RELEASE);
+         const char* enable = getenv("GCM_BLOCKED_WRITE_KICK");
+         const char* log = getenv("GCM_BLOCKED_WRITE_KICK_LOG");
+         const char* quick = getenv("GCM_PUT_MATCH_0197");
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5922,7 +5922,8 @@
+ /* 64 KB spatial generation map (4 GB / 64 KB = 65536 buckets) so frequent
+  * NV308A FP-constant writes into shader VRAM never trigger false same-frame
+  * GetWriteWatch/hash storms on unrelated textures or render surfaces. */
+-static _Atomic u32 g_ld_2d_sub_gen[65536];
++static _Atomic u64 g_ld_2d_sub_gen[65536];
++#include "rsx_pull_producer_0210.h"
+ static int ld_2d_written_since(const u8* p, u32 bytes, u32 since_gen)
+ {
+     if (g_ld_2d_write_gen == since_gen || !p || !bytes || p < vm_base) return 0;
+@@ -5932,7 +5933,7 @@
+     u32 s1 = (u32)((rel + (u64)bytes - 1u) >> 16);
+     if (s1 >= 65536u) s1 = 65535u;
+     for (u32 sb = s0; sb <= s1; sb++)
+-        if ((int32_t)(g_ld_2d_sub_gen[sb] - since_gen) > 0) return 1;
++        if ((int32_t)((u32)g_ld_2d_sub_gen[sb] - since_gen) > 0) return 1;
+     return 0;
+ }
+ /* This thread wrote guest bytes [ea, ea+bytes) itself in the middle of a FIFO pass. */
+@@ -6001,12 +6002,15 @@
+     const u32 gen = atomic_fetch_add_explicit(&g_ld_2d_write_gen, 1u, memory_order_acq_rel) + 1u;
+     {
+         const u32 s0 = ea >> 16;
+-        u32 s1 = (u32)(((u64)ea + (u64)bytes - 1u) >> 16);
++        const u64 last = (u64)ea + bytes - 1u;
++        const int precise = ld_pull_producer_precise210(bytes, gen, last);
++        u32 s1 = (u32)(last >> 16);
+         if (s1 >= 65536u) s1 = 65535u;
+         for (u32 sb = s0; sb <= s1; ++sb) {
+-            u32 was = atomic_load_explicit(&g_ld_2d_sub_gen[sb], memory_order_relaxed);
+-            while ((int32_t)(gen - was) > 0 && !atomic_compare_exchange_weak_explicit(
+-                &g_ld_2d_sub_gen[sb], &was, gen, memory_order_release, memory_order_relaxed)) {}
++            const u64 stamp = ld_pull_producer_stamp210(gen, sb, ea, (u32)last, precise);
++            u64 was = atomic_load_explicit(&g_ld_2d_sub_gen[sb], memory_order_relaxed);
++            while ((int32_t)(gen - (u32)was) > 0 && !atomic_compare_exchange_weak_explicit(
++                &g_ld_2d_sub_gen[sb], &was, stamp, memory_order_release, memory_order_relaxed)) {}
+         }
+     }
+     ld_note_pages85(ea, bytes);
+@@ -6070,10 +6074,13 @@
+         ld_ww_own_at85(k & 31u, ea, bytes);
+         const u32 gen = atomic_load_explicit(&g_ld_2d_write_gen, memory_order_relaxed) + 1u;
+         atomic_store_explicit(&g_ld_2d_write_gen, gen, memory_order_release);
+-        const u64 last = ((u64)ea + bytes - 1u) >> 16;
+-        const u32 hi = last > 65535u ? 65535u : (u32)last;
++        const u64 last = (u64)ea + bytes - 1u;
++        const int precise = ld_pull_producer_precise210(bytes, gen, last);
++        const u64 last_bucket = last >> 16;
++        const u32 hi = last_bucket > 65535u ? 65535u : (u32)last_bucket;
+         for (u32 sb = ea >> 16; sb <= hi; ++sb)
+-            atomic_store_explicit(&g_ld_2d_sub_gen[sb], gen, memory_order_release);
++            atomic_store_explicit(&g_ld_2d_sub_gen[sb],
++                ld_pull_producer_stamp210(gen, sb, ea, (u32)last, precise), memory_order_release);
+         ld_note_pages85(ea, bytes);
+         atomic_store_explicit(&g_ld_2d_done, gen, memory_order_release);
+         atomic_store_explicit(&g_note_active85, 0u, memory_order_release);
+@@ -16304,7 +16311,7 @@
+     const u32 ep = __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE) + 1u;
+     if (!ep || g_ww_physical[ea >> 18] != ep) return 0;
+     const u32 sb = (u32)(ea >> 16);
+-    const ld_fp_watch now = {ep, cellGcm_iomap_generation(), g_ld_reset_sub[sb], g_ld_2d_sub_gen[sb]};
++    const ld_fp_watch now = {ep, cellGcm_iomap_generation(), g_ld_reset_sub[sb], (u32)g_ld_2d_sub_gen[sb]};
+     if (memcmp(&g_fp_watch[i], &now, sizeof now)) { g_fp_watch[i] = now; return 0; }
+     return ld_program_equal(ld_image_data(m), p, m->size);
+ }
+diff --git a/libs/video/rsx_pull_pack_0201.h b/libs/video/rsx_pull_pack_0201.h
+--- a/libs/video/rsx_pull_pack_0201.h
++++ b/libs/video/rsx_pull_pack_0201.h
+@@ -210,13 +210,14 @@
+         *admitted = 1;
+         return 1;
+     }
+-    u32 lane=0,selected=0;
+-    const int split=stream && ld_stream_candidate209(p,count,pso,&lane,&selected);
++    u32 lane=0,selected=0,inferred=0;
++    const int split=stream && ld_stream_candidate209(p,count,pso,&lane,&selected,&inferred);
+     *entry = split ? ld_pull_choose_common209(p,indices,reused,admitted,1)
+                    : ld_pull_choose196(p,indices,reused,admitted);
+     if (*entry) return 1;
+     /* Confirmed whole-plan hits still have priority. */
+     if (split && ld_stream_materialize209(p,count,indices,lane,selected,stream)) {
++        stream->inferred=inferred;
+         *admitted = 1;
+         return 1;
+     }
+diff --git a/libs/video/rsx_pull_producer_0210.h b/libs/video/rsx_pull_producer_0210.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_pull_producer_0210.h
+@@ -0,0 +1,77 @@
++#ifndef PS3RECOMP_RSX_PULL_PRODUCER_0210_H
++#define PS3RECOMP_RSX_PULL_PRODUCER_0210_H
++
++/* Each 64 KiB bucket publishes its original generation and an optional
++ * interval together. Only a positive overlap is useful. An overwritten,
++ * missing or late publication does not certify any byte as unchanged. */
++static _Atomic int g_ld_pull_producer210;
++
++static inline int ld_pull_producer_on210(void)
++{
++    int mode = atomic_load_explicit(&g_ld_pull_producer210, memory_order_relaxed);
++    if (!mode) {
++        const char* setting = getenv("LD_PULL_PRODUCER_0210");
++        /* A narrow upload is not necessarily a CPU win. The 0209 stream
++         * switch alone keeps the original admission policy. */
++        const int startup = setting && !strcmp(setting, "1") ? 1 : -1;
++        if (atomic_compare_exchange_strong_explicit(&g_ld_pull_producer210, &mode, startup,
++                memory_order_relaxed, memory_order_relaxed))
++            mode = startup;
++    }
++    return mode > 0;
++}
++
++static inline int ld_pull_producer_precise210(u32 bytes, u32 gen, u64 last)
++{
++    /* Activate the writer only after the first eligible pull consumer. */
++    if (atomic_load_explicit(&g_ld_pull_producer210, memory_order_relaxed) <= 0) return 0;
++    if (!gen) {
++        /* Stop accepting fine tags after the 32-bit producer generation
++         * wraps. An old tag must not alias a new write in this process. */
++        atomic_store_explicit(&g_ld_pull_producer210, -1, memory_order_release);
++        return 0;
++    }
++    return bytes <= 65536u && last <= UINT32_MAX;
++}
++
++static inline u64 ld_pull_producer_stamp210(u32 gen, u32 bucket, u32 ea, u32 last, int precise)
++{
++    if (!precise) return gen;
++    const u32 lo = bucket == (ea >> 16) ? ea & 65535u : 0u;
++    const u32 hi = bucket == (last >> 16) ? last & 65535u : 65535u;
++    /* Reversing lo makes zero an invalid interval (lo > hi). Both
++     * endpoint single-byte writes are valid nonzero encodings. */
++    const u32 interval = (hi << 16) | (lo ^ 65535u);
++    return (u64)gen | ((u64)interval << 32);
++}
++
++/* A missed generation or a large untracked producer write falls back to
++ * the original sampling and exact witness path. Span is clipped to the
++ * guest range so even an unrelated write cannot expand the read bounds. */
++static inline u32 ld_pull_producer_overlap210(const rsx_vertex_pull_range* r,
++    u32 since, u32 now, u32* offset)
++{
++    const u32 age = now - since;
++    if (now <= since || age > INT32_MAX || !vm_base || !r->bytes || r->bytes > 262144u) return 0;
++    const uintptr_t base = (uintptr_t)vm_base, address = (uintptr_t)r->source;
++    if (address < base || (u64)(address - base) > 0x100000000ull - r->bytes) return 0;
++    const u32 begin = (u32)(address - base);
++    const u64 end = (u64)begin + r->bytes;
++    const u32 first = begin >> 16, last = (u32)((end - 1u) >> 16);
++    for (u32 bucket = first; bucket <= last; ++bucket) {
++        const u64 stamp = atomic_load_explicit(g_ld_2d_sub_gen + bucket, memory_order_acquire);
++        const u32 delta = (u32)stamp - since, fine = (u32)(stamp >> 32);
++        if (!fine || !delta || delta > age) continue;
++        const u32 low = (bucket << 16) | ((fine & 65535u) ^ 65535u);
++        const u64 high = (u64)((bucket << 16) | (fine >> 16)) + 1u;
++        const u32 start = low > begin ? low : begin;
++        const u64 stop = high < end ? high : end;
++        if (stop > start) {
++            *offset = start - begin;
++            return (u32)(stop - start);
++        }
++    }
++    return 0;
++}
++
++#endif
+diff --git a/libs/video/rsx_pull_stream_0209.h b/libs/video/rsx_pull_stream_0209.h
+--- a/libs/video/rsx_pull_stream_0209.h
++++ b/libs/video/rsx_pull_stream_0209.h
+@@ -15,19 +15,22 @@
+     u32 slot, resident, mapping, length, cursor, logical;
+     u64 serial;
+     uintptr_t source;
++    u32 producer_gen, inferred;
+ } ld_stream_draw209;
+ typedef struct {
+     u64 serial;
+     uintptr_t source;
+     ID3D12Resource* buffer;
+-    u32 mapping, length, resident, next, left, high;
++    u32 mapping, length, resident, next, left, high, producer_gen;
+ } ld_stream_slot209;
+-typedef struct { u64 serial, mark, other; uintptr_t source; u32 bytes; } ld_stream_hint209;
++typedef struct { u64 serial, mark, other; uintptr_t source; u32 bytes, producer_gen; } ld_stream_hint209;
+ static struct {
+     ld_stream_hint209 hints[512];
+     ld_stream_slot209 slots[LD_STREAM_SLOTS209];
+     u8 shadow[LD_STREAM_SLOTS209][LD_STREAM_MAX209];
+     u64 trained, hits, verified, logical, written, advance, stale, attempts, candidates;
++    u64 producer_hits, producer_seeds, producer_saved;
++    u64 producer_candidates, producer_rejects, producer_probe_bytes, producer_full_bytes;
+ } g_stream209;
+ static _Thread_local int g_ld_pull_stream209 = -1;
+ static inline int ld_stream_on209(void)
+@@ -88,6 +91,28 @@
+     return serial==g_upload_serial && map==cellGcm_iomap_generation() &&
+         seq==__atomic_load_n(&g_ww_seq,__ATOMIC_ACQUIRE) && writes==g_ld_2d_write_gen &&
+         epoch==__atomic_load_n(&g_gcm_ww_epoch,__ATOMIC_ACQUIRE);
++}
++
++static inline int ld_stream_same210(const rsx_vertex_pull_range* r, const u8* wb,
++    u32 since, u32 writes)
++{
++    const int log = ld_imm_log_on201();
++    if (atomic_load_explicit(&g_ld_pull_producer210, memory_order_relaxed) > 0) {
++        u32 offset = 0;
++        u32 bytes = ld_pull_producer_overlap210(r, since, writes, &offset);
++        if (bytes) {
++            if (bytes > 64u) bytes = 64u;
++            if (log) g_stream209.producer_probe_bytes += bytes;
++            if (memcmp(r->source + offset, wb + offset, bytes)) {
++                if (log) ++g_stream209.producer_rejects;
++                return 0;
++            }
++        }
++    }
++    /* A matching or unavailable probe is always followed by the full
++     * witness comparison, including for unreported producer writes. */
++    if (log) g_stream209.producer_full_bytes += r->bytes;
++    return ld_pull_same196(r->source, wb, r->bytes);
+ }
+ 
+ /* A training mark can never authorize skipping a write. Match every current
+@@ -115,7 +140,7 @@
+             (u64)s->next+LD_STREAM_HEADER209>s->resident ||
+             (u64)s->resident+fixed->bytes+4u>cursor ||
+             (u64)cursor+bytes-s->next>(1ull<<29)) return 0;
+-        if (!ld_pull_same196(fixed->source,wb,fixed->bytes)) {
++        if (!ld_stream_same210(fixed,wb,s->producer_gen,writes)) {
+             if (ld_imm_log_on201()) ++g_stream209.stale;
+             return 0;
+         }
+@@ -134,7 +159,7 @@
+         if (!ld_stream_stable209(serial,map,seq,epoch,writes)) return 0;
+         memcpy(g.vb_mapped+s->next,attrs,sizeof attrs);
+         *d=(ld_stream_draw209){s->next,cursor+bytes-s->next,bytes,bytes+LD_STREAM_HEADER209,2u,
+-            slot,s->resident,map,fixed->bytes,cursor,p->bytes,serial,source};
++            slot,s->resident,map,fixed->bytes,cursor,p->bytes,serial,source,writes,0};
+         return 1;
+     }
+     /* Never make an otherwise fitting draw recycle the ring to train. */
+@@ -155,12 +180,12 @@
+     }
+     if (!ld_stream_stable209(serial,map,seq,epoch,writes)) return 0;
+     *d=(ld_stream_draw209){first,p->bytes,advance,p->bytes,1u,
+-        slot,first+fixed->offset,map,fixed->bytes,cursor,p->bytes,serial,source};
++        slot,first+fixed->offset,map,fixed->bytes,cursor,p->bytes,serial,source,writes,0};
+     return 1;
+ }
+ 
+ static inline int ld_stream_candidate209(const rsx_vertex_pull_plan* p,u32 count,
+-                                         ID3D12PipelineState* pso,u32* lane,u32* selected)
++                                         ID3D12PipelineState* pso,u32* lane,u32* selected,u32* inferred_out)
+ {
+     if (!pso || p->range_count!=2u || p->bytes<16384u || p->bytes>262144u ||
+         !ld_stream_on209() || !g.vb || !g.vb_mapped || !vm_base || !ld_pull_fast190() ||
+@@ -172,7 +197,10 @@
+         !ld_pull_range196(r+1,p->bytes)) return 0;
+     if (ld_imm_log_on201()) ++g_stream209.attempts;
+     const u64 marks[2]={ld_stream_mark209(r),ld_stream_mark209(r+1)};
++    const int producer = ld_pull_producer_on210();
++    const u32 writes = producer ? atomic_load_explicit(&g_ld_2d_write_gen, memory_order_acquire) : 0;
+     int found=-1;
++    int hinted=0;
+     u32 chosen=0;
+     for (unsigned i=0;i<2u;++i) {
+         if (r[i].bytes<8192u || r[i].bytes>LD_STREAM_MAX209) continue;
+@@ -181,14 +209,31 @@
+         const uintptr_t src=(uintptr_t)r[i].source;
+         const u64 other=marks[i^1u]^(uintptr_t)r[i^1u].source;
+         if (hint->serial==g_upload_serial && hint->source==src && hint->bytes==r[i].bytes &&
+-            hint->mark==marks[i] && hint->other!=other &&
+-            (found<0 || r[i].bytes>r[found].bytes)) {
+-            found=(int)i; chosen=index;
+-        }
+-        *hint=(ld_stream_hint209){g_upload_serial,marks[i],other,src,r[i].bytes};
++            hint->mark==marks[i] && (found<0 || r[i].bytes>r[found].bytes)) {
++            const int moving = hint->other != other;
++            int inferred = 0;
++            /* Last-writer stamps lose older intervals in the same bucket.
++             * With two publications even an apparent single-lane change
++             * can be a dual rewrite. Avoid speculative training, bypass of
++             * whole-plan admission, and a failed witness on every draw.
++             * An unreported change still requires the full byte proof. */
++            if (!moving && producer && writes - hint->producer_gen == 1u) {
++                u32 ignored;
++                inferred = ld_pull_producer_overlap210(r + (i ^ 1u), hint->producer_gen, writes, &ignored) &&
++                    !ld_pull_producer_overlap210(r + i, hint->producer_gen, writes, &ignored);
++            }
++            if (moving || inferred) {
++                found=(int)i; chosen=index; hinted=inferred;
++            }
++        }
++        *hint=(ld_stream_hint209){g_upload_serial,marks[i],other,src,r[i].bytes,writes};
+     }
+     if (found<0) return 0;
+-    if (ld_imm_log_on201()) ++g_stream209.candidates;
++    if (ld_imm_log_on201()) {
++        ++g_stream209.candidates;
++        g_stream209.producer_candidates += (u32)hinted;
++    }
++    *inferred_out=(u32)hinted;
+     *lane=(unsigned)found;
+     *selected=chosen;
+     return 1;
+@@ -196,14 +241,23 @@
+ static inline int ld_stream_try209(const rsx_vertex_pull_plan* p,u32 count,u32 indices,
+                                    ID3D12PipelineState* pso,ld_stream_draw209* d)
+ {
+-    u32 lane,selected;
+-    return ld_stream_candidate209(p,count,pso,&lane,&selected) &&
+-        ld_stream_materialize209(p,count,indices,lane,selected,d);
++    u32 lane,selected,inferred;
++    if (!ld_stream_candidate209(p,count,pso,&lane,&selected,&inferred) ||
++        !ld_stream_materialize209(p,count,indices,lane,selected,d)) return 0;
++    d->inferred=inferred;
++    return 1;
+ }
+ static inline void ld_stream_commit209(const ld_stream_draw209* d)
+ {
+     if (!d->kind) return;
+     if (ld_imm_log_on201()) {
++        if (d->inferred) {
++            g_stream209.producer_seeds+=d->kind==1u;
++            if (d->kind==2u) {
++                ++g_stream209.producer_hits;
++                g_stream209.producer_saved+=d->logical-d->written;
++            }
++        }
+         g_stream209.trained+=d->kind==1u;
+         g_stream209.hits+=d->kind==2u;
+         g_stream209.logical+=d->logical;
+@@ -218,7 +272,7 @@
+     }
+     if (d->kind==1u) {
+         *s=(ld_stream_slot209){d->serial,d->source,g.vb,d->mapping,d->length,d->resident,
+-            d->first-LD_STREAM_HEADER209,3u,d->cursor+d->advance};
++            d->first-LD_STREAM_HEADER209,3u,d->cursor+d->advance,d->producer_gen};
+     } else {
+         --s->left;
+         if (s->left) s->next-=LD_STREAM_HEADER209;
+@@ -234,8 +288,18 @@
+         present,g_stream209.trained,
+         g_stream209.hits,g_stream209.verified,g_stream209.logical,g_stream209.written,
+         g_stream209.advance,g_stream209.stale,g_stream209.attempts,g_stream209.candidates);
++    /* Preserve the complete 0209 log schema. Do not count rejected
++     * candidates as avoided writes, or all stream hits as inferred hits. */
++    fprintf(stderr,"[producer210] present=%llu candidates=%llu seeds=%llu hits=%llu "
++        "saved=%llu rejects=%llu probe=%llu full=%llu\n",present,
++        g_stream209.producer_candidates,g_stream209.producer_seeds,g_stream209.producer_hits,
++        g_stream209.producer_saved,g_stream209.producer_rejects,
++        g_stream209.producer_probe_bytes,g_stream209.producer_full_bytes);
+     g_stream209.attempts=g_stream209.candidates=0;
+     g_stream209.trained=g_stream209.hits=g_stream209.verified=g_stream209.logical=0;
+     g_stream209.written=g_stream209.advance=g_stream209.stale=0;
++    g_stream209.producer_hits=g_stream209.producer_seeds=g_stream209.producer_saved=0;
++    g_stream209.producer_candidates=g_stream209.producer_rejects=0;
++    g_stream209.producer_probe_bytes=g_stream209.producer_full_bytes=0;
+ }
+ #endif
+diff --git a/tests/run_producer_0210.py b/tests/run_producer_0210.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_producer_0210.py
+@@ -0,0 +1,89 @@
++"""Strict standalone WARP Debug checks for producer-range pull hints."""
++
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++import run_pull_0207
++import run_pull_0209
++import run_stream_0209
++
++
++def main():
++    if len(sys.argv) != 2:
++        raise SystemExit("usage: run_producer_0210.py OUT")
++    out = Path(sys.argv[1]).resolve()
++    emit = run_pull_0207.DRIVER
++    original_stream_main = run_pull_0209.main
++
++    def with_producer():
++        # The stream runner has inserted the fixture helpers by this point.
++        run_pull_0207.DRIVER = run_pull_0207.DRIVER.replace(
++            "int main(int argc, char** argv)",
++            '#include "test_pull_producer_0210.h"\n#include "test_pull_cost_0210.h"\nint main(int argc, char** argv)',
++        ).replace(
++            "    if (argc == 1)",
++            '    if (argc == 2 && !strcmp(argv[1], "producer210")) return test_pull_producer_0210();\n'
++            '    if (argc == 2 && !strcmp(argv[1], "stress210")) return test_pull_producer_stress_0210();\n'
++            '    if (argc == 2 && !strcmp(argv[1], "writer210")) return test_pull_writer_0210();\n'
++            '    if (argc == 2 && !strcmp(argv[1], "verify210")) return test_pull_cost_0210(0);\n'
++            '    if (argc == 2 && !strcmp(argv[1], "cost210")) return test_pull_cost_0210(1);\n'
++            "    if (argc == 1)",
++        )
++        original_stream_main()
++
++    run_pull_0209.main = with_producer
++    try:
++        run_stream_0209.main()
++    finally:
++        run_pull_0209.main = original_stream_main
++        run_pull_0207.DRIVER = emit
++
++    env = {key: value for key, value in os.environ.items() if not key.startswith(
++        ("LD_", "SPU_", "GCM_", "GT6_", "PS3_", "RSX_", "PIXELS151", "LLVM_PROFILE"))}
++    env.update(TEMP=str(out), TMP=str(out), TMPDIR=str(out), LD_NO_PSO_LIBRARY="1",
++               LD_GPU_VERTEX_PULL="1", LD_PULL_STREAM_0209="1", LD_PULL_IMMUTABLE_0201="0",
++               LD_PULL_DELTA_0197="0", GT6_PERF_0190="1", LD_PULL_LOG_0201="1", LD_RSX_DETAIL_0192="1")
++    hashes = []
++    for mode, flags, evidence in (
++        ("rollback", {"LD_PULL_PRODUCER_0210": "0"},
++         b"ACTIVE=0 SEEDS=0 HITS=0 POSITIVE_UPLOAD=528512 TOTAL_UPLOAD=792768 REJECT_FULL=65536 REJECT_PROBE=0"),
++        ("default", {},
++         b"ACTIVE=0 SEEDS=0 HITS=0 POSITIVE_UPLOAD=528512 TOTAL_UPLOAD=792768 REJECT_FULL=65536 REJECT_PROBE=0"),
++        ("enabled", {"LD_PULL_PRODUCER_0210": "1"},
++         b"ACTIVE=1 SEEDS=2 HITS=5 POSITIVE_UPLOAD=364672 TOTAL_UPLOAD=628928 REJECT_FULL=32768 REJECT_PROBE=4"),
++    ):
++        result = subprocess.run([out / "pull201.exe", "producer210"], cwd=out,
++                                env=env | flags, timeout=120, stdout=subprocess.PIPE,
++                                stderr=subprocess.STDOUT)
++        (out / f"producer210_{mode}.log").write_bytes(result.stdout)
++        markers = (evidence, b"MISSED_WRITE_REJECTED=1 PIXEL_BYTE_DIFFS=0",
++                   b"WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0")
++        if result.returncode or not all(marker in result.stdout for marker in markers):
++            raise RuntimeError(result.stdout.decode(errors="replace"))
++        hashes.append(next(line for line in result.stdout.splitlines() if line.startswith(b"RGBA bytes=")))
++        print("producer210", mode, "PASS", flush=True)
++    if len(set(hashes)) != 1:
++        raise RuntimeError("producer210: default, rollback and enabled WARP pixels differed")
++    env["LD_PULL_PRODUCER_0210"] = "1"
++    stress = subprocess.run([out / "pull201.exe", "stress210"], cwd=out,
++                            env=env, timeout=60, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++    (out / "producer210_stress.log").write_bytes(stress.stdout)
++    marker = (b"PRODUCER_STRESS_0210 WRITES=65536 OBSERVATIONS=49152 OVERWRITE=PASS OVERFLOW=PASS "
++              b"MISSED_WRITE_REJECTED=1 TIMING=0")
++    if stress.returncode or marker not in stress.stdout:
++        raise RuntimeError(stress.stdout.decode(errors="replace"))
++    print("producer210 concurrent stress PASS TIMING=0", flush=True)
++    screen = subprocess.run([out / "pull201.exe", "verify210"], cwd=out, env=env,
++                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30)
++    (out / "verify210.log").write_bytes(screen.stdout)
++    if screen.returncode or b"COST_CHECK210 OK TIMING=0" not in screen.stdout:
++        raise RuntimeError(screen.stdout.decode("utf-8", "replace")[-900:])
++    if b"[producer210] present=120 candidates=30 seeds=8 hits=22 saved=720896 " not in screen.stdout:
++        raise RuntimeError(screen.stdout.decode("utf-8", "replace")[:860])
++    print("producer210 exact screen PASS TIMING=0", flush=True)
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_halt_chain_0199.c b/tests/test_halt_chain_0199.c
+--- a/tests/test_halt_chain_0199.c
++++ b/tests/test_halt_chain_0199.c
+@@ -207,12 +207,15 @@
+         CHECK(!g_seen_n && s_wait_self_jump && vm_read32(PARK199) == BLOCK199);
+         const uint64_t ticket = s_w2_armed;
+         CHECK(ticket & 1);
++        CHECK(gcm_wait_priority210(PARK199)==ticket && gcm_wait_priority210(PARK199)==ticket);
++        CHECK(!gcm_wait_priority210(PARK199+4u) && !gcm_wait_priority210(PARK199+1u));
+         cellGcm_fifo_kick_wait(1);
+         if (active) CHECK(s_attempt199.ticket == ticket && s_attempt199.tries == i + 1 &&
+                           s_attempt199.io == IO199 && s_attempt199.head == 0x208);
+         gcm_rsx_process_fifo_unlocked();
+     }
+     CHECK(waits199 == (wave ? 121u : 0u) && events199 == (unsigned)wave);
++    CHECK(!gcm_wait_priority210(PARK199));
+     CHECK(parks199 == 121 && g_seen_n == 1 && g_seen_m[0] == 0x50 && g_seen_v[0] == 0x1234);
+     CHECK(vm_read32(cellGcm_control_guest_addr() + 4) == 0x208);
+     CHECK(CloseHandle((HANDLE)cellGcm_fifo_kick_event()));
+diff --git a/tests/test_pull_cost_0210.h b/tests/test_pull_cost_0210.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pull_cost_0210.h
+@@ -0,0 +1,125 @@
++#ifndef TEST_PULL_COST_0210_H
++#define TEST_PULL_COST_0210_H
++
++/* Same encoder, mapping and lifetime on both arms. Include the producer call.
++ * One hidden lane, two dirty lanes sharing a generation bucket, unchanged,
++ * unreported writes and already sampled motion. Rollback still uses 0209.
++ * All allocation and readback happen outside the timed inner loop. */
++enum { COST_CASES210=5 };
++static void cost_v210(int active,int timing,unsigned kind,rsx_vertex_pull_plan* p,
++                      ld_vs_draw* vs,ID3D12PipelineState* pso,cost_part209* part)
++{
++    g.vb_used=g.ib_used=0;
++    ld_upload_reset();
++    atomic_store_explicit(&g_ld_pull_producer210,active?1:-1,memory_order_relaxed);
++    for (unsigned j=0;j<2;++j)
++        producer_set210(j,PRODUCER_ROW210,40.f+(float)j,0);
++    const unsigned long long begin=cost_cycle209(timing);
++    for (unsigned i=0;i<COST_V209;++i) {
++        if (kind==1u) producer_set210(0,PRODUCER_ROW210,500.f+(float)i,1);
++        if (kind<2u || kind==3u) producer_set210(1,PRODUCER_ROW210,90.f+(float)i,kind!=3u);
++        if (kind==4u) {
++            stream_change209(0,i+1u);
++            rsx_ww_note_write(0u,STREAM_PAYLOAD209);
++        }
++        ld_delta_draw197 delta={0};
++        ld_imm_draw201 imm={0};
++        ld_stream_draw209 d={0};
++        ld_pull_entry* entry=NULL;
++        int reused=0,admitted=0,compact=0;
++        u32 packed=0;
++        const int ok=ld_pull_stage_stream209(p,vs->span,vs->n_index,pso,&delta,&imm,&entry,
++                &reused,&admitted,&packed,&compact,&d);
++        CHECK151(ok && !packed && !imm.slot && !delta.slot);
++        const u32 advance=d.kind ? d.advance : reused ? 0 : p->bytes;
++        const u32 first=d.kind ? d.first : entry ? entry->offset : g.vb_used;
++        if (!timing) stream_verify209(p,first,d.kind ? d.view : p->bytes,g.vb_used+advance);
++        if (entry && !reused) entry->committed=1;
++        if (d.kind) ld_stream_commit209(&d);
++        g.vb_used+=advance;
++        part->advanced+=advance;
++        part->written+=d.kind ? d.written : advance;
++        part->hits+=reused || d.kind==2u;
++        part->trained+=d.kind==1u;
++    }
++    part->cycles+=cost_cycle209(timing)-begin;
++}
++static int test_pull_cost_0210(int timing)
++{
++    const ULONGLONG limit=GetTickCount64()+45000u;
++    init151(1,1);
++    g_ld_vb_bytes=4u<<20;
++    g_ld_ib_bytes=1u<<20;
++    g.vb=upload151(g_ld_vb_bytes,&g.vb_mapped);
++    u8* ib=NULL;
++    g.ib=upload151(g_ld_ib_bytes,&ib);
++    g.ib_mapped=(u32*)ib;
++    vm_base=VirtualAlloc(NULL,4u<<20,MEM_RESERVE|MEM_COMMIT|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base);
++    g_ww_state=-1;
++    CHECK151(ld_ww_enabled() && g_ww_page_gen);
++    g_ww_gen=1;
++    g_pull_mapping=cellGcm_iomap_generation();
++    for (u32 a=0;a<2u;++a) for (u32 v=0;v<STREAM_ROWS209;++v)
++        for (u32 c=0;c<4u;++c) stream_set209(a,v,c,(float)(v+c+a));
++    rsx_vertex_pull_plan plan;
++    ld_vs_draw draw={0};
++    stream_plan209(&plan,&draw);
++    ID3D12RootSignature* root=root151(NULL,0);
++    ID3D12PipelineState* pso=pipeline151(root,
++        "float4 main(uint i:SV_VertexID):SV_Position{return float4(i,0,0,1);}",
++        "float4 main():SV_Target{return 1;}",D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    const unsigned frames=timing ? COST_FRAMES209 : 1u;
++    LARGE_INTEGER hz;
++    CHECK151(QueryPerformanceFrequency(&hz));
++    const char* names[COST_CASES210]={"hidden","both","whole","silent","sampled"};
++    CHECK151(ld_imm_log_on201() && ld_stream_on209());
++    for (unsigned pair=0;pair<(timing ? 4u : 1u);++pair) for (unsigned order=0;order<2u;++order) {
++        const int active=(int)((pair+order)&1u);
++        cost_part209 parts[COST_CASES210]={0};
++        unsigned long long wall[COST_FRAMES209]={0},cycles[COST_FRAMES209]={0};
++        for (unsigned f=0;f<=frames;++f) {
++            if (GetTickCount64()>=limit) return 3;
++            LARGE_INTEGER t0={0},t1={0};
++            if (timing) CHECK151(QueryPerformanceCounter(&t0));
++            const unsigned long long c0=cost_cycle209(timing);
++            for (unsigned k=0;k<COST_CASES210;++k) {
++                cost_v210(active,timing,k,&plan,&draw,pso,parts+k);
++            }
++            const unsigned long long c1=cost_cycle209(timing);
++            if (timing) CHECK151(QueryPerformanceCounter(&t1));
++            if (!f) { memset(parts,0,sizeof parts); continue; }
++            cycles[f-1u]=c1-c0;
++            wall[f-1u]=(unsigned long long)(t1.QuadPart-t0.QuadPart);
++        }
++        CHECK151(!parts[1].hits && !parts[3].hits);
++        CHECK151(!parts[1].trained && parts[1].advanced==parts[1].written);
++        CHECK151(active ? parts[0].hits>0 : !parts[0].hits);
++        for (unsigned k=0;k<COST_CASES210;++k)
++            printf("COST210 pair=%u arm=%c kind=%s cycles=%llu written=%llu advanced=%llu "
++                   "hits=%llu trained=%llu draws=%u\n",pair,'A'+active,names[k],parts[k].cycles,
++                   parts[k].written,parts[k].advanced,parts[k].hits,parts[k].trained,
++                   frames*COST_V209);
++        if (timing) for (unsigned f=0;f<frames;++f)
++            printf("FRAME210 pair=%u arm=%c frame=%u cycles=%llu ticks=%llu hz=%lld\n",
++                   pair,'A'+active,f,cycles[f],wall[f],hz.QuadPart);
++    }
++    if (!timing) {
++        ld_stream_log209(120);
++        ld_index_log209(120);
++    }
++    free(g_pull_pool);
++    g_pull_pool=NULL;
++    free(g_vs_raw);
++    free(g_ww_page_gen);
++    free(g_ww_page_epoch);
++    CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    g.vb->lpVtbl->Unmap(g.vb,0,NULL);
++    g.ib->lpVtbl->Unmap(g.ib,0,NULL);
++    DROP151(g.vb); DROP151(g.ib);
++    DROP151(pso); DROP151(root);
++    finish151();
++    printf("COST_CHECK210 OK TIMING=%d\n",timing);
++    return 0;
++}
++#endif
+diff --git a/tests/test_pull_producer_0210.h b/tests/test_pull_producer_0210.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pull_producer_0210.h
+@@ -0,0 +1,337 @@
++#ifndef TEST_PULL_PRODUCER_0210_H
++#define TEST_PULL_PRODUCER_0210_H
++
++enum { PRODUCER_ROW210 = 333u, PRODUCER_DRAWS210 = 12u };
++
++static void producer_set210(u32 lane, u32 row, float value, int note)
++{
++    stream_set209(lane, row, 0u, value);
++    if (note) rsx_ww_note_write(lane * STREAM_SLOT209 + row * 16u, 4u);
++}
++
++static u32 producer_draw210(const rsx_vertex_pull_plan* p, const ld_vs_draw* draw,
++    ID3D12RootSignature* root, ID3D12PipelineState* pso, ID3D12DescriptorHeap* heap,
++    u32 pixel, float expected[4], u64* uploaded)
++{
++    ld_stream_draw209 stream = {0};
++    ld_delta_draw197 delta = {0};
++    ld_imm_draw201 imm = {0};
++    ld_pull_entry* entry = NULL;
++    u32 packed = 0;
++    int reused = 0, admitted = 0, compact = 0;
++    const u32 cursor = g.vb_used;
++    CHECK151(ld_pull_stage_common204(p, draw->span, draw->n_index, pso, &delta, &imm,
++        &entry, &reused, &admitted, &packed, &compact, &stream));
++    CHECK151(g.vb_used == cursor && !entry && !delta.slot && !imm.slot && !packed && !compact);
++    const u32 first = stream.kind ? stream.first : cursor;
++    const u32 view = stream.kind ? stream.view : p->bytes;
++    const u32 advance = stream.kind ? stream.advance : p->bytes;
++    CHECK151((u64)cursor + advance <= g_ld_vb_bytes);
++    stream_verify209(p, first, view, (u64)cursor + advance);
++    expected[0] = stream_value209(p, 0u, PRODUCER_ROW210, 0u);
++    expected[1] = stream_value209(p, 1u, PRODUCER_ROW210, 0u);
++    expected[2] = stream_value209(p, 1u, PRODUCER_ROW210, 2u);
++    expected[3] = 1.f;
++    pack_draw201(root, pso, heap, pixel, first, view, PRODUCER_ROW210);
++    if (stream.kind) ld_stream_commit209(&stream);
++    g.vb_used += advance;
++    *uploaded += stream.kind ? stream.written : p->bytes;
++    return stream.kind;
++}
++
++static int test_pull_producer_0210(void)
++{
++    const char* setting = getenv("LD_PULL_PRODUCER_0210");
++    const int enabled = setting && !strcmp(setting, "1");
++    CHECK151(!atomic_load_explicit(&g_ld_pull_producer210, memory_order_relaxed));
++    init151(PRODUCER_DRAWS210, 1u);
++    g_ld_vb_bytes = STREAM_CAP209;
++    g_ld_ib_bytes = 16384u;
++    g_ww_state = 0;
++    g.vb = upload151(g_ld_vb_bytes, &g.vb_mapped);
++    vm_base = VirtualAlloc(NULL, 2u * STREAM_SLOT209, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++    CHECK151(vm_base && ld_imm_log_on201() && ld_stream_on209());
++    for (u32 lane = 0; lane < 2u; ++lane) {
++        DWORD previous;
++        CHECK151(VirtualProtect(vm_base + lane * STREAM_SLOT209 + STREAM_PAYLOAD209,
++                               4096u, PAGE_NOACCESS, &previous));
++        for (u32 row = 0; row < STREAM_ROWS209; ++row)
++            for (u32 c = 0; c < 4u; ++c) stream_set209(lane, row, c, (float)(lane + row + c));
++    }
++    rsx_vertex_pull_plan plan;
++    ld_vs_draw draw = {0};
++    stream_plan209(&plan, &draw);
++    /* The first moving write is in the same 64 KiB bucket as the fixed
++     * stream, but neither intersects it nor changes any 0209 sample word. */
++    CHECK151((STREAM_SLOT209 + PRODUCER_ROW210 * 16u) < 65536u);
++
++    const D3D12_DESCRIPTOR_RANGE srv = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 19, 0, 0};
++    D3D12_ROOT_PARAMETER params[2] = {0};
++    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    params[0].DescriptorTable.NumDescriptorRanges = 1;
++    params[0].DescriptorTable.pDescriptorRanges = &srv;
++    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    params[1].Constants.Num32BitValues = 1;
++    ID3D12RootSignature* root = root151(params, 2);
++    ID3D12DescriptorHeap* heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, PRODUCER_DRAWS210, 1);
++    char source[8192];
++    const int code = snprintf(source, sizeof source, "%s\n"
++        "cbuffer Span:register(b0){uint vertex;}"
++        "struct O{float4 p:SV_Position;nointerpolation float4 c:COLOR;};"
++        "O main(uint i:SV_VertexID){O o;o.p=float4(i==2u?3:-1,i==1u?-3:1,0,1);"
++        "float4 a=vp_pull(0,vertex),b=vp_pull(1,vertex);o.c=float4(a.x,b.x,b.z,1);return o;}",
++        rsx_vertex_pull_hlsl);
++    CHECK151(code > 0 && (size_t)code < sizeof source);
++    ID3D12PipelineState* pso = pipeline151(root, source,
++        "float4 main(float4 p:SV_Position,nointerpolation float4 c:COLOR):SV_Target{return c;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    float expected[PRODUCER_DRAWS210][4], actual[PRODUCER_DRAWS210][4];
++
++    u64 uploaded = 0;
++    u32 hits = 0, seeds = 0;
++    const u64 mark = ld_stream_mark209(plan.ranges + 1);
++    for (u32 v = 0; v < 8u; ++v) {
++        producer_set210(1u, PRODUCER_ROW210, (float)(100u + 17u * v), 1);
++        if (!v) {
++            const u64 stamp = atomic_load_explicit(g_ld_2d_sub_gen, memory_order_relaxed);
++            CHECK151(!(stamp >> 32) && (u32)stamp == g_ld_2d_write_gen);
++        }
++        CHECK151(ld_stream_mark209(plan.ranges + 1) == mark);
++        const u32 kind = producer_draw210(&plan, &draw, root, pso, heap, v, expected[v], &uploaded);
++        seeds += kind == 1u;
++        hits += kind == 2u;
++    }
++    CHECK151(seeds == (enabled ? 2u : 0u) && hits == (enabled ? 5u : 0u));
++    CHECK151(g_stream209.producer_candidates == (enabled ? 7ull : 0ull));
++    const u64 positive_bytes = uploaded;
++    CHECK151(positive_bytes == (enabled ? 364672ull : 528512ull));
++
++    /* Build the same seed in both arms using the original sample path.
++     * First change an unrelated fixed-lane word without a notification.
++     * Then report a second change to that word and require an early reject. */
++    ld_upload_reset();
++    CHECK151(!producer_draw210(&plan, &draw, root, pso, heap, 8u, expected[8], &uploaded));
++    producer_set210(1u, 0u, 910.f, 0);
++    CHECK151(producer_draw210(&plan, &draw, root, pso, heap, 9u, expected[9], &uploaded) == 1u);
++    const u64 full_before = g_stream209.producer_full_bytes;
++    const u64 probe_before = g_stream209.producer_probe_bytes;
++    const u64 reject_before = g_stream209.producer_rejects;
++    producer_set210(0u, PRODUCER_ROW210, 720.f, 0);
++    producer_set210(1u, 0u, 911.f, 0);
++    CHECK151(!producer_draw210(&plan, &draw, root, pso, heap, 10u, expected[10], &uploaded));
++    CHECK151(g_stream209.producer_full_bytes - full_before == STREAM_PAYLOAD209 &&
++             g_stream209.producer_rejects == reject_before);
++    producer_set210(0u, PRODUCER_ROW210, 721.f, 1);
++    producer_set210(1u, 0u, 912.f, 0);
++    CHECK151(!producer_draw210(&plan, &draw, root, pso, heap, 11u, expected[11], &uploaded));
++    const u64 rejected_full = g_stream209.producer_full_bytes - full_before;
++    const u64 rejected_probe = g_stream209.producer_probe_bytes - probe_before;
++    CHECK151(rejected_full == (enabled ? STREAM_PAYLOAD209 : 2u * STREAM_PAYLOAD209));
++    CHECK151(rejected_probe == (enabled ? 4u : 0u) &&
++             g_stream209.producer_rejects - reject_before == (u64)enabled);
++
++    /* Cross a coarse bucket in one publication. Both fine intervals are
++     * clipped, and one unrelated or overwritten bucket is never proof. */
++    const u32 before = g_ld_2d_write_gen;
++    memset(vm_base + 65534u, 0x51, 4u);
++    rsx_ww_note_write(65534u, 4u);
++    const u32 now = g_ld_2d_write_gen;
++    const rsx_vertex_pull_range left = {vm_base + 65532u, 4u, 0u};
++    const rsx_vertex_pull_range right = {vm_base + 65536u, 4u, 0u};
++    u32 offset = UINT32_MAX;
++    CHECK151(ld_pull_producer_overlap210(&left, before, now, &offset) == (enabled ? 2u : 0u));
++    if (enabled) CHECK151(offset == 2u);
++    CHECK151(ld_pull_producer_overlap210(&right, before, now, &offset) == (enabled ? 2u : 0u));
++    if (enabled) CHECK151(offset == 0u);
++    CHECK151(!ld_pull_producer_overlap210(plan.ranges, before, now, &offset));
++    CHECK151(!ld_pull_producer_overlap210(&left, now, before, &offset));
++    atomic_store_explicit(g_ld_2d_sub_gen + 1, now + 1u, memory_order_release);
++    CHECK151(!ld_pull_producer_overlap210(&right, before, now + 1u, &offset));
++    const u32 endpoints[] = {0u, 65535u};
++    for (u32 i = 0; i < 2u; ++i) {
++        const u32 endpoint = endpoints[i];
++        const u32 prior = g_ld_2d_write_gen;
++        const rsx_vertex_pull_range one = {vm_base + endpoint, 1u, 0u};
++        vm_base[endpoint] ^= 0x55u;
++        rsx_ww_note_write(endpoint, 1u);
++        CHECK151(ld_pull_producer_overlap210(&one, prior, g_ld_2d_write_gen, &offset) == (u32)enabled);
++        if (enabled) CHECK151(!offset);
++    }
++    atomic_store_explicit(&g_ld_2d_write_gen, UINT32_MAX, memory_order_release);
++    rsx_ww_note_write(65534u, 4u);
++    CHECK151(g_ld_2d_write_gen == 0u && !ld_pull_producer_on210());
++    CHECK151(!ld_pull_producer_overlap210(&left, UINT32_MAX, 0u, &offset));
++
++    memset(vm_base, 0xA5, STREAM_PAYLOAD209);
++    memset(vm_base + STREAM_SLOT209, 0xA5, STREAM_PAYLOAD209);
++    pixels151(actual);
++    CHECK151(!memcmp(actual, expected, sizeof actual));
++    g.vb->lpVtbl->Unmap(g.vb, 0, NULL);
++    DROP151(g.vb);
++    DROP151(heap);
++    DROP151(pso);
++    DROP151(root);
++    free(g_vs_raw);
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    finish151();
++    printf("PRODUCER_0210 ACTIVE=%d SEEDS=%u HITS=%u POSITIVE_UPLOAD=%llu TOTAL_UPLOAD=%llu "
++           "REJECT_FULL=%llu REJECT_PROBE=%llu MISSED_WRITE_REJECTED=1 PIXEL_BYTE_DIFFS=0\n",
++           enabled, seeds, hits, positive_bytes, uploaded, rejected_full, rejected_probe);
++    return 0;
++}
++
++static int test_pull_writer_0210(void)
++{
++    enum { WRITES = 65536u };
++    g_ww_state = 0;
++    for (u32 pair = 0; pair < 2u; ++pair) {
++        ULONG64 ticks[2];
++        for (u32 turn = 0; turn < 2u; ++turn) {
++            const u32 active = turn ^ pair;
++            atomic_store_explicit(&g_ld_pull_producer210, active ? 1 : -1, memory_order_relaxed);
++            const u32 before = g_ld_2d_write_gen;
++            ULONG64 start, stop;
++            CHECK151(QueryThreadCycleTime(GetCurrentThread(), &start));
++            for (u32 i = 0; i < WRITES; ++i)
++                rsx_ww_note_write(((i & 15u) << 16) | ((i & 1023u) * 4u), 4u);
++            CHECK151(QueryThreadCycleTime(GetCurrentThread(), &stop) && stop > start);
++            CHECK151(g_ld_2d_write_gen - before == WRITES);
++            ticks[active] = stop - start;
++        }
++        printf("WRITER_0210 ORDER=%s WRITES=%u OFF_CYCLES=%llu ON_CYCLES=%llu\n",
++               pair ? "BA" : "AB", (u32)WRITES, ticks[0], ticks[1]);
++    }
++    return 0;
++}
++
++enum {
++    STRESS_BUCKET210 = 65536u, STRESS_LOOPS210 = 16384u,
++    STRESS_MID210 = STRESS_LOOPS210 / 2u, STRESS_OBSERVATIONS210 = 8192u
++};
++typedef struct {
++    HANDLE start, midway, resume;
++    u8* guest;
++    u32 own, shared;
++} producer_worker210;
++
++static DWORD WINAPI producer_worker_run210(void* arg)
++{
++    const producer_worker210* w = arg;
++    CHECK151(WaitForSingleObject(w->start, 10000u) == WAIT_OBJECT_0);
++    CHECK151(ld_pull_producer_on210());
++    for (u32 i = 0; i < STRESS_LOOPS210; ++i) {
++        w->guest[w->own] = (u8)i;
++        rsx_ww_note_write(w->own, 1u);
++        w->guest[w->shared] = (u8)(i + 11u);
++        rsx_ww_note_write(w->shared, 1u);
++        if (i + 1u == STRESS_MID210) {
++            CHECK151(SetEvent(w->midway));
++            CHECK151(WaitForSingleObject(w->resume, 10000u) == WAIT_OBJECT_0);
++        }
++    }
++    return 0;
++}
++
++static u32 producer_check_hint210(const rsx_vertex_pull_range* range, u32 now, u32 first, u32 second)
++{
++    u32 offset = UINT32_MAX;
++    const u32 bytes = ld_pull_producer_overlap210(range, 0u, now, &offset);
++    if (bytes) CHECK151(bytes == 1u && (offset == first || offset == second));
++    return bytes;
++}
++
++static int test_pull_producer_stress_0210(void)
++{
++    enum { SHARED = 4u * STRESS_BUCKET210, LARGE = 5u * STRESS_BUCKET210 };
++    CHECK151(!vm_base && !atomic_load_explicit(&g_ld_pull_producer210, memory_order_relaxed));
++    g_ww_state = 0; /* Exercise the real notification without OS harvests. */
++    vm_base = VirtualAlloc(NULL, 8u * STRESS_BUCKET210, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++    CHECK151(vm_base);
++    const HANDLE start = CreateEventW(NULL, TRUE, FALSE, NULL);
++    const HANDLE resume = CreateEventW(NULL, TRUE, FALSE, NULL);
++    HANDLE mid[2], threads[2];
++    producer_worker210 w[2];
++    CHECK151(start && resume);
++    for (u32 i = 0; i < 2u; ++i) {
++        mid[i] = CreateEventW(NULL, TRUE, FALSE, NULL);
++        CHECK151(mid[i]);
++        w[i] = (producer_worker210){start, mid[i], resume, vm_base,
++            i * 2u * STRESS_BUCKET210 + 17u, SHARED + 64u + 128u * i};
++        threads[i] = CreateThread(NULL, 0, producer_worker_run210, w + i, 0, NULL);
++        CHECK151(threads[i]);
++    }
++    const rsx_vertex_pull_range disjoint[2] = {
++        {vm_base, 256u, 0u}, {vm_base + 2u * STRESS_BUCKET210, 256u, 0u}
++    };
++    const rsx_vertex_pull_range shared = {vm_base + SHARED, 256u, 0u};
++    CHECK151(SetEvent(start));
++    for (u32 phase = 0; phase < 2u; ++phase) {
++        for (u32 i = 0; i < STRESS_OBSERVATIONS210; ++i) {
++            const u32 now = atomic_load_explicit(&g_ld_2d_write_gen, memory_order_acquire);
++            producer_check_hint210(disjoint, now, 17u, 17u);
++            producer_check_hint210(disjoint + 1, now, 17u, 17u);
++            producer_check_hint210(&shared, now, 64u, 192u);
++            if (!(i & 31u)) SwitchToThread();
++        }
++        CHECK151(WaitForMultipleObjects(2, phase ? threads : mid, TRUE, 10000u) == WAIT_OBJECT_0);
++        const u32 now = atomic_load_explicit(&g_ld_2d_write_gen, memory_order_acquire);
++        CHECK151(now == 4u * (phase ? STRESS_LOOPS210 : STRESS_MID210) &&
++                 atomic_load_explicit(&g_ld_2d_done, memory_order_acquire) == now);
++        CHECK151(producer_check_hint210(disjoint, now, 17u, 17u) == 1u);
++        CHECK151(producer_check_hint210(disjoint + 1, now, 17u, 17u) == 1u);
++        if (!phase) CHECK151(SetEvent(resume));
++    }
++    for (u32 i = 0; i < 2u; ++i) {
++        CloseHandle(threads[i]);
++        CloseHandle(mid[i]);
++    }
++    CloseHandle(start);
++    CloseHandle(resume);
++
++    /* Once both writers have retired, an ordered same-bucket publication
++     * must expose only the newest interval and never alias a neighboring bucket. */
++    u32 since = atomic_load_explicit(&g_ld_2d_write_gen, memory_order_acquire);
++    ++vm_base[SHARED + 64u];
++    rsx_ww_note_write(SHARED + 64u, 1u);
++    ++vm_base[SHARED + 192u];
++    rsx_ww_note_write(SHARED + 192u, 1u);
++    u32 now = atomic_load_explicit(&g_ld_2d_write_gen, memory_order_acquire), offset = 0;
++    CHECK151(ld_pull_producer_overlap210(&shared, since, now, &offset) == 1u && offset == 192u);
++    CHECK151(!ld_pull_producer_overlap210(disjoint, since, now, &offset));
++
++    /* A fine probe that compares equal cannot hide a different byte that
++     * missed notifications. No producer thread is writing these bytes now. */
++    u8 witness[256];
++    memcpy(witness, disjoint[0].source, sizeof witness);
++    since = now;
++    vm_base[17] = witness[17];
++    rsx_ww_note_write(17u, 1u);
++    now = atomic_load_explicit(&g_ld_2d_write_gen, memory_order_acquire);
++    CHECK151(ld_pull_producer_overlap210(disjoint, since, now, &offset) == 1u && offset == 17u);
++    vm_base[171] ^= 0x7Fu;
++    CHECK151(!ld_stream_same210(disjoint, witness, since, now));
++    vm_base[171] ^= 0x7Fu;
++    CHECK151(ld_stream_same210(disjoint, witness, since, now));
++
++    /* Too-large and overflowing notices cannot publish a fine interval.
++     * The overflow does not touch guest memory, only the tracker boundary. */
++    const rsx_vertex_pull_range large = {vm_base + LARGE, 65537u, 0u};
++    memset(vm_base + LARGE, 0x53, large.bytes);
++    rsx_ww_note_write(LARGE, large.bytes);
++    now = atomic_load_explicit(&g_ld_2d_write_gen, memory_order_acquire);
++    CHECK151(!ld_pull_producer_overlap210(&large, since, now, &offset));
++    rsx_ww_note_write(UINT32_MAX - 1u, 4u);
++    const u64 end = atomic_load_explicit(g_ld_2d_sub_gen + 65535u, memory_order_acquire);
++    CHECK151(!(end >> 32) && (u32)end == g_ld_2d_write_gen);
++    CHECK151(!ld_pull_producer_overlap210(disjoint, now,
++        atomic_load_explicit(&g_ld_2d_write_gen, memory_order_acquire), &offset));
++
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    vm_base = NULL;
++    printf("PRODUCER_STRESS_0210 WRITES=%u OBSERVATIONS=%u OVERWRITE=PASS OVERFLOW=PASS "
++           "MISSED_WRITE_REJECTED=1 TIMING=0\n",
++           4u * STRESS_LOOPS210, 6u * STRESS_OBSERVATIONS210);
++    return 0;
++}
++
++#endif
+diff --git a/tests/test_reuse_0196.h b/tests/test_reuse_0196.h
+--- a/tests/test_reuse_0196.h
++++ b/tests/test_reuse_0196.h
+@@ -101,7 +101,8 @@
+             CHECK151(e && !!e->committed == (reason != 0u));
+             const u32 cursor = g.vb_used;
+             const u32 cap = g_ld_vb_bytes;
+-            const u32 old2d = g_ld_2d_write_gen, sub = g_ld_2d_sub_gen[0];
++            const u32 old2d = g_ld_2d_write_gen;
++            const u64 sub = g_ld_2d_sub_gen[0];
+             const u64 seq = __atomic_load_n(&g_ww_seq, __ATOMIC_RELAXED);
+             ID3D12Resource* saved = g.vb;
+             u8* change = NULL;

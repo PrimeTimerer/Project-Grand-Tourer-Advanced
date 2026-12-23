@@ -6,6 +6,8 @@
 #include "gt6_headlight_ctrl.h"
 #include "gt6_mouse.h"
 #include "gt6_perf_ctx.h"
+#include "gt6_owner_trace_0190.h"
+extern "C" int gt6_scene_interval_game(void);
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <algorithm>
@@ -675,6 +677,21 @@ static void cam0_capture(ppu_context* c) {
             if (n >= 1 && n <= 32 && i >= 0 && i <= 64) { cidx = i; ccnt = n; }
         }
         gt6_perf_ctx_note_camera(r32(d + 0x738C), cidx, ccnt, r32(d + 0x73A0 + 0x38));
+        if (gt6_owner190_is_active()) {
+            static uint32_t s_o190_kind = 0xFFFFFFFFu;
+            static int s_o190_cidx = -2;
+            const uint32_t kind = r32(d + 0x738C);
+            const uint32_t act = r32(d + 0x73A0 + 0x38);
+            const uint32_t is_rep = (gt6_scene_interval_game() == 2) ? 1u : 0u;
+            const uint32_t zoom_trans = (act & 0x1Fu) ? 1u : 0u;
+            uint32_t vg = gt6_owner190_current_view_gen();
+            if (kind != s_o190_kind || cidx != s_o190_cidx) {
+                s_o190_kind = kind;
+                s_o190_cidx = cidx;
+                vg = gt6_owner190_bump_view_gen();
+            }
+            gt6_owner190_set_view_state(gt6_owner190_current_race_gen(), vg, 0u, is_rep, 0u, zoom_trans);
+        }
     }
 }
 /* Site 0x008D1278 (PassAddLight::render, the list just rebuilt, before its sort): r3 = the list, + 4 / + 8 = the begin / end

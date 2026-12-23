@@ -1,0 +1,1467 @@
+diff --git a/include/rsx_wave2.h b/include/rsx_wave2.h
+--- a/include/rsx_wave2.h
++++ b/include/rsx_wave2.h
+@@ -30,6 +30,11 @@
+ typedef void (*w2_put_fn)(uint32_t spu,uint32_t image,uint32_t overlay,uint32_t pc,
+                           uint32_t kind,uint32_t predicate);
+ void gcm_wave2_put_register(w2_put_fn sink);
++typedef void (*gcm_halt_phase_fn)(uint64_t paired,uint64_t unpaired,uint64_t put_before_wait,
++                                  uint64_t prepark_skips,uint64_t wait_to_put_n,uint64_t wait_to_put_qpc,
++                                  uint64_t put_to_ret_n,uint64_t put_to_ret_qpc,
++                                  uint64_t ret_to_read_n,uint64_t ret_to_read_qpc,uint64_t unchanged);
++void gcm_wave2_halt_phase_register(gcm_halt_phase_fn sink);
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2770,6 +2770,8 @@
+     w2_track_put = sink != NULL;
+ }
+ static w2_wait_fn s_w2_wait;
++static gcm_halt_phase_fn s_w2_halt_phase;
++void gcm_wave2_halt_phase_register(gcm_halt_phase_fn sink) { s_w2_halt_phase = sink; }
+ static _Atomic(uint64_t) s_w2_put_generation;
+ static uint64_t s_w2_armed, s_w2_recheck;
+ static SRWLOCK s_halt_put_phase_lock = SRWLOCK_INIT;
+@@ -2820,6 +2822,15 @@
+                 (unsigned long long)s_halt_phase.wait_to_put, (unsigned long long)s_halt_phase.put_to_return,
+                 s_halt_phase.resumed, s_halt_phase.unchanged, s_halt_phase.unobserved,
+                 (unsigned long long)s_halt_phase.return_to_read);
++        if (s_w2_halt_phase) {
++            const uint64_t wtp_n = s_halt_phase.paired >= s_halt_phase.before_wait
++                ? (uint64_t)(s_halt_phase.paired - s_halt_phase.before_wait) : 0ull;
++            s_w2_halt_phase(s_halt_phase.paired, s_halt_phase.unpaired, s_halt_phase.before_wait,
++                            s_halt_phase.skipped, wtp_n, s_halt_phase.wait_to_put,
++                            s_halt_phase.paired, s_halt_phase.put_to_return,
++                            s_halt_phase.resumed, s_halt_phase.return_to_read,
++                            s_halt_phase.unchanged);
++        }
+         memset(&s_halt_phase, 0, sizeof s_halt_phase);
+     }
+ }
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -125,6 +125,10 @@
+ int  rsx_live_draw_debug_dump_surface(u32 l, u32 o, const char* p)
+ { (void)l; (void)o; (void)p; return -1; }
+ void rsx_live_draw_set_a010_camera_matrix(const float* m) { (void)m; }
++void rsx_live_draw_perf190_snapshot(rsx_perf190_snapshot_t* out)
++{
++    if (out) *out = (rsx_perf190_snapshot_t){0};
++}
+ void rsx_live_draw_shutdown(void) {}
+ 
+ #else /* _WIN32 */
+@@ -2015,6 +2019,24 @@
+ static unsigned g_ld_fence_waits = 0;
+ static double g_ld_setup_ms[4];
+ static u32 g_ld_setup_count[4];
++static rsx_perf190_snapshot_t g_ld_perf190;
++static int g_ld_perf190_on = -1;
++static inline int ld_perf190_on(void)
++{
++    int on = __atomic_load_n(&g_ld_perf190_on, __ATOMIC_RELAXED);
++    if (__builtin_expect(on < 0, 0)) {
++        const char* out = getenv("GT6_PERF_0190_OUT");
++        const char* flag = getenv("GT6_PERF_0190");
++        on = (out && out[0]) || (flag && !strcmp(flag, "1"));
++        __atomic_store_n(&g_ld_perf190_on, on, __ATOMIC_RELAXED);
++    }
++    return __builtin_expect(on, 0);
++}
++#define LD_PERF190_ADD(field, delta) do { \
++    const u64 _v190 = g_ld_perf190.field + (u64)(delta); \
++    __atomic_store_n(&g_ld_perf190.field, _v190, __ATOMIC_RELAXED); \
++} while (0)
++#define LD_PERF190_INC(field) LD_PERF190_ADD(field, 1u)
+ static FILE* g_ld_frame_trace;
+ static u64 ld_w2_packet_total(void);
+ static u64 g_ld_w2_prev_packets;
+@@ -3392,7 +3414,12 @@
+ static u64 g_upload_serial = 1;
+ static u32 g_pull_mapping;
+ static u32 g_pull_used;
+-static void ld_upload_reset(void) { ++g_upload_serial; g_pull_used = 0; }
++static void ld_upload_reset(void)
++{
++    ++g_upload_serial;
++    g_pull_used = 0;
++    if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(upload_resets);
++}
+ static void ld_srv_ring_reset(void)
+ {
+     ld_upload_reset();
+@@ -4050,6 +4077,8 @@
+ static void ld_flush(ld_flush_reason reason)
+ {
+     ld_upload_reset();
++    if (__builtin_expect(ld_perf190_on(), 0) && (unsigned)reason < 12u)
++        LD_PERF190_INC(flush_reason[reason]);
+ #if defined(YZ_PERF_PROFILE)
+     const LONGLONG flush_begin = ld_profile_qpc();
+     g_ld_profile.total.flush_reason[reason]++;
+@@ -4213,8 +4242,15 @@
+         { const LONGLONG fw0 = ld_slow_qpc();
+           WaitForSingleObject(g.fence_event, INFINITE);
+           static LARGE_INTEGER fwf; if (!fwf.QuadPart) QueryPerformanceFrequency(&fwf);
+-          g_ld_fence_wait_us += (unsigned long long)((ld_slow_qpc() - fw0) * 1000000 / fwf.QuadPart);
+-          g_ld_fence_waits++; }
++          const unsigned long long wait_us = (unsigned long long)((ld_slow_qpc() - fw0) * 1000000 / fwf.QuadPart);
++          g_ld_fence_wait_us += wait_us;
++          g_ld_fence_waits++;
++          if (__builtin_expect(ld_perf190_on(), 0) &&
++              (reason == LD_FLUSH_VERTEX_RING || reason == LD_FLUSH_VERTEX_CONSTANT_RING ||
++               reason == LD_FLUSH_PIXEL_CONSTANT_RING || reason == LD_FLUSH_DESCRIPTOR_RING)) {
++              LD_PERF190_INC(ring_wait_count);
++              LD_PERF190_ADD(ring_wait_us, wait_us);
++          } }
+ #if defined(YZ_PERF_PROFILE)
+         const u64 wait_ticks = (u64)(ld_profile_qpc() - wait_begin);
+         g_ld_profile.total.fence_wait_qpc += wait_ticks;
+@@ -7702,6 +7738,12 @@
+ static u16 g_tex_hash_head[TEX_HASH_SIZE];
+ static u16 g_tex_hash_next[MAX_TEXTURES];
+ static u8  g_tex_hash_linked[MAX_TEXTURES];
++static u64 g_ld_tex_hash_gen191 = 1;
++static _Thread_local int g_ld_tex_lookup191 = -1;
++static struct {
++    u64 generation;
++    u32 node;
++} g_ld_tex_hint191[64];
+ static u32 tex_key_hash(u32 location, u32 offset, u32 format, u32 width,
+                         u32 height, u32 pitch, u32 remap, u32 cubemap, u32 mipmaps, u32 bordered)
+ {
+@@ -7724,6 +7766,7 @@
+     while (*p && *p != index + 1u) p = &g_tex_hash_next[*p - 1u];
+     if (*p) *p = g_tex_hash_next[index];
+     g_tex_hash_linked[index] = 0;
++    ++g_ld_tex_hash_gen191;
+ }
+ static void tex_hash_link(u32 index)
+ {
+@@ -7731,6 +7774,44 @@
+     g_tex_hash_next[index] = g_tex_hash_head[h];
+     g_tex_hash_head[h] = (u16)(index + 1u);
+     g_tex_hash_linked[index] = 1;
++    ++g_ld_tex_hash_gen191;
++}
++
++static inline int ld_tex_entry_matches191(const texcache_t* entry, const rsx_dsp_texture* t,
++                                          u32 volume, u32 bordered)
++{
++    return entry->volume == volume && entry->mipmaps == t->mipmaps && entry->bordered == bordered &&
++           entry->location == t->location && entry->offset == t->offset &&
++           entry->format == t->format && entry->width == t->width && entry->height == t->height &&
++           entry->pitch == t->pitch && entry->remap == t->remap && entry->cubemap == t->cubemap;
++}
++
++/* Memoize just the hash-chain lookup. Mirror synchronization and all
++ * freshness checks still run even when the descriptor finds its slot here. */
++static inline u32 ld_tex_lookup191(const rsx_dsp_texture* t, u32 volume, u32 bordered)
++{
++    if (g_ld_tex_lookup191 < 0) {
++        const char* e = getenv("LD_TEX_LOOKUP_0191");
++        g_ld_tex_lookup191 = !(e && *e == '0');
++    }
++    const u32 key = ((t->offset >> 5) ^ (t->offset >> 17) ^ t->location) & 63u;
++    if (g_ld_tex_lookup191 && g_ld_tex_hint191[key].generation == g_ld_tex_hash_gen191) {
++        const u32 node = g_ld_tex_hint191[key].node;
++        if (node && node <= g.n_textures &&
++            ld_tex_entry_matches191(&g.textures[node - 1u], t, volume, bordered)) return node;
++    }
++    for (u32 node = g_tex_hash_head[tex_key_hash(t->location, t->offset, t->format, t->width,
++                                               t->height, t->pitch, t->remap,
++                                               t->cubemap | (volume << 8), t->mipmaps, bordered)];
++         node; node = g_tex_hash_next[node - 1u]) {
++        if (!ld_tex_entry_matches191(&g.textures[node - 1u], t, volume, bordered)) continue;
++        if (g_ld_tex_lookup191) {
++            g_ld_tex_hint191[key].node = node;
++            g_ld_tex_hint191[key].generation = g_ld_tex_hash_gen191;
++        }
++        return node;
++    }
++    return 0;
+ }
+ 
+ /* Frequently changing textures pay for a full hash after every watch anyway.
+@@ -8233,17 +8314,10 @@
+     /* A 3D texture is another object than a 2D one with the same first slice. */
+     const u32 volume = (t->dimension == 3 && !t->cubemap) ? (t->depth ? t->depth : 1u) : 0u;
+     const u32 bordered = (u32)ld_cube_border_texels(t);
+-    for (u32 hn = g_tex_hash_head[tex_key_hash(t->location, t->offset, t->format, t->width,
+-                                               t->height, t->pitch, remap, t->cubemap | (volume << 8), t->mipmaps, bordered)];
+-         hn; hn = g_tex_hash_next[hn - 1u]) {
++    const u32 hn = ld_tex_lookup191(t, volume, bordered);
++    if (hn) {
+         const u32 i = hn - 1u;
+         texcache_t* entry = &g.textures[i];
+-        if (entry->volume != volume || entry->mipmaps != t->mipmaps || entry->bordered != bordered) continue;
+-        if (entry->location != t->location || entry->offset != t->offset ||
+-            entry->format != t->format || entry->width != t->width ||
+-            entry->height != t->height || entry->pitch != t->pitch ||
+-            entry->remap != remap || entry->cubemap != t->cubemap)
+-            continue;
+         const u32 cur_2d_gen = g_ld_2d_write_gen;
+         int same_frame_2d = 0;
+         if (refresh_enabled && entry->tex && entry->last_hash_frame == g_ld_frames &&
+@@ -21327,6 +21401,159 @@
+         return ld_vs_bitmap_first189(s->conv, c, last, UINT64_MAX);
+     return c;
+ }
++#if defined(__SSE4_1__)
++static _Thread_local int g_ld_slab_bounds191 = -1;
++static inline int ld_slab_bounds191(void)
++{
++    if (g_ld_slab_bounds191 < 0) {
++        const char* e = getenv("LD_SLAB_BOUNDS_0191");
++        g_ld_slab_bounds191 = !(e && *e == '0');
++    }
++    return g_ld_slab_bounds191;
++}
++
++static inline void ld_vs_bounds32_191(__m128i lo, __m128i hi, u32* rmin, u32* rmax, int fast)
++{
++    if (fast) {
++        lo = _mm_min_epu32(lo, _mm_shuffle_epi32(lo, _MM_SHUFFLE(1, 0, 3, 2)));
++        hi = _mm_max_epu32(hi, _mm_shuffle_epi32(hi, _MM_SHUFFLE(1, 0, 3, 2)));
++        lo = _mm_min_epu32(lo, _mm_shuffle_epi32(lo, _MM_SHUFFLE(2, 3, 0, 1)));
++        hi = _mm_max_epu32(hi, _mm_shuffle_epi32(hi, _MM_SHUFFLE(2, 3, 0, 1)));
++        const u32 min = (u32)_mm_cvtsi128_si32(lo), max = (u32)_mm_cvtsi128_si32(hi);
++        *rmin = min < *rmin ? min : *rmin;
++        *rmax = max > *rmax ? max : *rmax;
++        return;
++    }
++    u32 lanes[4];
++    _mm_storeu_si128((__m128i*)lanes, lo);
++    for (u32 k = 0; k < 4u; ++k) *rmin = lanes[k] < *rmin ? lanes[k] : *rmin;
++    _mm_storeu_si128((__m128i*)lanes, hi);
++    for (u32 k = 0; k < 4u; ++k) *rmax = lanes[k] > *rmax ? lanes[k] : *rmax;
++}
++
++static inline void ld_vs_bounds16_191(__m128i lo, __m128i hi, u32* rmin, u32* rmax, int fast)
++{
++    if (fast) {
++        const __m128i not_hi = _mm_xor_si128(hi, _mm_set1_epi16(-1));
++        const u32 min = (u32)_mm_extract_epi16(_mm_minpos_epu16(lo), 0);
++        const u32 max = (u32)_mm_extract_epi16(_mm_minpos_epu16(not_hi), 0) ^ 0xffffu;
++        *rmin = min < *rmin ? min : *rmin;
++        *rmax = max > *rmax ? max : *rmax;
++        return;
++    }
++    u16 lanes[8];
++    _mm_storeu_si128((__m128i*)lanes, lo);
++    for (u32 k = 0; k < 8u; ++k) *rmin = lanes[k] < *rmin ? lanes[k] : *rmin;
++    _mm_storeu_si128((__m128i*)lanes, hi);
++    for (u32 k = 0; k < 8u; ++k) *rmax = lanes[k] > *rmax ? lanes[k] : *rmax;
++}
++#endif
++
++/* Specialize the common restart-disabled loop. The guest bytes are
++ * still read on every submission. Only comparison work is omitted.
++ * Keep a single scalar/SIMD decode definition for all specializations. */
++static __forceinline void ld_vs_decode191(u32* raw, u32 w, const u8* src, u32 count,
++                                        int wide, u32 restart_value, int check_cut, int fast,
++                                        u32* low, u32* high, u32* restart_hit)
++{
++    u32 rmin = *low, rmax = *high, cut = *restart_hit;
++#if !defined(__SSE4_1__)
++    (void)fast;
++#endif
++    /* [GT6 0051] eight (four) at a time: the scalar loops below were 0.48 ms of a frame in the pack - every
++     * indexed group's list is read here, 460,000 indices a frame. The same values, lowest, highest and cut. */
++    u32 i = 0;
++#if defined(__SSE4_1__)
++    if (g_ld_fast_ab && wide && count >= 8u) {
++        const __m128i swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
++        const __m128i rv = _mm_set1_epi32((int)restart_value);
++        __m128i lo = _mm_set1_epi32(-1), hi = _mm_setzero_si128(), eq = _mm_setzero_si128();
++#if defined(__AVX2__)
++        const __m256i perm = _mm256_broadcastsi128_si256(swap);
++        const __m256i restart = _mm256_broadcastsi128_si256(rv);
++        __m256i mn = _mm256_set1_epi32(-1), mx = _mm256_setzero_si256(), hits = mx;
++        for (; i + 8u <= count; i += 8u) {
++            const __m256i v = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + (size_t)i * 4u)), perm);
++            mn = _mm256_min_epu32(mn, v);
++            mx = _mm256_max_epu32(mx, v);
++            hits = _mm256_or_si256(hits, _mm256_cmpeq_epi32(v, restart));
++            _mm256_storeu_si256((__m256i*)(raw + w + i), v);
++        }
++        lo = _mm_min_epu32(_mm256_castsi256_si128(mn), _mm256_extracti128_si256(mn, 1));
++        hi = _mm_max_epu32(_mm256_castsi256_si128(mx), _mm256_extracti128_si256(mx, 1));
++        eq = _mm_or_si128(_mm256_castsi256_si128(hits), _mm256_extracti128_si256(hits, 1));
++#endif
++        for (; i + 4u <= count; i += 4u) {
++            const __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + (size_t)i * 4u)), swap);
++            lo = _mm_min_epu32(lo, v); hi = _mm_max_epu32(hi, v);
++            eq = _mm_or_si128(eq, _mm_cmpeq_epi32(v, rv));
++            _mm_storeu_si128((__m128i*)(raw + w + i), v);
++        }
++        ld_vs_bounds32_191(lo, hi, &rmin, &rmax, fast);
++        if (check_cut) cut |= (u32)(_mm_movemask_epi8(eq) != 0);
++    } else if (g_ld_fast_ab && !wide && count >= 16u) {
++        const __m128i swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
++        const __m128i rv = _mm_set1_epi16((short)restart_value);
++        __m128i lo = _mm_set1_epi16(-1), hi = _mm_setzero_si128(), eq = _mm_setzero_si128();
++#if defined(__AVX2__)
++        const __m256i perm = _mm256_broadcastsi128_si256(swap);
++        const __m256i restart = _mm256_broadcastsi128_si256(rv);
++        __m256i mn = _mm256_set1_epi32(-1), mx = _mm256_setzero_si256(), hits = mx;
++        for (; i + 16u <= count; i += 16u) {
++            const __m256i v = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + (size_t)i * 2u)), perm);
++            mn = _mm256_min_epu16(mn, v);
++            mx = _mm256_max_epu16(mx, v);
++            hits = _mm256_or_si256(hits, _mm256_cmpeq_epi16(v, restart));
++            _mm256_storeu_si256((__m256i*)(raw + w + i), _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v)));
++            _mm256_storeu_si256((__m256i*)(raw + w + i + 8u), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v, 1)));
++        }
++        lo = _mm_min_epu16(_mm256_castsi256_si128(mn), _mm256_extracti128_si256(mn, 1));
++        hi = _mm_max_epu16(_mm256_castsi256_si128(mx), _mm256_extracti128_si256(mx, 1));
++        eq = _mm_or_si128(_mm256_castsi256_si128(hits), _mm256_extracti128_si256(hits, 1));
++#endif
++        for (; i + 8u <= count; i += 8u) {
++            const __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + (size_t)i * 2u)), swap);
++            lo = _mm_min_epu16(lo, v); hi = _mm_max_epu16(hi, v);
++            eq = _mm_or_si128(eq, _mm_cmpeq_epi16(v, rv));
++            _mm_storeu_si128((__m128i*)(raw + w + i), _mm_cvtepu16_epi32(v));
++            _mm_storeu_si128((__m128i*)(raw + w + i + 4u), _mm_cvtepu16_epi32(_mm_srli_si128(v, 8)));
++        }
++        ld_vs_bounds16_191(lo, hi, &rmin, &rmax, fast);
++        /* a 16-bit index can only be the restart value when that value fits in 16 bits */
++        if (check_cut) cut |= (u32)(restart_value <= 0xFFFFu && _mm_movemask_epi8(eq) != 0);
++    }
++#endif
++    if (wide) {
++        for (; i < count; i++) {
++            u32 v; memcpy(&v, src + (size_t)i * 4u, 4);
++            v = __builtin_bswap32(v);
++            raw[w + i] = v;
++            rmin = v < rmin ? v : rmin; rmax = v > rmax ? v : rmax;
++            if (check_cut) cut |= (u32)(v == restart_value);
++        }
++    } else {
++        for (; i < count; i++) {
++            u16 v16; memcpy(&v16, src + (size_t)i * 2u, 2);
++            const u32 v = __builtin_bswap16(v16);
++            raw[w + i] = v;
++            rmin = v < rmin ? v : rmin; rmax = v > rmax ? v : rmax;
++            if (check_cut) cut |= (u32)(v == restart_value);
++        }
++    }
++    *low = rmin;
++    *high = rmax;
++    *restart_hit = cut;
++}
++static inline void ld_vs_scan191(u32* raw, u32 w, const u8* src, u32 count,
++                                 int wide, u32 restart_value, int restart_on, int fast,
++                                 u32* low, u32* high, u32* cut)
++{
++    if (fast && (!restart_on || (!wide && restart_value > UINT16_MAX)))
++        ld_vs_decode191(raw, w, src, count, wide, restart_value, 0, 1, low, high, cut);
++    else
++        ld_vs_decode191(raw, w, src, count, wide, restart_value, 1, fast, low, high, cut);
++}
++
+ static int ld_vs_prepare_inner(const rsx_vertex_layout_plan* layout, u32 prim, ld_vs_draw* out, int* plan_made)
+ {
+     /* A group of DRAW_ARRAYS batches names the elements first .. first + count - 1 of each batch, in order, with
+@@ -21402,6 +21629,11 @@
+     const u32 restart_value = rsx_dsp_restart_index(&g.rsx);
+     u32 rmin = 0xFFFFFFFFu, rmax = 0, cut = 0, w = 0;
+     u32* const raw = g_vs_raw;
++#if defined(__SSE4_1__)
++    const int scan_fast = ld_slab_bounds191();
++#else
++    const int scan_fast = 0;
++#endif
+     for (u32 b = 0; b < dc.n_idx; b++) {
+         const u32 count = dc.idx[b].count;
+         if (!count) continue;
+@@ -21410,94 +21642,8 @@
+         if (start + bytes > 0x100000000ull) { g_vss.f_shape++; return 0; }
+         const u8* src = guest_ptr(ia.location, (u32)start, (u32)bytes);
+         if (!src) { g_vss.f_shape++; return 0; }
+-        /* [GT6 0051] eight (four) at a time: the scalar loops below were 0.48 ms of a frame in the pack - every
+-         * indexed group's list is read here, 460,000 indices a frame. The same values, lowest, highest and cut. */
+-        u32 i = 0;
+-#if defined(__SSE4_1__)
+-        if (g_ld_fast_ab && ia.is_u32 && count >= 8u) {
+-            const __m128i swap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
+-            const __m128i rv = _mm_set1_epi32((int)restart_value);
+-            __m128i lo = _mm_set1_epi32(-1), hi = _mm_setzero_si128(), eq = _mm_setzero_si128();
+-#if defined(__AVX2__)
+-            const __m256i perm = _mm256_broadcastsi128_si256(swap);
+-            const __m256i restart = _mm256_broadcastsi128_si256(rv);
+-            __m256i mn = _mm256_set1_epi32(-1), mx = _mm256_setzero_si256(), hits = mx;
+-            for (; i + 8u <= count; i += 8u) {
+-                const __m256i v = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + (size_t)i * 4u)), perm);
+-                mn = _mm256_min_epu32(mn, v);
+-                mx = _mm256_max_epu32(mx, v);
+-                hits = _mm256_or_si256(hits, _mm256_cmpeq_epi32(v, restart));
+-                _mm256_storeu_si256((__m256i*)(raw + w + i), v);
+-            }
+-            lo = _mm_min_epu32(_mm256_castsi256_si128(mn), _mm256_extracti128_si256(mn, 1));
+-            hi = _mm_max_epu32(_mm256_castsi256_si128(mx), _mm256_extracti128_si256(mx, 1));
+-            eq = _mm_or_si128(_mm256_castsi256_si128(hits), _mm256_extracti128_si256(hits, 1));
+-#endif
+-            for (; i + 4u <= count; i += 4u) {
+-                const __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + (size_t)i * 4u)), swap);
+-                lo = _mm_min_epu32(lo, v); hi = _mm_max_epu32(hi, v);
+-                eq = _mm_or_si128(eq, _mm_cmpeq_epi32(v, rv));
+-                _mm_storeu_si128((__m128i*)(raw + w + i), v);
+-            }
+-            u32 t[4];
+-            _mm_storeu_si128((__m128i*)t, lo);
+-            for (u32 k = 0; k < 4u; k++) rmin = t[k] < rmin ? t[k] : rmin;
+-            _mm_storeu_si128((__m128i*)t, hi);
+-            for (u32 k = 0; k < 4u; k++) rmax = t[k] > rmax ? t[k] : rmax;
+-            cut |= (u32)(_mm_movemask_epi8(eq) != 0);
+-        } else if (g_ld_fast_ab && !ia.is_u32 && count >= 16u) {
+-            const __m128i swap = _mm_setr_epi8(1, 0, 3, 2, 5, 4, 7, 6, 9, 8, 11, 10, 13, 12, 15, 14);
+-            const __m128i rv = _mm_set1_epi16((short)restart_value);
+-            __m128i lo = _mm_set1_epi16(-1), hi = _mm_setzero_si128(), eq = _mm_setzero_si128();
+-#if defined(__AVX2__)
+-            const __m256i perm = _mm256_broadcastsi128_si256(swap);
+-            const __m256i restart = _mm256_broadcastsi128_si256(rv);
+-            __m256i mn = _mm256_set1_epi32(-1), mx = _mm256_setzero_si256(), hits = mx;
+-            for (; i + 16u <= count; i += 16u) {
+-                const __m256i v = _mm256_shuffle_epi8(_mm256_loadu_si256((const __m256i*)(src + (size_t)i * 2u)), perm);
+-                mn = _mm256_min_epu16(mn, v);
+-                mx = _mm256_max_epu16(mx, v);
+-                hits = _mm256_or_si256(hits, _mm256_cmpeq_epi16(v, restart));
+-                _mm256_storeu_si256((__m256i*)(raw + w + i), _mm256_cvtepu16_epi32(_mm256_castsi256_si128(v)));
+-                _mm256_storeu_si256((__m256i*)(raw + w + i + 8u), _mm256_cvtepu16_epi32(_mm256_extracti128_si256(v, 1)));
+-            }
+-            lo = _mm_min_epu16(_mm256_castsi256_si128(mn), _mm256_extracti128_si256(mn, 1));
+-            hi = _mm_max_epu16(_mm256_castsi256_si128(mx), _mm256_extracti128_si256(mx, 1));
+-            eq = _mm_or_si128(_mm256_castsi256_si128(hits), _mm256_extracti128_si256(hits, 1));
+-#endif
+-            for (; i + 8u <= count; i += 8u) {
+-                const __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i*)(src + (size_t)i * 2u)), swap);
+-                lo = _mm_min_epu16(lo, v); hi = _mm_max_epu16(hi, v);
+-                eq = _mm_or_si128(eq, _mm_cmpeq_epi16(v, rv));
+-                _mm_storeu_si128((__m128i*)(raw + w + i), _mm_cvtepu16_epi32(v));
+-                _mm_storeu_si128((__m128i*)(raw + w + i + 4u), _mm_cvtepu16_epi32(_mm_srli_si128(v, 8)));
+-            }
+-            u16 t[8];
+-            _mm_storeu_si128((__m128i*)t, lo);
+-            for (u32 k = 0; k < 8u; k++) rmin = t[k] < rmin ? t[k] : rmin;
+-            _mm_storeu_si128((__m128i*)t, hi);
+-            for (u32 k = 0; k < 8u; k++) rmax = t[k] > rmax ? t[k] : rmax;
+-            /* a 16-bit index can only be the restart value when that value fits in 16 bits */
+-            cut |= (u32)(restart_value <= 0xFFFFu && _mm_movemask_epi8(eq) != 0);
+-        }
+-#endif
+-        if (ia.is_u32) {
+-            for (; i < count; i++) {
+-                u32 v; memcpy(&v, src + (size_t)i * 4u, 4);
+-                v = __builtin_bswap32(v);
+-                raw[w + i] = v;
+-                rmin = v < rmin ? v : rmin; rmax = v > rmax ? v : rmax;
+-                cut |= (u32)(v == restart_value);
+-            }
+-        } else {
+-            for (; i < count; i++) {
+-                u16 v16; memcpy(&v16, src + (size_t)i * 2u, 2);
+-                const u32 v = __builtin_bswap16(v16);
+-                raw[w + i] = v;
+-                rmin = v < rmin ? v : rmin; rmax = v > rmax ? v : rmax;
+-                cut |= (u32)(v == restart_value);
+-            }
+-        }
++        ld_vs_scan191(raw, w, src, count, ia.is_u32, restart_value, restart_on, scan_fast,
++                      &rmin, &rmax, &cut);
+         w += count;
+     }
+     for (u32 b = 0; arrays_only && b < dc.n_arr; b++) {
+@@ -21672,9 +21818,20 @@
+     const u32 first_missing = ld_vs_bitmap_fast189()
+         ? ld_vs_bitmap_first189(s->conv, c0, c1, UINT64_MAX) : c0;
+     const int skip_converted = ld_vs_prep190();
+-    for (u32 c = first_missing; c <= c1; c = ld_vs_next190(s, c, c1, skip_converted)) {
++    const int perf190 = ld_perf190_on();
++    if (__builtin_expect(perf190, 0)) {
++        const u32 span_sub = c1 - c0 + 1u;
++        const u32 init_skip = first_missing > c1 ? span_sub : (first_missing - c0);
++        LD_PERF190_ADD(slab_subblocks_span, span_sub);
++        if (init_skip) LD_PERF190_ADD(slab_subblocks_skipped, init_skip);
++    }
++    for (u32 c = first_missing; c <= c1; ) {
++        if (__builtin_expect(perf190, 0)) LD_PERF190_INC(slab_subblocks_visited);
+         const u64 bit = 1ull << (c & 63u);
+-        if (s->conv[c >> 6] & bit) continue;
++        if (s->conv[c >> 6] & bit) {
++            if (__builtin_expect(perf190, 0)) LD_PERF190_INC(slab_subblocks_skipped);
++            goto next_subblock_190;
++        }
+         if (s->refuse[c >> 6] & bit) { g_vss.f_shape++; return LD_VS_DIRECT(); }
+         if (s->wait[c >> 6] & bit) {
+             /* not before its time, and not while the GPU may still read what was there */
+@@ -21693,11 +21850,20 @@
+         }
+         if (made < 0) { g_vss.f_shape++; return LD_VS_DIRECT(); }
+         if (!made) { ld_vs_failed(s, frame); return LD_VS_DIRECT(); }
++        if (__builtin_expect(perf190, 0)) LD_PERF190_INC(slab_subblocks_converted);
++    next_subblock_190:;
++        const u32 next_c = ld_vs_next190(s, c, c1, skip_converted);
++        if (__builtin_expect(perf190, 0)) {
++            const u32 end_c = next_c <= c1 ? next_c : (c1 + 1u);
++            if (end_c > c + 1u) LD_PERF190_ADD(slab_subblocks_skipped, end_c - c - 1u);
++        }
++        c = next_c;
+     }
+     s->frame_used = frame;
+     out->slab = s;
+     out->bias = base_index - s->lo;
+     g_vss.draws++;
++    if (__builtin_expect(perf190, 0)) LD_PERF190_INC(slab_draws);
+     g_vss.indices += n_index;
+     return 1;
+ #undef LD_VS_DIRECT
+@@ -21799,6 +21965,11 @@
+     const u64 old_bytes = (u64)d->span * dc.fetch_plan.layout.stride;
+     if (plan->bytes > old_bytes + old_bytes / 4u + 512u || plan->bytes > g_ld_vb_bytes) {
+         g_vpull.size_guard++; return 0;
++    }
++    if (__builtin_expect(ld_perf190_on(), 0)) {
++        LD_PERF190_INC(pull_requests);
++        LD_PERF190_ADD(pull_span_count, plan->range_count);
++        LD_PERF190_ADD(pull_draw_vb_bytes, plan->bytes);
+     }
+     return 1;
+ }
+@@ -22976,6 +23147,7 @@
+      * the guest surface is not sent to the swap chain. */
+     if (g_flag_capture || g_ld_frames == 299) ld_flag_end(g_ld_frames);
+     __atomic_add_fetch(&g_ld_frames, 1u, __ATOMIC_RELAXED);
++    if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(present_count);
+     ld_movie_reset_rings();
+ }
+ 
+@@ -25121,8 +25293,10 @@
+                 /* Exact source bytes are authoritative even for CPU stores
+                  * after the most recent harvest in this same FIFO epoch. */
+                 if (((!wide || e->gen != gen) && !ld_ww_clean_since(r->source, r->bytes, e->gen)) ||
+-                    ld_2d_written_since(r->source, r->bytes, e->writes) ||
+-                    !ld_pull_equal(e->witness + r->offset, r->source, r->bytes)) break;
++                    ld_2d_written_since(r->source, r->bytes, e->writes)) break;
++                if (__builtin_expect(ld_perf190_on(), 0))
++                    LD_PERF190_ADD(pull_verify_bytes, r->bytes);
++                if (!ld_pull_equal(e->witness + r->offset, r->source, r->bytes)) break;
+             }
+             if (i == plan->range_count && !(seq & 1u) &&
+                 seq == __atomic_load_n(&g_ww_seq, __ATOMIC_ACQUIRE) && writes == g_ld_2d_write_gen &&
+@@ -25130,6 +25304,7 @@
+                 mapping == cellGcm_iomap_generation()) {
+                 e->gen = gen; e->epoch = epoch; e->writes = writes;
+                 *reuse = 1;
++                if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(pull_reuses);
+                 return e;
+             }
+         }
+@@ -25155,6 +25330,10 @@
+     e->gen = gen; e->epoch = epoch; e->writes = writes; e->plan = *plan;
+     rsx_vertex_pull_snapshot(plan, e->witness);
+     memcpy(g.vb_mapped + e->offset, e->witness, plan->bytes);
++    if (__builtin_expect(ld_perf190_on(), 0)) {
++        LD_PERF190_INC(pull_witness_copies);
++        LD_PERF190_ADD(pull_witness_copy_bytes, plan->bytes);
++    }
+     return e;
+ }
+ 
+@@ -25189,6 +25368,41 @@
+     const u64 old = history->seen[0][bucket] | history->seen[1][bucket];
+     history->seen[slot][bucket] |= bit;
+     return (old & bit) != 0;
++}
++
++typedef struct {
++    u64 serial;
++    const u8* source;
++    u32 bytes, payload;
++} ld_pull_seen191;
++static _Thread_local ld_pull_seen191 g_ld_seen191[2048];
++static _Thread_local int g_ld_pull_stream191 = -1;
++
++static inline int ld_pull_admit191(const rsx_vertex_pull_plan* plan)
++{
++    if (g_ld_pull_stream191 < 0) {
++        const char* e = getenv("LD_PULL_STREAM_0191");
++        g_ld_pull_stream191 = !(e && *e == '0');
++    }
++    if (!g_ld_pull_stream191) return ld_pull_admit190(plan);
++    if (!ld_pull_fast190() || plan->bytes < 8192u || plan->bytes > 32768u ||
++        plan->range_count != 1u || !ld_pull_arena() ||
++        (u64)g.vb_used + (4u << 20) > g_ld_vb_bytes) return 1;
++
++    /* A previous ring's witness cannot serve this draw. Admit repeat
++     * addresses within this ring, and leave every actual hit to the
++     * byte-verified cache probe. A collision can only delay admission. */
++    const rsx_vertex_pull_range* r = plan->ranges;
++    const uintptr_t addr = (uintptr_t)r->source;
++    u32 key = (u32)(addr >> 4) ^ (u32)((u64)addr >> 32) ^ plan->bytes;
++    key ^= key >> 16;
++    key *= 0x7feb352du;
++    key ^= key >> 15;
++    ld_pull_seen191* seen = &g_ld_seen191[key & 2047u];
++    if (seen->serial == g_upload_serial && seen->source == r->source &&
++        seen->bytes == plan->bytes && seen->payload == r->bytes) return 1;
++    *seen = (ld_pull_seen191){ g_upload_serial, r->source, plan->bytes, r->bytes };
++    return 0;
+ }
+ 
+ static u32 ld_vertex_cb(const float xf[8])
+@@ -25227,6 +25441,7 @@
+ {
+     ld_fp_release();
+     ld_upload_reset();
++    ++g_ld_tex_hash_gen191;
+     free(g_pull_pool); g_pull_pool = NULL;
+     ld_srv_forget_tables();
+     ++g_ld_pso_epoch;
+@@ -25444,8 +25659,13 @@
+                 LD_SX_MARK(sx_on, sx_t, vtx_plan);
+                 pull_pso = get_pso_ex(&used_layout, 1, 1, 0);
+                 LD_SX_MARK(sx_on, sx_t, pso);
+-                if (pull_pso && ld_pull_admit190(&pull_plan)) pulled = ld_pull_upload(&pull_plan, &reused);
++                if (pull_pso) {
++                    if (ld_pull_admit191(&pull_plan)) pulled = ld_pull_upload(&pull_plan, &reused);
++                    else if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(pull_admit_bypass);
++                }
+                 pull_vb_direct = pulled != NULL || ld_pull_snapshot_direct(&pull_plan, vs.n_index, pull_pso);
++                if (__builtin_expect(ld_perf190_on(), 0) && pull_vb_direct && !pulled)
++                    LD_PERF190_INC(pull_direct_uploads);
+             }
+             if (vertex_pull && !pull_vb_direct && !reserve_compact_vertices(pull_plan.bytes)) {
+                 vertex_pull = 0; g_vpull.bounds++;
+@@ -25456,6 +25676,7 @@
+                  * The later memcpy stages these immutable bytes into the
+                  * fenced UPLOAD ring; no float expansion takes place. */
+                 rsx_vertex_pull_snapshot(&pull_plan, dc.compact_verts);
++                if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(pull_staged_uploads);
+                 /* Compile failure must retain the established CPU draw, not
+                  * introduce a dropped group. No draw/upload side effects yet. */
+                 LD_SX_MARK(sx_on, sx_t, vtx_plan);
+@@ -26028,7 +26249,16 @@
+     const int hit190 = set_mask && ld_set_hit(set_mask, target, n_mrt, current_zslot, slots, smp_slots, &texture_mask, &gamma_views);
+     const u32 pending190 = ld_tex_pending190(g_ld_fp_units, sparse190 && !hit190 && ld_bind_all_units(),
+                                               hit190, fast_tex84, sparse190, &epoch84);
++    if (__builtin_expect(ld_perf190_on(), 0)) {
++        LD_PERF190_INC(tex_draws);
++        LD_PERF190_ADD(tex_active_slots, (u32)__builtin_popcount(g_ld_fp_units & 0xffffu));
++        if (hit190) LD_PERF190_INC(tex_set_hits);
++        else LD_PERF190_INC(tex_set_misses);
++        if (fast_tex84 && (!sparse190 || (!hit190 && pending190)))
++            LD_PERF190_INC(tex_epoch_reads);
++    }
+     for (u32 todo190 = pending190; todo190; todo190 &= todo190 - 1u) {
++        if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(tex_unit_visits);
+         const u32 u = (u32)__builtin_ctz(todo190);
+         if (!sparse190 && !((g_ld_fp_units >> u) & 1u) && !ld_bind_all_units()) continue;
+         const u32 unit_gen = g.rsx.dirty_gen[RSX_DG_TEX0 + u];
+@@ -26049,6 +26279,7 @@
+                 gamma_views |= tm->gamma;
+                 g.textures[tm->index].last_use_serial = ++g_ld_texture_use_serial;
+                 ++g_ld_bind_fast;
++                if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(tex_unit_hits);
+                 continue;
+             }
+         }
+@@ -26070,6 +26301,7 @@
+           if (fb0 && t.location == 1u && t.offset == 0x4003C0u)
+               t.offset = 0x400000u; }
+         if (!t.enabled) continue;
++        if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(tex_slow_binds);
+         const int has_depth_uv = ((depth_unnorm_mask >> u) & 1u) != 0u;
+         const u32 duv_idx = has_depth_uv ? (u32)__builtin_popcount(depth_unnorm_mask & ((1u << u) - 1u)) : 0u;
+         if (has_depth_uv) {
+@@ -27124,6 +27356,11 @@
+     g.vb_used += (u32)draw_vb_bytes;
+     if (pulled && !reused) pulled->committed = 1;
+     g.ib_used += (u32)draw_ib_bytes;
++    if (__builtin_expect(ld_perf190_on(), 0)) {
++        LD_PERF190_ADD(vb_ring_advance_bytes, draw_vb_bytes);
++        LD_PERF190_ADD(ib_ring_advance_bytes, draw_ib_bytes);
++        if (vertex_pull) LD_PERF190_ADD(pull_committed_vb_bytes, draw_vb_bytes);
++    }
+     if (ld_ss_on() && g_ld_ss_active) ld_ss_post_draw(target, &sc);      /* LD_SHOWROOM_STEPS */
+     ld_profile_note_ring_highwater();
+     LD_SX_MARK(sx_on, sx_t, rec_emit);
+@@ -29761,6 +29998,7 @@
+       g_ld_sr.n = 0; g_ld_sr.skipped_at = g_ld_ap.skipped_draws; }
+     if (g_flag_capture || g_ld_frames == 299) ld_flag_end(g_ld_frames);
+     __atomic_add_fetch(&g_ld_frames, 1u, __ATOMIC_RELAXED);
++    if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(present_count);
+     ld_pso_disk_frame();   /* [GT6 0269, Phase 6A-2] disk-cache tick + library save check, once a frame */
+     ld_ap_pump();
+     ld_surface_guard_report();
+@@ -30902,4 +31140,47 @@
+     if (dc.cuts) { free(dc.cuts); dc.cuts = NULL; dc.cap_cuts = 0; }
+ }
+ 
++void rsx_live_draw_perf190_snapshot(rsx_perf190_snapshot_t* out)
++{
++    if (!out) return;
++    out->present_count = __atomic_load_n(&g_ld_perf190.present_count, __ATOMIC_RELAXED);
++    out->pull_requests = __atomic_load_n(&g_ld_perf190.pull_requests, __ATOMIC_RELAXED);
++    out->pull_admit_bypass = __atomic_load_n(&g_ld_perf190.pull_admit_bypass, __ATOMIC_RELAXED);
++    out->pull_direct_uploads = __atomic_load_n(&g_ld_perf190.pull_direct_uploads, __ATOMIC_RELAXED);
++    out->pull_staged_uploads = __atomic_load_n(&g_ld_perf190.pull_staged_uploads, __ATOMIC_RELAXED);
++    out->pull_witness_copies = __atomic_load_n(&g_ld_perf190.pull_witness_copies, __ATOMIC_RELAXED);
++    out->pull_reuses = __atomic_load_n(&g_ld_perf190.pull_reuses, __ATOMIC_RELAXED);
++    out->pull_span_count = __atomic_load_n(&g_ld_perf190.pull_span_count, __ATOMIC_RELAXED);
++    out->pull_draw_vb_bytes = __atomic_load_n(&g_ld_perf190.pull_draw_vb_bytes, __ATOMIC_RELAXED);
++    out->pull_committed_vb_bytes = __atomic_load_n(&g_ld_perf190.pull_committed_vb_bytes, __ATOMIC_RELAXED);
++    out->vb_ring_advance_bytes = __atomic_load_n(&g_ld_perf190.vb_ring_advance_bytes, __ATOMIC_RELAXED);
++    out->ib_ring_advance_bytes = __atomic_load_n(&g_ld_perf190.ib_ring_advance_bytes, __ATOMIC_RELAXED);
++    out->pull_verify_bytes = __atomic_load_n(&g_ld_perf190.pull_verify_bytes, __ATOMIC_RELAXED);
++    out->pull_witness_copy_bytes = __atomic_load_n(&g_ld_perf190.pull_witness_copy_bytes, __ATOMIC_RELAXED);
++    for (u32 i = 0; i < 12u; ++i)
++        out->flush_reason[i] = __atomic_load_n(&g_ld_perf190.flush_reason[i], __ATOMIC_RELAXED);
++    out->upload_resets = __atomic_load_n(&g_ld_perf190.upload_resets, __ATOMIC_RELAXED);
++    out->fence_waits = (uint64_t)__atomic_load_n(&g_ld_fence_waits, __ATOMIC_RELAXED);
++    out->fence_wait_us = (uint64_t)__atomic_load_n(&g_ld_fence_wait_us, __ATOMIC_RELAXED);
++    out->ring_wait_count = __atomic_load_n(&g_ld_perf190.ring_wait_count, __ATOMIC_RELAXED);
++    out->ring_wait_us = __atomic_load_n(&g_ld_perf190.ring_wait_us, __ATOMIC_RELAXED);
++    out->slab_draws = __atomic_load_n(&g_ld_perf190.slab_draws, __ATOMIC_RELAXED);
++    out->slab_subblocks_span = __atomic_load_n(&g_ld_perf190.slab_subblocks_span, __ATOMIC_RELAXED);
++    out->slab_subblocks_visited = __atomic_load_n(&g_ld_perf190.slab_subblocks_visited, __ATOMIC_RELAXED);
++    out->slab_subblocks_skipped = __atomic_load_n(&g_ld_perf190.slab_subblocks_skipped, __ATOMIC_RELAXED);
++    out->slab_subblocks_converted = __atomic_load_n(&g_ld_perf190.slab_subblocks_converted, __ATOMIC_RELAXED);
++    out->tex_draws = __atomic_load_n(&g_ld_perf190.tex_draws, __ATOMIC_RELAXED);
++    out->tex_active_slots = __atomic_load_n(&g_ld_perf190.tex_active_slots, __ATOMIC_RELAXED);
++    out->tex_set_hits = __atomic_load_n(&g_ld_perf190.tex_set_hits, __ATOMIC_RELAXED);
++    out->tex_set_misses = __atomic_load_n(&g_ld_perf190.tex_set_misses, __ATOMIC_RELAXED);
++    out->tex_epoch_reads = __atomic_load_n(&g_ld_perf190.tex_epoch_reads, __ATOMIC_RELAXED);
++    out->tex_unit_visits = __atomic_load_n(&g_ld_perf190.tex_unit_visits, __ATOMIC_RELAXED);
++    out->tex_unit_hits = __atomic_load_n(&g_ld_perf190.tex_unit_hits, __ATOMIC_RELAXED);
++    out->tex_slow_binds = __atomic_load_n(&g_ld_perf190.tex_slow_binds, __ATOMIC_RELAXED);
++    out->vs_compiles = (uint64_t)__atomic_load_n(&g_ld_setup_count[1], __ATOMIC_RELAXED);
++    out->ps_compiles = (uint64_t)__atomic_load_n(&g_ld_setup_count[2], __ATOMIC_RELAXED);
++    out->pso_creates = (uint64_t)__atomic_load_n(&g_ld_setup_count[3], __ATOMIC_RELAXED);
++    out->pso_value_hits = __atomic_load_n(&g_ld_value_hits, __ATOMIC_RELAXED);
++}
++
+ #endif /* _WIN32 */
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -195,6 +195,51 @@
+  * than once; it writes the fixed QPC ring at most once per renderer run. */
+ void rsx_live_draw_dump_present_samples(void);
+ 
++/* [GT6 0190] Zero-overhead monotonic telemetry snapshot for windowed CSV
++ * reporting (populated only when GT6_PERF_0190_OUT is non-empty or
++ * GT6_PERF_0190=1). */
++typedef struct rsx_perf190_snapshot_t {
++    uint64_t present_count;
++    uint64_t pull_requests;
++    uint64_t pull_admit_bypass;
++    uint64_t pull_direct_uploads;
++    uint64_t pull_staged_uploads;
++    uint64_t pull_witness_copies;
++    uint64_t pull_reuses;
++    uint64_t pull_span_count;
++    uint64_t pull_draw_vb_bytes;
++    uint64_t pull_committed_vb_bytes;
++    uint64_t vb_ring_advance_bytes;
++    uint64_t ib_ring_advance_bytes;
++    uint64_t pull_verify_bytes;
++    uint64_t pull_witness_copy_bytes;
++    uint64_t flush_reason[12];
++    uint64_t upload_resets;
++    uint64_t fence_waits;
++    uint64_t fence_wait_us;
++    uint64_t ring_wait_count;
++    uint64_t ring_wait_us;
++    uint64_t slab_draws;
++    uint64_t slab_subblocks_span;
++    uint64_t slab_subblocks_visited;
++    uint64_t slab_subblocks_skipped;
++    uint64_t slab_subblocks_converted;
++    uint64_t tex_draws;
++    uint64_t tex_active_slots;
++    uint64_t tex_set_hits;
++    uint64_t tex_set_misses;
++    uint64_t tex_epoch_reads;
++    uint64_t tex_unit_visits;
++    uint64_t tex_unit_hits;
++    uint64_t tex_slow_binds;
++    uint64_t vs_compiles;
++    uint64_t ps_compiles;
++    uint64_t pso_creates;
++    uint64_t pso_value_hits;
++} rsx_perf190_snapshot_t;
++
++void rsx_live_draw_perf190_snapshot(rsx_perf190_snapshot_t* out);
++
+ /* Bounded live AUTH diagnostic. The null-backend window starts it from a
+  * private WM_APP message immediately before New Game is confirmed. */
+ #define RSX_LIVE_DRAW_WM_A010_PROBE (0x8000u + 0x2A0u)
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -336,19 +336,48 @@
+ }
+ 
+ #include "wave2_put.h"
++/* [GT6 0190] Optional cold-flag GET/PUT observation hooks (zero overhead when NULL). */
++typedef void (*spu_dma_get_hook_fn)(uint32_t spu_id, uint32_t image_id,
++                                    uint32_t overlay_id, uint32_t pc,
++                                    uint32_t lsa, uint32_t ea, uint32_t size,
++                                    const uint8_t* data);
++#if defined(_MSC_VER)
++__declspec(selectany) spu_dma_get_hook_fn g_spu_get_hook = NULL;
++__declspec(selectany) spu_dma_get_hook_fn g_spu_put_obs_hook = NULL;
++#else
++__attribute__((weak)) spu_dma_get_hook_fn g_spu_get_hook = NULL;
++__attribute__((weak)) spu_dma_get_hook_fn g_spu_put_obs_hook = NULL;
++#endif
++static inline void spu_dma_set_get_hook(spu_dma_get_hook_fn fn)
++{
++    __atomic_store_n(&g_spu_get_hook, fn, __ATOMIC_RELEASE);
++}
++static inline void spu_dma_set_put_obs_hook(spu_dma_get_hook_fn fn)
++{
++    __atomic_store_n(&g_spu_put_obs_hook, fn, __ATOMIC_RELEASE);
++}
++
+ static inline void mfc_publish_owner(spu_context* ctx,uint32_t ea,uint32_t size,
+                                      int locked,const uint8_t* data)
+ {
+-    if (__builtin_expect(!w2_track_put, 1)) {
++    const spu_dma_get_hook_fn put_obs = __atomic_load_n(&g_spu_put_obs_hook, __ATOMIC_RELAXED);
++    if (__builtin_expect(!w2_track_put && !put_obs, 1)) {
+         mfc_publish_put(ea, size, locked);
+         return;
+     }
+     const w2_transfer* prior = w2_current_put;
+     const w2_transfer current = {ea, size, ctx->spu_id, (uint32_t)ctx->image_id,
+                                  (uint32_t)ctx->resident_ovl, ctx->pc, data};
+-    w2_current_put = &current;
++    if (w2_track_put) w2_current_put = &current;
+     mfc_publish_put(ea, size, locked);
+-    w2_current_put = prior;
++    if (w2_track_put) w2_current_put = prior;
++    if (__builtin_expect(put_obs != NULL, 0)) {
++        const uint32_t lsa = (data && ctx->ls && data >= ctx->ls &&
++                              (size_t)(data - ctx->ls) < SPU_LS_SIZE)
++                                 ? (uint32_t)(data - ctx->ls) : 0u;
++        put_obs(ctx->spu_id, (uint32_t)ctx->image_id, (uint32_t)ctx->resident_ovl,
++                ctx->pc, lsa, ea, size, data);
++    }
+ }
+ 
+ /* One read-mostly word for all translation units. Presence is
+@@ -1079,6 +1108,14 @@
+          * functions resident for this context. */
+         { extern void spu_overlay_note_get(spu_context*, uint32_t, const uint8_t*, uint32_t);
+           spu_overlay_note_get(spu, (uint32_t)ea, (const uint8_t*)ls_ptr, size); }
++        if (__builtin_expect(g_spu_get_hook != NULL, 0)) {
++            spu_dma_get_hook_fn get_hook = __atomic_load_n(&g_spu_get_hook, __ATOMIC_ACQUIRE);
++            if (get_hook) {
++                get_hook(spu->spu_id, (uint32_t)spu->image_id,
++                         (uint32_t)spu->resident_ovl, spu->pc, lsa,
++                         (uint32_t)ea, size, ls_ptr);
++            }
++        }
+         /* SPU_LS_WATCH: a DMA GET landing on a watched LS line is how the PPU
+          * delivers commands into the SPU's queue (bypasses spu_ls_write128). */
+     if (diag80 || g_spu_ls_watch_n!=0) dma_ls80(spu, lsa, ea, size, cmd);
+diff --git a/tests/test_mix_0191.h b/tests/test_mix_0191.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_mix_0191.h
+@@ -0,0 +1,237 @@
++/* Included after the 0190 state and 0191 per-track fixtures. */
++enum { MIX191_TEX = 64, MIX191_FRAMES = 120, MIX191_PULL = 1, MIX191_LOOKUP = 2, MIX191_SLAB = 4 };
++typedef struct {
++    u64 hash, logical, vb, witness;
++    u32 pulls, tex, slab, hit, direct, tex_hit;
++} mix191_work;
++typedef struct {
++    mix191_work work;
++    ULONG64 cycles;
++    double us;
++} mix191_row;
++
++#if defined(__SSE4_1__)
++static struct {
++    texcache_t saved[MIX191_TEX];
++    u16 links[MIX191_TEX];
++    u32 base;
++    int pull, texture;
++} mix191_state;
++
++static void mix_begin191(void)
++{
++    pull_begin190();
++    mix191_state.pull = g_ld_pull_stream191;
++    mix191_state.texture = g_ld_tex_lookup191;
++    mix191_state.base = g.n_textures;
++    CHECK151(g.n_textures + MIX191_TEX <= MAX_TEXTURES);
++    g.n_textures += MIX191_TEX;
++    for (u32 q = 0; q < MIX191_TEX; ++q) {
++        const u32 i = mix191_state.base + q;
++        CHECK151(!g_tex_hash_linked[i]);
++        mix191_state.saved[q] = g.textures[i];
++        mix191_state.links[q] = g_tex_hash_next[i];
++        g.textures[i] = (texcache_t){
++            .location = 1, .offset = 0xfe000000u + q * 4128u,
++            .format = TEX_FMT_A8R8G8B8 | TEX_FMT_LINEAR,
++            .width = 64, .height = 64, .pitch = 256, .mipmaps = 1
++        };
++        tex_hash_link(i);
++    }
++}
++
++static void mix_end191(void)
++{
++    for (u32 q = 0; q < MIX191_TEX; ++q) {
++        const u32 i = mix191_state.base + q;
++        tex_hash_unlink(i);
++        g_tex_hash_next[i] = mix191_state.links[q];
++        g.textures[i] = mix191_state.saved[q];
++    }
++    g.n_textures = mix191_state.base;
++    g_ld_tex_lookup191 = mix191_state.texture;
++    g_ld_pull_stream191 = mix191_state.pull;
++    pull_end190();
++}
++
++static void mix_arm191(int arm)
++{
++    g_ld_pull_fast190 = 1;
++    g_ld_pull_stream191 = arm;
++    g_ld_tex_lookup191 = arm;
++    memset(&g_ld_history190, 0, sizeof g_ld_history190);
++    memset(g_ld_tex_hint191, 0, sizeof g_ld_tex_hint191);
++}
++
++static __declspec(noinline) void mix_pull191(mix191_work* m, u32 count, u32 frame)
++{
++    for (u32 begin = 0; begin < count; begin += PULL190_SLOTS) {
++        ld_upload_reset();
++        g.vb_used = 0;
++        u32 q = 0;
++        for (u32 j = begin; j < count && j - begin < PULL190_SLOTS; ++j) {
++            const int repeat = (j & 1023u) == 126u || (j & 1023u) == 127u;
++            if (!repeat) {
++                q = j - begin;
++                const u32 start = q * PULL190_SPAN;
++                vm_base[start] = (u8)(frame + j * 7u);
++                vm_base[start + 15u] = (u8)(j ^ (frame * 19u));
++            }
++            const rsx_vertex_pull_plan plan = pull_plan190(q);
++            int hit = 0;
++            ld_pull_entry* e = ld_pull_admit191(&plan) ? ld_pull_upload_min(&plan, &hit, UINT32_MAX) : NULL;
++            if (!e) {
++                ld_pull_direct_bytes190(&plan, g.vb_mapped + g.vb_used);
++                ++m->direct;
++            } else if (!hit) {
++                e->committed = 1;
++                m->witness += plan.bytes;
++            }
++            if (!hit) {
++                g.vb_used += plan.bytes;
++                m->vb += plan.bytes;
++            }
++            const u8* src = plan.ranges[0].source;
++            m->hash = m->hash * 1099511628211ull + src[0] + src[15] * 257u + plan.bytes;
++            m->logical += plan.bytes;
++            m->hit += (u32)hit;
++            ++m->pulls;
++        }
++    }
++}
++
++static __declspec(noinline) void mix_tex191(mix191_work* m, u32 count, u32 frame)
++{
++    rsx_dsp_texture t = {
++        .location = 1, .format = TEX_FMT_A8R8G8B8 | TEX_FMT_LINEAR,
++        .width = 64, .height = 64, .pitch = 256, .mipmaps = 1
++    };
++    for (u32 i = 0; i < count; ++i) {
++        const u32 q = ((i >> 2) * 17u + frame) & (MIX191_TEX - 1u);
++        t.offset = 0xfe000000u + q * 4128u;
++        t.remap = (i & 7u) == 7u;
++        const u32 node = ld_tex_lookup191(&t, 0, 0);
++        CHECK151(node == (t.remap ? 0u : mix191_state.base + q + 1u));
++        m->hash = m->hash * 1099511628211ull + node;
++        m->tex_hit += node != 0u;
++        ++m->tex;
++    }
++}
++
++static __declspec(noinline) void mix_slab191(mix191_work* m, u32 count, u32 frame, int arm)
++{
++    static u8 src[4112];
++    static u32 raw[1024];
++    static int ready;
++    if (!ready) {
++        u32 state = 1;
++        for (u32 i = 0; i < sizeof src; ++i) {
++            state = state * 1664525u + 1013904223u;
++            src[i] = (u8)(state >> 24);
++        }
++        ready = 1;
++    }
++    for (u32 i = 0; i < count; ++i) {
++        const u32 n = 24u + (i * 61u + frame) % 401u;
++        const int restart = (i & 7u) == 0;
++        u32 min = UINT32_MAX, max = 0, cut = 0;
++        ld_vs_scan191(raw, 0, src + ((i + frame) & 15u), n, (i & 3u) == 0,
++                      0xffffu, restart, arm, &min, &max, &cut);
++        m->hash = m->hash * 1099511628211ull + (min ^ max ^ raw[(n >> 1)] ^ (restart && cut));
++        ++m->slab;
++    }
++}
++
++static mix191_row mix_measure191(u32 n, u32 f, u32 mask, int arm, LONGLONG hz)
++{
++    mix191_row row = {0};
++    row.work.hash = 1;
++    LARGE_INTEGER begin, end;
++    ULONG64 a, b;
++    CHECK151(QueryPerformanceCounter(&begin));
++    CHECK151(QueryThreadCycleTime(GetCurrentThread(), &a));
++    if (mask & MIX191_PULL) mix_pull191(&row.work, n / ((n == 12000u) ? 8u : 12u), f);
++    if (mask & MIX191_LOOKUP) mix_tex191(&row.work, n / 3u, f);
++    if (mask & MIX191_SLAB) mix_slab191(&row.work, n / 3u, f, arm);
++    CHECK151(QueryThreadCycleTime(GetCurrentThread(), &b));
++    CHECK151(QueryPerformanceCounter(&end));
++    row.cycles = b - a;
++    row.us = 1000000.0 * (end.QuadPart - begin.QuadPart) / hz;
++    CHECK151(row.work.logical >= row.work.vb && row.work.vb >= row.work.witness);
++    return row;
++}
++
++static void mix_check191(const mix191_work* a, const mix191_work* b)
++{
++    CHECK151(a->hash == b->hash && a->logical == b->logical &&
++        a->pulls == b->pulls && a->tex == b->tex && a->slab == b->slab && a->tex_hit == b->tex_hit);
++}
++
++static void mix_print191(const mix191_row* row)
++{
++    const mix191_work* w = &row->work;
++    printf(" C=%llu US=%.3f HASH=%llx PULL=%u TEX=%u SLAB=%u LOGICAL=%llu VB=%llu"
++           " WITNESS=%llu HIT=%u DIRECT=%u TEX_HIT=%u\n",
++           row->cycles, row->us, w->hash, w->pulls, w->tex, w->slab, w->logical, w->vb,
++           w->witness, w->hit, w->direct, w->tex_hit);
++}
++#endif
++
++static void screen191(void)
++{
++#if defined(__SSE4_1__)
++    static const char* const names[] = {"PULL", "TEX", "SLAB"};
++    const u32 sizes[] = {48000u, 900000u, 900000u};
++    LARGE_INTEGER hz;
++    CHECK151(QueryPerformanceFrequency(&hz));
++    mix_begin191();
++    for (u32 track = 0; track < 3u; ++track) {
++        mix191_row rows[2];
++        for (int arm = 0; arm < 2; ++arm) {
++            mix_arm191(arm);
++            (void)mix_measure191(12000u, 0u, 1u << track, arm, hz.QuadPart);
++            rows[arm] = mix_measure191(sizes[track], 1u, 1u << track, arm, hz.QuadPart);
++        }
++        mix_check191(&rows[0].work, &rows[1].work);
++        for (int arm = 0; arm < 2; ++arm) {
++            printf("SCREEN191 TRACK=%s ARM=%c", names[track], 'A' + arm);
++            mix_print191(&rows[arm]);
++        }
++    }
++    mix_end191();
++#else
++    puts("SCREEN191 SKIP=SSE4_1");
++#endif
++}
++
++static void mix191(void)
++{
++#if defined(__SSE4_1__)
++    const u32 tiers[] = {6000u, 10000u, 12000u, 15000u};
++    LARGE_INTEGER hz;
++    CHECK151(QueryPerformanceFrequency(&hz));
++    mix_begin191();
++    const ULONGLONG deadline = GetTickCount64() + 120000u;
++    for (u32 pair = 0; pair < 4u; ++pair) {
++        mix191_row rows[2][MIX191_FRAMES];
++        for (u32 side = 0; side < 2u; ++side) {
++            const int arm = (int)((pair + side) & 1u);
++            mix_arm191(arm);
++            (void)mix_measure191(12000u, 0u, 7u, arm, hz.QuadPart);
++            for (u32 f = 0; f < MIX191_FRAMES; ++f) {
++                CHECK151(GetTickCount64() < deadline);
++                rows[arm][f] = mix_measure191(tiers[f & 3u], f + 1u, 7u, arm, hz.QuadPart);
++                if (side) mix_check191(&rows[0][f].work, &rows[1][f].work);
++            }
++            for (u32 f = 0; f < MIX191_FRAMES; ++f) {
++                printf("MIX191 PAIR=%u ARM=%c F=%u D=%u", pair, 'A' + arm, f, tiers[f & 3u]);
++                mix_print191(&rows[arm][f]);
++            }
++        }
++    }
++    mix_end191();
++    puts("MIX191 PAIRS=4 FRAMES=120 CHECKSUM_DIFFS=0");
++#else
++    puts("MIX191 SKIP=SSE4_1");
++#endif
++}
+diff --git a/tests/test_pull_0191.h b/tests/test_pull_0191.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pull_0191.h
+@@ -0,0 +1,95 @@
++/* Included after test_pull_0190.h in the live-draw fixture. */
++static void pull_bytes191(const rsx_vertex_pull_plan* plan, int admitted, u32* hits)
++{
++    u8 expected[PULL190_SPAN] = {0};
++    const rsx_vertex_pull_range* r = plan->ranges;
++    memcpy(expected, plan->attr, sizeof plan->attr);
++    memcpy(expected + r->offset, r->source, r->bytes);
++
++    int reuse = 0;
++    ld_pull_entry* e = admitted ? ld_pull_upload_min(plan, &reuse, UINT32_MAX) : NULL;
++    const u32 offset = e ? e->offset : g.vb_used;
++    if (!e) ld_pull_direct_bytes190(plan, g.vb_mapped + offset);
++    CHECK151(!memcmp(expected, g.vb_mapped + offset, plan->bytes));
++    if (!reuse) {
++        if (e) e->committed = 1;
++        g.vb_used += plan->bytes;
++    }
++    *hits += (u32)reuse;
++}
++
++static void pull191(void)
++{
++    pull_begin190();
++    const int old_stream = g_ld_pull_stream191;
++    const u32 old_mapping = g_pull_mapping;
++    g_pull_mapping = cellGcm_iomap_generation();
++    g_ld_pull_fast190 = 1;
++    u32 admitted[2] = {0};
++    u32 byte_cases = 0;
++    for (int stream = 0; stream <= 1; ++stream) {
++        g_ld_pull_stream191 = stream;
++        memset(&g_ld_history190, 0, sizeof g_ld_history190);
++        for (u32 ring = 0; ring < 4u; ++ring) {
++            u32 hits = 0;
++            ld_upload_reset();
++            g.vb_used = 0;
++            for (u32 q = 0; q < PULL190_SLOTS; ++q) {
++                const rsx_vertex_pull_plan plan = pull_plan190(q);
++                u8* src = vm_base + q * PULL190_SPAN;
++                src[0] = (u8)(q + ring * 19u);
++                src[plan.ranges[0].bytes - 1u] = (u8)(q ^ (ring * 37u));
++                const int admit = ld_pull_admit191(&plan);
++                admitted[stream] += (u32)admit;
++                pull_bytes191(&plan, admit, &hits);
++                ++byte_cases;
++            }
++            const rsx_vertex_pull_plan repeat = pull_plan190(PULL190_SLOTS - 1u);
++            const u32 before = hits;
++            for (u32 j = 0; j < 2u; ++j) {
++                pull_bytes191(&repeat, ld_pull_admit191(&repeat), &hits);
++                ++byte_cases;
++            }
++            CHECK151(hits > before);
++        }
++    }
++    CHECK151(admitted[0] >= 3u * PULL190_SLOTS && admitted[1] == 0u);
++
++    ld_upload_reset();
++    g.vb_used = 0;
++    const rsx_vertex_pull_plan plan = pull_plan190(7);
++    u8 expected[PULL190_SPAN];
++    rsx_vertex_pull_snapshot(&plan, expected);
++    CHECK151(!ld_pull_admit191(&plan));
++    ld_pull_direct_bytes190(&plan, g.vb_mapped);
++    CHECK151(!memcmp(expected, g.vb_mapped, plan.bytes));
++    g.vb_used += plan.bytes;
++
++    CHECK151(ld_pull_admit191(&plan));
++    int reuse;
++    ld_pull_entry* e = ld_pull_upload_min(&plan, &reuse, UINT32_MAX);
++    CHECK151(e && !reuse && !memcmp(expected, g.vb_mapped + e->offset, plan.bytes));
++    CHECK151(ld_pull_upload_min(&plan, &reuse, UINT32_MAX) && !reuse);
++    e = ld_pull_upload_min(&plan, &reuse, UINT32_MAX);
++    CHECK151(e && !reuse);
++    e->committed = 1;
++    g.vb_used += plan.bytes;
++    CHECK151(ld_pull_upload_min(&plan, &reuse, UINT32_MAX) == e && reuse);
++
++    vm_base[7u * PULL190_SPAN + plan.ranges[0].bytes - 1u] ^= 1u;
++    CHECK151(!memcmp(expected, g.vb_mapped, plan.bytes));
++    rsx_vertex_pull_snapshot(&plan, expected);
++    e = ld_pull_upload_min(&plan, &reuse, UINT32_MAX);
++    CHECK151(e && !reuse && !memcmp(expected, g.vb_mapped + e->offset, plan.bytes));
++
++    ld_upload_reset();
++    g.vb_used = 7u << 20;
++    CHECK151(ld_pull_admit191(&plan));
++    g.vb_used = 0;
++    CHECK151(!ld_pull_admit191(&plan));
++    g_ld_pull_stream191 = old_stream;
++    g_pull_mapping = old_mapping;
++    pull_end190();
++    printf("PULL191 ADMITTED_190=%u ADMITTED_191=%u PAYLOAD_DIFFS=0 STALE_HITS=0 BYTE_CASES=%u\n",
++           admitted[0], admitted[1], byte_cases);
++}
+diff --git a/tests/test_slab_0191.h b/tests/test_slab_0191.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_slab_0191.h
+@@ -0,0 +1,69 @@
++/* Included in the live-draw fixture. */
++static void slab191(void)
++{
++#if defined(__SSE4_1__)
++    u32 state = 29;
++    for (u32 seed = 0; seed < 1024u; ++seed) {
++        u32 ref_min32 = UINT32_MAX, ref_max32 = 0, fast_min32 = UINT32_MAX, fast_max32 = 0;
++        u32 ref_min16 = UINT32_MAX, ref_max16 = 0, fast_min16 = UINT32_MAX, fast_max16 = 0;
++        for (u32 block = 0; block < 5u; ++block) {
++            u32 lanes32[4];
++            u16 lanes16[8];
++            for (u32 i = 0; i < 4u; ++i) {
++                state = state * 1664525u + 1013904223u;
++                lanes32[i] = state;
++            }
++            for (u32 i = 0; i < 8u; ++i) {
++                state = state * 1664525u + 1013904223u;
++                lanes16[i] = (u16)(state >> 16);
++            }
++            if (!seed) {
++                lanes32[block & 3u] = block ? UINT32_MAX : 0;
++                lanes16[block] = block ? UINT16_MAX : 0;
++            }
++            const __m128i v32 = _mm_loadu_si128((const __m128i*)lanes32);
++            const __m128i v16 = _mm_loadu_si128((const __m128i*)lanes16);
++            const __m128i w32 = _mm_xor_si128(v32, _mm_set1_epi32(0x31415927));
++            const __m128i w16 = _mm_xor_si128(v16, _mm_set1_epi16(0x3729));
++            ld_vs_bounds32_191(v32, w32, &ref_min32, &ref_max32, 0);
++            ld_vs_bounds32_191(v32, w32, &fast_min32, &fast_max32, 1);
++            ld_vs_bounds16_191(v16, w16, &ref_min16, &ref_max16, 0);
++            ld_vs_bounds16_191(v16, w16, &fast_min16, &fast_max16, 1);
++            CHECK151(ref_min32 == fast_min32 && ref_max32 == fast_max32);
++            CHECK151(ref_min16 == fast_min16 && ref_max16 == fast_max16);
++        }
++    }
++    u8 bytes[4 * 512 + 16];
++    for (u32 i = 0; i < sizeof bytes; ++i) {
++        state = state * 1664525u + 1013904223u;
++        bytes[i] = (u8)(state >> 24);
++    }
++    for (u32 n = 1; n <= 512; ++n) for (int wide = 0; wide <= 1; ++wide)
++    for (int test = 0; test < 4; ++test) {
++        const u8* src = bytes + (n & 15u);
++        const int check_cut = test != 0;
++        const u32 stride = wide ? 4u : 2u;
++        u32 expected[516] = {0}, got[516] = {0};
++        u32 low = 0x7000u, high = 7, cut = 0;
++        for (u32 i = 0; i < n; ++i) {
++            u32 v = 0;
++            for (u32 j = 0; j < stride; ++j) v = (v << 8) | src[i * stride + j];
++            expected[i + 3] = v;
++            if (v < low) low = v;
++            if (v > high) high = v;
++        }
++        const u32 rv = test == 2 ? 0xffffffffu : test == 3 ? 0xffffu : expected[3 + (n >> 1)];
++        for (u32 i = 0; i < n; ++i) cut |= (expected[i + 3] == rv);
++        for (int fast = 0; fast <= 1; ++fast) {
++            u32 mn = 0x7000u, mx = 7, hit = 0;
++            memset(got, 0, sizeof got);
++            ld_vs_scan191(got, 3, src, n, wide, rv, check_cut, fast, &mn, &mx, &hit);
++            CHECK151(!memcmp(got, expected, sizeof got) && mn == low && mx == high);
++            CHECK151(!check_cut || hit == cut);
++        }
++    }
++    puts("SLAB191 BOUNDS_DIFFS=0 SAMPLES=10240 INDEX_GROUPS=8192 INDEX_DIFFS=0");
++#else
++    puts("SLAB191 SKIP=SSE4_1");
++#endif
++}
+diff --git a/tests/test_tex_0191.h b/tests/test_tex_0191.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_tex_0191.h
+@@ -0,0 +1,59 @@
++/* Included after test_pull_0191.h in the live-draw fixture. */
++static u32 tex_probe191(const rsx_dsp_texture* t, u32 volume, u32 bordered)
++{
++    g_ld_tex_lookup191 = 0;
++    const u32 old = ld_tex_lookup191(t, volume, bordered);
++    g_ld_tex_lookup191 = 1;
++    CHECK151(old == ld_tex_lookup191(t, volume, bordered));
++    CHECK151(old == ld_tex_lookup191(t, volume, bordered));
++    return old;
++}
++
++static void tex191(void)
++{
++    const int saved_fast = g_ld_tex_lookup191;
++    const u32 i = g.n_textures;
++    CHECK151(i + 2u <= MAX_TEXTURES && !g_tex_hash_linked[i] && !g_tex_hash_linked[i + 1u]);
++    const texcache_t saved[2] = { g.textures[i], g.textures[i + 1u] };
++    const u16 links[2] = { g_tex_hash_next[i], g_tex_hash_next[i + 1u] };
++    const texcache_t image = {
++        .location = 1, .offset = 0xfad00100u, .format = TEX_FMT_A8R8G8B8 | TEX_FMT_LINEAR,
++        .width = 32, .height = 32, .pitch = 128, .mipmaps = 1
++    };
++    rsx_dsp_texture t = {
++        .location = image.location, .offset = image.offset, .format = image.format,
++        .width = image.width, .height = image.height, .pitch = image.pitch, .mipmaps = image.mipmaps
++    };
++    g.n_textures += 2u;
++    g.textures[i] = image;
++    tex_hash_link(i);
++    CHECK151(tex_probe191(&t, 0, 0) == i + 1u);
++    t.pitch += 16u;
++    CHECK151(tex_probe191(&t, 0, 0) == 0u);
++    t.pitch = image.pitch;
++    CHECK151(tex_probe191(&t, 1, 0) == 0u);
++    CHECK151(tex_probe191(&t, 0, 1) == 0u);
++
++    /* Inserting a new chain head or recycling the winning slot must take
++     * effect even when the caller keeps probing the same descriptor. */
++    CHECK151(tex_probe191(&t, 0, 0) == i + 1u);
++    g.textures[i + 1u] = image;
++    tex_hash_link(i + 1u);
++    CHECK151(tex_probe191(&t, 0, 0) == i + 2u);
++    tex_hash_unlink(i + 1u);
++    g.textures[i + 1u].remap = 1u;
++    tex_hash_link(i + 1u);
++    CHECK151(tex_probe191(&t, 0, 0) == i + 1u);
++    t.remap = 1u;
++    CHECK151(tex_probe191(&t, 0, 0) == i + 2u);
++    tex_hash_unlink(i + 1u);
++    tex_hash_unlink(i);
++    CHECK151(tex_probe191(&t, 0, 0) == 0u);
++    g.textures[i] = saved[0];
++    g.textures[i + 1u] = saved[1];
++    g_tex_hash_next[i] = links[0];
++    g_tex_hash_next[i + 1u] = links[1];
++    g.n_textures = i;
++    g_ld_tex_lookup191 = saved_fast;
++    puts("TEX191 LOOKUP_DIFFS=0 STALE_NODES=0");
++}
+diff --git a/tests/test_warp_0191.h b/tests/test_warp_0191.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_warp_0191.h
+@@ -0,0 +1,109 @@
++/* Production decode and lookup, drawn via the standalone D3D12 fixture. */
++#if defined(__SSE4_1__)
++static void warp191(void)
++{
++    enum { W = 16, H190 = 2, LEN = 22272, STEP = 24576, IB = 33 };
++    u8 input[LEN], *indices;
++    float pixels[H190][W][4], reference[H190][W][4];
++    memset(input, 0x63, sizeof input);
++    init151(W,H190);
++    g_ld_vb_bytes = 8u << 20;
++    g_ld_ib_bytes = W * H190 * IB * 4u;
++    g.vb = upload151(g_ld_vb_bytes, &g.vb_mapped);
++    g.ib = upload151(g_ld_ib_bytes, &indices);
++    D3D12_ROOT_PARAMETER param = {0};
++    param.ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV;
++    param.Descriptor.ShaderRegister = 19;
++    ID3D12RootSignature* root = root151(&param, 1);
++    char shader[8192];
++    snprintf(shader, sizeof shader, "%s\nstruct O{float4 p:SV_Position;float4 c:COLOR;};"
++        "O main(uint i:SV_VertexID){O o;o.p=float4(i==2?3:-1,i==1?-3:1,0,1);o.c=vp_pull(0,0);return o;}",rsx_vertex_pull_hlsl);
++    ID3D12PipelineState* pipeline = pipeline151(root,shader,
++        "float4 main(float4 p:SV_Position,float4 c:COLOR):SV_Target{return c;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    LDL_SetPipelineState(pipeline);
++    LDL_SetGraphicsRootSignature(root);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    const u32 base = g.n_textures;
++    CHECK151(base+2 <= MAX_TEXTURES && !g_tex_hash_linked[base] && !g_tex_hash_linked[base+1]);
++    const texcache_t saved[2] = { g.textures[base], g.textures[base+1] };
++    const texcache_t image = {
++        .location = 1, .offset = 0xfad00100u, .format = TEX_FMT_A8R8G8B8 | TEX_FMT_LINEAR,
++        .width = 32, .height = 32, .pitch = 128, .mipmaps = 1
++    };
++    const rsx_dsp_texture t = {
++        .location = image.location, .offset = image.offset, .format = image.format,
++        .width = image.width, .height = image.height, .pitch = image.pitch, .mipmaps = image.mipmaps
++    };
++    g.n_textures += 2;
++    g.textures[base] = g.textures[base+1] = image;
++    tex_hash_link(base);
++    u32 raw[IB];
++    ld_vs_draw d={0};
++    d.bias=0u-5u; d.n_index=d.total=IB;
++    rsx_vertex_pull_plan plan={0};
++    const u32 meta = (u32)sizeof plan.attr;
++    plan.range_count=1; plan.bytes=meta+LEN+16u;
++    plan.attr[0]=(rsx_vertex_pull_attr){meta,16,2,4,{0}};
++    plan.ranges[0]=(rsx_vertex_pull_range){input,LEN,meta};
++    ld_vs_slab* slab = calloc(1,sizeof *slab);
++    CHECK151(slab);
++    for (LONG y=0;y<H190;++y) for (LONG x=0;x<W;++x) {
++        const u32 pos = (u32)(y*W+x), hole = (u32)x*16u+15u;
++        if (pos == 8u || pos == 24u) tex_hash_link(base+1);
++        if (pos == 16u) tex_hash_unlink(base+1);
++        const u32 node = ld_tex_lookup191(&t, 0, 0);
++        const u32 layer = node - base - 1u;
++        CHECK151(layer == ((pos >> 3) & 1u));
++        u8 ib[4*IB];
++        for (u32 i=0; i<IB; ++i) {
++            const u32 v = 5u + i%3u;
++            if (y) { const u32 be=__builtin_bswap32(v); memcpy(ib+i*4,&be,4); }
++            else { const u16 be=__builtin_bswap16((u16)v); memcpy(ib+i*2,&be,2); }
++        }
++        u32 min=UINT32_MAX, max=0, cut=0;
++        ld_vs_scan191(raw,0,ib,IB,y,UINT32_MAX,pos & 1u,ld_slab_bounds191(),&min,&max,&cut);
++        CHECK151(min==5 && max==7 && cut==0);
++        d.bias=0u-min;
++        memset(slab->conv, 0xff, sizeof slab->conv);
++        slab->conv[hole>>6] &= ~(1ull<<(hole&63u));
++        u32 next = 0;
++        while (next <= 255u && (slab->conv[next>>6] & (1ull<<(next&63u))))
++            next = ld_vs_next190(slab,next,255,ld_vs_prep190());
++        CHECK151(next==hole);
++        for (u32 q=0;q<4;++q) {
++            reference[y][x][q]=(float)(hole+1u+q+(u32)y*512u+((pos>>3)&1u)*1024u);
++            u32 b;
++            const float actual=(float)(hole+1u+q+(u32)y*512u+layer*1024u);
++            memcpy(&b,&actual,4);
++            b=__builtin_bswap32(b); memcpy(input+4*q,&b,4);
++        }
++        g.vb_used=pos*STEP; g.ib_used=pos*IB*4u;
++        if ((pos & 7u)==0) ld_upload_reset();
++        if (ld_pull_admit191(&plan)) {
++            u8 original[STEP];
++            rsx_vertex_pull_snapshot(&plan,original);
++            memcpy(g.vb_mapped+g.vb_used,original,plan.bytes);
++        } else CHECK151(ld_pull_snapshot_direct(&plan, IB, pipeline));
++        memset(input,0x6f,16);
++        ld_vs_emit_indices(&d,PRIM_TRIANGLES,(u32*)(indices+g.ib_used),raw);
++        const D3D12_INDEX_BUFFER_VIEW iv={va151(g.ib)+g.ib_used,IB*4u,DXGI_FORMAT_R32_UINT};
++        const D3D12_RECT rect={x,y,x+1,y+1};
++        LDL_RSSetScissorRects(1,&rect);
++        g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list,0,va151(g.vb)+g.vb_used);
++        LDL_IASetIndexBuffer(&iv);
++        LDL_DrawIndexedInstanced(IB,1,0,0,0);
++    }
++    pixels151(pixels);
++    CHECK151(!memcmp(pixels,reference,sizeof reference));
++    tex_hash_unlink(base+1); tex_hash_unlink(base);
++    g.textures[base] = saved[0]; g.textures[base+1] = saved[1]; g.n_textures = base;
++    free(slab);
++    DROP151(pipeline); DROP151(root); DROP151(g.ib); DROP151(g.vb);
++    finish151();
++    printf("WARP191 PULL=%d SLAB=%d LOOKUP=%d CASES=32 PIXEL_DIFFS=0\n",
++           g_ld_pull_stream191,ld_slab_bounds191(),g_ld_tex_lookup191);
++}
++#else
++static void warp191(void) { puts("WARP191 SKIP=SSE4_1"); }
++#endif

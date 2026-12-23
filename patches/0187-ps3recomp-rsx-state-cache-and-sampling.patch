@@ -1,0 +1,718 @@
+diff --git a/include/rsx_wave2.h b/include/rsx_wave2.h
+--- a/include/rsx_wave2.h
++++ b/include/rsx_wave2.h
+@@ -8,7 +8,7 @@
+  * copied immediately and must not contain guest pointers or mutable handles. */
+ enum {
+     W2_TRACE=1, W2_VSPU=2, W2_VERIFY=4, W2_HUB=8, W2_REUSE=16,
+-    W2_PREP=32, W2_GPU_VERIFY=64,
++    W2_PREP=32, W2_GPU_VERIFY=64, W2_SAMPLE4=128,
+     W2_VPLAN=0x20001, W2_TEX=0x20002, W2_PSO=0x20003
+ };
+ typedef uint32_t (*w2_compute)(const void*,uint32_t,void*,uint32_t);
+diff --git a/libs/video/rsx_dirty_0187.h b/libs/video/rsx_dirty_0187.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_dirty_0187.h
+@@ -0,0 +1,201 @@
++#ifndef RSX_DIRTY_0187_H
++#define RSX_DIRTY_0187_H
++
++/* Owner-local snapshots of decoder inputs and value-only outputs. Dirty
++ * generations alone cannot cover temporary and direct register writes. */
++enum { LD_187_VERTEX, LD_187_TEXTURE, LD_187_PSO, LD_187_STAGES };
++typedef struct {
++    u64 lookup, hit, miss, checked, bad, bypass;
++} ld_187_count;
++static _Thread_local struct {
++    ld_w2_vinput vertex_input;
++    rsx_vertex_fetch_plan vertex;
++    ld_w2_tinput texture_input;
++    ld_w2_toutput texture;
++    ld_draw_key key;
++    u32 tag, texture_valid;
++    unsigned vertex_valid, key_valid, disabled;
++    unsigned misses, bypass_left;
++    ld_187_count counts[LD_187_STAGES];
++} g_ld_187;
++/* Avoid shared lazy-init races and make a global zero an unconditional rollback.
++ * Explicit campaign switches override per-stage defaults only at first use. */
++#ifndef LD_187_DEFAULT_MASK
++#define LD_187_DEFAULT_MASK 1u
++#endif
++static _Thread_local int g_ld_187_mode = -1;
++static _Thread_local unsigned g_ld_187_mask = 7u;
++
++static inline int ld_187_sample_frame(u32 frame)
++{
++    return LD_SX_ON() || ((g_w2.flags & W2_TRACE) &&
++                          !(frame & ((g_w2.flags & W2_SAMPLE4) ? 3u : 15u)));
++}
++
++static inline int ld_187_mode(void)
++{
++    if (g_ld_187_mode < 0) {
++        const char* on = getenv("LD_STATE_CACHE_0187");
++        const char* verify = getenv("LD_STATE_VERIFY_0187");
++        const char* names[] = {"LD_VPLAN_CACHE_0187", "LD_TEX_CACHE_0187", "LD_PSO_CACHE_0187"};
++        const int shadow = verify && !strcmp(verify, "1");
++        unsigned mask = (shadow || (on && !strcmp(on, "1"))) ? 7u : LD_187_DEFAULT_MASK;
++        for (unsigned i = 0; i < LD_187_STAGES; ++i) {
++            const char* f = getenv(names[i]);
++            if (f && !strcmp(f, "0")) mask &= ~(1u << i);
++            if (f && !strcmp(f, "1")) mask |= 1u << i;
++        }
++        if (on && strcmp(on, "1")) mask = 0;
++        g_ld_187_mask = mask;
++        g_ld_187_mode = mask ? (shadow ? 2 : 1) : 0;
++    }
++    return g_ld_187_mode;
++}
++
++static inline int ld_187_stage(unsigned stage)
++{
++    const int mode = ld_187_mode();
++    if (!mode) return 0;
++    return ((g_ld_187_mask & ~g_ld_187.disabled) & (1u << stage)) ? mode : 0;
++}
++
++static inline void ld_187_lookup(unsigned stage, int hit)
++{
++    if (!(g_w2.flags & W2_TRACE)) return;
++    ld_187_count* count = &g_ld_187.counts[stage];
++    ++count->lookup;
++    if (hit) ++count->hit;
++    else ++count->miss;
++}
++
++static inline void ld_187_check(unsigned stage, int equal)
++{
++    if (!equal) {
++        g_ld_187.disabled |= 1u << stage;
++        fprintf(stderr, "[w3-cache-mismatch] stage=%u\n", stage);
++    }
++    if (g_w2.flags & W2_TRACE) {
++        ++g_ld_187.counts[stage].checked;
++        g_ld_187.counts[stage].bad += !equal;
++    }
++}
++
++static inline void ld_187_vertex(rsx_vertex_fetch_plan* out, const rsx_dispatch* state,
++                                 const rsx_vertex_layout_plan* layout,
++                                 rsx_vertex_guest_ptr_fn resolve, void* user)
++{
++    const int mode = ld_187_stage(LD_187_VERTEX);
++    if (!mode) {
++        rsx_vertex_fetch_plan_init(out, state, layout, resolve, user);
++        return;
++    }
++    /* Three different inputs in succession indicate a streaming draw. Limit
++     * snapshot traffic for the next 24 calls. A bypass is a fresh decode,
++     * never a hit. The next probe still compares the entire decoder input. */
++    if (mode == 1 && g_ld_187.bypass_left) {
++        --g_ld_187.bypass_left;
++        if (g_w2.flags & W2_TRACE) ++g_ld_187.counts[LD_187_VERTEX].bypass;
++        rsx_vertex_fetch_plan_init(out, state, layout, resolve, user);
++        return;
++    }
++    const int hit = g_ld_187.vertex_valid && ld_w2_vsame(&g_ld_187.vertex_input, state, layout);
++    ld_187_lookup(LD_187_VERTEX, hit);
++    if (hit && mode == 1) {
++        g_ld_187.misses = 0;
++        memcpy(out, &g_ld_187.vertex, sizeof *out);
++        out->guest_ptr = resolve;
++        out->guest_user = user;
++        return;
++    }
++
++    rsx_vertex_fetch_plan_init(out, state, layout, resolve, user);
++    if (hit) {
++        rsx_vertex_fetch_plan candidate;
++        memcpy(&candidate, &g_ld_187.vertex, sizeof candidate);
++        candidate.guest_ptr = resolve;
++        candidate.guest_user = user;
++        ld_187_check(LD_187_VERTEX, !memcmp(out, &candidate, sizeof *out));
++        return;
++    }
++    if (mode == 1 && ++g_ld_187.misses >= 3u) {
++        g_ld_187.misses = 0;
++        g_ld_187.bypass_left = 24;
++        return;
++    }
++    ld_w2_vfreeze(&g_ld_187.vertex_input, state, layout);
++    memcpy(&g_ld_187.vertex, out, sizeof *out);
++    g_ld_187.vertex.guest_ptr = NULL;
++    g_ld_187.vertex.guest_user = NULL;
++    g_ld_187.vertex_valid = 1;
++}
++
++static inline void ld_187_texture(const rsx_dispatch* state, u32 unit, rsx_dsp_texture* out)
++{
++    const int mode = ld_187_stage(LD_187_TEXTURE);
++    if (!mode || unit >= RSX_DSP_NUM_TEXTURES) {
++        rsx_dsp_get_texture(state, unit, out);
++        return;
++    }
++    const u32 mask = 1u << unit;
++    const int hit = (g_ld_187.texture_valid & mask) &&
++                    ld_w2_tsame(&g_ld_187.texture_input, state, unit);
++    ld_187_lookup(LD_187_TEXTURE, hit);
++    rsx_dsp_texture* saved = &g_ld_187.texture.unit[unit];
++    if (hit && mode == 1) {
++        memcpy(out, saved, sizeof *out);
++        return;
++    }
++
++    rsx_dsp_get_texture(state, unit, out);
++    if (hit) {
++        ld_187_check(LD_187_TEXTURE, !memcmp(out, saved, sizeof *out));
++        return;
++    }
++    memcpy(g_ld_187.texture_input.words[unit], state->regs + 0x1a00/4 + unit * 8,
++           sizeof g_ld_187.texture_input.words[unit]);
++    g_ld_187.texture_input.size[unit] = state->regs[0x1840/4 + unit];
++    memcpy(saved, out, sizeof *out);
++    g_ld_187.texture_valid |= mask;
++}
++
++static inline u32 ld_187_pso(const ld_draw_key* key)
++{
++    const int mode = ld_187_stage(LD_187_PSO);
++    if (!mode) return ld_draw_tag84(key);
++    /* Only the selector is memoized. The caller validates the full identity
++     * and still performs all shader, texture and resource validation. */
++    const ld_draw_key* prev = &g_ld_187.key;
++    const int hit = g_ld_187.key_valid &&
++                    prev->mode == key->mode && prev->prim == key->prim &&
++                    prev->layout == key->layout &&
++                    !memcmp(prev, key, 5u * sizeof(u32));
++    ld_187_lookup(LD_187_PSO, hit);
++    if (hit && mode == 1) return g_ld_187.tag;
++
++    const u32 tag = ld_draw_tag84(key);
++    if (hit) {
++        ld_187_check(LD_187_PSO, tag == g_ld_187.tag);
++        return tag;
++    }
++    g_ld_187.key = *key;
++    g_ld_187.tag = tag;
++    g_ld_187.key_valid = 1;
++    return tag;
++}
++
++static void ld_187_trace(u32 frame, int flush)
++{
++    if (!(g_w2.flags & W2_TRACE) || (!flush && frame % 120u) || !ld_187_mode()) return;
++    static const char* stages[] = { "vplan", "tex", "pso" };
++    for (unsigned i = 0; i < LD_187_STAGES; ++i) {
++        const ld_187_count c = g_ld_187.counts[i];
++        if (flush && !c.lookup && !c.bypass) continue;
++        fprintf(stderr, "[w3-cache] frame=%u stage=%s lookup=%llu hit=%llu miss=%llu checked=%llu bad=%llu bypass=%llu\n",
++                frame, stages[i], (unsigned long long)c.lookup, (unsigned long long)c.hit,
++                (unsigned long long)c.miss, (unsigned long long)c.checked,
++                (unsigned long long)c.bad, (unsigned long long)c.bypass);
++        g_ld_187.counts[i] = (ld_187_count){0};
++    }
++}
++
++#endif
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -16438,6 +16438,7 @@
+ }
+ 
+ #include "rsx_wave2_prep.h"
++#include "rsx_dirty_0187.h"
+ 
+ typedef struct {
+     uint64_t vertex, texture, pipeline;
+@@ -16460,6 +16461,10 @@
+                               rsx_vertex_guest_ptr_fn resolve, void* user)
+ {
+     ld_w2_draw* job = g_ld_w2_draw;
++    if (!job) {
++        ld_187_vertex(plan, state, layout, resolve, user);
++        return;
++    }
+     if (job && !(job->disabled & 1u)) {
+         if (job->vertex) {
+             job->vertex_ready = g_w2.take(job->vertex, &job->voutput,
+@@ -16496,6 +16501,10 @@
+ static void ld_w2_texture(u32 unit, rsx_dsp_texture* out)
+ {
+     ld_w2_draw* job = g_ld_w2_draw;
++    if (!job) {
++        ld_187_texture(&g.rsx, unit, out);
++        return;
++    }
+     if (job && !(job->disabled & 2u) && unit < 16u) {
+         if (job->texture) {
+             job->texture_ready = g_w2.take(job->texture, &job->toutput,
+@@ -16625,6 +16634,7 @@
+ static u32 ld_w2_pso_tag(const ld_draw_key* k)
+ {
+     ld_w2_draw* job = g_ld_w2_draw;
++    if (!job) return ld_187_pso(k);
+     if (job && !(job->disabled & 4u)) {
+         /* Keep the actual owner key as a prediction for the next draw.
+          * Adoption still checks the next draw's independently built key. */
+@@ -25127,7 +25137,7 @@
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
+-    const int sx_on = LD_SX_ON() || ((g_w2.flags & W2_TRACE) && !(g_ld_frames & 15u));
++    const int sx_on = ld_187_sample_frame(g_ld_frames);
+     u64 sx_t = sx_on ? __rdtsc() : 0u;
+     if (g_ld_movie_mode && !ld_movie_composite_ui_enabled()) return;
+     if (!dc.n_packets) { g_ld_stats.groups_empty++; return; }
+@@ -27009,7 +27019,8 @@
+     const u64 sx_d0 = LD_SX_ON() ? __rdtsc() : 0u;
+     if ((g_w2.flags & W2_PREP) && g_w2.issue && g_w2.take &&
+         ((g_w2.flags & (W2_TRACE | W2_GPU_VERIFY)) != (W2_TRACE | W2_GPU_VERIFY) ||
+-         ld_w2_probe(g_ld_w2_serial++, g_ld_frames))) {
++         (ld_w2_probe(g_ld_w2_serial++, g_ld_frames) &&
++          !((g_w2.flags & W2_SAMPLE4) && !(g_ld_frames & 3u))))) {
+         ld_w2_draw* previous = g_ld_w2_draw;
+         ld_w2_draw* job = &g_ld_w2_memo;
+         g_ld_w2_draw = previous ? NULL : job;
+@@ -29507,8 +29518,9 @@
+       g_ld_last_frame_draws = (u32)(g_ld_stats.packets_seen - packets_at_last_frame);
+       packets_at_last_frame = g_ld_stats.packets_seen; }
+     if (LD_SX_ON()) ld_sx_frame_end(g_ld_last_frame_draws);
++    ld_187_trace(g_ld_frames, 0);
+     if ((g_w2.flags & W2_TRACE) && g_w2.draw) {
+-        /* Keep X-Ray off by default. Sample one complete frame in sixteen.
++        /* Keep X-Ray off by default. Sample complete frames at the configured rate.
+          * The host converts TSC deltas using the same window's QPC span. */
+         static ld_sx_cnt prev;
+         const ld_sx_cnt now = g_ld_sx_cur;
+@@ -29517,7 +29529,7 @@
+                   ld_sx_sub0(now.tex_bind, prev.tex_bind),
+                   ld_sx_sub0(now.pso, prev.pso),
+                   ld_sx_sub0(now.vtx_copy, prev.vtx_copy),
+-                  LD_SX_ON() || !(g_ld_frames & 15u));
++                  ld_187_sample_frame(g_ld_frames));
+         prev = now;
+     }
+     if (ld_sb_on()) {      /* LD_SHOWROOM_BINDS: the frame's lines go out for the first 2 frames of each display buffer */
+@@ -30376,6 +30388,7 @@
+ 
+ void rsx_live_draw_shutdown(void)
+ {
++    ld_187_trace(g_ld_frames, 1);
+     ld_shds_stop();
+     InterlockedExchange(&g_ld_mc_stop, 1);
+     if (g_ld_mc_thread) {
+diff --git a/tests/test_dirty_0187.h b/tests/test_dirty_0187.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_dirty_0187.h
+@@ -0,0 +1,267 @@
++/* Standalone driver includes this after the draw implementation. */
++static const u8* resolver187(void* user, u32 location, u32 offset, u32 bytes)
++{
++    (void)location;
++    (void)offset;
++    (void)bytes;
++    return user;
++}
++
++static void plan187(const rsx_vertex_layout_plan* layout, rsx_vertex_guest_ptr_fn resolver,
++                    void* user)
++{
++    rsx_vertex_fetch_plan actual, expected;
++    rsx_vertex_fetch_plan_init(&expected, &g.rsx, layout, resolver, user);
++    ld_w2_vertex_plan(&actual, &g.rsx, layout, resolver, user);
++    CHECK151(!memcmp(&actual, &expected, sizeof actual));
++    actual.base_offset ^= 1u;
++    actual.attr[0].desc.offset ^= 1u;
++    actual.guest_user = NULL;
++    ld_w2_vertex_plan(&actual, &g.rsx, layout, resolver, user);
++    CHECK151(!memcmp(&actual, &expected, sizeof actual));
++}
++
++static void tex187(u32 unit)
++{
++    rsx_dsp_texture actual, expected;
++    rsx_dsp_get_texture(&g.rsx, unit, &expected);
++    ld_w2_texture(unit, &actual);
++    CHECK151(!memcmp(&actual, &expected, sizeof actual));
++    actual.offset ^= 1u;
++    ld_w2_texture(unit, &actual);
++    CHECK151(!memcmp(&actual, &expected, sizeof actual));
++}
++
++/* Compare value-only snapshots in all WARP PSO cases, including rollback. */
++static void prime187(const ld_draw_key* warm)
++{
++    g_ld_w2_draw = NULL;
++    g_w2.flags = W2_TRACE;
++    rsx_vertex_layout_plan layout;
++    rsx_vertex_layout_plan_init(&layout, 0x8009u);
++    plan187(&layout, resolver187, &layout);
++    for (u32 i = 0; i < RSX_DSP_NUM_TEXTURES; ++i) tex187(i);
++    const u32 expected = ld_draw_tag84(warm);
++    CHECK151(ld_w2_pso_tag(warm) == expected);
++    CHECK151(ld_w2_pso_tag(warm) == expected);
++}
++
++static void warp187(void)
++{
++    warp_pso85();
++    g_w2.flags = W2_TRACE;
++    for (unsigned i = 0; i < LD_187_STAGES; ++i) {
++        const ld_187_count c = g_ld_187.counts[i];
++        const int m = ld_187_stage(i);
++        CHECK151(!c.bad && c.hit + c.miss == c.lookup);
++        CHECK151(m ? (c.hit && c.miss) : !c.lookup);
++        CHECK151(c.checked == (m == 2 ? c.hit : 0u));
++    }
++    ld_187_trace(120, 1);
++    printf("WARP187 MODE=%d MASK=%u BAD=0\n", g_ld_187_mode, g_ld_187_mask);
++}
++
++static void dirty187(void)
++{
++    const int saved_mode = g_ld_187_mode;
++    const u32 saved_flags = g_w2.flags;
++    ld_w2_draw* saved_job = g_ld_w2_draw;
++    g_ld_w2_draw = NULL;
++    const int saved_sx = g_ld_sx_on;
++    for (unsigned k = 0; k < 4; ++k) {
++        g_w2.flags = k == 0 ? 0 : W2_TRACE | (k >= 2 ? W2_SAMPLE4 : 0u);
++        g_ld_sx_on = k == 3;
++        unsigned selected = 0;
++        for (unsigned f = 0; f < 64; ++f) selected += ld_187_sample_frame(f) != 0;
++        const unsigned expected[] = {0, 4, 16, 64};
++        CHECK151(selected == expected[k]);
++    }
++    g_ld_sx_on = saved_sx;
++    g_w2.flags = W2_TRACE;
++    rsx_vertex_layout_plan layout;
++    rsx_vertex_layout_plan_init(&layout, 0x8009);
++    const u32 vspans[][2] = {{0x1680,16}, {0x1740,16}, {0x1c00,64}, {0x1738,1}, {0x1fc0,1}};
++    for (int mode = 0; mode <= 2; ++mode) {
++        g_ld_187_mode = mode;
++        memset(&g_ld_187, 0, sizeof g_ld_187);
++        plan187(&layout, NULL, NULL);
++        plan187(&layout, resolver187, &layout);
++        for (unsigned i = 0; i < sizeof vspans / sizeof vspans[0]; ++i) {
++            for (u32 j = 0; j < vspans[i][1]; ++j) {
++                u32* word = &g.rsx.regs[vspans[i][0]/4 + j];
++                *word ^= 0x02050071u;
++                plan187(&layout, resolver187, &layout);
++                *word ^= 0x02050071u;
++                plan187(&layout, NULL, &g);
++            }
++        }
++        for (u32 i = 0; i < 4; ++i) {
++            g.rsx.seen[0x1c30/4 + i] ^= 1u;
++            plan187(&layout, NULL, NULL);
++            g.rsx.seen[0x1c30/4 + i] ^= 1u;
++            plan187(&layout, NULL, NULL);
++        }
++        rsx_vertex_layout_plan alternate;
++        rsx_vertex_layout_plan_init(&alternate, 0x0012);
++        plan187(&alternate, NULL, NULL);
++        for (u32 unit = 0; unit < RSX_DSP_NUM_TEXTURES; ++unit) {
++            tex187(unit);
++            for (u32 i = 0; i < 9; ++i) {
++                u32* word = i == 8 ? &g.rsx.regs[0x1840/4 + unit] :
++                                   &g.rsx.regs[0x1a00/4 + unit * 8 + i];
++                *word ^= 0x80108772u;
++                tex187(unit);
++                *word ^= 0x80108772u;
++                tex187(unit);
++            }
++        }
++        tex187(RSX_DSP_NUM_TEXTURES);
++        ld_draw_key key = {0};
++        CHECK151(ld_w2_pso_tag(&key) == ld_draw_tag84(&key));
++        u32* fields[] = {&key.upload, &key.cfg, &key.fp, &key.render, &key.surface,
++                         &key.layout, &key.mode, &key.prim};
++        for (unsigned i = 0; i < sizeof fields / sizeof fields[0]; ++i) {
++            *fields[i] = 0x31415u;
++            CHECK151(ld_w2_pso_tag(&key) == ld_draw_tag84(&key));
++            CHECK151(ld_w2_pso_tag(&key) == ld_draw_tag84(&key));
++        }
++        /* A tag hit must still miss the full-key memo identity. */
++        const u32 tag = ld_w2_pso_tag(&key);
++        const ld_draw_key previous = key;
++        key.mapping = 19;
++        CHECK151(ld_w2_pso_tag(&key) == tag);
++        CHECK151(!ld_key_equal(&previous, &key, sizeof key));
++        for (unsigned i = 0; i < LD_187_STAGES; ++i) {
++            const ld_187_count c = g_ld_187.counts[i];
++            CHECK151(!c.bad && c.lookup == c.hit + c.miss);
++            CHECK151(mode ? (c.hit && c.miss) : !c.lookup);
++            CHECK151(c.checked == (mode == 2 ? c.hit : 0u));
++        }
++        if (mode == 1) {
++            const u32 before = g.rsx.regs[0x1680/4];
++            for (unsigned i = 0; i < 200; ++i) {
++                g.rsx.regs[0x1680/4] = before + i;
++                rsx_vertex_fetch_plan actual, expected;
++                rsx_vertex_fetch_plan_init(&expected, &g.rsx, &layout, NULL, &g);
++                ld_w2_vertex_plan(&actual, &g.rsx, &layout, NULL, &g);
++                CHECK151(!memcmp(&actual, &expected, sizeof actual));
++            }
++            CHECK151(g_ld_187.counts[0].bypass >= 168u);
++            g.rsx.regs[0x1680/4] = before;
++            const u64 hits = g_ld_187.counts[0].hit;
++            for (unsigned i = 0; i < 32; ++i) plan187(&layout, NULL, NULL);
++            CHECK151(g_ld_187.counts[0].hit > hits);
++        }
++        if (mode == 2) {
++            g_ld_187.vertex.base_offset ^= 1u;
++            g_ld_187.texture.unit[3].offset ^= 1u;
++            g_ld_187.tag ^= 1u;
++            plan187(&alternate, NULL, NULL);
++            tex187(3);
++            CHECK151(ld_w2_pso_tag(&key) == ld_draw_tag84(&key));
++            CHECK151(g_ld_187.disabled == 7u && g_ld_187.counts[0].bad == 1u &&
++                     g_ld_187.counts[1].bad == 1u && g_ld_187.counts[2].bad == 1u);
++        }
++    }
++    memset(&g_ld_187, 0, sizeof g_ld_187);
++    g_w2.flags = saved_flags;
++    g_ld_w2_draw = saved_job;
++    g_ld_187_mode = saved_mode;
++    puts("DIRTY187 MODES=3 EQUALITY=PASS STALE=PASS ROLLBACK=PASS");
++}
++
++#if defined(WAVE2_COUPLED_FIXTURE) || defined(DIRTY187_COUPLED_FIXTURE)
++extern void fixture86_begin(void);
++extern u64 fixture86_cpu(u32 frame, int enabled);
++extern void fixture86_end(void);
++
++static u64 draw187(u32 count, u32 frame)
++{
++    rsx_vertex_layout_plan layout;
++    rsx_vertex_layout_plan_init(&layout, 0x3fff);
++    ld_draw_key key = {0};
++    key.layout = layout.mask;
++    key.mode = 1;
++    u64 hash = frame + 1u;
++    for (u32 i = 0; i < count; ++i) {
++        const u32 unit = i & 15u;
++        /* 25% consecutive changes, 75% runs of 32 equal states. */
++        const u32 period = (i < count / 4u ? (0x10000u + i) : (i >> 5)) + frame;
++        g.rsx.regs[0x1680/4] = period * 16u;
++        g.rsx.regs[0x1a00/4] = (period >> 1) * 64u;
++        key.fp = period >> 2;
++        rsx_vertex_fetch_plan plan;
++        rsx_dsp_texture texture;
++        ld_w2_vertex_plan(&plan, &g.rsx, &layout, NULL, NULL);
++        ld_w2_texture(unit, &texture);
++        const u32 tag = ld_w2_pso_tag(&key);
++        hash = hash * 1099511628211ull + (tag ^ plan.attr[0].desc.offset ^ texture.offset);
++    }
++    return hash;
++}
++
++static void bench187(void)
++{
++    fixture86_begin();
++    (void)ld_187_mode();
++    printf("COUPLED187 MASK=%u\n", g_ld_187_mask);
++    const int saved_mode = g_ld_187_mode;
++    const u32 saved_flags = g_w2.flags;
++    ld_w2_draw* saved_job = g_ld_w2_draw;
++    g_ld_w2_draw = NULL;
++    g_w2.flags |= W2_TRACE;
++    LARGE_INTEGER hz;
++    CHECK151(QueryPerformanceFrequency(&hz));
++    const ULONGLONG deadline = GetTickCount64() + 44000u;
++    int complete = 1;
++    for (unsigned pair = 0; pair < 4 && complete; ++pair) {
++        u64 reference[120];
++        for (unsigned side = 0; side < 2 && complete; ++side) {
++            const int enabled = (int)((side + pair) & 1u);
++            g_ld_187_mode = enabled;
++            memset(&g_ld_187, 0, sizeof g_ld_187);
++            u64 total = 0;
++            for (u32 f = 0; f < 120; ++f) {
++                if (GetTickCount64() >= deadline) {
++                    complete = 0;
++                    break;
++                }
++                const u32 levels[] = {6000, 10000, 12000, 15000};
++                const u32 n = levels[f & 3u];
++                LARGE_INTEGER begin, end;
++                ULONG64 ca, cb;
++                QueryPerformanceCounter(&begin);
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &ca));
++                const u64 draw = draw187(n, f);
++                const u64 cpu = fixture86_cpu(f, enabled);
++                CHECK151(QueryThreadCycleTime(GetCurrentThread(), &cb));
++                QueryPerformanceCounter(&end);
++                if (!side) reference[f] = draw + cpu;
++                else CHECK151(reference[f] == draw + cpu);
++                total += n;
++                printf("PAIR=%u ARM=%c F=%u D=%u C=%llu MS=%.7f HASH=%llx\n",
++                       pair, 'A' + enabled, f, n, cb - ca,
++                       1000.0 * (end.QuadPart - begin.QuadPart) / hz.QuadPart,
++                       (unsigned long long)(draw + cpu));
++            }
++            for (unsigned stage = 0; stage < LD_187_STAGES; ++stage) {
++                const ld_187_count c = g_ld_187.counts[stage];
++                const int active = enabled && (g_ld_187_mask & (1u << stage));
++                CHECK151(!c.bad && c.lookup + c.bypass == (active ? total : 0u) &&
++                         c.hit + c.miss == c.lookup);
++                printf("WORK187 PAIR=%u ARM=%c STAGE=%u CALLS=%llu DECODE=%llu HIT=%llu BYPASS=%llu\n",
++                       pair, 'A' + enabled, stage, (unsigned long long)total,
++                       (unsigned long long)(active ? c.miss + c.bypass : total),
++                       (unsigned long long)c.hit, (unsigned long long)c.bypass);
++            }
++        }
++    }
++    memset(&g_ld_187, 0, sizeof g_ld_187);
++    g_w2.flags = saved_flags;
++    g_ld_w2_draw = saved_job;
++    g_ld_187_mode = saved_mode;
++    fixture86_end();
++    CHECK151(complete);
++    puts("COUPLED187 PAIRS=4 FRAMES=120 CHECKSUM_DIFFS=0");
++}
++#endif
+diff --git a/tests/test_rsx_0187_screen.h b/tests/test_rsx_0187_screen.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0187_screen.h
+@@ -0,0 +1,135 @@
++#ifndef TEST_RSX_0187_SCREEN_H
++#define TEST_RSX_0187_SCREEN_H
++
++/* The first arm calls the original decoder and the second calls the production
++ * wrapper. State generation and observable checksum work are shared. */
++static u64 screen_work187(unsigned stage, u32 period, u32 count, int cached, int verify)
++{
++    rsx_vertex_layout_plan layouts[2];
++    rsx_vertex_layout_plan_init(&layouts[0], 0x8039u);
++    rsx_vertex_layout_plan_init(&layouts[1], 0x134bu);
++    ld_draw_key key = {0};
++    key.upload = 1u;
++    key.cfg = 17u;
++    key.render = 3u;
++    key.surface = 4u;
++    u64 hash = 0;
++    for (u32 i = 0; i < count; ++i) {
++        const u32 state = i / period;
++        u32 value;
++        switch (stage) {
++        case LD_187_VERTEX: {
++            const rsx_vertex_layout_plan* layout = &layouts[(state >> 3) & 1u];
++            g.rsx.regs[0x1680/4] = state * 16u;
++            g.rsx.regs[0x1740/4] = 0x00012042u + ((state & 7u) << 8);
++            g.rsx.regs[0x1c30/4] = state & 1u ? 0x3f800000u : 0u;
++            rsx_vertex_fetch_plan plan;
++            if (cached) ld_w2_vertex_plan(&plan, &g.rsx, layout, resolver187, layouts);
++            else rsx_vertex_fetch_plan_init(&plan, &g.rsx, layout, resolver187, layouts);
++            if (verify) {
++                rsx_vertex_fetch_plan original;
++                rsx_vertex_fetch_plan_init(&original, &g.rsx, layout, resolver187, layouts);
++                CHECK151(!memcmp(&plan, &original, sizeof plan));
++            }
++            value = plan.attr[0].desc.offset ^ plan.attr[0].stride ^ plan.layout.mask;
++            break;
++        }
++        case LD_187_TEXTURE: {
++            const u32 unit = state & 15u;
++            const u32 base = 0x1a00/4 + unit * 8u;
++            g.rsx.regs[base] = state * 64u;
++            g.rsx.regs[base + 1] = (state & 1u) ? 0x00018522u : 0x00038722u;
++            g.rsx.regs[base + 6] = 0x01000100u + ((state & 7u) << 16);
++            g.rsx.regs[0x1840/4 + unit] = 0x00100400u | (state & 63u);
++            rsx_dsp_texture desc;
++            if (cached) ld_w2_texture(unit, &desc);
++            else rsx_dsp_get_texture(&g.rsx, unit, &desc);
++            if (verify) {
++                rsx_dsp_texture original;
++                rsx_dsp_get_texture(&g.rsx, unit, &original);
++                CHECK151(!memcmp(&desc, &original, sizeof desc));
++            }
++            value = desc.offset ^ desc.format ^ desc.width ^ desc.pitch;
++            break;
++        }
++        default:
++            key.fp = state * 16u;
++            key.layout = layouts[(state >> 3) & 1u].mask;
++            key.mode = 1u | ((state & 3u) << 1);
++            key.prim = 5u + (state & 3u);
++            value = cached ? ld_w2_pso_tag(&key) : ld_draw_tag84(&key);
++            if (verify) CHECK151(value == ld_draw_tag84(&key));
++            break;
++        }
++        hash = hash * 1099511628211ull + value;
++    }
++    return hash;
++}
++
++static void screen187(void)
++{
++    enum { samples = 100000 };
++    const int saved_mode = g_ld_187_mode;
++    const unsigned saved_mask = g_ld_187_mask;
++    const u32 saved_flags = g_w2.flags;
++    ld_w2_draw* saved_job = g_ld_w2_draw;
++    u32 tex_words[16][8], sizes[16];
++    memcpy(tex_words, g.rsx.regs + 0x1a00/4, sizeof tex_words);
++    memcpy(sizes, g.rsx.regs + 0x1840/4, sizeof sizes);
++    const u32 prior_offset = g.rsx.regs[0x1680/4];
++    const u32 prior_format = g.rsx.regs[0x1740/4];
++    const u32 prior_color = g.rsx.regs[0x1c30/4];
++    g_w2.flags = 0;
++    g_ld_w2_draw = NULL;
++    const ULONGLONG deadline = GetTickCount64() + 19500u;
++    const HANDLE thread = GetCurrentThread();
++    const u32 periods[] = {32, 1};
++    int complete = 1;
++    for (unsigned stage = 0; stage < LD_187_STAGES && complete; ++stage) {
++        g_ld_187_mask = 1u << stage;
++        for (unsigned cadence = 0; cadence < sizeof periods / sizeof periods[0] && complete; ++cadence) {
++            const u32 period = periods[cadence];
++            g_ld_187_mode = 1;
++            memset(&g_ld_187, 0, sizeof g_ld_187);
++            screen_work187(stage, period, 1024, 1, 1);
++            for (unsigned pair = 0; pair < 4 && complete; ++pair) {
++                ULONG64 cycles[2];
++                u64 digest[2];
++                for (unsigned side = 0; side < 2; ++side) {
++                    if (GetTickCount64() >= deadline) {
++                        complete = 0;
++                        break;
++                    }
++                    const int arm = (int)((pair + side) & 1u);
++                    g_ld_187_mode = arm;
++                    memset(&g_ld_187, 0, sizeof g_ld_187);
++                    screen_work187(stage, period, 1024, arm, 0);
++                    ULONG64 begin, end;
++                    CHECK151(QueryThreadCycleTime(thread, &begin));
++                    digest[arm] = screen_work187(stage, period, samples, arm, 0);
++                    CHECK151(QueryThreadCycleTime(thread, &end));
++                    cycles[arm] = end - begin;
++                }
++                if (complete) {
++                    CHECK151(digest[0] == digest[1]);
++                    printf("SCREEN187 STAGE=%u PERIOD=%u PAIR=%u N=%u A=%llu B=%llu HASH=%llx\n",
++                           stage, period, pair, (unsigned)samples, cycles[0], cycles[1],
++                           (unsigned long long)digest[0]);
++                }
++            }
++        }
++    }
++    g.rsx.regs[0x1680/4] = prior_offset;
++    g.rsx.regs[0x1740/4] = prior_format;
++    g.rsx.regs[0x1c30/4] = prior_color;
++    memcpy(g.rsx.regs + 0x1a00/4, tex_words, sizeof tex_words);
++    memcpy(g.rsx.regs + 0x1840/4, sizes, sizeof sizes);
++    g_ld_187_mode = saved_mode;
++    g_ld_187_mask = saved_mask;
++    memset(&g_ld_187, 0, sizeof g_ld_187);
++    g_w2.flags = saved_flags;
++    g_ld_w2_draw = saved_job;
++    CHECK151(complete && GetTickCount64() < deadline + 500u);
++}
++
++#endif

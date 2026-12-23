@@ -1,0 +1,1280 @@
+diff --git a/tests/rsx_ib_0178.h b/tests/rsx_ib_0178.h
+new file mode 100644
+--- /dev/null
++++ b/tests/rsx_ib_0178.h
+@@ -0,0 +1,243 @@
++/* Draw-owner index cache. Keep exact ranges and translated addresses.
++ * A slot never owns its allocation: each bank lives through its last fence.
++ * Cache publication follows a second, clean physical WriteWatch epoch. */
++#define LD_IB78 1
++enum { IB78_SLOTS = 8192, IB78_RANGES = 4, IB78_BYTES = 4 << 20 };
++typedef struct {
++    u32 location, offset, wide, prim, restart, token, ranges, map;
++    batch_t batch[IB78_RANGES];
++} ib78_key;
++typedef struct {
++    ib78_key key;
++    const u8* address[IB78_RANGES];
++    u32 samples[IB78_RANGES];
++    u32 gen, epoch, frame, retry, low, high, bank, serial, offset, bias, stride;
++} ib78_slot;
++typedef struct {
++    ID3D12Resource* res;
++    u8* ptr;
++    u64 va, fence;
++    u32 serial, used;
++} ib78_bank;
++static struct {
++    ib78_slot slot[IB78_SLOTS], *active;
++    ib78_bank bank[2];
++    struct { u32 epoch; u64 dirty; } pages[LD_WW_SUB_COUNT];
++    u32 which, stamp, ep, map, ready, hit, hits, stores, dirty, decoded, faults;
++} ib78;
++static int ib78_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* p = getenv("LD_IDX_SLAB");
++        on = !(p && *p == '0');
++    }
++    return on;
++}
++static void ib78_close(void)
++{
++    for (u32 i = 0; i < 2; ++i) {
++        ib78_bank* a = &ib78.bank[i];
++        if (a->res) {
++            a->res->lpVtbl->Unmap(a->res, 0, NULL);
++            a->res->lpVtbl->Release(a->res);
++        }
++    }
++    memset(&ib78, 0, sizeof ib78);
++}
++static int ib78_reserve(u32 bytes)
++{
++    if (bytes > IB78_BYTES || ib78.faults) return 0;
++    ib78_bank* a = &ib78.bank[ib78.which];
++    if (a->used > IB78_BYTES - bytes) {
++        a = &ib78.bank[ib78.which ^ 1u];
++        if (a->fence && (!g.fence || g.fence->lpVtbl->GetCompletedValue(g.fence) < a->fence)) return 0;
++        if (a->serial == UINT32_MAX) return 0;
++        ib78.which ^= 1u;
++        a->used = 0;
++        ++a->serial;
++    }
++    if (a->ptr) return 1;
++    D3D12_HEAP_PROPERTIES hp = {0};
++    hp.Type = D3D12_HEAP_TYPE_UPLOAD;
++    D3D12_RESOURCE_DESC desc = {0};
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    desc.Width = IB78_BYTES;
++    desc.Height = desc.DepthOrArraySize = desc.MipLevels = 1;
++    desc.SampleDesc.Count = 1;
++    desc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    D3D12_RANGE none = {0,0};
++    ID3D12Resource* res = NULL;
++    void* ptr = NULL;
++    if (!g.dev || FAILED(g.dev->lpVtbl->CreateCommittedResource(g.dev,&hp,D3D12_HEAP_FLAG_NONE,
++            &desc,D3D12_RESOURCE_STATE_GENERIC_READ,NULL,&IID_ID3D12Resource,(void**)&res)) ||
++        !res || FAILED(res->lpVtbl->Map(res,0,&none,&ptr)) || !ptr) {
++        if (res) res->lpVtbl->Release(res);
++        ++ib78.faults;
++        return 0;
++    }
++    a->res = res;
++    a->ptr = (u8*)ptr;
++    a->va = res->lpVtbl->GetGPUVirtualAddress(res);
++    a->serial = 1;
++    return 1;
++}
++/* Probe neighbouring pages without clearing any of their bits. Only a
++ * demanded and admitted source may re-arm its own page. Otherwise even
++ * one partial final tile can induce faults in an adjacent dynamic ring. */
++static int ib78_pages(const ld_vc_range* r, u32 count, u32 ep, int initial)
++{
++    for (u32 i=0;i<count;++i) {
++        const uintptr_t off=(uintptr_t)r[i].p-(uintptr_t)vm_base;
++        const u32 end=(u32)((off+r[i].n+4095u)>>12);
++        for (u32 pg=(u32)(off>>12);pg<end;) {
++            const u32 sb=pg>>6, base=sb<<6;
++            const u32 hi=end<base+64u?end:base+64u;
++            const u64 mask=(UINT64_MAX<<(pg-base)) & (UINT64_MAX>>(base+64u-hi));
++            if (ib78.pages[sb].epoch!=ep) {
++                if (atomic_load_explicit(&g_ww_physical[sb],memory_order_acquire)==ep) {
++                    ib78.pages[sb].dirty=0;
++                } else {
++                    PVOID addrs[64];
++                    ULONG_PTR n=64;
++                    DWORD gran=0;
++                    ++g_ww_sys; g_ww_pages_asked+=64;
++                    if (GetWriteWatch(0,vm_base+((size_t)base<<12),262144,addrs,&n,&gran) ||
++                        gran!=4096u) return 0;
++                    u64 mask_dirty=0;
++                    for (ULONG_PTR j=0;j<n;++j) {
++                        const u32 bit=(u32)(((uintptr_t)addrs[j]-(uintptr_t)vm_base)>>12)-base;
++                        if (bit>=64u) return 0;
++                        mask_dirty|=1ull<<bit;
++                    }
++                    ib78.pages[sb].dirty=mask_dirty;
++                }
++                ib78.pages[sb].epoch=ep;
++            }
++            const int dirty=(ib78.pages[sb].dirty & mask)!=0;
++            if (dirty && !initial) return 0;
++            if (initial) {
++                ld_ww_begin();
++                ld_ww_watch_span(pg,hi);
++                int found=0;
++                unsigned long long written=0;
++                PVOID reset[64];
++                const int ok=!dirty || ld_ww_scan_run(pg,hi,&found,&written,reset);
++                ld_ww_end();
++                if (!ok) return 0;
++                ib78.pages[sb].dirty &= ~mask;
++            }
++            pg=hi;
++        }
++    }
++    return 1;
++}
++/* Never validate an index against a texture's once-per-frame shortcut.
++ * A page not registered with the explicit writer must first be watched.
++ * Keep the stamp from BEFORE decoding, never the generation at upload. */
++static int ib78_probe(const rsx_dsp_index_array* ia, u32 prim, u32 restart, u32 value,
++                      u32 total, u32* low, u32* high)
++{
++    ib78.active = NULL;
++    ib78.ready = ib78.hit = 0;
++    if ((!g.dev && !ib78.bank[0].ptr) || !dc.n_idx || dc.n_idx > IB78_RANGES || total < 96u || total > 262144u ||
++        !ib78_on() || !ld_ww_enabled() || !ld_ww_batch_on() || g_ww_fails || g_ww_misses) return 0;
++    const u32 ep = __atomic_load_n(&g_gcm_ww_epoch,__ATOMIC_ACQUIRE) + 1u;
++    if (!ep) return 0;
++    const u32 bytes = ia->is_u32 ? 4u : 2u;
++    const u32 ix = (ia->offset / 2u + dc.idx[0].first) * 2654435761u ^ (prim * 0x9e370001u);
++    ib78_slot* s = &ib78.slot[ix >> 19];
++    const u32 frame = g_ld_frames;
++    const u32 map = cellGcm_iomap_generation();
++    ib78_key* k = &s->key;
++    if (k->offset != ia->offset || k->location != ia->location || k->wide != (u32)ia->is_u32 ||
++        k->prim != prim || k->restart != restart || k->token != value || k->ranges != dc.n_idx ||
++        memcmp(k->batch,dc.idx,sizeof(batch_t)*dc.n_idx)) {
++        if (s->serial && frame - s->frame < 3u) return 0;
++        k->offset = ia->offset; k->location = ia->location; k->wide = (u32)ia->is_u32;
++        k->prim = prim; k->restart = restart; k->token = value; k->map = map; k->ranges = dc.n_idx;
++        memcpy(k->batch,dc.idx,sizeof(batch_t)*dc.n_idx);
++        for (u32 i=0;i<dc.n_idx;++i) {
++            const u64 pos = ia->offset + (u64)bytes*dc.idx[i].first;
++            const u8* p = dc.idx[i].count>=2u && pos+4u<=0x100000000ull ?
++                guest_ptr(ia->location,(u32)pos,4) : NULL;
++            if (!p) { k->ranges=0; return 0; }
++            memcpy(&s->samples[i],p,4);
++        }
++        s->frame = frame; s->retry = frame+1u;
++        s->serial = s->gen = 0;
++        return 0;
++    }
++    if (!s->serial && (int32_t)(frame-s->retry) < 0) return 0;
++    ld_vc_range src[IB78_RANGES];
++    for (u32 i = 0; i < dc.n_idx; ++i) {
++        const u64 pos = ia->offset + (u64)bytes*dc.idx[i].first;
++        const u32 n = dc.idx[i].count*bytes;
++        if (!n || pos+n > 0x100000000ull) return 0;
++        const u8* p = guest_ptr(ia->location,(u32)pos,n);
++        const uintptr_t off = (uintptr_t)p - (uintptr_t)vm_base;
++        if (!p || off > UINT32_MAX || n-1u > UINT32_MAX-off) return 0;
++        if (s->gen && p != s->address[i]) s->gen = s->serial = 0;
++        s->address[i] = p; src[i].p = p; src[i].n = n;
++        /* A differing prefix is sufficient to reject a rotating producer.
++         * Equality never certifies a hit, even for identical content. */
++        if (!s->gen) {
++            u32 sample; memcpy(&sample,p,4);
++            if (sample != s->samples[i]) {
++                s->samples[i]=sample; s->retry=frame+13u;
++                return 0;
++            }
++
++        }
++    }
++    if (!ib78_pages(src,dc.n_idx,ep,!s->gen)) {
++        s->serial = s->gen = 0; s->retry=frame+13u;
++        ++ib78.dirty;
++        return 0;
++    }
++    const u64 seq = __atomic_load_n(&g_ww_seq,__ATOMIC_ACQUIRE);
++    const u32 stamp = g_ww_gen;
++    if ((seq & 1u) || !stamp || map != cellGcm_iomap_generation()) return 0;
++    int clean = s->gen && stamp >= s->gen;
++    for (u32 i = 0; clean && i < dc.n_idx; ++i)
++        clean = ld_ww_clean_since(src[i].p,src[i].n,s->gen);
++    if (seq != __atomic_load_n(&g_ww_seq,__ATOMIC_ACQUIRE) ||
++        ep != __atomic_load_n(&g_gcm_ww_epoch,__ATOMIC_ACQUIRE)+1u) return 0;
++    s->frame = frame; k->map = map;
++    if (!clean) {
++        if (s->gen) ++ib78.dirty;
++        s->retry = frame + (s->gen ? 12u : 1u);
++        s->gen = stamp; s->epoch = ep; s->serial = 0;
++        return 0;
++    }
++    if (!s->serial && ep == s->epoch) return 0;
++    ib78.active = s;
++    ib78.stamp = stamp; ib78.ep = ep; ib78.map = map;
++    if (!s->serial || s->serial != ib78.bank[s->bank].serial) {
++        ib78.ready = 1;
++        return 0;
++    }
++    *low = s->low; *high = s->high;
++    ib78.hit = 1;
++    return 1;
++}
++/* Recover raw only on a late path change (density check, slab grow or
++ * fallback to a different vertex base). Do not read WC memory. */
++static void ib78_restore(void)
++{
++    if (!ib78.hit) return;
++    const ib78_slot* s = ib78.active;
++    u32 w = 0;
++    for (u32 i = 0; i < s->key.ranges; ++i) {
++        const u8* p = s->address[i];
++        for (u32 j = 0; j < s->key.batch[i].count; ++j) {
++            if (s->key.wide) {
++                u32 v; memcpy(&v,p+j*4u,4); g_vs_raw[w++] = __builtin_bswap32(v);
++            } else {
++                u16 v; memcpy(&v,p+j*2u,2); g_vs_raw[w++] = __builtin_bswap16(v);
++            }
++        }
++    }
++    ib78.hit = 0;
++    ++ib78.decoded;
++}
+diff --git a/tests/rsx_ib_view_0178.h b/tests/rsx_ib_view_0178.h
+new file mode 100644
+--- /dev/null
++++ b/tests/rsx_ib_view_0178.h
+@@ -0,0 +1,43 @@
++/* The vertex slab may have a different origin from the direct path.
++ * Compare the actual bias (base - slab.lo or -rmin) at binding time.
++ * Preserve SV_VertexID and bypass on every origin transition. */
++static int ib78_view(const ld_vs_draw* d, u32 prim, D3D12_INDEX_BUFFER_VIEW* view)
++{
++    ib78_slot* s = ib78.active;
++    if (!s || (!ib78.hit && !ib78.ready)) return 0;
++    if (ib78.hit && s->bias != d->bias) {
++        ib78_restore();
++        s->serial = 0;
++        return 0;
++    }
++    if (!ib78.hit) {
++        if (!ib78.ready || ib78.stamp > g_ww_gen || g_ww_fails || g_ww_misses ||
++            ib78.ep != __atomic_load_n(&g_gcm_ww_epoch,__ATOMIC_ACQUIRE)+1u ||
++            ib78.map != cellGcm_iomap_generation()) return 0;
++        const u32 base = rsx_dsp_vertex_data_base_index(&g.rsx);
++        const u32 low = d->vmin-base, high = low+d->span-1u;
++        const u32 width = high+d->bias < 65535u ? 2u : 4u;
++        const u32 size = d->n_index*width;
++        if (!ib78_reserve((size+3u)&~3u)) return 0;
++        ib78_bank* a = &ib78.bank[ib78.which];
++        u8* dst = a->ptr+a->used;
++        if (width == 4u) ld_vs_emit_indices(d,prim,(u32*)dst,g_vs_raw);
++        else {
++            static u32 scratch[3u*262144u];
++            ld_vs_emit_indices(d,prim,scratch,g_vs_raw);
++            for (u32 j = 0; j < d->n_index; ++j) ((u16*)dst)[j] = (u16)scratch[j];
++        }
++        s->serial = a->serial; s->bank = ib78.which;
++        s->stride = width; s->offset = a->used; s->bias = d->bias;
++        s->low = low; s->high = high; s->gen = ib78.stamp;
++        a->used += (size+3u)&~3u;
++        ++ib78.stores;
++        ib78.ready = 0;
++    } else ++ib78.hits;
++    ib78_bank* a = &ib78.bank[s->bank];
++    a->fence = g.fence_value+1u;
++    view->BufferLocation = a->va+s->offset;
++    view->SizeInBytes = d->n_index*s->stride;
++    view->Format = s->stride == 2u ? DXGI_FORMAT_R16_UINT : DXGI_FORMAT_R32_UINT;
++    return 1;
++}
+diff --git a/tests/rsx_trials_0178.py b/tests/rsx_trials_0178.py
+new file mode 100644
+--- /dev/null
++++ b/tests/rsx_trials_0178.py
+@@ -0,0 +1,235 @@
++"""Rejected renderer experiments. Only run_0178 uses these transforms.
++The input must be the exact engine revision. The caller writes the result
++inside an isolated test build directory. Never patch installed sources.
++A: resident index views. B: WriteWatch probes and notification costs.
++P: physical certificate only. C: bounded clean texture reuse with an
++epoch guard. D: contiguous pull ranges and short padding.
++"""
++
++
++def sub(x,a,b):
++    if x.count(a) != 1:
++        raise ValueError('0177 source anchor missing or ambiguous: ' + a[:64])
++    return x.replace(a,b)
++
++
++def addA(x):
++    x=sub(x,'static int ld_vs_direct_count(u32 total, u32 rmin, u32 span)\n{','#include "rsx_ib_0178.h"\n\nstatic int ld_vs_direct_count(u32 total, u32 rmin, u32 span)\n{\n    ib78_restore();')
++    x=sub(x,'static int ld_vs_deferred_count(u32 total, u32 rmin, u32 span)\n{','static int ld_vs_deferred_count(u32 total, u32 rmin, u32 span)\n{\n    ib78_restore();')
++    x=sub(x,'    g_vs_why = !dc.n_idx','    ib78.active = NULL;\n    ib78.hit = ib78.ready = 0;\n    g_vs_why = !dc.n_idx')
++    x=sub(x,'    u32* const raw = g_vs_raw;\n    for (u32 b = 0; b < dc.n_idx; b++) {','    u32* const raw = g_vs_raw;\n    const int resident78 = ib78_probe(&ia,prim,(u32)restart_on,restart_value,total,&rmin,&rmax);\n    if (!resident78) for (u32 b = 0; b < dc.n_idx; b++) {')
++    x=sub(x,'static void ld_vs_write_indices(const ld_vs_draw* d, u32 prim, u32* out)\n{','#include "rsx_ib_view_0178.h"\n\nstatic void ld_vs_write_indices(const ld_vs_draw* d, u32 prim, u32* out)\n{\n    ib78_restore();')
++    x=sub(x,'    const u64 draw_ib_bytes = indexed ? (u64)n_tri * sizeof(u32) : 0;', '''    D3D12_INDEX_BUFFER_VIEW resident_view78 = {0};
++    const int resident_ib78 = indexed && vs_on && !array_pull && dc.n_idx &&
++        ib78_view(&vs,prim,&resident_view78);
++    const u64 draw_ib_bytes = indexed && !resident_ib78 ? (u64)n_tri * sizeof(u32) : 0;''')
++    x=sub(x,'    if (indexed) {\n        u32* ib = (u32*)((u8*)g.ib_mapped','    if (indexed && !resident_ib78) {\n        u32* ib = (u32*)((u8*)g.ib_mapped')
++    x=sub(x,'        ibv.Format = DXGI_FORMAT_R32_UINT;\n        if (fused)','        ibv.Format = DXGI_FORMAT_R32_UINT;\n        if (resident_ib78) ibv = resident_view78;\n        if (fused)')
++    x=sub(x,'    ld_flush(LD_FLUSH_SHUTDOWN);','    ld_flush(LD_FLUSH_SHUTDOWN);\n    ib78_close();')
++    return x
++
++
++
++def addP(x):
++    x=sub(x,'static void ld_note_bytes(u32 ea, u32 bytes)', '''static int ld_ww78(void)
++{
++    static _Atomic int enabled = -1;
++    int v = atomic_load_explicit(&enabled,memory_order_relaxed);
++    if (v < 0) {
++        const char* env = getenv("LD_WW_0178");
++        v = !(env && *env == '0');
++        atomic_store_explicit(&enabled,v,memory_order_relaxed);
++    }
++    return v;
++}
++static void ld_note_bytes(u32 ea, u32 bytes)''')
++    x=sub(x,'''        if (!gap_hi)
++            for (u32 sub = (hp0 + 63u) >> 6; sub < hp1 >> 6; ++sub)
++                ld_ww_certify(sub, ep);''','''        if (!gap_hi)
++            for (u32 sub = (hp0 + 63u) >> 6; sub < hp1 >> 6; ++sub) {
++                ld_ww_certify(sub, ep);
++                /* A complete physical reset also covers a later vertex
++                 * validation. A page-epoch shortcut alone never does.
++                 * Only advertise tiles registered for explicit writes. */
++                if (ld_ww78() && ep && ld_ww_summary() &&
++                    atomic_load_explicit(&g_ww_sub_clean_epoch[sub],memory_order_acquire) == ep)
++                    atomic_store_explicit(&g_ww_physical[sub],ep,memory_order_relaxed);
++            }''')
++    return x
++
++
++def addB(x):
++    x=sub(x,'static void ld_note_bytes(u32 ea, u32 bytes)', '''#define LD_WW78 1
++static int ld_ww78(void)
++{
++    static _Atomic int enabled = -1;
++    int v = atomic_load_explicit(&enabled,memory_order_relaxed);
++    if (v < 0) {
++        const char* env = getenv("LD_WW_0178");
++        v = !(env && *env == '0');
++        atomic_store_explicit(&enabled,v,memory_order_relaxed);
++    }
++    return v;
++}
++static void ld_note_bytes(u32 ea, u32 bytes)''')
++    x=sub(x,'        g_ww_self_dirty[p0] = 1;\n        if (!ld_ww_watched(p0)) return;', '''        /* Keep the two SC registration checks. An unobserved page
++         * already marked dirty needs no second locked exchange. */
++        if (!ld_ww78() || !atomic_load_explicit(&g_ww_self_dirty[p0],memory_order_seq_cst))
++            g_ww_self_dirty[p0] = 1;
++        if (!ld_ww_watched(p0)) return;''')
++    x=sub(x,'        g_ww_self_dirty[p0] = 1;\n        ld_ww_sub_dirty(p0', '''        if (ld_ww78()) atomic_store_explicit(&g_ww_self_dirty[p0],1,memory_order_release);
++        else g_ww_self_dirty[p0] = 1;
++        ld_ww_sub_dirty(p0''')
++    x=sub(x,'        g_ww_self_dirty[pg] = 1;','''        if (ld_ww78()) atomic_store_explicit(&g_ww_self_dirty[pg],1,memory_order_release);
++        else g_ww_self_dirty[pg] = 1;''')
++    x=sub(x,'    g_ww_self_dirty[pg] = 0;\n}', '''    if (ld_ww78()) atomic_store_explicit(&g_ww_self_dirty[pg],0,memory_order_release);
++    else g_ww_self_dirty[pg] = 0;
++}''')
++    x=sub(x,'        while (i < tiles && dirty[i]) ++i;', '''        while (i < tiles && dirty[i]) ++i;
++        /* Coalesce only cold gaps in the original request. Never
++         * clear a non-reset bridge (3) or an unrequested producer. */
++        if (ld_ww78()) {
++            while (i + 1u < tiles && dirty[i+1u] && want[i] == 1u &&
++                   (h0 / 1024u) == ((h0+i*64u) / 1024u) &&
++                   !ld_recent_dirty((h0 >> 6)+i,g_ld_frames+1u)) {
++                ++i;
++                while (i < tiles && dirty[i]) ++i;
++            }
++        }''')
++    x=sub(x,'PVOID* addrs, const u8* want)\n{','PVOID* addrs, const u8* want, u32 requested_mb, u16 requested_mask)\n{')
++    x=sub(x,'(h0 / 1024u) == ((h0+i*64u) / 1024u) &&','requested_mb == ((h0+i*64u) / 1024u) &&\n                   (requested_mask & (1u << (((h0 >> 6)+i)&15u))) &&')
++    x=sub(x,'addrs, want + i)','addrs, want + i, mb, ask)')
++    x=sub(x,'                            u32 q = sub * LD_WW_SUB_PAGES, end_sub = q + LD_WW_SUB_PAGES;', '''                            /* A complete scan this frame is sufficient for speculative
++                             * neighbours. Explicit dirty notes reset the tile's maturity.
++                             * No page or physical epoch is published for a skipped tile. */
++                            if (ld_ww78()) { want[k] = 2; continue; }
++                            u32 q = sub * LD_WW_SUB_PAGES, end_sub = q + LD_WW_SUB_PAGES;''')
++    x=sub(x,'edge || (split && k - start >= split) ? 0 : 1','edge || (split && k - start >= split) ? 0 : (ld_ww78() ? 3 : 1)')
++    x=sub(x,'const int probe = quarantine && ld_hot_coalesce() && memchr','const int probe = ((quarantine && ld_hot_coalesce()) || ld_ww78()) && memchr')
++    x=sub(x,'''        if (!gap_hi)
++            for (u32 sub = (hp0 + 63u) >> 6; sub < hp1 >> 6; ++sub)
++                ld_ww_certify(sub, ep);''','''        if (!gap_hi)
++            for (u32 sub = (hp0 + 63u) >> 6; sub < hp1 >> 6; ++sub) {
++                ld_ww_certify(sub, ep);
++                /* A complete physical reset also covers a later vertex
++                 * validation. A page-epoch shortcut alone never does.
++                 * Only advertise tiles registered for explicit writes. */
++                if (ld_ww78() && ep && ld_ww_summary() &&
++                    atomic_load_explicit(&g_ww_sub_clean_epoch[sub],memory_order_acquire) == ep)
++                    atomic_store_explicit(&g_ww_physical[sub],ep,memory_order_relaxed);
++            }''')
++    return x
++
++
++def addC(x):
++    x=sub(x,'static u32 ld_texture_harvest(const u8* src, u32 bytes, u32 fifo, int line)', '''#define LD_TEX78 1
++/* Both descriptor memo hits and ordinary lookups consume the same
++ * safety budget. The old first 128 clean checks establish maturity.
++ * Never extend the guard after a failed harvest or a detected miss. */
++static u32 ld_tex_limit78(void)
++{
++    static u32 cap;
++    if (!cap) {
++        const char* s = getenv("LD_TEX_WW_MAX_SKIPS");
++        char* end = NULL;
++        const long n = s ? strtol(s,&end,10) : 2048;
++        cap = (s && (end == s || *end)) || n < 128 ? 128u : n > 65535 ? 65535u : (u32)n;
++    }
++    return g_ww_fails || g_ww_misses ? 128u : cap;
++}
++static int ld_tex_due78(u32 n)
++{
++    return n >= 128u && n >= ld_tex_limit78();
++}
++static u32 ld_texture_harvest(const u8* src, u32 bytes, u32 fifo, int line)''')
++    x=sub(x,'entry->ww_skips < 128u','!ld_tex_due78(entry->ww_skips)')
++    x=sub(x,'tex->ww_skips >= 128u','ld_tex_due78(tex->ww_skips)')
++    x=sub(x,'hashes skipped since the last full hash (safety net at 128)','hashes skipped since the last full hash (see ld_tex_due78)')
++    x=sub(x,'    if (!ld_bind_memo_on()) return ld_ww_harvest_at(src, bytes, line);', '''    /* Static residency is a frame hint, not physical proof for the next
++     * producer epoch. Check only the unconfirmed tiles. Non-reset probes
++     * cannot re-arm a neighbouring writer. */
++    if (!ld_bind_memo_on()) return ld_tex_guard78(src,bytes,fifo,ld_ww_harvest_at(src,bytes,line));''')
++    x=sub(x,'    const u32 gen = ld_ww_harvest_at(src, bytes, line);','    const u32 gen = ld_tex_guard78(src,bytes,fifo,ld_ww_harvest_at(src,bytes,line));')
++    x=sub(x,'static u32 ld_texture_harvest(const u8* src, u32 bytes, u32 fifo, int line)', '''static u32 ld_tex_guard78(const u8* src,u32 bytes,u32 fifo,u32 stamp)
++{
++    if (!stamp || !bytes || ld_tex_limit78()==128u || !g_ww_sub_mature) return stamp;
++    const uintptr_t off=(uintptr_t)src-(uintptr_t)vm_base;
++    const u32 ep=fifo+1u;
++    if (!ep || off>UINT32_MAX || bytes-1u>UINT32_MAX-off) return 0;
++    const u32 lo=(u32)(off>>12), end=(u32)((off+bytes+4095u)>>12);
++    static u32 confirmed[LD_WW_SUB_COUNT];
++    for (u32 a=lo/64u;a<=(end-1u)/64u;++a) {
++        if (atomic_load_explicit(&g_ww_physical[a],memory_order_acquire)==ep ||
++            confirmed[a]==ep || !ld_ww_sub_static(a,g_ld_frames+1u)) continue;
++        /* Test neighbouring tiles in the same physical 4 MiB block at once.
++         * Dirty neighbours remain pending until they are really requested. */
++        const u32 base=a&~15u;
++        PVOID pages[1024];ULONG_PTR count=1024;DWORD gran=0;
++        ++g_ww_sys; g_ww_pages_asked+=1024;
++        if (GetWriteWatch(0,vm_base+((size_t)base<<18),4194304,pages,&count,&gran) ||
++            gran!=4096u) return 0;
++        u32 dirty=0;
++        for (ULONG_PTR j=0;j<count;++j) {
++            const u32 k=(u32)(((uintptr_t)pages[j]-(uintptr_t)vm_base)>>18)-base;
++            if (k>=16) return 0;
++            dirty|=1u<<k;
++        }
++        for (u32 k=0;k<16;++k) if (!(dirty&(1u<<k))) confirmed[base+k]=ep;
++        if (confirmed[a]==ep) continue;
++        ld_ww_begin();
++        int found=0;
++        unsigned long long written=0;
++        const u32 first=lo>a*64u?lo:a*64u;
++        const u32 last=end<(a+1u)*64u?end:(a+1u)*64u;
++        const int ok=ld_ww_scan_run(first,last,&found,&written,pages);
++        stamp=g_ww_gen;
++        ld_ww_end();
++        if (!ok) return 0;
++    }
++    return fifo==__atomic_load_n(&g_gcm_ww_epoch,__ATOMIC_ACQUIRE)?stamp:0;
++}
++static u32 ld_texture_harvest(const u8* src, u32 bytes, u32 fifo, int line)''')
++    return x
++
++
++def addD(x):
++    x=sub(x,'static int ld_pull_snapshot_direct(','''#define LD_PULL78 1
++/* Merge byte-exact neighbours only. No WC reads, unaligned stores
++ * beyond the requested extent, or publication before all pads are set. */
++static u32 ld_snapshot78(const rsx_vertex_pull_plan* pl, u8* dst)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* env = getenv("LD_PULL_COPY_0178");
++        on = !(env && *env == '0');
++    }
++    if (!on) { rsx_vertex_pull_snapshot(pl,dst); return pl->range_count; }
++    u32 calls = 0;
++    memcpy(dst,pl->attr,sizeof pl->attr);
++    for (u32 i=0;i<pl->range_count;) {
++        const rsx_vertex_pull_range* r = &pl->ranges[i++];
++        u32 n = r->bytes;
++        while (i < pl->range_count && pl->ranges[i].offset == r->offset+n &&
++               pl->ranges[i].source == r->source+n) n += pl->ranges[i++].bytes;
++        const u32 end = r->offset+n;
++        const u32 pad = (i < pl->range_count ? pl->ranges[i].offset : pl->bytes)-end;
++        memcpy(dst+r->offset,r->source,n);
++        ++calls;
++        if (pad == 4u) {
++            const u32 zero = 0;
++            memcpy(dst+end,&zero,4);
++        } else if (pad) memset(dst+end,0,pad);
++    }
++    return calls;
++}
++static int ld_pull_snapshot_direct(''')
++    for a0 in ('plan, g.vb_mapped + g.vb_used','plan, e->witness','&pull_plan, dc.compact_verts'):
++        x=sub(x,'rsx_vertex_pull_snapshot('+a0+')','ld_snapshot78('+a0+')')
++    return x
++
++
++def compose(x,mode):
++    if mode=="P":return addP(x)
++    for c,fn in zip('ABCD',[addA,addB,addC,addD]):
++        if c in mode:x=fn(x)
++    return x
+diff --git a/tests/run_0178.py b/tests/run_0178.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_0178.py
+@@ -0,0 +1,246 @@
++"""0178 synthetic X-Ray workloads. Generate from the published 0175 fixture.
++Use a VS x64 shell, Python 3.10+ and a new output directory.
++Run with no options for the stock accuracy suite. Experiments (--mode all
++or physical) only transform a private source copy. Exit 78 from a child
++is the negative control after pixel, debug-layer and lifetime checks.
++With --matrix, compare rollback vs enabled, or pass a stock --baseline
++runner.exe for separate binaries. --only A/B/C/D isolates one switch.
++All raw logs and results.json stay in the selected output directory.
++"""
++from pathlib import Path
++import argparse
++import json
++import re
++import statistics
++import os
++import sys
++import subprocess
++import shutil
++
++sys.dont_write_bytecode = True
++from run_0175 import replace_once
++from run_0173 import summary
++
++
++def generate(src):
++    def sub(a,b):
++        nonlocal src
++        src = replace_once(src,a,b)
++
++    hdr=(Path(__file__).parent / 'test_draw_0173.h')
++    # A fully reused physical certificate can leave cover73 zero even after
++    # the first pass. Track the producer wave itself, never infer it from calls.
++    sub('#include "test_draw_0173.h"',replace_once(hdr.read_text(encoding="utf8"),
++        'if(!cover73) {', 'if(phase72 == 0) {'))
++    sub('static unsigned long long pages73;', '''static unsigned long long pages73;
++static unsigned probes78, resets78, produced78, dyn78, total78, first78;
++static unsigned long long costs78;
++static void write78(void);''')
++    sub('++calls70;pages73+=n/4096;', '''++calls70;pages73+=n/4096;
++    if (!flags) ++probes78; else if (!rc) resets78+=(unsigned)*count;''')
++    sub('96u*MB70,MEM_RESERVE','192u*MB70,MEM_RESERVE')
++    sub('off+bytes<=96u*MB70','off+bytes<=192u*MB70')
++    sub('q->offset=8u*MB70+4096*(i+i/56u*8u);','''q->offset=8u*MB70+4096*(i+i/56u*8u);
++        if (i >= TX70-320) {
++            q->width=q->height=256;q->pitch=1024;
++            q->offset=100u*MB70+(i-(TX70-320))*BLOCK70;
++        }''')
++    sub('x->ww_gen=ld_ww_harvest(vm_base+x->offset,4096);','''x->ww_gen=ld_ww_harvest(vm_base+x->offset,q->pitch*q->height);
++        x->ww_skips=(i*37u)%129u; /* mixed service ages at the start of a trace */''')
++    sub('        if(!phase72) {','''        if(!phase72) {
++            write78();''')
++    sub('static int unified72(u32 frames', '''#include "test_draw_0178.h"
++static int unified72(u32 frames''')
++    sub('    reader70();go70=', '    begin78();reader70();go70=')
++    sub('    int idle=idle72();start73();','    int idle=idle72();start73(); (void)stream73;(void)index70;')
++    sub('        pages73=0;', '''        probes78=resets78=produced78=first78=0; costs78=0;
++        u64 checks78=g_ww_checks,skip78=g_ww_skips;
++        pages73=0;''')
++    sub('double st73=time151();stream73(f);range73=time151()-st73;', 'double st73=time151();index78(f);range73=time151()-st73;')
++    sub('    inject72=pass==2;', '    inject72=0;')
++    sub('CHECK151(!inject72 && (pass!=2 || before!=g_gcm_ww_epoch));','CHECK151(!inject72 && before==g_gcm_ww_epoch);')
++    sub('for(u32 ep=0;ep<6;++ep)', 'for(u32 ep=0;ep<5;++ep)')
++    sub('            job72(1);','            if(ep)job72(1);')
++    sub('ep*D70/6,last=(ep+1u)*D70/6','ep*D70/5,last=(ep+1u)*D70/5')
++    sub('double i73=time151();index70(0,0);_mm_sfence();','double i73=time151();_mm_sfence();')
++    sub('        stats73(elapsed,one,two);','''        stats73(elapsed,one,two);
++        print78(f,checks78,skip78);''')
++    sub('CloseHandle(done70);finishReader70();','CloseHandle(done70);finishReader70();end78();')
++    sub('96u*MB70,\n           (u32)g_ld_vb_bytes','192u*MB70,\n           (u32)g_ld_vb_bytes')
++    sub('    if(argc<2)return 2;', '''    if(argc<2)return 2;
++    if (!strcmp(argv[1],"TEST")) return check78(argv[2][0]);''')
++    return src
++
++
++tiers = (6000, 10000, 12000, 15000)
++order78 = ['AB', 'BA'] * 3
++
++def fields(s):
++    return {k: float(n) if '.' in n else int(n) for k, n in re.findall('([a-zA-Z][a-zA-Z_0-9]*)=(-?\\d+(?:\\.\\d+)?)', s)}
++
++def parse78(data, n=40):
++    lines = data.splitlines()
++
++    def get(label, c=n):
++        a = [fields(l) for l in lines if l.startswith(label + ' ')]
++        assert len(a) == c, (label, len(a))
++        return a
++    end = get('END', 1)[0]
++    idle = get('IDLE', 1)[0]
++    assert idle['waits'] == 16 and idle['cycles'] > 0
++    assert not any((end[x] for x in 'false bans dead stale vmiss wrap wwmiss'.split()))
++    assert end['midHit'] == 2 * n and end['lateHit'] == 3 * n
++    rows = []
++    for i, items in enumerate(zip(*[get(x) for x in ['F', 'X', 'Y', 'Z', 'MEM', 'RECORD']])):
++        assert all((q['f'] == i for q in items))
++        F, X, Y, Z, mem, rec = items
++        assert F['lost'] == 0 and F['ms'] == Y['draw'] and (Z['epochs'] == 5) and (Z['textures'] == 3500)
++        assert 566000 <= Z['indices'] <= 730720 and Z['static'] + Z['dynamic'] == X['ring']
++        rows.append({**F, **X, **Y, **Z, 'priv': mem['priv'], 'pf': mem['faults'], 'drain': mem['drain'], 'queue': rec['cycles'], 'job': rec['job_ms'], 'coupled': X['coupled'] + Y['spu'], 'hit_pct': Z['hits'] * 100.0 / X['ring']})
++    return dict(end=end, idle=idle, rows=rows)
++
++def qs(rows):
++    return {k: summary((r[k] for r in rows)) for k in 'coupled draw sys pages first_cycles cycles hashes hit_pct priv reset_pages probes wave stream ww faults upload reader wake'.split() if k in rows[0]}
++
++def compare(runs):
++    out = {}
++    diff = {}
++    loss = []
++    for kind, a in [('all', 0), ('steady', 1)]:
++        sides = {s0: [f for name, u in runs.items() if name[-1] == s0 for f in u['rows'][a:]] for s0 in 'AB'}
++        pool = {k: qs(v0) for k, v0 in sides.items()}
++        pairs = [{k: qs(runs[str(i) + k]['rows'][a:]) for k in 'AB'} for i in range(6)]
++        for k in 'digest static dynamic indices binds epochs changing copy ring sig hud vch skip'.split():
++            diff[k] = sum((f1[k] != f2[k] for f1, f2 in zip(sides['A'], sides['B'])))
++        means = {s0: {k: statistics.mean((f[k] for f in l)) for k in 'sys pages first_cycles cycles hashes hit_pct reset_pages probes wave faults'.split()} for s0, l in sides.items()}
++        out[kind] = dict(pool=pool, pairs=pairs, means=means)
++        if a:
++            for k in ('coupled', 'draw'):
++                for key, x, y in zip(('p50', 'p95', 'p99', 'max'), pool['A'][k], pool['B'][k]):
++                    if y > x:
++                        loss.append(k + '.' + key)
++            for k in ('cycles', 'first_cycles'):
++                if pool['B'][k][0] > pool['A'][k][0]:
++                    loss.append(k + '.p50')
++            if pool['B']['faults'][-1] > pool['A']['faults'][-1]:
++                loss.append('hot_reset')
++            if pool['B']['priv'][-1] > 1.05 * pool['A']['priv'][-1]:
++                loss.append('private')
++            out['peak_delta_pct'] = (pool['B']['priv'][-1] / pool['A']['priv'][-1] - 1.0) * 100
++    idle = {}
++    for arm in 'AB':
++        samples = [v0['idle'] for k, v0 in runs.items() if k.endswith(arm)]
++        idle[arm] = dict(cycles=summary((m['cycles'] for m in samples)), ticks=sum((m['ticks'] for m in samples)))
++    if idle['B']['cycles'][0] > idle['A']['cycles'][0]:
++        loss.append('idle.cycles')
++    if any(diff.values()):
++        loss.append('correctness')
++    out.update(runs=runs, idle=idle, loss=loss, diffs=diff)
++    return out
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("scratch", type=Path, help="new, empty output directory")
++    parser.add_argument("--mode", choices=["stock", "all", "physical"], default="stock",
++                        help="all and physical are rejected experiments, absent from the renderer")
++    parser.add_argument("--matrix", action="store_true", help="measure all four tiers, 6 pairs")
++    parser.add_argument("--baseline", type=Path, help="separate stock runner.exe for --matrix")
++    parser.add_argument("--only", choices=list("ABCD"), help="single-feature same-binary ablation")
++    args = parser.parse_args()
++    if args.only and (args.baseline or args.mode != "all" or not args.matrix):
++        parser.error("--only requires --mode all --matrix with no --baseline")
++    if args.baseline and (not args.matrix or not args.baseline.is_file() or
++                          args.baseline.name.lower() != "runner.exe"):
++        parser.error("--baseline expects --matrix and an existing stock runner.exe")
++    out = args.scratch.resolve()
++    out.mkdir(exist_ok=True)
++    if any(out.iterdir()):
++        parser.error("output directory is not empty")
++    tests = Path(__file__).resolve().parent
++    root = tests.parent
++    video = root / "libs/video"
++    fx = out / "fixture"
++    cc = shutil.which("clang-cl")
++    if not cc:
++        parser.error("use an x64 developer prompt with clang-cl on PATH")
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ("LD_", "GCM_", "RSX_", "SPU_", "PS3_", "GT6_", "ISOLATE172",
++         "TEST_VM_CENSUS", "TEST_FRESH_PUT", "PIXELS151"))}
++    env.update(TEMP=str(out), TMP=str(out), LD_WW_SUB="3", LD_VTX_SLAB="1",
++               LD_VTX_SLAB_MB="4032", LD_GPU_VERTEX_PULL="1", LD_STATE_CACHE="1",
++               SPU_COH_UNMARK_MS="0", LD_NO_PSO_LIBRARY="1")
++    toggles = dict(A="LD_IDX_SLAB", B="LD_WW_0178", C="LD_TEX_WW_MAX_SKIPS",
++                   D="LD_PULL_COPY_0178")
++    off = {v: "0" for v in toggles.values()}
++
++    def invoke(name, cmd, extra=None, expected=0):
++        result = subprocess.run(cmd, cwd=out, env={**env, **(extra or {})}, timeout=360,
++                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (out / (name + ".log")).write_bytes(result.stdout)
++        if result.returncode != expected:
++            raise RuntimeError(name + " exit " + str(result.returncode) + " (see log)")
++        return result.stdout.decode(errors="replace")
++
++    invoke("fixtures", [sys.executable, "-B", tests / "run_0175.py", fx, "--build-only"])
++    (out / "runner.c").write_text(generate((fx / "draw.c").read_text(encoding="utf8")),
++                                  encoding="utf8", newline="\n")
++    trial = args.mode != "stock"
++    if trial:
++        from rsx_trials_0178 import compose
++        base = (video / "rsx_live_draw.c").read_text(encoding="utf8")
++        (out / "rsx_live_draw.c").write_text(
++            compose(base, "P" if args.mode == "physical" else "ABCD"),
++            encoding="utf8", newline="\n")
++    inc = [out, video, tests, fx / "fixtures"] + [root / x for x in
++        ("include", "runtime", "runtime/spu", "libs/input", ".", "runtime/ppu",
++         "libs/video/rsx", "libs/sys", "libs", "runtime/platform", "libs/system",
++         "runtime/syscalls", "libs/sync", "runtime/spu/tests", "libs/misc", "runtime/memory")]
++    flags = [cc, "/nologo", "/std:c11", "/O2", "/W4", "/WX", "/Gy", "/Gw",
++             "/D_CRT_SECURE_NO_WARNINGS=", *("/I" + str(p) for p in inc)]
++    invoke("strict", [*flags, "/c", (out if trial else video) / "rsx_live_draw.c"])
++    flags.append("/arch:AVX2")
++    deps = ["dispatch", "vertex_compact", "vp_decompiler", "fp_decompiler", "texture_layout"]
++    invoke("support", [*flags, "/c", *(video / ("rsx_" + k + ".c") for k in deps)])
++    link = [*("rsx_" + k + ".obj" for k in deps), "d3d12.lib", "dxgi.lib", "d3dcompiler.lib",
++            "dxguid.lib", "user32.lib", "ole32.lib", "synchronization.lib", "uuid.lib",
++            "advapi32.lib", "gdi32.lib", "shlwapi.lib", "winmm.lib", "psapi.lib", "ws2_32.lib",
++            "dbghelp.lib", "/link", "/opt:ref", "/incremental:no"]
++    exe = out / "runner.exe"
++    invoke("draw", [*flags, "runner.c", fx / "idle.obj", fx / "fixtures/put.obj",
++                    fx / "fixtures/sample.obj", "/Fe:runner.exe", *link])
++    invoke("concurrent", [*flags, tests / "test_ww_0178.c", "/Fe:stress.exe", *link])
++    for mode, opts in ([("rollback", off), ("enabled", {})] if trial else [("stock", {})]):
++        data = invoke("stress-" + mode, [out / "stress.exe"], opts)
++        if "writes=48000 missed=0 stale=0 torn=0" not in data:
++            raise RuntimeError(mode + " stress failed")
++        for k in toggles:
++            enabled = mode == "enabled" and (args.mode == "all" or k == "B")
++            data = invoke("warp-" + mode + k, [exe, "TEST", k], opts, 0 if enabled else 78)
++            if ("WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" not in data or
++                    "PIXEL_DIFFS=0" not in data):
++                raise RuntimeError(mode + " WARP " + k)
++        print(mode, "WARP and concurrency checks passed")
++    if not args.matrix:
++        return
++    before = (args.baseline.resolve(), {}) if args.baseline else (exe, off)
++    active = {k: v for k, v in off.items() if k != toggles[args.only]} if args.only else {}
++    results = {}
++    for tier in tiers:
++        runs = {}
++        for i, order in enumerate(order78):
++            for arm in order:
++                key = str(i) + arm
++                program, opts = before if arm == "A" else (exe, active)
++                raw = invoke(str(tier) + "-" + key,
++                             [program, "U", "40", "500", "36000", str(tier)], opts)
++                runs[key] = parse78(raw)
++        results[tier] = compare(runs)
++        print(tier, results[tier]["loss"])
++        (out / "results.json").write_text(json.dumps(results), encoding="utf8")
++    if any(q["loss"] for q in results.values()):
++        sys.exit("Floor not met. Keep this variant out of production.")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_checks_0178.h b/tests/test_checks_0178.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_checks_0178.h
+@@ -0,0 +1,282 @@
++/* 0178 differential checks. An unavailable optimization returns 78 after
++ * running the same assertions and pixel oracle as the enabled build. */
++static void render78(ID3D12RootSignature* sig, ID3D12PipelineState* pipe,
++                     const D3D12_INDEX_BUFFER_VIEW* ib, u32 count, float* out)
++{
++    const D3D12_CPU_DESCRIPTOR_HANDLE h=cpu151(rtv151);
++    const float black[4]={0};
++    g.list->lpVtbl->ClearRenderTargetView(g.list,h,black,0,NULL);
++    attach151();
++    g.list->lpVtbl->SetGraphicsRootSignature(g.list,sig);
++    g.list->lpVtbl->SetPipelineState(g.list,pipe);
++    g.list->lpVtbl->IASetPrimitiveTopology(g.list,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    g.list->lpVtbl->IASetIndexBuffer(g.list,ib);
++    g.list->lpVtbl->DrawIndexedInstanced(g.list,count,1,0,0,0);
++    pixels151(out);
++}
++static int indices78(void)
++{
++    init70();init151(8,8);
++    ID3D12RootSignature* sig=root151(NULL,0);
++    const char* vs="struct O{float4 p:SV_Position;float c:COLOR;};"
++        "O main(uint i:SV_VertexID){O o;uint a=i%4;"
++        "o.p=float4((a==1||a==2)?1.0:-1.0,(a>1)?1.0:-1.0,0,1);"
++        "o.c=float(i%11)*0.0625;return o;}";
++    const char* ps="float4 main(float4 p:SV_Position,float c:COLOR):SV_Target{return float4(c,0.5,1,1);}";
++    ID3D12PipelineState* pipe=pipeline151(sig,vs,ps,D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    u8* mapped=NULL;
++    ID3D12Resource* ref=upload151(1u<<20,&mapped);
++    CHECK151(ld_vs_on());
++    rsx_vertex_layout_plan_init(&layout,1);
++    g.rsx.regs[0x1740/4]=2|64|(16<<8);g_ld_fast_ab=1;
++    g_vs_chunk[0].cpu=converted;
++    const u32 prims[4]={PRIM_TRIANGLES,PRIM_TRIANGLE_STRIP,PRIM_TRIANGLE_FAN,PRIM_QUADS};
++    u32 checked=0,diffs=0,resident=0,invalid=0,cuts=0,w16=0,w32=0;
++    for (u32 j=0;j<9;++j) {
++        const u32 wide=j>=4,prim=prims[j%4],addr=OFF78+j*524288u;
++        const u32 n=j==8?65538u:192u;
++        u32* raw=malloc(4u*n);CHECK151(raw);
++        batch_t batches[2]={{0}};
++        batches[0].count=n;batches[0].first=4;
++        dc.idx=batches;dc.n_idx=1;dc.n_arr=0;
++        if (j==3 || j==7) {
++            batches[0].count=n/2;batches[1].first=4+n/2+9;batches[1].count=n/2;dc.n_idx=2;
++        }
++        g.rsx.regs[0x181c/4]=addr;g.rsx.regs[0x1820/4]=wide?0:16;
++        g.rsx.regs[0x1dac/4]=j==8?0:1;
++        g.rsx.regs[0x1db0/4]=wide?UINT32_MAX:65535u;
++        for (u32 k=0;k<n;++k) {
++            const u32 at=4u+k+((dc.n_idx==2 && k>=n/2)?9u:0u);
++            raw[k]=5u+(j==8?k%65536u:k%4u);
++            if (wide) ((u32*)(vm_base+addr))[at]=__builtin_bswap32(raw[k]);
++            else ((u16*)(vm_base+addr))[at]=__builtin_bswap16((u16)raw[k]);
++        }
++        for (u32 step=0;step<7;++step) {
++            ++g_ld_frames;++g_gcm_ww_epoch;
++            g.rsx.regs[0x173c/4]=step<4?0:37u;
++            g.rsx.regs[0x1680/4]=66u*MB70+step*16384u;
++            if (step==5 || step==6) {
++                const u32 at=j==8?16u:n-2u;
++                const u32 src=at+4u+(dc.n_idx==2?9u:0u);
++                raw[at]=step==5?8u:6u;
++                if (wide) ((u32*)(vm_base+addr))[src]=__builtin_bswap32(raw[at]);
++                else ((u16*)(vm_base+addr))[src]=__builtin_bswap16((u16)raw[at]);
++                if (step==6) rsx_ww_note_write(addr+(wide?4:2)*src,wide?4:2);
++            }
++            ld_vs_draw draw={0};
++            const int got=ld_vs_prepare(&layout,prim,&draw);
++            CHECK151(got && draw.n_index && draw.total==n && draw.vmin==5u+g.rsx.regs[0x173c/4]);
++            const u32 bytes=draw.n_index*4;
++            CHECK151(bytes<524288u);
++            ld_vs_emit_indices(&draw,prim,(u32*)mapped,raw);
++            D3D12_INDEX_BUFFER_VIEW reference={va151(ref),bytes,DXGI_FORMAT_R32_UINT};
++            D3D12_INDEX_BUFFER_VIEW actual={0};
++            int hit=0;
++#ifdef LD_IB78
++            hit=ib78_view(&draw,prim,&actual);
++#endif
++            if (!hit) {
++                ld_vs_write_indices(&draw,prim,(u32*)(mapped+524288u));
++                actual=(D3D12_INDEX_BUFFER_VIEW){va151(ref)+524288u,bytes,DXGI_FORMAT_R32_UINT};
++                if (step>=5) ++invalid;
++            } else {
++                CHECK151(step<5);
++                ++resident;
++                w16+=actual.Format==DXGI_FORMAT_R16_UINT;w32+=actual.Format==DXGI_FORMAT_R32_UINT;
++            }
++            float old[256],newer[256];
++            render78(sig,pipe,&reference,draw.n_index,old);
++            render78(sig,pipe,&actual,draw.n_index,newer);
++            int covered=0;
++            for (u32 i=3;i<256;i+=4) covered+=old[i]!=0;
++            CHECK151(covered && memcmp(old,newer,sizeof old)==0);
++            ++checked;diffs+=(u32)(memcmp(old,newer,sizeof old)!=0);
++        }
++        if (j<8) {
++            ++g_gcm_ww_epoch;
++            if (wide) ((u32*)(vm_base+addr))[6]=UINT32_MAX;
++            else ((u16*)(vm_base+addr))[6]=65535;
++            ld_vs_draw d={0};
++            CHECK151(!ld_vs_prepare(&layout,prim,&d) && g_vs_why==5);
++            ++cuts;
++        }
++        free(raw);
++    }
++    u32 hits=0;
++#ifdef LD_IB78
++    hits=ib78.hits;
++    ib78_close();
++#endif
++    printf("IB cases=%u resident=%u hits=%u invalid=%u cuts=%u r16=%u r32=%u PIXEL_DIFFS=%u\n",
++           checked,resident,hits,invalid,cuts,w16,w32,diffs);
++    CHECK151(!diffs && invalid==18 && cuts==8);
++    ref->lpVtbl->Unmap(ref,0,NULL);
++    DROP151(ref);DROP151(pipe);DROP151(sig);
++    for (u32 j=0;j<g_vs_chunks;++j) {
++        ID3D12Resource* res=g_vs_chunk[j].res;
++        if (res) {res->lpVtbl->Unmap(res,0,NULL);DROP151(res);}
++    }
++    finish151();
++    return hits && w16 && w32 ? 0:78;
++}
++static void texread78(u8 v)
++{
++    ID3D12Resource* tex=g.textures[0].tex;
++    D3D12_RESOURCE_DESC rd;
++    tex->lpVtbl->GetDesc(tex,&rd);
++    D3D12_PLACED_SUBRESOURCE_FOOTPRINT fp={0};
++    u64 bytes=0;
++    g.dev->lpVtbl->GetCopyableFootprints(g.dev,&rd,0,1,0,&fp,NULL,NULL,&bytes);
++    CHECK151(bytes && bytes<=1048576u);
++    ID3D12Resource* tmp=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,(u32)bytes,0,1,0);
++    D3D12_TEXTURE_COPY_LOCATION src={0},dest={0};
++    src.pResource=tex;src.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    dest.pResource=tmp;dest.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;dest.PlacedFootprint=fp;
++    barrier151(tex,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_SOURCE);
++    g.list->lpVtbl->CopyTextureRegion(g.list,&dest,0,0,0,&src,NULL);
++    barrier151(tex,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    u8* pixels=NULL;
++    OK151(tmp->lpVtbl->Map(tmp,0,NULL,(void**)&pixels));
++    for (u32 y=0;y<32;++y) for (u32 x=0;x<128;++x)
++        CHECK151(pixels[y*fp.Footprint.RowPitch+x]==v);
++    tmp->lpVtbl->Unmap(tmp,0,NULL);
++    DROP151(tmp);
++}
++static int texture78(void)
++{
++    init70();init151(8,8);
++    g.srv_cpu_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,SRV_CPU_HEAP_SLOTS,0);
++    g.srv_step=g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    g_ld_upload_bytes=2u*MB70;g.upload=upload151(g_ld_upload_bytes,&g.upload_mapped);
++    g_ld_pool_slots=0;
++    rsx_dsp_texture q={0};
++    q.format=0xa5;q.width=q.height=32;q.pitch=128;q.dimension=2;
++    q.remap=0xaae4u;q.mipmaps=1;q.offset=12u*MB70;
++    memset(vm_base+q.offset,0x42,4096);
++    CHECK151(texture_srv_slot(&q)==SRV_TEXTURE_BASE);
++    texread78(0x42);
++    u32 hashes=0,last=0;
++    for (u32 j=1;j<=2050u;++j) {
++        ++g_ld_frames;++g_gcm_ww_epoch;
++        CHECK151(texture_srv_slot(&q)==SRV_TEXTURE_BASE);
++        if (!g.textures[0].ww_skips) {++hashes;last=j;}
++    }
++    CHECK151(g.textures[0].ww_gen);
++    ++g_gcm_ww_epoch;
++    memset(vm_base+q.offset,0x81,4096);
++    CHECK151(texture_srv_slot(&q)==SRV_TEXTURE_BASE);
++    const u32 late=g.textures[0].ww_skips!=0;
++    if (late) {
++        /* Record the existing late refresh as a failed control. Read the
++         * refreshed reference on the next frame, never bless a stale image. */
++        ++g_ld_frames;++g_gcm_ww_epoch;
++        CHECK151(texture_srv_slot(&q)==SRV_TEXTURE_BASE && !g.textures[0].ww_skips);
++    }
++    texread78(0x81);
++    memset(vm_base+q.offset,0xd7,4096);
++    rsx_ww_note_write(q.offset,4096);
++    CHECK151(texture_srv_slot(&q)==SRV_TEXTURE_BASE && !g.textures[0].ww_skips);
++    texread78(0xd7);
++    CHECK151(!g_ww_misses && !g_ww_fails);
++    g.textures[0].ww_skips=128;
++    ++g_ww_fails;++g_gcm_ww_epoch;++g_ld_frames;
++    CHECK151(texture_srv_slot(&q)==SRV_TEXTURE_BASE && !g.textures[0].ww_skips);
++    --g_ww_fails;
++    printf("TEX frames=2050 hashes=%u last=%u delayed=%u dirty=2 failure_guard=1 PIXEL_DIFFS=0\n",hashes,last,late);
++    ld_tex_final_release(g.textures[0].tex);
++    for (u32 k=0;k<g_ph.n_heaps;++k) if(g_ph.heaps[k]) DROP151(g_ph.heaps[k]);
++    g.upload->lpVtbl->Unmap(g.upload,0,NULL);
++    DROP151(g.upload);DROP151(g.srv_cpu_heap);
++    finish151();
++    return hashes==1 && last==2049 && !late?0:78;
++}
++static int watch78(void)
++{
++    init70();init151(2,2);
++    const u32 block=16u*MB70;
++    u8* p=vm_base+block;
++    memset(p,1,8u*MB70);
++    const u32 ep=g_gcm_ww_epoch+1;
++    CHECK151(ld_ww_harvest(p,8u*MB70));
++    const u32 old=calls70;
++    for (u32 j=0;j<32;++j) {
++        const ld_vc_range q={p+j*BLOCK70+4096,16};
++        CHECK151(ld_vs_epochs(&q,1,ep));
++    }
++    const u32 extra=calls70-old;
++    /* A non-reset bridge crosses a producer tile. It must remain dirty. */
++    const u32 base=block>>12;
++    for (u32 i=0;i<5;++i) ++p[i*BLOCK70];
++    u8 want[5]={1,1,3,1,1};
++    PVOID buf[320];
++    int found=0;
++    unsigned long long writes=0;
++    ld_ww_begin();
++#ifdef LD_WW78
++    CHECK151(ld_ww_probe_run(base,base+320,&found,&writes,buf,want,base>>10,31));
++#else
++    CHECK151(ld_ww_probe_run(base,base+320,&found,&writes,buf,want));
++#endif
++    ld_ww_end();
++    ULONG_PTR count=320;
++    DWORD gran=0;
++    CHECK151(GetWriteWatch(0,p,5u*BLOCK70,buf,&count,&gran)==0 &&
++             writes==4 && count==1 && buf[0]==p+2*BLOCK70);
++    for(u32 pass=0;pass<34;++pass) {
++        ++g_gcm_ww_epoch;++g_ld_frames;
++        CHECK151(ld_ww_harvest(p,8u*MB70));
++    }
++    const u32 pre=calls70;
++    for (u32 j=0;j<5;++j) {
++        ++g_gcm_ww_epoch;
++        CHECK151(ld_ww_harvest(p,MB70));
++    }
++    const u32 repeat=calls70-pre;
++    CHECK151(!repeat);
++    const u32 since=g_ww_gen;
++    ++p[3];rsx_ww_note_write(block+3u,1);
++    CHECK151(!ld_ww_clean_since(p,4,since));
++    float out[16];pixels151(out);finish151();
++    printf("WW duplicate=%u static_repeat=%u producer_holes=1 missed=0 PIXEL_DIFFS=0\n",extra,repeat);
++    return extra?78:0;
++}
++static int copies78(void)
++{
++    init70();init151(4,1);
++    u32 copies=0;
++    u8 src[8192],a78[8192],d78[8192];
++    for (u32 i=0;i<8192;++i) src[i]=(u8)(i*49u);
++    rsx_vertex_pull_plan pl={0};
++    for (u32 i=0;i<4096;++i) {
++        memset(a78,0xbe,sizeof a78);
++        memset(d78,0xbe,sizeof d78);
++        u32 top=sizeof pl.attr;
++        pl.range_count=4;
++        for (u32 j=0;j<4;++j) {
++            const u32 n=1+((i+j*7u)&511u);
++            pl.ranges[j]=(rsx_vertex_pull_range){src+top,n,top};
++            top+=n+((i>>j)&7u);
++        }
++        pl.bytes=top;
++        rsx_vertex_pull_snapshot(&pl,a78);
++#ifdef LD_PULL78
++        copies+=ld_snapshot78(&pl,d78);
++#else
++        rsx_vertex_pull_snapshot(&pl,d78);copies+=pl.range_count;
++#endif
++        CHECK151(!memcmp(a78,d78,sizeof a78));
++    }
++    float out[16];pixels151(out);finish151();
++    printf("COPY cases=4096 transfers=%u mismatches=0 PIXEL_DIFFS=0\n",copies);
++    return copies<4u*4096u?0:78;
++}
++static int check78(char c)
++{
++    if (c=='A') return indices78();
++    if (c=='B') return watch78();
++    if (c=='C') return texture78();
++    if (c=='D') return copies78();
++    return 2;
++}
+diff --git a/tests/test_draw_0178.h b/tests/test_draw_0178.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_draw_0178.h
+@@ -0,0 +1,119 @@
++/* Extend the actual 0175 coupled RSX/SPU harness. The recorder consumes
++ * the real packet stream. The index path uses the engine's own decoder,
++ * topology expansion and IB selection, with a WC backing for CPU timing.
++ * Pixel tests below use a real WARP device, mapped buffers and fences. */
++enum { N78=384, OFF78=88*MB70 };
++static u32 prev78,stat78,bank78;
++static void begin78(void)
++{
++    /* Establish the static set through normal texture lookups. A cold
++     * fault on a freshly mapped page must precede the age distribution. */
++    ++g_gcm_ww_epoch;
++    for (u32 pass=0;pass<2;++pass) {
++        ++g_gcm_ww_epoch;
++        for(u32 k=0;k<TX70;++k)
++            CHECK151(texture_srv_slot(&tex70[k])==SRV_TEXTURE_BASE+k);
++    }
++    for (u32 j=0;j<TX70;++j) {
++        CHECK151(texture_srv_slot(&tex70[j])==SRV_TEXTURE_BASE+j);
++        g.textures[j].ww_skips=(j*37u)%129u;
++    }
++    total78=D70==6000?1500u:D70==10000?1650u:D70==12000?1775u:1890u;
++    stat78=total78*57u/100u;dyn78=total78-stat78;
++    for (u32 i=0;i<total78;++i) {
++        u16* p=(u16*)(vm_base+OFF78+1024u*i);
++        for (u32 j=0;j<N78;++j) p[j]=__builtin_bswap16((u16)((j*5u)%N78+3u));
++    }
++#ifdef LD_IB78
++    if (ib78_on()) {
++        for (u32 k=0;k<2;++k) {
++            ib78_bank* a78=&ib78.bank[k];
++            a78->ptr=VirtualAlloc(NULL,IB78_BYTES,MEM_RESERVE|MEM_COMMIT,PAGE_READWRITE|PAGE_WRITECOMBINE);
++            CHECK151(a78->ptr);
++            a78->va=(u64)(uintptr_t)a78->ptr;
++            a78->serial=1;
++        }
++        bank78=2u*IB78_BYTES;
++    }
++#endif
++}
++static void end78(void)
++{
++#ifdef LD_IB78
++    for (u32 k=0;k<2;++k) if (ib78.bank[k].ptr)
++        CHECK151(VirtualFree(ib78.bank[k].ptr,0,MEM_RELEASE));
++#endif
++}
++static void write78(void)
++{
++    ULONG64 a0,a1;
++    QueryThreadCycleTime(GetCurrentThread(),&a0);
++    for (u32 i=stat78;i<total78;++i) {
++        u16* p=(u16*)(vm_base+OFF78+1024u*i);
++        p[1]=__builtin_bswap16((u16)(8u+(g_ld_frames&1u)));
++    }
++    /* A small hot belt with repeated word stores. The final contents
++     * match the old resource; the dirty pages must still force hashing. */
++    for (u32 i=0;i<32;++i) {
++        const u32 base=tex70[64u+i].offset;
++        volatile u32* p=(volatile u32*)(vm_base+base);
++        *p=0;
++        rsx_ww_note_write(base,4);
++    }
++    QueryThreadCycleTime(GetCurrentThread(),&a1);
++    costs78=a1-a0;
++    for (u32 i=0;i<4096;++i) {
++        const u32 addr=92u*MB70+((i*4u)&65535u);
++        *(volatile u32*)(vm_base+addr)=i;
++        rsx_ww_note_write(addr,4);
++    }
++}
++static void index78(u32 frame)
++{
++    batch_t pair={0};
++    const u32 old=g.rsx.regs[0x1680/4],fmt=g.rsx.regs[0x1820/4],off=g.rsx.regs[0x181c/4];
++    dc.idx=&pair;dc.n_idx=1;dc.n_arr=0;pair.count=N78;
++    g.rsx.regs[0x1820/4]=16;
++    u32 next=0;
++    for(u32 i=0;i<total78;++i) {
++        const u32 prim=PRIM_TRIANGLES;
++        g.rsx.regs[0x181c/4]=OFF78+i*1024u;
++        g.rsx.regs[0x1680/4]=66u*MB70+((i*65552u+frame*3440u)&0x1ffff0u);
++        ld_vs_draw d={0};
++        const int got=ld_vs_prepare(&layout,prim,&d);
++        CHECK151(d.total==N78 && d.vmin==3 && d.span==N78 && d.n_index==N78);
++        digest73=digest73*33u+d.span+(u32)got;
++        ++attempt73;
++        int resident=0;
++#ifdef LD_IB78
++        D3D12_INDEX_BUFFER_VIEW ib={0};
++        resident=ib78_view(&d,prim,&ib);
++        if (resident) {
++            CHECK151(i<stat78 && ib.BufferLocation && ib.SizeInBytes==N78*2u);
++            ++produced78;
++        }
++#endif
++        if (!resident) {
++            ld_vs_write_indices(&d,prim,wc70+next);
++            CHECK151(i<stat78 || g_vs_raw[1]==8u+(g_ld_frames&1u));
++            next+=N78;
++        }
++    }
++    first78=next;
++    dc.idx=NULL;dc.n_idx=0;dc.n_arr=1;g_vs_plan_ready=0;
++    g.rsx.regs[0x1680/4]=old;g.rsx.regs[0x1820/4]=fmt;g.rsx.regs[0x181c/4]=off;
++}
++static void print78(u32 f,u64 checks,u64 skipped)
++{
++    u32 hits=0;
++#ifdef LD_IB78
++    hits=ib78.hits;
++#endif
++    CHECK151(g_ww_checks>=checks && g_ww_skips>=skipped && !g_ww_misses && !g_ww_fails);
++    printf("Z f=%u indices=%u static=%u dynamic=%u textures=%u binds=%u epochs=5 probes=%u reset_pages=%u "
++        "hashes=%llu hits=%u resident=%u heap=%u upload=%u first_cycles=%llu\n",
++        f,total78*N78,stat78,dyn78,TX70,D70,probes78,resets78,
++        (u64)(g_ww_checks-checks)-(g_ww_skips-skipped),hits-prev78,produced78,bank78,first78,costs78);
++    prev78=hits;
++}
++#include "test_checks_0178.h"
+diff --git a/tests/test_ww_0178.c b/tests/test_ww_0178.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ww_0178.c
+@@ -0,0 +1,77 @@
++/* Two independent producers publish to separate watched pages. Race a
++ * broad physical observation against them, then validate a new epoch.
++ * Only inspect payloads after acquire. Duplicate writes are intentional. */
++#include "rsx_live_draw.c"
++#include "rsx_0151_host.h"
++enum { RUNS78=24000, TILE78=256*1024 };
++typedef struct {
++    u32 offset;
++    volatile LONG complete;
++    int notify;
++} worker78;
++static volatile LONG seq78;
++static DWORD WINAPI produce78(void* arg)
++{
++    worker78* w=(worker78*)arg;
++    volatile u32* p=(volatile u32*)(vm_base+w->offset);
++    for (LONG j=1;j<=RUNS78;++j) {
++        while (__atomic_load_n(&seq78,__ATOMIC_ACQUIRE)!=j) YieldProcessor();
++        const u32 u=(u32)j ^ w->offset;
++        p[0]=u;p[1]=~u;p[2]=u;p[3]=~u;
++        if (w->notify) rsx_ww_note_write(w->offset,16);
++        __atomic_store_n(&w->complete,j,__ATOMIC_RELEASE);
++    }
++    return 0;
++}
++int main(void)
++{
++    vm_base=VirtualAlloc(NULL,16u<<20,MEM_COMMIT|MEM_RESERVE|MEM_WRITE_WATCH,PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled());
++    g_ld_frames=5;g_gcm_ww_epoch=1;
++    worker78 workers[2]={{TILE78,0,0},{TILE78*2u,0,1}};
++    HANDLE threads[2];
++    ld_vc_range ranges[2]={0};
++    rsx_vertex_pull_plan plans[2]={0};
++    g.vb_mapped=malloc(RUNS78*64u);CHECK151(g.vb_mapped);
++    u32 stamp=ld_ww_harvest(vm_base,TILE78*4u);
++    CHECK151(stamp);
++    for (u32 i=0;i<2;++i) {
++        const u8* src=vm_base+workers[i].offset;
++        ranges[i].p=src;ranges[i].n=16;
++        plans[i].range_count=1;plans[i].bytes=16;
++        plans[i].ranges[0]=(rsx_vertex_pull_range){src,16,0};
++        threads[i]=CreateThread(NULL,0,produce78,&workers[i],0,NULL);
++        CHECK151(threads[i]);
++    }
++    u32 stale=0,missed=0,torn=0;
++    for (LONG j=1;j<=RUNS78;++j) {
++        ++g_gcm_ww_epoch;
++        __atomic_store_n(&seq78,j,__ATOMIC_RELEASE);
++        CHECK151(ld_ww_harvest(vm_base,TILE78*4u));
++        for (u32 i=0;i<2;++i)
++            while (__atomic_load_n(&workers[i].complete,__ATOMIC_ACQUIRE)!=j) YieldProcessor();
++        const u32 ep=++g_gcm_ww_epoch+1u;
++        CHECK151(ld_vs_epochs(ranges,2,ep));
++        for (u32 i=0;i<2;++i) {
++            missed+=ld_ww_clean_since(ranges[i].p,16,stamp)!=0;
++            int hit=0;
++            ld_pull_entry* entry=ld_pull_upload(&plans[i],&hit);
++            CHECK151(entry);
++            stale+=hit!=0;
++            entry->committed=1;g.vb_used+=16;
++            u32 data[4];
++            memcpy(data,g.vb_mapped+entry->offset,16);
++            torn+=data[0]!=data[2] || data[0]!=~data[1] || data[0]!=~data[3];
++            stale+=data[0]!=((u32)j^workers[i].offset);
++            CHECK151(ld_pull_upload(&plans[i],&hit)==entry && hit);
++        }
++        stamp=g_ww_gen;
++    }
++    CHECK151(WaitForMultipleObjects(2,threads,TRUE,10000)==WAIT_OBJECT_0);
++    CloseHandle(threads[0]);CloseHandle(threads[1]);
++    free(g.vb_mapped);ld_reset_draw_memos();
++    free(g_ww_page_epoch);free(g_ww_page_gen);
++    CHECK151(VirtualFree(vm_base,0,MEM_RELEASE));
++    printf("producers=2 writes=%u missed=%u stale=%u torn=%u\n",2u*RUNS78,missed,stale,torn);
++    return (missed || stale || torn)?1:0;
++}

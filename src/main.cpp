@@ -26,6 +26,10 @@
 #include "gt6_upscale_host.h"
 #define GT6_PERF_CTX_IMPLEMENTATION
 #include "gt6_perf_ctx.h"
+#include "gt6_wave2_0186.h"
+#include "gt6_perf_0190.h"
+#include "gt6_owner_trace_0190.h"
+#include "gt6_job_0189.h"
 extern "C" void gt6_menu_install(void);
 extern "C" void gt6_menu_apply_boot_video_settings(void);
 
@@ -245,6 +249,8 @@ extern "C" int gt6_menu_setting_lan_mode(void);     /* gt6_menu_engine.cpp [GT6 
 extern "C" int gt6_menu_setting_mirror_half(void);  /* gt6_menu_engine.cpp [GT6 0265] */
 extern "C" int gt6_menu_setting_smooth_lod(void);   /* gt6_menu_engine.cpp [GT6 0277] */
 extern "C" void gt6_smooth_lod_set_mode(int mode);  /* gt6_frame_timing.h [GT6 0277] */
+extern "C" int  gt6_scene_interval_game(void);      /* gt6_frame_timing.h [GT6 0145] */
+extern "C" void gt6_spurs_bg_race_tick(int in_race, unsigned draws, int flip_advanced, int flip_stalled);
 extern "C" int gt6_menu_setting_game_language(char* out, int n);   /* gt6_menu_engine.cpp [GT6 0141] */
 extern "C" void rsx_live_draw_reports_tick(void);   /* rsx_live_draw.c: ZPASS counts the title may be waiting for [0056] */
 extern "C" int g_spu_force_ch_block;        /* runtime/spu/spu_channels.c: an empty SPU channel read sleeps */
@@ -811,52 +817,68 @@ static DWORD WINAPI frame_clock(LPVOID)
      * PS3_SAMPLE_NAME=gt6-draw can sample it with the stacks of its waits. */
     SetThreadDescription(GetCurrentThread(), L"gt6-draw");
     int video_active = -1;
+    unsigned s_ctrl_flip = ~0u;
+    long long s_ctrl_next = 0;
+    const long long ctrl_fallback_ticks = qpf.QuadPart / 10; /* 100 ms fallback */
+    long long s_last_flip_qpc = clock_started;
     for (;;) {
         cellGcm_fifo_kick_wait(1);
-        if (s_rsx_live) {
-            const int movie_open = ps3_vdec_has_open_decoder();
-            if (movie_open != video_active) {
-                rsx_live_draw_set_video_active(movie_open);
-                video_active = movie_open;
-            }
-            /* [GT6 0281 / 0282 / Patch 0176] Renderer-owner between-frame dynamic re-binding:
-             * OFF keeps zero upscale engine callbacks; active->active mode switches do not re-register. */
-            const int want_shds = gt6_shds_get_enabled() ? 1 : 0;
-            if (want_shds != s_shds_bound) {
-                if (want_shds) {
-                    gt6_shds_start_async_scan(s_game_dir_for_shds[0] ? s_game_dir_for_shds : nullptr);
-                    rsx_live_draw_register_shds_provider(gt6_shds_catalog76<gt6_shds_get_vp>,
-                                                         gt6_shds_catalog76<gt6_shds_get_fp>,
-                                                         gt6_shds_done76);
-                } else {
-                    rsx_live_draw_register_shds_provider(nullptr, nullptr, nullptr);
-                }
-                s_shds_bound = want_shds;
-            }
-            const int want_up = (gt6_upscale_host_effective_mode() != 0 &&
-                                 gt6_upscale_host_plugin() != nullptr) ? 1 : 0;
-            if (want_up != s_up_bound) {
-                rsx_live_draw_set_upscale_host(
-                    want_up ? gt6_upscale_host_plugin() : nullptr,
-                    gt6_upscale_host_effective_mode,
-                    gt6_upscale_host_effective_fg,
-                    gt6_upscale_host_halton_jitter);
-                s_up_bound = want_up;
-            }
-            if (s_shds_bound && !s_shds_logged_done) {
-                uint32_t wvp = 0, wfp = 0, wskip = 0, wact = 0;
-                rsx_live_draw_shds_warmup_stats(&wvp, &wfp, &wskip, &wact);
-                if (wact) {
-                    s_shds_saw_active = 1;
-                } else if (s_shds_saw_active) {
-                    s_shds_logged_done = 1;
-                    fprintf(stderr, "[gt6-shds] warmup done: vp_compiled=%u fp_compiled=%u skipped_cached=%u\n",
-                            wvp, wfp, wskip);
-                }
-            }
-        }
         QueryPerformanceCounter(&qnow);
-        long long now = qnow.QuadPart;
+        const long long now = qnow.QuadPart;
+        const unsigned cur_flip = cellGcm_flip_request_count();
+        const int flip_advanced = (cur_flip != s_ctrl_flip);
+        if (flip_advanced) s_last_flip_qpc = now;
+        if (flip_advanced || now >= s_ctrl_next) {
+            s_ctrl_flip = cur_flip;
+            s_ctrl_next = now + ctrl_fallback_ticks;
+            if (s_rsx_live) {
+                const int movie_open = ps3_vdec_has_open_decoder();
+                if (movie_open != video_active) {
+                    rsx_live_draw_set_video_active(movie_open);
+                    video_active = movie_open;
+                }
+                /* [GT6 0281 / 0282 / Patch 0176] Renderer-owner between-frame dynamic re-binding:
+                 * OFF keeps zero upscale engine callbacks; active->active mode switches do not re-register. */
+                const int want_shds = gt6_shds_get_enabled() ? 1 : 0;
+                if (want_shds != s_shds_bound) {
+                    if (want_shds) {
+                        gt6_shds_start_async_scan(s_game_dir_for_shds[0] ? s_game_dir_for_shds : nullptr);
+                        rsx_live_draw_register_shds_provider(gt6_shds_catalog76<gt6_shds_get_vp>,
+                                                             gt6_shds_catalog76<gt6_shds_get_fp>,
+                                                             gt6_shds_done76);
+                    } else {
+                        rsx_live_draw_register_shds_provider(nullptr, nullptr, nullptr);
+                    }
+                    s_shds_bound = want_shds;
+                }
+                const int want_up = (gt6_upscale_host_effective_mode() != 0 &&
+                                     gt6_upscale_host_plugin() != nullptr) ? 1 : 0;
+                if (want_up != s_up_bound) {
+                    rsx_live_draw_set_upscale_host(
+                        want_up ? gt6_upscale_host_plugin() : nullptr,
+                        gt6_upscale_host_effective_mode,
+                        gt6_upscale_host_effective_fg,
+                        gt6_upscale_host_halton_jitter);
+                    s_up_bound = want_up;
+                }
+                if (s_shds_bound && !s_shds_logged_done) {
+                    uint32_t wvp = 0, wfp = 0, wskip = 0, wact = 0;
+                    rsx_live_draw_shds_warmup_stats(&wvp, &wfp, &wskip, &wact);
+                    if (wact) {
+                        s_shds_saw_active = 1;
+                    } else if (s_shds_saw_active) {
+                        s_shds_logged_done = 1;
+                        fprintf(stderr, "[gt6-shds] warmup done: vp_compiled=%u fp_compiled=%u skipped_cached=%u\n",
+                                wvp, wfp, wskip);
+                    }
+                }
+            }
+            const long long stall_ms = ((now - s_last_flip_qpc) * 1000LL) / qpf.QuadPart;
+            gt6_spurs_bg_race_tick(gt6_scene_interval_game() == 1 ? 1 : 0,
+                                   last_draws(),
+                                   flip_advanced,
+                                   stall_ms >= 250 ? 1 : 0);
+        }
         /* Idle SPU channel waits must not depend on whether performance logs
          * are enabled or on how many slow shader-loading reports occurred. */
         if (!spu_block_enabled && spu_block_after > 0 &&
@@ -945,6 +967,7 @@ static DWORD WINAPI frame_clock(LPVOID)
                                           perf_gpu_ms, perf_sema_ms,
                                           (unsigned long long)ks.halt_spin_hits,
                                           (unsigned long long)ks.halt_timeouts);
+                  gt6_wave2_report(window_flips, g_fifo_busy_us, ks.halt_us);
                   g_fifo_busy_us = 0;
                   /* Diagnostic A/B scheduling retains report-count semantics.
                    * Production channel blocking uses elapsed time above. */
@@ -1060,18 +1083,17 @@ static DWORD WINAPI frame_clock(LPVOID)
                   ppu_lwcond_wake_all();
               } }
 
-            /* Window messages every 4 ms (250 Hz, tunable via GT6_PUMP_US), not once a pass or every 1 ms.
-             * Calling PeekMessageA at 1,000 Hz still burned ~1.05 ms/f on gt6-draw (win32u.dll + user32.dll
-             * in diag_0160 frameprof). Keyboard driving polls GetAsyncKeyState and controllers use XInput/HID,
-             * so 250 Hz keeps window/ESC/ImGui response <= 4 ms while cutting win32u transitions 4x.
-             * GT6_PUMP_EVERY_PASS=1 = as before. */
+            /* Pump at most once per 12 ms (~83 Hz) by default. Keyboard and HID/XInput
+             * polling are independent. GT6_PUMP_US wins, GT6_PUMP_EVERY_PASS bypasses
+             * the interval, and GT6_PUMP_FAST_0185=0 restores the 4 ms default. */
             int pump_rc = 0;
             { static unsigned long long pump_next = 0; static int every = -1; static unsigned long long pump_us = 0;
               if (every < 0) {
                   const char* e = getenv("GT6_PUMP_EVERY_PASS");
                   every = (e && *e == '1') ? 1 : 0;
                   const char* p = getenv("GT6_PUMP_US");
-                  long v = p ? strtol(p, nullptr, 10) : 4000;
+                  const char* fast = getenv("GT6_PUMP_FAST_0185");
+                  long v = p ? strtol(p, nullptr, 10) : (fast && *fast == '0' ? 4000 : 12000);
                   pump_us = (unsigned long long)(v < 250 ? 250 : v > 16000 ? 16000 : v);
               }
               const unsigned long long t_us = ps3_qpc_us();
@@ -1089,6 +1111,9 @@ static DWORD WINAPI frame_clock(LPVOID)
                     gt6_unbind_video76(&s_shds_bound, &s_up_bound);
                 }
                 gt6_perf_ctx_dump_summary();
+                gt6_wave2_stop();
+                gt6_owner190_shutdown();
+                gt6_perf190_shutdown();
                 ps3_host_quit("window closed");
                 continue;
             }
@@ -1704,6 +1729,28 @@ int main(int argc, char** argv)
 #else
     { const char* e = getenv("SPU_FLOAT_RZ"); g_spu_float_rz = (e && *e == '0') ? 0 : 1; }
 #endif
+    gt6_perf190_init();
+    gt6_owner190_init();
+    gt6_owner190_set_job_put_sink(gt6_perf190_note_spu_job_put);
+    gcm_wave2_halt_phase_register(gt6_perf190_note_halt_phase);
+    gt6_wave2_register_0190_window(
+        [](uint64_t qpc_start, uint64_t qpc_end, uint64_t qpc_hz,
+           uint32_t flips, uint64_t busy_us, uint64_t halt_us,
+           uint64_t k1_n, uint64_t k1_us, uint64_t k2_n, uint64_t k2_us,
+           uint64_t k2_to, uint64_t k2_ovl) {
+            gt6_perf190_window(qpc_start, qpc_end, qpc_hz, flips, busy_us, halt_us,
+                               k1_n, k1_us, k2_n, k2_us, k2_to, k2_ovl);
+            gt6_owner190_window(qpc_end, rsx_live_draw_get_frames(), cellGcm_flip_request_count());
+        });
+    gt6_job189_set_enter_obs_hook(
+        [](uint32_t spu_id, uint32_t image_id, uint32_t overlay_id, uint32_t pc, uint32_t packet_ea) {
+            if (gt6_owner190_is_active()) {
+                gt6_owner190_note_spu_job_begin(spu_id, image_id, overlay_id, pc, packet_ea, 0ull,
+                                                cellGcm_flip_request_count(), rsx_live_draw_get_frames(),
+                                                gt6_owner190_qpc_now_host());
+            }
+        });
+    gt6_wave2_start();
     ps3_sampler_start();     /* no-op unless PS3_SAMPLE=<ms> or PS3_SAMPLE_MULTI=<names> */
 
     g_ps3_guest_caller = harness_guest_caller;
@@ -1723,6 +1770,9 @@ int main(int argc, char** argv)
     g_ppu_main_stack_size = STACK_SIZE;
 
     int rc = ppu_run(entry, STACK_TOP);
+    gt6_wave2_stop();
+    gt6_owner190_shutdown();
+    gt6_perf190_shutdown();
     gt6_perf_ctx_dump_summary();
     printf("\n[boot] ppu_run returned %d (entry function unwound)\n", rc);
     return g_sys_process_exit_called ? (int)g_sys_process_exit_code : 0;

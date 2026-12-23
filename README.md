@@ -75,7 +75,15 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-16 – 2026-12-18, Patches 0164–0177)
+## Recent Updates (2026-12-18 – 2026-12-23, Patches 0178–0211)
+
+- **RSX Vertex-Pull, Index, SmoothMesh & SPU Acceleration (Patches `0178`–`0210` + Fresh `0210` PGO):**
+  - **16-Bit Compact Index & Pull Packing (`LD_INDEX16_0195`, `LD_PULL_PACK_0201..0204`, `LD_PULL_GAP_0205`, `LD_PULL_RING_0207`, `LD_PULL_WIDE_0207/0208`, `LD_INDEX_RESIDENT_0209`):** cuts live index-buffer ring bandwidth by **~52%** and CPU witness copies by **~85%** (`bypass_rate ~93%`, zero ring waits), while keeping all experimental `0210` multi-worker/producer switches opt-in OFF by default.
+  - **SPU & PPU Fast Paths (`SPU_CODE_RANGE_0195`, `SPU_GET4_0199`, `SPU_PUT4_0205`, `GT6_REQ_SCAN_0203`, `PPU_CAS_NOTIFY_0204`, `PPU_RESV_RELEASE_0207`, `args195_img224/236/249`):** reduces SPU overlay code-page rebuilds by **~92%** and PPU reservation retries by **~96%**, and adds AVX2 SmoothMesh BE38/window/bounds/stream optimizations (`0185`–`0201`).
+  - **Bug Fixes & Stability (`#93`, `#76`, `#30`, Patch `0198`):** fixes `#93` SPU DMA repeat stall (`SPU_DMA_CLOCK_0198`, `SPU_DMA_PROGRESS_0198`, `SPU_DMA_OWNER_0198`), adds automatic Windows SDK `dxcompiler.dll` discovery with safe FXC fallback (`#76`, `RSX_DXC_LOADER_0198`), fixes masked color clears (`LD_MASKED_CLEAR_0198`) & cold cube self-reads (`LD_CUBE_FIRST_FILL_0198`), and hardens menu mouse focus (`gt6_mouse_focus_0198.h`).
+  - **Live Regression Fix (`Patch 0211`):** sets `GCM_HALT_POLL_0199`, `GCM_HALT_ACK_0202`, and `LD_DXC_PREPARE_0198` to opt-in (default OFF) after live verification showed they caused HALT wakeup stalls (`35.5 → 122.5 ms`) and cold-boot DXC shader-prepare storms — recovering full `0210` gains (`p95 20.23 ms`, `p99 31.51 ms`, `>20 ms` frames cut vs `0193`).
+
+## Previous Updates (2026-12-16 – 2026-12-18, Patches 0164–0177)
 
 - **ESC Quit Confirmation Fix (#86) & Optional Pad Input Response Curves (#71 / PR #90, Patch `0177`):**
   - Fixed the ESC quit confirmation dialog in GT6's live window backend (`rsx_null_backend.c`), matching `PS3_ESC_QUIT` (`confirm` default / `off` / `instant`) and restoring borderless fullscreen cleanly on Cancel.
@@ -218,7 +226,15 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-16 ~ 2026-12-18, 패치 0164~0177)
+### 최근 업데이트 (2026-12-18 ~ 2026-12-23, 패치 0178~0211)
+
+- **RSX 정점 풀 · 인덱스 · SmoothMesh · SPU 대규모 최적화 (패치 `0178`~`0210` + 최신 `0210` PGO):**
+  - **16비트 인덱스 및 정점 풀 패킹 (`LD_INDEX16_0195`, `LD_PULL_PACK_0201..0204`, `LD_PULL_GAP_0205`, `LD_PULL_RING_0207`, `LD_PULL_WIDE_0207/0208`, `LD_INDEX_RESIDENT_0209`):** 실주행 인덱스 버퍼 링 대역폭을 약 **52%**, CPU 정점 증인 복사를 약 **85%** 절감했습니다(우회율 약 `93%`, 링 대기 0건). 신규 `0210` 실험 스위치는 모두 기본 꺼짐(옵트인)을 유지합니다.
+  - **SPU · PPU 고속화 (`SPU_CODE_RANGE_0195`, `SPU_GET4_0199`, `SPU_PUT4_0205`, `GT6_REQ_SCAN_0203`, `PPU_CAS_NOTIFY_0204`, `PPU_RESV_RELEASE_0207`, `args195_img224/236/249`):** SPU 오버레이 코드 페이지 재구축을 약 **92%**, PPU 예약 재시도를 약 **96%** 줄였고, SmoothMesh AVX2(BE38·윈도우·경계·스트림) 가속을 반영했습니다.
+  - **안정성 및 호환성 수정 (`#93`, `#76`, `#30`, 패치 `0198`):** `#93` SPU DMA 반복 정체(`SPU_DMA_CLOCK/PROGRESS/OWNER_0198`), `#76` Windows SDK `dxcompiler.dll` 자동 탐색 및 FXC 안전 폴백(`RSX_DXC_LOADER_0198`), 마스크 컬러 클리어(`LD_MASKED_CLEAR_0198`)·초기 큐브맵(`LD_CUBE_FIRST_FILL_0198`), 메뉴 마우스 포커스 보호를 반영했습니다.
+  - **실주행 회귀 차단 (`패치 0211`):** 실측 검증에서 HALT 기상 지연(`35.5 → 122.5 ms`) 및 첫 부팅 DXC 셰이더 재컴파일 폭풍을 유발한 `GCM_HALT_POLL_0199`, `GCM_HALT_ACK_0202`, `LD_DXC_PREPARE_0198` 3종을 기본 꺼짐(옵트인)으로 전환해 `0193` 대비 `p95`/`p99`/`>20ms` 프레임 지연을 모두 개선했습니다.
+
+### 이전 업데이트 (2026-12-16 ~ 2026-12-18, 패치 0164~0177)
 
 - **ESC 종료 확인창 수정(#86) 및 선택형 패드 입력 커브(#71 / PR #90, 패치 `0177`):**
   - GT6 실제 게임 창 백엔드(`rsx_null_backend.c`)에 ESC 종료 확인창과 `PS3_ESC_QUIT`(`confirm` 기본 / `off` / `instant`) 정책을 반영해 전체 화면·창 모드 모두에서 실수로 바로 꺼지는 문제를 수정했습니다.

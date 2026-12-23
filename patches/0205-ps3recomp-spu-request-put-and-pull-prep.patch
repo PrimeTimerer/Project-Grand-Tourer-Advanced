@@ -1,0 +1,1745 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -17475,6 +17475,16 @@
+     if (on < 0) { const char* e = getenv("LD_VPULL_DIRECT"); on = !(e && *e == '0'); }
+     return on;
+ }
++static _Thread_local int g_ld_pull_prep205 = -1;
++static inline int ld_pull_prep_on205(void)
++{
++    if (g_ld_pull_prep205 < 0) {
++        const char* setting = getenv("LD_PULL_PREP_0205");
++        g_ld_pull_prep205 = setting && !strcmp(setting, "1");
++    }
++    return g_ld_pull_prep205;
++}
++
+ static int ld_pull_fits(u32 bytes, u32 indices)
+ {
+     const u64 ib = (u64)indices * sizeof(u32);
+@@ -22292,8 +22302,9 @@
+         const char* e = getenv("LD_PULL_PLAN_0193");
+         g_ld_pull_plan193 = !(e && !strcmp(e, "0"));
+     }
+-    return g_ld_pull_plan193 ? rsx_vertex_pull_plan_dense193(plan, fetch, first, span)
+-                             : rsx_vertex_pull_plan_init(plan, fetch, first, span);
++    if (!g_ld_pull_plan193) return rsx_vertex_pull_plan_init(plan, fetch, first, span);
++    if (ld_pull_prep_on205()) return rsx_vertex_pull_plan_dense205(plan, fetch, first, span);
++    return rsx_vertex_pull_plan_dense193(plan, fetch, first, span);
+ }
+ 
+ static int ld_vertex_pull_prepare(rsx_vertex_pull_plan* plan, const ld_vs_draw* d)
+diff --git a/libs/video/rsx_pull_0201.h b/libs/video/rsx_pull_0201.h
+--- a/libs/video/rsx_pull_0201.h
++++ b/libs/video/rsx_pull_0201.h
+@@ -55,6 +55,9 @@
+ static struct { u64 issued, logical, written, pitch, width, quad; } g_pack_stats203;
+ static struct { u64 issued, logical, written, staged, room; } g_pack_stats204;
+ 
++/* CPU range copies including staged packets. Independent of issued draws. */
++static struct { u64 ranges, rows, bytes, eligible, eligible_bytes, fast, fast_bytes; } g_gap205;
++
+ static inline int ld_pack_extra_pitch203(u32 stride, u32 width)
+ {
+     if (stride == width) return stride > 64u;
+@@ -100,6 +103,13 @@
+ }
+ static void ld_imm_log201(u64 present)
+ {
++    if (g_gap205.ranges) {
++        fprintf(stderr, "[gap205] present=%llu ranges=%llu rows=%llu bytes=%llu "
++                "eligible=%llu eligible_bytes=%llu fast=%llu fast_bytes=%llu\n",
++                present, g_gap205.ranges, g_gap205.rows, g_gap205.bytes,
++                g_gap205.eligible, g_gap205.eligible_bytes, g_gap205.fast, g_gap205.fast_bytes);
++        memset(&g_gap205, 0, sizeof g_gap205);
++    }
+     if (g_pack_stats204.issued) {
+         fprintf(stderr, "[pack204] present=%llu issued=%llu logical=%llu written=%llu saved=%llu "
+                 "staged=%llu ring_room=%llu\n", present, g_pack_stats204.issued,
+diff --git a/libs/video/rsx_pull_pack_0204.h b/libs/video/rsx_pull_pack_0204.h
+--- a/libs/video/rsx_pull_pack_0204.h
++++ b/libs/video/rsx_pull_pack_0204.h
+@@ -24,29 +24,44 @@
+     return g_ld_pack204 && ld_pack_on201() && ld_pack_on203() && ld_pull_fast190();
+ }
+ 
++static inline int ld_pack_insert_run204(ld_pack_range204* out, const rsx_vertex_pull_attr* a,
++    u32 base, u32 bytes, u32 count, u32* pitch, u32* n)
++{
++    const u32 local = a->offset - base;
++    if (!a->stride || a->stride > 128u || (*pitch && *pitch != a->stride) ||
++        a->type > 7u || !a->size || a->size > 4u || local >= a->stride) return 0;
++    *pitch = a->stride;
++    const u32 hi = local + rsx_vertex_attrib_size(a->type, a->size);
++    if (hi > *pitch || (u64)(count - 1u) * *pitch + hi > bytes) return 0;
++    u32 k = (*n)++;
++    while (k && out->runs[k - 1u].lo > local) {
++        out->runs[k] = out->runs[k - 1u];
++        --k;
++    }
++    out->runs[k] = (ld_pack_run204){local, hi, 0};
++    return 1;
++}
++
+ static int ld_pack_range_plan204(const rsx_vertex_pull_plan* p, u32 r, u32 count,
+-                                 ld_pack_layout204* plan, u32* seen)
++                                 ld_pack_layout204* plan, u32* seen, u32 candidates, int classified)
+ {
+     const rsx_vertex_pull_range* raw = p->ranges + r;
+     const u32 next = r + 1u == p->range_count ? p->bytes : raw[1].offset;
+     ld_pack_range204* out = plan->ranges + r;
+     u32 pitch = 0, n = 0, attrs = 0;
+-    for (u32 i = 0; i < 16u; ++i) {
+-        const rsx_vertex_pull_attr* a = p->attr + i;
+-        if (!a->type || a->offset < raw->offset || a->offset >= next) continue;
+-        const u32 local = a->offset - raw->offset;
+-        if (!a->stride || a->stride > 128u || (pitch && pitch != a->stride) ||
+-            a->type > 7u || !a->size || a->size > 4u || local >= a->stride) return 0;
+-        pitch = a->stride;
+-        const u32 hi = local + rsx_vertex_attrib_size(a->type, a->size);
+-        if (hi > pitch || (u64)(count - 1u) * pitch + hi > raw->bytes) return 0;
+-        u32 k = n++;
+-        while (k && out->runs[k - 1u].lo > local) {
+-            out->runs[k] = out->runs[k - 1u];
+-            --k;
+-        }
+-        out->runs[k] = (ld_pack_run204){local, hi, 0};
+-        attrs |= 1u << i;
++    if (classified) {
++        attrs = candidates;
++        for (u32 mask = candidates; mask; mask &= mask - 1u) {
++            const u32 i = (u32)__builtin_ctz(mask);
++            if (!ld_pack_insert_run204(out, p->attr + i, raw->offset, raw->bytes, count, &pitch, &n)) return 0;
++        }
++    } else {
++        for (u32 i = 0; i < 16u; ++i) {
++            const rsx_vertex_pull_attr* a = p->attr + i;
++            if (!a->type || a->offset < raw->offset || a->offset >= next) continue;
++            if (!ld_pack_insert_run204(out, a, raw->offset, raw->bytes, count, &pitch, &n)) return 0;
++            attrs |= 1u << i;
++        }
+     }
+     if (!n || out->runs[0].lo) return 0;
+     u32 keep = 1;
+@@ -82,6 +97,25 @@
+     return 1;
+ }
+ 
++/* The canonical offset checks precede this partition. Invalid offsets in
++ * range padding still fail the original element bounds below. */
++static int ld_pack_classify205(const rsx_vertex_pull_plan* p, u32 buckets[4], u32* live)
++{
++    const u32 cut1 = p->range_count > 1u ? p->ranges[1].offset : p->bytes;
++    const u32 cut2 = p->range_count > 2u ? p->ranges[2].offset : p->bytes;
++    const u32 cut3 = p->range_count > 3u ? p->ranges[3].offset : p->bytes;
++    for (u32 i = 0; i < 16u; ++i) {
++        const rsx_vertex_pull_attr* a = p->attr + i;
++        if (!a->type) continue;
++        const u32 off = a->offset;
++        if (off < sizeof p->attr || off >= p->bytes) return 0;
++        const u32 r = (u32)(off >= cut1) + (u32)(off >= cut2) + (u32)(off >= cut3);
++        buckets[r] |= 1u << i;
++        *live |= 1u << i;
++    }
++    return 1;
++}
++
+ static u32 ld_pack_prepare204(const rsx_vertex_pull_plan* p, u32 count, int pressure,
+                               ld_pack_layout204* plan)
+ {
+@@ -97,12 +131,19 @@
+ 
+     u32 cursor = sizeof plan->attrs, seen = 0, live = 0;
+     int holes = 0;
++    const int classified = ld_pull_prep_on205();
++    u32 buckets[4] = {0};
++    if (classified) {
++        if (!ld_pack_classify205(p, buckets, &live)) return 0;
++    } else {
++        for (u32 i = 0; i < 16u; ++i) if (p->attr[i].type) live |= 1u << i;
++    }
+     memcpy(plan->attrs, p->attr, sizeof plan->attrs);
+-    for (u32 i = 0; i < 16u; ++i) if (p->attr[i].type) live |= 1u << i;
+     for (u32 r = 0; r < p->range_count; ++r) {
+         ld_pack_range204* out = plan->ranges + r;
+         out->dst = cursor;
+-        if (!ld_pack_range_plan204(p, r, count, plan, &seen)) return 0;
++        if (!ld_pack_range_plan204(p, r, count, plan, &seen, classified ? buckets[r] : 0xffffu,
++                                   classified)) return 0;
+         holes |= out->nruns > 1u;
+         cursor += (count * out->width + 7u) & ~3u;
+     }
+@@ -111,6 +152,44 @@
+         (!holes && p->bytes <= (256u << 10) && !pressure)) return 0;
+     plan->bytes = bytes;
+     return bytes;
++}
++
++/* Only after the decoder and range proof. Two short disjoint runs often
++ * have the same lengths throughout a draw. Dispatch once, so no per-vertex
++ * loop over runs or variable-size copy remains. Never read the hole or the
++ * padding after the last row, including for a 12-byte element. */
++static _Thread_local int g_ld_pull_gap205 = -1;
++static inline int ld_pull_gap_on205(void)
++{
++    if (g_ld_pull_gap205 < 0) {
++        const char* setting = getenv("LD_PULL_GAP_0205");
++        g_ld_pull_gap205 = !(setting && !strcmp(setting, "0"));
++    }
++    return g_ld_pull_gap205;
++}
++static int ld_pack_pair205(u8* dst, const u8* src, u32 count, const ld_pack_range204* a)
++{
++    const u32 lo = a->runs[0].hi, hi = a->width - lo;
++    if (lo > 16u || hi > 16u) return 0;
++    const u32 offset = a->runs[1].lo, pitch = a->pitch;
++    /* Constant copy sizes lower to unaligned scalar or vector loads. The
++     * two existing kernels above the call retain their original priority. */
++#define LD_PAIR205(A, B) case ((A) << 8) | (B):                                  \
++    for (u32 i = 0; i < count; ++i) {                                              \
++        const u8* input = src + i * pitch;                                         \
++        u8* output = dst + i * ((A) + (B));                                        \
++        memcpy(output, input, A);                                                  \
++        memcpy(output + (A), input + offset, B);                                   \
++    }                                                                              \
++    return 1
++    switch ((lo << 8) | hi) {
++    LD_PAIR205(4, 4);   LD_PAIR205(4, 8);   LD_PAIR205(4, 12);   LD_PAIR205(4, 16);
++    LD_PAIR205(8, 12);  LD_PAIR205(8, 16);
++    LD_PAIR205(12, 4);  LD_PAIR205(12, 8);  LD_PAIR205(12, 12);  LD_PAIR205(12, 16);
++    LD_PAIR205(16, 4);  LD_PAIR205(16, 8);  LD_PAIR205(16, 12);  LD_PAIR205(16, 16);
++    default: return 0;
++    }
++#undef LD_PAIR205
+ }
+ 
+ static void ld_pack_gap_rows204(u8* dst, const u8* source, u32 count, const ld_pack_range204* a)
+@@ -136,6 +215,7 @@
+         return;
+     }
+ #endif
++    if (a->nruns == 2u && ld_pull_gap_on205() && ld_pack_pair205(dst, source, count, a)) return;
+     for (u32 v = 0; v < count; ++v) {
+         const u8* src = source + v * a->pitch;
+         u8* row = dst + v * a->width;
+@@ -146,9 +226,31 @@
+     }
+ }
+ 
++/* With a count of zero the exact dispatch switch answers the width
++ * question without touching either pointer or reading any guest data.
++ * Count actual CPU work even when a staged upload is later abandoned. */
++static void ld_gap_note205(const ld_pack_layout204* plan, u32 count, u32 ranges)
++{
++    for (u32 r = 0; r < ranges; ++r) {
++        const ld_pack_range204* a = plan->ranges + r;
++        const u64 bytes = (u64)count * a->width;
++        ++g_gap205.ranges;
++        g_gap205.rows += count;
++        g_gap205.bytes += bytes;
++        if (a->nruns != 2u || !ld_pack_pair205(NULL, NULL, 0, a)) continue;
++        ++g_gap205.eligible;
++        g_gap205.eligible_bytes += bytes;
++        if (ld_pull_gap_on205()) {
++            ++g_gap205.fast;
++            g_gap205.fast_bytes += bytes;
++        }
++    }
++}
++
+ static void ld_pack_emit204(const rsx_vertex_pull_plan* p, u32 count,
+                             const ld_pack_layout204* plan, u8* dst)
+ {
++    if (__builtin_expect(ld_imm_log_on201(), 0)) ld_gap_note205(plan, count, p->range_count);
+     memcpy(dst, plan->attrs, sizeof plan->attrs);
+     for (u32 r = 0; r < p->range_count; ++r) {
+         const ld_pack_range204* a = plan->ranges + r;
+diff --git a/libs/video/rsx_vertex_pull.h b/libs/video/rsx_vertex_pull.h
+--- a/libs/video/rsx_vertex_pull.h
++++ b/libs/video/rsx_vertex_pull.h
+@@ -26,16 +26,32 @@
+     u32 range_count, bytes;
+ } rsx_vertex_pull_plan;
+ 
++static inline void rsx_vertex_pull_prefix205(const rsx_vertex_pull_plan* out, const u8** sources,
++                                             u32 mapped, u32 a, const u8* p)
++{
++    for (u32 mask = mapped & ~(1u << a); mask; mask &= mask - 1u) {
++        const u32 i = (u32)__builtin_ctz(mask);
++        const u32 off = out->attr[i].offset;
++        u32 k = 0;
++        while (k + 1u < out->range_count && off >= out->ranges[k + 1u].offset) ++k;
++        sources[i] = out->ranges[k].source + (off - out->ranges[k].offset);
++    }
++    sources[a] = p;
++}
++
+ /* first already includes the guest base index. The native IB is rebased to
+  * zero, so SV_VertexID needs neither guest base nor first added a second time.
+  * Return zero BEFORE upload/recording for any unsupported or invalid range. */
+ static inline int rsx_vertex_pull_plan_impl193(rsx_vertex_pull_plan* out,
+-    const rsx_vertex_fetch_plan* pl, u32 first, u32 count, int ordered)
++    const rsx_vertex_fetch_plan* pl, u32 first, u32 count, int ordered, int lazy_sources)
+ {
+     if (!out || !pl || !pl->guest_ptr || pl->inline_data || !count ||
+         pl->layout.count > 16u || (u64)first + count > 0x100000ull) return 0;
+     memset(out, 0, sizeof(*out));
+-    const u8* sources[16] = {0};
++    const u8* sources[16];
++    u32 mapped = 0;
++    int lazy = lazy_sources;
++    if (!lazy) memset(sources, 0, sizeof sources);
+     u64 cursor = sizeof(out->attr);
+     for (u32 slot = 0; slot < pl->layout.count; ++slot) {
+         const u32 a = pl->layout.attrs[slot];
+@@ -55,7 +71,7 @@
+         if (!p || pl->guest_ptr(pl->guest_user, f->desc.location, (u32)(end - 1u), 1) !=
+             p + (size_t)(end - start - 1u)) return 0;
+         d->stride = f->stride; d->type = f->desc.type; d->size = f->desc.size;
+-        sources[a] = p;
++        if (!lazy) sources[a] = p;
+         rsx_vertex_pull_range r = { p, (u32)(end - start), 0 };
+         /* Interleaved attributes usually extend the most recent span.
+          * Its base offset is final while addresses remain ordered. A
+@@ -75,18 +91,38 @@
+                             tail->bytes = (u32)limit;
+                             cursor = tail->offset + ((limit + 7u) & ~3ull);
+                         }
++                        /* The old builder may recover after a later bridge
++                         * merges enormous ranges. Save addresses before a
++                         * provisional offset could wrap. */
++                        if (lazy && cursor > UINT32_MAX) {
++                            rsx_vertex_pull_prefix205(out, sources, mapped, a, p);
++                            lazy = 0;
++                        }
+                         d->offset = tail->offset + (u32)delta;
++                        if (lazy_sources) mapped |= 1u << a;
+                         continue;
+                     }
+                 } else if (cursor <= UINT32_MAX) {
+                     d->offset = r.offset = (u32)cursor;
+                     cursor += ((u64)r.bytes + 7u) & ~3ull;
+                     out->ranges[out->range_count++] = r;
++                    if (lazy && cursor > UINT32_MAX) {
++                        rsx_vertex_pull_prefix205(out, sources, mapped, a, p);
++                        lazy = 0;
++                    }
++                    if (lazy_sources) mapped |= 1u << a;
+                     continue;
+                 }
+                 ordered = 0;
+             }
+         }
++        /* Recover the ordered prefix once. A callback is still invoked at
++         * exactly the same points, including when it returns a newer map. */
++        if (lazy) {
++            rsx_vertex_pull_prefix205(out, sources, mapped, a, p);
++            lazy = 0;
++        }
++        if (lazy_sources) mapped |= 1u << a;
+         u32 at = out->range_count++;
+         while (at && (uintptr_t)out->ranges[at - 1].source > (uintptr_t)p) {
+             out->ranges[at] = out->ranges[at - 1]; --at;
+@@ -121,7 +157,9 @@
+         bytes += ((u64)r->bytes + 7u) & ~3ull;
+         if (bytes > UINT32_MAX) return 0;
+     }
+-    for (u32 a = 0; a < 16; ++a) if (sources[a]) {
++    for (u32 mask = lazy_sources ? mapped & 0xffffu : 0xffffu; mask; mask &= mask - 1u) {
++        const u32 a = (u32)__builtin_ctz(mask);
++        if (!lazy_sources && !sources[a]) continue;
+         for (u32 i = 0; i < merged; ++i) {
+             const rsx_vertex_pull_range* r = &out->ranges[i];
+             const uintptr_t delta = (uintptr_t)sources[a] - (uintptr_t)r->source;
+@@ -138,13 +176,19 @@
+ static inline int rsx_vertex_pull_plan_init(rsx_vertex_pull_plan* out,
+     const rsx_vertex_fetch_plan* pl, u32 first, u32 count)
+ {
+-    return rsx_vertex_pull_plan_impl193(out, pl, first, count, 0);
++    return rsx_vertex_pull_plan_impl193(out, pl, first, count, 0, 0);
+ }
+ 
+ static inline int rsx_vertex_pull_plan_dense193(rsx_vertex_pull_plan* out,
+     const rsx_vertex_fetch_plan* pl, u32 first, u32 count)
+ {
+-    return rsx_vertex_pull_plan_impl193(out, pl, first, count, 1);
++    return rsx_vertex_pull_plan_impl193(out, pl, first, count, 1, 0);
++}
++
++static inline int rsx_vertex_pull_plan_dense205(rsx_vertex_pull_plan* out,
++    const rsx_vertex_fetch_plan* pl, u32 first, u32 count)
++{
++    return rsx_vertex_pull_plan_impl193(out, pl, first, count, 1, 1);
+ }
+ 
+ static inline void rsx_vertex_pull_snapshot(const rsx_vertex_pull_plan* pl, u8* destination)
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1544,6 +1544,11 @@
+     if (!mode) {
+         const char* p = getenv("SPU_CH_WAKE_FAST");
+         mode = p && !strcmp(p, "0") ? 1 : 2;
++#if defined(_WIN32) && defined(_MSC_VER)
++        const char* lr = getenv("SPU_LR_PUBLISH_0205");
++        __atomic_store_n(&g_spu_lr_fast205, mode == 2 && lr && !strcmp(lr, "1"),
++                         __ATOMIC_RELEASE);
++#endif
+         atomic_store_explicit(&cached, mode, memory_order_relaxed);
+     }
+     return mode == 2;
+diff --git a/runtime/spu/spu_coherency.c b/runtime/spu/spu_coherency.c
+--- a/runtime/spu/spu_coherency.c
++++ b/runtime/spu/spu_coherency.c
+@@ -660,6 +660,21 @@
+     return 1;
+ }
+ 
++/* Only called under the line lock after SPU_EVENT_SET(LR). On Windows
++ * that interlocked OR already publishes the read predicate with SC order.
++ * If this SC waiter load is before registration, the waiter's SC increment
++ * and subsequent predicate check must see the event. Otherwise use the
++ * unmodified wake protocol including lock, trace and broadcast. The later
++ * resv_valid clear is not the wake predicate; it still precedes unlock. */
++static inline void spu_coh_wake_lr205(spu_context* c)
++{
++#if defined(_WIN32) && defined(_MSC_VER)
++    if (__atomic_load_n(&g_spu_lr_fast205, __ATOMIC_ACQUIRE) &&
++        !__atomic_load_n(&c->ch_waiters, __ATOMIC_SEQ_CST)) return;
++#endif
++    spu_ch_wake(c);
++}
++
+ void spu_coh_notify_write_except(uint32_t ea, const void* self)
+ {
+     uint32_t line = ea & ~127u;
+@@ -674,7 +689,7 @@
+             SPU_EVENT_SET(c, SPU_EVENT_LR);
+             __atomic_store_n(&c->resv_valid, 0, __ATOMIC_RELEASE);
+             g_spu_lr_raise++;
+-            spu_ch_wake(c);
++            spu_coh_wake_lr205(c);
+         }
+     }
+ }
+@@ -749,7 +764,7 @@
+             /* The event_status store has to be visible before the wake. The
+              * waiter re-polls its predicate on a timeout as well, so a
+              * straggling store costs latency and not the wakeup itself. */
+-            spu_ch_wake(c);
++            spu_coh_wake_lr205(c);
+         }
+     }
+ }
+diff --git a/runtime/spu/spu_coherency.h b/runtime/spu/spu_coherency.h
+--- a/runtime/spu/spu_coherency.h
++++ b/runtime/spu/spu_coherency.h
+@@ -35,6 +35,13 @@
+ 
+ /* SPU external event: lock-line reservation lost. */
+ #define SPU_EVENT_LR  0x400u
++
++/* Unset for alternate channel providers and standalone coherence users.
++ * Only the Windows channel provider can opt in after it has established
++ * the SC waiter/predicate handshake and read both rollback switches. */
++#if defined(_WIN32) && defined(_MSC_VER)
++__declspec(selectany) int g_spu_lr_fast205 = 0;
++#endif
+ 
+ /* The lock-line lock. One process-wide spinlock serializing every lock-line
+  * transaction, SPU and PPU alike: the SPU's GETLLAR snapshot and PUTLLC
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -1382,6 +1382,44 @@
+     return 0;
+ }
+ 
++/* One word can touch only one reservation line. The publisher must still
++ * notify a racing reservation after its store, never replay that store.
++ * The caller owns alignment, opcode, diagnostics and the one-page pin. */
++static inline void mfc_put_word205(spu_context* spu, uint32_t lsa, uint32_t ea,
++                                   uint32_t cmd, mfc_ea_guard* guard, uint64_t issue)
++{
++    const uint8_t* src = spu->ls + lsa;
++    const uint32_t line = ea & ~127u;
++    const unsigned long long t0 = SPU_JS_TSC();
++    uint64_t witness = 0;
++    if (__builtin_expect(issue != 0, 0)) {
++        const gcm_copy_fn202 begin = __atomic_load_n(&gcm_copy202, __ATOMIC_ACQUIRE);
++        if (begin && !spu->irq_frame && spu->mfc_tag < 32u)
++            witness = begin(ea, 4, src, 0, NULL);
++    }
++    const int locked = spu_coh_line_reserved(line);
++    if (locked) spu_lockline_lock();
++    memcpy(vm_base + ea, src, 4);
++    if (!locked) {
++        __atomic_thread_fence(__ATOMIC_SEQ_CST);
++#ifdef MFC_WORD_AFTER_STORE_0205
++        MFC_WORD_AFTER_STORE_0205(line);
++#endif
++    }
++    if (spu_coh_line_reserved(line)) {
++        if (!locked) spu_lockline_lock();
++        spu_coh_notify_write_except(line, spu);
++        if (!locked) spu_lockline_unlock();
++    }
++    if (locked) spu_lockline_unlock();
++    mfc_ea_release(guard);
++    if (t0) spu_js_dma_done(spu, t0, 4, ea, 1);
++    if (__builtin_expect(issue != 0, 0))
++        mfc_dispatch199(spu, ea, 4, locked, src, cmd, issue, witness);
++    else
++        mfc_publish_transfer192(spu, ea, 4, locked, src, cmd);
++}
++
+ static inline int mfc_do_transfer_ex(uint64_t mfc_flags, spu_context* spu, uint32_t lsa, uint64_t ea,
+                                      uint32_t size, uint32_t cmd)
+ {
+@@ -1719,7 +1757,7 @@
+ typedef struct mfc_watch_config198 {
+     uint64_t seconds, backoff_ms, lines;
+     uint32_t limit, slow;
+-    int backoff_set, enabled, legacy, initialized, word199;
++    int backoff_set, enabled, legacy, initialized, word199, put205;
+     mfc_repeat198 fallback;
+ } mfc_watch_config198;
+ 
+@@ -1736,6 +1774,8 @@
+     cfg->legacy = e && !strcmp(e, "0");
+     e = getenv("SPU_GET4_0199");
+     cfg->word199 = !e || strcmp(e, "0");
++    e = getenv("SPU_PUT4_0205");
++    cfg->put205 = !e || strcmp(e, "0");
+     /* Keep the original first-N and 4096-episode aggregate per worker.
+      * Optionally retain a bounded tail of >=10 ms episodes after that cap. */
+     e = getenv("SPU_DMA_REPEAT_LOG");
+@@ -2616,6 +2656,12 @@
+             mfc_word_pin199((uint32_t)ea, &guard199)) {
+             mfc_receive199(spu, lsa, ea, 4, cmd, spu->ls + lsa,
+                            vm_base + (uint32_t)ea, &guard199, 0, 1);
++        } else if (size == 4 && cmd - MFC_PUT_CMD <= 2u && !diag80 && cfg.put205 &&
++                   ea >= 0x10000u && ea <= UINT32_MAX && !(ea & 3u) &&
++                   !((lsa ^ (uint32_t)ea) & 15u) && lsa <= SPU_LS_SIZE - 4u &&
++                   !g_barrier_sync_watch && (uint32_t)ea - 0x40003000u >= 0x2000u &&
++                   mfc_word_pin199((uint32_t)ea, &guard199)) {
++            mfc_put_word205(spu, lsa, (uint32_t)ea, cmd, &guard199, issue199);
+         } else {
+             rc = mfc_transfer199(mfc_flags, spu, lsa, ea, size, cmd, issue199);
+         }
+diff --git a/tests/run_publish_0205.py b/tests/run_publish_0205.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_publish_0205.py
+@@ -0,0 +1,74 @@
++"""Windows developer prompt. Build isolated request, LR and PUTF fixtures, never run timing here."""
++import os
++from pathlib import Path
++import re
++from run_notify_0204 import extract
++import shutil
++import subprocess
++import sys
++
++
++def main():
++    if len(sys.argv) != 2:
++        raise SystemExit("expected a new output directory")
++    out = Path(sys.argv[1]).resolve()
++    cc = shutil.which("clang-cl")
++    out.mkdir(parents=True, exist_ok=False)
++    tests = Path(__file__).resolve().parent
++    root = tests.parent
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ("LD_", "SPU_", "GCM_", "GT6_", "PS3_", "RSX_", "LLVM_PROFILE"))}
++    env.update(TEMP=str(out), TMP=str(out), TMPDIR=str(out))
++    inc = [tests] + [root / part for part in (
++        "runtime/spu", "include", "runtime", "libs/input", ".", "runtime/ppu",
++        "libs/video", "libs/video/rsx", "libs/sys", "libs", "runtime/platform",
++        "libs/system", "runtime/syscalls", "libs/sync", "runtime/spu/tests",
++        "libs/misc", "runtime/memory")]
++
++    def run(label, *args, expected=0, **extra):
++        result = subprocess.run(args, cwd=out, env={**env, **extra}, timeout=45,
++                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (out / (label + ".log")).write_bytes(result.stdout)
++        if result.returncode != expected:
++            raise RuntimeError(label + " exit " + str(result.returncode) + "\n" +
++                               result.stdout.decode(errors="replace")[-1800:])
++        print(label, "PASS", result.stdout.decode(errors="replace").strip()[-160:], flush=True)
++        return result.stdout
++
++    (out / "notify204.inc").write_text(extract(root / "runtime/ppu"), encoding="utf8", newline="\n")
++    shared = [cc, "/nologo", "/O2", "/W4", "/WX", "/arch:AVX2", "/D_CRT_SECURE_NO_WARNINGS",
++              "/Gy", "/Gw", "/I" + str(out), *("/I" + str(p) for p in inc)]
++    run("ppu", *shared, "/TP", "/std:c++17", "/EHsc", "/c", tests / "test_publish_0205.cpp",
++        "/Fo:ppu.obj")
++    for name, extra in (("flow", []), ("wake", ["/DSCREEN205"])):
++        run(name + "_ir", *shared, "/TC", "/std:c11", "/DNDEBUG", "/DSPU_DIRECT_TAILCALLS",
++            "/clang:-ffp-contract=off", "-fno-strict-aliasing", "/clang:-fwrapv", "-msse4.1", "-mavx2",
++            "-mfma", "/DSPU_ASSUME_RZ=1", *extra, "/clang:-S", "/clang:-emit-llvm", tests / "test_publish_0205.c",
++            "/clang:-o", "/clang:spu.ll")
++        # Drop only unreferenced host exports. Keep all cross-TU coherence
++        # and lock-line entry points, including optional hazard callbacks.
++        ir = (out / "spu.ll").read_bytes()
++        ir = re.sub(rb"(?m)^define dso_local (?![^\n]*@(?:main|spu_coh_\w+|spu_lockline_\w+)\()",
++                    b"define internal ", ir)
++        ir = re.sub(rb"(?m)^(@(?!vm_base |g_spu_coh_bits )[^ \n]+ = )dso_local (?!dllexport)",
++                    rb"\1internal ", ir)
++        ir = re.sub(rb"(?m)^(define internal [^\n]+?) comdat(?:\(\$[^)]+\))?", rb"\1", ir)
++        ir = re.sub(rb"(?m)^(@[\w.$]+ = internal [^\n]+?), comdat(?:\(\$[^)]+\))?", rb"\1", ir)
++        (out / "entry.ll").write_bytes(ir)
++        run(name + "_obj", Path(cc).with_name("clang.exe"), "-Werror", "-O2", "-c", "entry.ll",
++            "-o", name + ".obj")
++        run(name + "_link", cc, "/nologo", name + ".obj", "ppu.obj",
++            "synchronization.lib", "/Fe:" + name + ".exe", "/link", "/WX", "/opt:ref", "/incremental:no")
++    exe = out / "flow.exe"
++    env.update(SPU_CH_BLOCK="1", SPU_LLR_SPIN_ITERS="0", SPU_CH_SPIN_US="0")
++    for label, rc, opts in (("off", 3, {"SPU_LR_PUBLISH_0205": "0"}),
++                            ("default", 3, {}), ("compat", 3, {"SPU_CH_WAKE_FAST": "0", "SPU_LR_PUBLISH_0205": "1"}), ("active", 0, {"SPU_LR_PUBLISH_0205": "1"})):
++        text = run(label, exe, "--check", expected=rc, **opts)
++        if (b"forced_waiters=2048 put=4096 lost=0 stale=0" not in text or
++                (b"old_calls=32768 " if rc else b"old_calls=0 ") not in text):
++            raise ValueError(text[-500:])
++    run("plain_oracle", out / "wake.exe", "--check")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/run_pull_0205.py b/tests/run_pull_0205.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_pull_0205.py
+@@ -0,0 +1,119 @@
++"""Strict RAW preparation checks. OUT must be a fresh directory."""
++
++import os
++from pathlib import Path
++import subprocess
++import sys
++
++import run_pull_0201
++
++
++DRIVER205 = r"""
++#define main offscreen_main_0198
++#include "test_offscreen_0198.c"
++#undef main
++#include "test_pull_0201.h"
++#include "test_pull_pack_0201.h"
++#include "test_pull_pack_0202.h"
++#include "test_mix_paths_0202.h"
++#include "test_pull_pack_0203.h"
++#include "test_mix_paths_0203.h"
++#include "test_pull_pack_0204.h"
++#include "test_mix_paths_0204.h"
++#include "test_pull_stress_0204.h"
++#include "test_pull_prepare_0205.h"
++#include "test_mix_paths_0205.h"
++int main(int argc, char** argv)
++{
++    (void)&test_copy_cost204;
++    if (argc == 1) return test_pull_0201(0);
++    if (argc != 2) return 2;
++    const char* arg = argv[1];
++    if (!strcmp(arg, "pack")) return test_pull_pack_0201();
++    if (!strcmp(arg, "pack202")) return test_pull_pack_0202();
++    if (!strcmp(arg, "pack203")) return test_pull_pack_0203();
++    if (!strcmp(arg, "pack204")) return test_pull_pack_0204();
++    if (!strcmp(arg, "--check-202")) return test_mix_paths_0202(0);
++    if (!strcmp(arg, "--check-203")) return test_mix_paths_0203(0);
++    if (!strcmp(arg, "--check-204")) return test_mix_paths_0204(0);
++    if (!strcmp(arg, "stress204")) return test_pull_stress_0204();
++    if (!strcmp(arg, "pack205")) return test_pull_prepare_0205(0);
++    if (!strcmp(arg, "gap205")) return test_pull_prepare_0205(1);
++    if (!strcmp(arg, "--check-rows205")) return gaps205(0);
++    if (!strcmp(arg, "--bench-rows205")) return gaps205(1);
++    if (!strcmp(arg, "--adverse-205")) return test_pull_adverse_0205();
++    if (!strcmp(arg, "--check-205")) return test_mix_paths_0205(0);
++    if (!strcmp(arg, "--check-prep205")) return prep_cost205(0);
++    if (!strcmp(arg, "--bench-prep205")) return prep_cost205(1);
++    if (!strcmp(arg, "--probe-205")) return probe_mix_paths_0205();
++    if (!strcmp(arg, "--bench-205")) return test_mix_paths_0205(1);
++    return 2;
++}
++"""
++
++
++def main():
++    if len(sys.argv) != 2:
++        raise SystemExit("usage: run_pull_0205.py OUT")
++    out = Path(sys.argv[1]).resolve()
++    previous_driver = run_pull_0201.DRIVER
++    run_pull_0201.DRIVER = DRIVER205
++    try:
++        run_pull_0201.main()
++    finally:
++        run_pull_0201.DRIVER = previous_driver
++    exe = (out / "pull201.exe").rename(out / "mix205.exe")
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ("LD_", "SPU_", "GCM_", "GT6_", "PS3_", "RSX_", "PIXELS151", "LLVM_PROFILE"))}
++    env.update(TEMP=str(out), TMP=str(out), TMPDIR=str(out), LD_NO_PSO_LIBRARY="1",
++               LD_PULL_PACK_0201="1", LD_PULL_PACK_0202="1", LD_PULL_PACK_0203="1",
++               LD_PULL_PACK_0204="1", LD_PULL_PLAN_0193="1")
++
++    def check(label, arg, rc, required=(), **switches):
++        proc = subprocess.run([exe, arg], cwd=out, env=env | switches, timeout=120,
++                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (out / f"{label}.log").write_bytes(proc.stdout)
++        if proc.returncode != rc or not all(x in proc.stdout for x in required):
++            raise RuntimeError(f"{label}: exit {proc.returncode}\n"
++                               + proc.stdout.decode(errors="replace")[-2400:])
++        print(label, "PASS", flush=True)
++        return proc.stdout
++
++    warp = (b"WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0", b"PIXEL_BYTE_DIFFS=0")
++    pixels = []
++    for switch, result in (("0", 3), ("1", 0)):
++        settings = {"LD_PULL_PREP_0205": switch}
++        msg = check("pack205_" + switch, "pack205", result,
++                    (*warp, f"ACTIVE={switch} CASES=4 SLOT_VISITS_0204=144 SLOT_VISITS_0205=74".encode()),
++                    **settings)
++        pixels.append(next(line for line in msg.splitlines() if line.startswith(b"RGBA bytes=")))
++        check("stress204_prep" + switch, "stress204", 0,
++              (b"CASES=2048 ELIGIBLE=1904 PACKED=1904", b"REJECTS=128 PSO_MISS=2"), **settings)
++    if pixels[0] != pixels[1]:
++        raise RuntimeError("rollback and candidate WARP pixel hashes differ")
++    check("pack202_unchanged", "pack202", 0, warp, LD_PULL_PREP_0205="1")
++    check("pack203_unchanged", "pack203", 0, warp, LD_PULL_PREP_0205="1")
++    check("pack204_unchanged", "pack204", 0, warp, LD_PULL_PREP_0205="1")
++    check("adverse205", "--adverse-205", 0, (b"CASES=3072", b"MAPPER_DIFFS=0"))
++    check("mixed205", "--check-205", 0, (b"MIX_PULL_0205 CHECK=PASS",))
++    pixels = []
++    for key, rc, option in (("off", 3, {"LD_PULL_GAP_0205": "0"}), ("default", 0, {})):
++        msg = check("gap205_" + key, "gap205", rc,
++                    (*warp, f"PULL_ROWS_0205 ACTIVE={int(not rc)} CASES=14".encode(),
++                     b"[gap205] present=120 ranges=28 ", b" eligible=28 ",
++                     f" fast={0 if rc else 14} ".encode()), GT6_PERF_0190="1",
++                    LD_PULL_LOG_0201="1", LD_RSX_DETAIL_0192="1", **option)
++        if msg.count(b"[gap205]") != 1:
++            raise RuntimeError("duplicate range accounting")
++        pixels.append(next(line for line in msg.splitlines() if line.startswith(b"RGBA bytes=")))
++    if pixels[0] != pixels[1]:
++        raise RuntimeError("gap pixel hashes differ")
++    check("rows205", "--check-rows205", 0, (b"GAP205 EXACT=14",))
++    check("plan205", "--check-prep205", 0, (b"PREP205 stage=1",))
++    check("probe205", "--probe-205", 0, (b"PULL_BENCH_SELECTOR=--bench-205 VERSION=205",))
++    check("reject_unversioned", "--bench", 2)
++    print("PULL_0205 ADDITIONAL_CHECKS=15 TIMING_RUNS=0")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/run_put_0205.py b/tests/run_put_0205.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_put_0205.py
+@@ -0,0 +1,67 @@
++"""Windows developer prompt. Build isolated PUT fixtures, never run timing here."""
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++
++
++def main():
++    if len(sys.argv) != 2:
++        raise SystemExit("expected a new output directory")
++    out = Path(sys.argv[1]).resolve()
++    cc = shutil.which("clang-cl")
++    out.mkdir(parents=True, exist_ok=False)
++    tests = Path(__file__).resolve().parent
++    root = tests.parent
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ("LD_", "SPU_", "GCM_", "GT6_", "PS3_", "RSX_", "LLVM_PROFILE"))}
++    env.update(TEMP=str(out), TMP=str(out), TMPDIR=str(out))
++    inc = [tests] + [root / part for part in (
++        "runtime/spu", "include", "runtime", "libs/input", ".", "runtime/ppu",
++        "libs/video", "libs/video/rsx", "libs/sys", "libs", "runtime/platform",
++        "libs/system", "runtime/syscalls", "libs/sync", "runtime/spu/tests",
++        "libs/misc", "runtime/memory")]
++
++    def run(label, *args, expected=0, **extra):
++        result = subprocess.run(args, cwd=out, env={**env, **extra}, timeout=45,
++                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (out / (label + ".log")).write_bytes(result.stdout)
++        if result.returncode != expected:
++            raise RuntimeError(label + " exit " + str(result.returncode) + "\n" +
++                               result.stdout.decode(errors="replace")[-1800:])
++        print(label, "PASS", result.stdout.decode(errors="replace").strip()[-160:], flush=True)
++        return result.stdout
++
++    for stem, flags in (("put", []), ("screen", ["/DPUT205_TIMING"])):
++        # As in run_0198.py, localize unreferenced host entry points for standalone linking.
++        run(stem + "_ir", cc, "/nologo", "/TC", "/std:c11", "/O2", "/W4", "/WX", "/Gy",
++            "/Gw", "/arch:AVX2", "/clang:-ffp-contract=off", *("/I" + str(p) for p in inc),
++            "/D_CRT_SECURE_NO_WARNINGS", "/DNDEBUG", "/DSPU_DIRECT_TAILCALLS",
++            "-fno-strict-aliasing", "/clang:-fwrapv", "-msse4.1", "-mavx2", "-mfma",
++            "/DSPU_ASSUME_RZ=1", *flags, "/clang:-S", "/clang:-emit-llvm",
++            tests / "test_put_0205.c", "/clang:-o", "/clang:" + stem + ".ll")
++        ir = (out / (stem + ".ll")).read_bytes()
++        ir = re.sub(rb"(?m)^define dso_local (?![^\n]*@main\()", b"define internal ", ir)
++        ir = re.sub(rb"(?m)^(@[^ \n]+ = )dso_local (?!dllexport)", rb"\1internal ", ir)
++        ir = re.sub(rb"(?m)^(define internal [^\n]+?) comdat(?:\(\$[^)]+\))?", rb"\1", ir)
++        ir = re.sub(rb"(?m)^(@[\w.$]+ = internal [^\n]+?), comdat(?:\(\$[^)]+\))?", rb"\1", ir)
++        (out / "fixture.ll").write_bytes(ir)
++        run(stem + "_coff", Path(cc).with_name("clang.exe"), "-Werror", "-O2", "-c",
++            "fixture.ll", "-o", stem + ".obj")
++        run(stem + "_link", cc, "/nologo", stem + ".obj", "synchronization.lib",
++            "/Fe:" + stem + ".exe", "/link", "/WX", "/opt:ref", "/incremental:no")
++    exe = out / "put.exe"
++    control = run("negative", exe, "diff", SPU_PUT4_0205="0", expected=3)
++    if b"claimed=0 total=8194" not in control:
++        raise ValueError(control)
++    for case in ("diff", "reserved", "race", "map", "reject"):
++        run(case, exe, case)
++    for case in ("reserved", "map", "reject"):
++        run("old_" + case, exe, case, SPU_PUT4_0205="0")
++    run("screen_oracle", out / "screen.exe", "diff")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_mix_paths_0205.h b/tests/test_mix_paths_0205.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_mix_paths_0205.h
+@@ -0,0 +1,154 @@
++#ifndef TEST_MIX_PATHS_0205_H
++#define TEST_MIX_PATHS_0205_H
++
++/* Include after test_mix_paths_0204.h and test_pull_prepare_0205.h. The
++ * 0204 fixture supplies exactly the same staging workload for both arms. */
++static rsx_vertex_fetch_plan mix_fetch205[MIX_DRAWS202];
++static pull_guest205 mix_mem205;
++
++static void mix_replan205(void)
++{
++    for (u32 i = 0; i < MIX_DRAWS202; ++i) {
++        const u32 count = mix_new204[i] ? mix_new204[i]->count : mix_old204[i].count;
++        CHECK151(ld_pull_plan193(mix_plan204 + i, mix_fetch205 + i, 0, count));
++    }
++}
++
++static int probe_mix_paths_0205(void)
++{
++    puts("PULL_BENCH_SELECTOR=--bench-205 VERSION=205 PAIRS=4 FRAMES=120 A=0204 B=0205 PREP=ld_pull_plan193+ld_pull_stage204");
++    return 0;
++}
++
++static int test_mix_paths_0205(int bench)
++{
++    const u32 frames = bench ? MIX_FRAMES202 : 4u, pairs = bench ? MIX_PAIRS202 : 1u;
++    const HANDLE thread = GetCurrentThread();
++    LARGE_INTEGER hz = {0};
++    if (bench) CHECK151(QueryPerformanceFrequency(&hz) && hz.QuadPart > 0);
++    u8* oracle = bench ? NULL : malloc(PACK_READ204);
++    CHECK151(bench || oracle);
++    g_ld_pull_gap205 = 0; /* Keep the preparation comparison isolated. */
++    mix_open204();
++    mix_mem205 = (pull_guest205){0};
++    mix_mem205.base = vm_base;
++    mix_mem205.limit = MIX_DRAWS202 * PACK_VM203 + MIX_NEW204 * PACK_VM204;
++    for (u32 i = 0; i < MIX_DRAWS202; ++i)
++        pull_fetch205(mix_fetch205 + i, mix_plan204 + i, &mix_mem205, i % 13u == 8u);
++    const int old_plan = g_ld_pull_plan193;
++    g_ld_pull_plan193 = 1;
++    if (bench)
++        puts("pair,frame,cycles_a,cycles_b,ticks_a,ticks_b,vb_bytes_a,vb_bytes_b,packed,hits,digest,qpc_hz,flushes_a,flushes_b,bench_version,plans");
++    for (u32 pair = 0; pair < pairs; ++pair) {
++        mix_result204 results[2][MIX_FRAMES202];
++        for (u32 visit = 0; visit < 2u; ++visit) {
++            const u32 arm = visit ^ (pair & 1u);
++            mix_reset202(1);
++            g_ld_pack204 = 1;
++            g_ld_pull_prep205 = (int)arm;
++            CHECK151(ld_pull_prep_on205() == (int)arm && ld_pack_on204());
++            mix_replan205();
++            (void)mix_draw204(0, NULL);
++            for (u32 frame = 0; frame < frames; ++frame) {
++                ULONG64 c0 = 0, c1 = 0;
++                LARGE_INTEGER q0 = {0}, q1 = {0};
++                if (bench) CHECK151(QueryThreadCycleTime(thread, &c0) && QueryPerformanceCounter(&q0));
++                mix_replan205();
++                mix_result204* r = &results[arm][frame];
++                *r = mix_draw204(frame + pair * frames + 1u, oracle);
++                if (bench) {
++                    CHECK151(QueryPerformanceCounter(&q1) && QueryThreadCycleTime(thread, &c1));
++                    CHECK151(c1 >= c0 && q1.QuadPart >= q0.QuadPart);
++                    r->paths.cycles = c1 - c0;
++                    r->paths.ticks = (u64)(q1.QuadPart - q0.QuadPart);
++                }
++            }
++        }
++        for (u32 frame = 0; frame < frames; ++frame) {
++            const mix_result204* a = &results[0][frame];
++            const mix_result204* b = &results[1][frame];
++            CHECK151(a->paths.digest == b->paths.digest && a->logical == b->logical &&
++                     a->paths.bytes == b->paths.bytes && a->paths.packed == b->paths.packed &&
++                     a->paths.new_packed == b->paths.new_packed && a->paths.new_packed &&
++                     a->paths.hits == b->paths.hits && a->paths.direct == b->paths.direct &&
++                     a->flushes == b->flushes && a->staged == b->staged && a->pressure == b->pressure);
++            if (bench)
++                printf("%u,%u,%llu,%llu,%llu,%llu,%u,%u,%u,%u,%llu,%lld,%u,%u,205,%u\n", pair, frame,
++                       (unsigned long long)a->paths.cycles, (unsigned long long)b->paths.cycles,
++                       (unsigned long long)a->paths.ticks, (unsigned long long)b->paths.ticks,
++                       a->paths.bytes, b->paths.bytes, b->paths.packed, b->paths.hits,
++                       (unsigned long long)b->paths.digest, (long long)hz.QuadPart,
++                       a->flushes, b->flushes, (unsigned)MIX_DRAWS202);
++            else
++                printf("MIX_CHECK_0205 FRAME=%u PLANS=%u A_BYTES=%u B_BYTES=%u PACK=%u HITS=%u FLUSHES=%u\n",
++                       frame, (unsigned)MIX_DRAWS202, a->paths.bytes, b->paths.bytes,
++                       b->paths.packed, b->paths.hits, b->flushes);
++        }
++    }
++    g_ld_pull_plan193 = old_plan;
++    free(dc.compact_verts);
++    dc.compact_verts = NULL;
++    dc.compact_capacity = 0;
++    free(oracle);
++    mix_close202();
++    if (!bench) puts("MIX_PULL_0205 CHECK=PASS");
++    return 0;
++}
++
++/* Keep the CPU planning sample separate from upload bandwidth and WARP.
++ * Output checksums depend on the planned attributes and validated layouts. */
++static __declspec(noinline) u64 prep_cost_pass205(u32 n, int validate)
++{
++    u64 sum = 0;
++    ld_pack_layout204 out;
++    for (u32 it = 0; it < n; ++it) {
++        if (!validate) mix_replan205();
++        for (u32 i = 0; i < MIX_DRAWS202; ++i) {
++            const rsx_vertex_pull_plan* p = mix_plan204 + i;
++            if (validate) {
++                const u32 count = mix_new204[i] ? mix_new204[i]->count : mix_old204[i].count;
++                const u32 bytes = ld_pack_prepare204(p, count, 1, &out);
++                sum += bytes ? (u64)bytes + out.attrs[0].offset + out.ranges[0].width : 1u;
++            } else sum += p->bytes + p->attr[0].offset + p->range_count;
++        }
++    }
++    return sum;
++}
++static int prep_cost205(int measure)
++{
++    g_ld_pull_gap205 = 0; /* Keep the preparation comparison isolated. */
++    mix_open204();
++    mix_mem205.base = vm_base;
++    mix_mem205.limit = MIX_DRAWS202 * PACK_VM203 + MIX_NEW204 * PACK_VM204;
++    for (u32 i = 0; i < MIX_DRAWS202; ++i)
++        pull_fetch205(mix_fetch205 + i, mix_plan204 + i, &mix_mem205, i % 13u == 8u);
++    g_ld_pull_plan193 = 1;
++    mix_reset202(1);
++    g_ld_pack204 = 1;
++    CHECK151(ld_pack_on204());
++    const u32 n = measure ? 512u : 1u;
++    for (int test = 0; test < 2; ++test) {
++        for (u32 pair = 0; pair < (measure ? 4u : 1u); ++pair) {
++            ULONG64 cycles[2] = {0}, sums[2];
++            for (u32 v = 0; v < 2; ++v) {
++                const u32 b = v ^ (pair & 1u);
++                g_ld_pull_prep205 = (int)b;
++                ULONG64 a = 0, z = 0;
++                mix_replan205();
++                const u64 oracle = prep_cost_pass205(1, test);
++                if (measure) CHECK151(QueryThreadCycleTime(GetCurrentThread(), &a));
++                sums[b] = prep_cost_pass205(n, test);
++                if (measure) CHECK151(QueryThreadCycleTime(GetCurrentThread(), &z));
++                cycles[b] = z-a;
++                CHECK151(sums[b] == n * oracle);
++            }
++            CHECK151(sums[0] == sums[1] && sums[0] > (u64)n * MIX_DRAWS202);
++            printf("PREP205 stage=%d pair=%u plans=%u a=%llu b=%llu digest=%llu\n",
++                   test, pair, n * MIX_DRAWS202, cycles[0], cycles[1], sums[0]);
++        }
++    }
++    mix_close202();
++    return 0;
++}
++
++#endif
+diff --git a/tests/test_publish_0205.c b/tests/test_publish_0205.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_publish_0205.c
+@@ -0,0 +1,171 @@
++/* PPU conditional store -> LR -> channel -> MFC GET -> PUTF.
++ * A fixed dependency chain, no title code and no simulated host event. */
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <stdatomic.h>
++#include "spu_channels.c"
++#include "spu_vm_pagemap.c"
++#include "spu_0152_host.h"
++#ifndef SCREEN205
++static unsigned entered;
++static void counted205(spu_context* c) { ++entered; spu_ch_wake(c); }
++#define spu_ch_wake counted205
++#endif
++#include "spu_coherency.c"
++#undef spu_ch_wake
++extern void begin205(void);
++extern void end205(void);
++extern int publish205(uint32_t ea, uint32_t old, uint32_t val);
++
++volatile unsigned g_ps3_ab_mask, g_ps3_ab_gen, g_ps3_ab_on_bits;
++uint32_t g_spu_image_src_ea, g_spu_image_ls_start, g_spu_image_span, ppu_vm_size;
++uint32_t g_barrier_sync_watch, g_ydkj_real_taskset_ea;
++unsigned long long ps3_ms_now(void) { return GetTickCount64(); }
++int g_cri_video_dma;
++SPU_THREAD_LOCAL volatile unsigned g_wws_batch_gets;
++void *volatile g_sn_defer_ctx;
++volatile unsigned g_sn_defer;
++unsigned spu_sn_defer_ticks(void) { return 0; }
++int ps3_mmapper_page_fault(uint32_t ea, int wr) { (void)ea; (void)wr; abort(); }
++void yz_lockstep_tick(spu_context* c) { (void)c; }
++#define ASSERT205(x) do { if (!(x)) { fprintf(stderr,"fail %d %s\n",__LINE__,#x); abort(); } } while (0)
++enum { REQUEST = 0x20000u, DONE = 0x26000u, ROUNDS = 4096, STEPS = 32768 };
++static spu_context c;
++static mfc_engine m;
++static atomic_uint arm, published, stop;
++static unsigned calls, parks, timing;
++static LONGLONG request_time[ROUNDS], execute_time[ROUNDS], put_time[ROUNDS];
++
++static LONGLONG clock205(void)
++{
++    LARGE_INTEGER q;
++    QueryPerformanceCounter(&q);
++    return q.QuadPart;
++}
++static void promise205(uint32_t ea, uint32_t bytes)
++{
++    if (timing) put_time[calls] = clock205();
++    ASSERT205(ea == DONE && bytes == 4 && !(m.tag_completed & 1u));
++    ++calls;
++}
++static void reserve205(void)
++{
++    spu_lockline_lock();
++    spu_coh_reserve(&c, REQUEST);
++    c.event_mask = SPU_EVENT_LR;
++    SPU_EVENT_CLEAR(&c, SPU_EVENT_LR);
++    c.resv_ea = REQUEST;
++    memcpy(c.resv_line, vm_base + REQUEST, 128);
++    __atomic_store_n(&c.resv_valid, 1, __ATOMIC_RELEASE);
++    spu_lockline_unlock();
++}
++static void until205(atomic_uint* gate, unsigned val)
++{
++    for (unsigned i = 0; atomic_load_explicit(gate, memory_order_acquire) < val; ++i)
++        if (i % 256u == 255u) SwitchToThread(); else YieldProcessor();
++}
++static DWORD WINAPI consumer205(void* arg)
++{
++    (void)arg;
++    for (unsigned k=0;k<ROUNDS;++k) {
++        reserve205();
++        atomic_store_explicit(&arm,k+1,memory_order_release);
++        if (!timing && !(k&1u)) until205(&published,k+1);
++        spu_ch_wait(&c, SPU_RdEventStat, "request");
++        if (timing) execute_time[k]=clock205();
++        ASSERT205((__atomic_load_n(&c.event_status,__ATOMIC_ACQUIRE)&SPU_EVENT_LR) && !c.ch_waiters);
++        c.mfc_lsa = 0x3000;
++        c.mfc_size = 4;
++        c.mfc_eal = REQUEST;
++        ASSERT205(mfc_submit_ex(MFC_READY80,&m,&c,MFC_GET_CMD)==0);
++        ASSERT205(spu_ls_read32(&c,0x3000)==k+1 && (m.tag_completed&1u));
++        c.mfc_eal = DONE;
++        ASSERT205(mfc_submit_ex(MFC_READY80,&m,&c,MFC_PUTF_CMD)==0);
++        ASSERT205(calls==k+1 && !memcmp(c.ls+0x3000,vm_base+DONE,4) && (m.tag_completed&1u));
++    }
++    atomic_store_explicit(&stop,1,memory_order_release);
++    return 0;
++}
++
++static int compare205(const void* a, const void* b)
++{
++    const LONGLONG v=*(const LONGLONG*)a, w=*(const LONGLONG*)b;
++    return (v>w)-(v<w);
++}
++static void report205(const char* label,LONGLONG* values,LONGLONG* start)
++{
++    LARGE_INTEGER f;
++    QueryPerformanceFrequency(&f);
++    LONGLONG elapsed[ROUNDS];
++    for (unsigned i=0;i<ROUNDS;++i) {
++        elapsed[i]=values[i]-start[i];
++        ASSERT205(elapsed[i]>=0);
++    }
++    qsort(elapsed,ROUNDS,sizeof(*elapsed),compare205);
++    printf("FLOW205 %s p50=%lld p95=%lld p99=%lld max=%lld hz=%lld\n",label,
++           elapsed[ROUNDS/2],elapsed[ROUNDS*95/100],elapsed[ROUNDS*99/100],
++           elapsed[ROUNDS-1],f.QuadPart);
++}
++
++int main(int argc,char** argv)
++{
++    if (argc!=2) return 2;
++    timing = !strcmp(argv[1],"--bench-205");
++    if (!timing && strcmp(argv[1],"--check")) return 2;
++    memset(g_vm_page_bitmap,0x0f,1);
++    spu_context_init(&c,0);
++    begin205();
++    mfc_engine_init(&m);
++    spu_ch_wake(&c); /* Configure the actual Windows channel provider. */
++    ASSERT205(yz_ch_block());
++    ULONG64 start = 0,end = 0;
++#ifndef SCREEN205
++    entered=0;
++#endif
++    if (timing) ASSERT205(QueryThreadCycleTime(GetCurrentThread(),&start));
++    for (unsigned i=0;i<STEPS;++i) {
++        reserve205();
++        ASSERT205(publish205(REQUEST,i,i+1));
++        ASSERT205(!c.resv_valid && (c.event_status&SPU_EVENT_LR));
++    }
++    if (timing) ASSERT205(QueryThreadCycleTime(GetCurrentThread(),&end));
++#ifndef SCREEN205
++    const unsigned external = entered;
++    entered=0;
++#endif
++    memset(vm_base+REQUEST,0,128);
++    g_spu_put_hook=promise205;
++    HANDLE h=CreateThread(NULL,0,consumer205,NULL,0,NULL);
++    ASSERT205(h);
++    for (unsigned i=0;i<ROUNDS;++i) {
++        until205(&arm,i+1);
++        if (!timing && (i&1u)) {
++            while (!__atomic_load_n(&c.ch_waiters,__ATOMIC_SEQ_CST)) SwitchToThread();
++            ++parks;
++        }
++        if (timing) request_time[i]=clock205();
++        ASSERT205(publish205(REQUEST,i,i+1));
++        atomic_store_explicit(&published,i+1,memory_order_release);
++    }
++    ASSERT205(WaitForSingleObject(h,10000)==WAIT_OBJECT_0);
++    CloseHandle(h);
++    ASSERT205(atomic_load(&stop) && !c.ch_waiters && calls==ROUNDS);
++    spu_coh_unregister(&c);
++    end205();
++    if (timing) {
++        printf("WAKE205 n=%u cycles=%llu active=%d\n",STEPS,end-start,g_spu_lr_fast205);
++        report205("exec",execute_time,request_time);
++        report205("put",put_time,request_time);
++    }
++    printf("FLOW205 requests=%u forced_waiters=%u put=%u lost=0 stale=0\n",ROUNDS,parks,calls);
++#ifndef SCREEN205
++    printf("WAKE205 eager=%u old_calls=%u concurrent_calls=%u\n",STEPS,external,entered);
++    ASSERT205(parks==ROUNDS/2 && entered>=parks);
++    return external ? 3 : 0;
++#else
++    return 0;
++#endif
++}
+diff --git a/tests/test_publish_0205.cpp b/tests/test_publish_0205.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_publish_0205.cpp
+@@ -0,0 +1,35 @@
++/* Conditional store from the actual PPU path against an isolated 256 KiB VM. */
++#include <windows.h>
++#include <atomic>
++#include <algorithm>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include "ppu_context.h"
++#define PS3_LOG_FIRST(n,k) ((n)++ < (k))
++alignas(128) static uint8_t memory205[0x40000];
++extern "C" {
++extern uint8_t* vm_base;
++uint32_t g_ww_lo, g_ww_hi;
++void ppu_ww_note_atomic(uint32_t,uint32_t,int,void*) { std::abort(); }
++PPU_THREAD_LOCAL ppu_context* g_active_ctx = nullptr;
++}
++#include "notify204.inc"
++
++static ppu_context cpu;
++extern "C" void begin205()
++{
++    vm_base = memory205;
++    g_active_ctx = &cpu;
++    ppu_resv_register(&cpu);
++}
++extern "C" void end205()
++{
++    ppu_resv_unregister(&cpu);
++    g_active_ctx = nullptr;
++}
++extern "C" int publish205(uint32_t addr, uint32_t old, uint32_t value)
++{
++    cpu.reserve_addr = addr;
++    return ppu_stwcx32(addr, old, value);
++}
+diff --git a/tests/test_pull_prepare_0205.h b/tests/test_pull_prepare_0205.h
+new file mode 100644
+--- /dev/null
++++ b/tests/test_pull_prepare_0205.h
+@@ -0,0 +1,350 @@
++#ifndef TEST_PULL_PREPARE_0205_H
++#define TEST_PULL_PREPARE_0205_H
++
++/* Include after the 0204 pack fixture. Track exact mapper calls for the
++ * differential, but leave tracing off during CPU timing. */
++typedef struct { u32 loc, off, bytes; } pull_call205;
++typedef struct {
++    const u8* base;
++    u32 limit, deny, change_end, alias, calls;
++    int trace;
++    pull_call205 log[32];
++} pull_guest205;
++
++static const u8* pull_resolve205(void* user, u32 loc, u32 off, u32 bytes)
++{
++    pull_guest205* mem = user;
++    u32 seq = 0;
++    if (mem->trace) {
++        seq = mem->calls++;
++        CHECK151(seq < sizeof mem->log / sizeof mem->log[0]);
++        mem->log[seq] = (pull_call205){loc, off, bytes};
++    }
++    if (loc > 1u || !bytes || (u64)off + bytes > mem->limit || (mem->deny && seq + 1u == mem->deny))
++        return NULL;
++    if (loc && !mem->alias) {
++        if ((u64)off + bytes + 97u > mem->limit) return NULL;
++        off += 97u;
++    }
++    if (mem->change_end && bytes == 1u && off + 1u < mem->limit) ++off;
++    return mem->base + off;
++}
++
++/* Feed the engine planner, not a hand-authored upload plan, to the timed
++ * path. Reverse descriptor order in some cases to force the old union path. */
++static void pull_fetch205(rsx_vertex_fetch_plan* fetch, const rsx_vertex_pull_plan* p,
++                         pull_guest205* mem, int backward)
++{
++    memset(fetch, 0, sizeof *fetch);
++    fetch->guest_ptr = pull_resolve205;
++    fetch->guest_user = mem;
++    const float zero[4] = {0};
++    for (u32 s = 0; s < 16u; ++s) {
++        const u32 i = backward ? 15u - s : s;
++        const rsx_vertex_pull_attr* a = p->attr + i;
++        if (!a->type && !memcmp(a->fallback, zero, sizeof zero)) continue;
++        rsx_vertex_fetch_attr* f = fetch->attr + i;
++        fetch->layout.attrs[fetch->layout.count++] = (u8)i;
++        memcpy(f->default_value, a->fallback, sizeof f->default_value);
++        if (!a->type) continue;
++        const rsx_vertex_pull_range* r = p->ranges;
++        while ((u32)(r - p->ranges + 1) < p->range_count && r[1].offset <= a->offset) ++r;
++        const uintptr_t off = (uintptr_t)r->source - (uintptr_t)mem->base + a->offset - r->offset;
++        CHECK151(off < mem->limit && off < 0x10000000u);
++        f->desc.offset = (u32)off;
++        f->desc.type = a->type;
++        f->desc.size = a->size;
++        f->elem_size = rsx_vertex_attrib_size(a->type, a->size);
++        f->stride = a->stride;
++    }
++}
++
++static u32 pull_random205(u32* state)
++{
++    *state = *state * 1664525u + 1013904223u;
++    return *state >> 8;
++}
++
++static int test_pull_adverse_0205(void)
++{
++    enum { CASES205 = 3072, VM205 = 131072 };
++    u8* mem = malloc(VM205);
++    CHECK151(mem && !vm_base);
++    vm_base = mem;
++    for (u32 i = 0; i < VM205; ++i) mem[i] = (u8)(i ^ (i >> 7));
++    u32 seed = 0x4b7d951fu, accepted = 0, declined = 0, backward = 0, pack_checks = 0;
++    for (u32 trial = 0; trial < CASES205; ++trial) {
++        pull_guest205 old_mem = {0};
++        old_mem.base = mem;
++        old_mem.limit = VM205;
++        old_mem.trace = 1;
++        old_mem.alias = trial & 1u;
++        old_mem.deny = trial % 19u == 0 ? 3u : 0u;
++        old_mem.change_end = trial % 31u == 0;
++        pull_guest205 new_mem = old_mem;
++        rsx_vertex_fetch_plan f = {0};
++        f.guest_ptr = pull_resolve205;
++        f.guest_user = &old_mem;
++        f.layout.count = (u8)(2u + pull_random205(&seed) % 15u);
++        const u32 stride = 24u + pull_random205(&seed) % 80u;
++        const u32 first = trial % 17u;
++        const u32 count = 128u + trial % 9u;
++        for (u32 i = 0; i < f.layout.count; ++i) {
++            const u32 slot = trial & 1u ? i : f.layout.count - 1u - i;
++            f.layout.attrs[i] = (u8)slot;
++            rsx_vertex_fetch_attr* a = f.attr + slot;
++            a->desc.offset = 7u + 4u * slot + 32768u * ((slot / 4u + trial / 32u) & 3u);
++            a->desc.location = (slot / 4u) & 1u;
++            a->desc.type = i > 1u && pull_random205(&seed) % 5u == 0 ? 0u : 2u;
++            a->desc.size = 1u + pull_random205(&seed) % 4u;
++            a->stride = stride;
++            a->elem_size = 4u * a->desc.size;
++            a->default_value[0] = (float)(i + trial);
++        }
++        if (trial % 13u == 0) f.layout.attrs[f.layout.count - 1u] = f.layout.attrs[0];
++        if (trial % 37u == 0) f.attr[f.layout.attrs[0]].desc.frequency = 2u;
++        if (trial % 41u == 0) f.attr[f.layout.attrs[0]].desc.offset = VM205 - 2u;
++        rsx_vertex_pull_plan a, b;
++        memset(&a, 0xA5, sizeof a);
++        memset(&b, 0xA5, sizeof b);
++        g_ld_pull_prep205 = 0;
++        const int ok_a = ld_pull_plan193(&a, &f, first, count);
++        g_ld_pull_prep205 = 1;
++        f.guest_user = &new_mem;
++        const int ok_b = ld_pull_plan193(&b, &f, first, count);
++        CHECK151(ok_a == ok_b && old_mem.calls == new_mem.calls);
++        CHECK151(!memcmp(old_mem.log, new_mem.log, old_mem.calls * sizeof old_mem.log[0]));
++        CHECK151(!memcmp(&a, &b, sizeof a));
++        if (!ok_a) { ++declined; continue; }
++        ++accepted;
++        if (!(trial & 1u) && a.range_count > 1u) ++backward;
++
++        ld_pack_layout204 pa, pb;
++        g_ld_pull_prep205 = 0;
++        const u32 sa = ld_pack_prepare204(&a, count, 1, &pa);
++        g_ld_pull_prep205 = 1;
++        const u32 sb = ld_pack_prepare204(&b, count, 1, &pb);
++        CHECK151(sa == sb);
++        if (sa) {
++            u8 x[VM205], y[VM205];
++            CHECK151(sa <= sizeof x);
++            ld_pack_emit204(&a, count, &pa, x);
++            ld_pack_emit204(&b, count, &pb, y);
++            CHECK151(!memcmp(x, y, sa));
++            ++pack_checks;
++        }
++    }
++    CHECK151(accepted && declined && backward && pack_checks);
++    free(mem);
++    vm_base = NULL;
++    printf("PULL_ADVERSE_0205 CASES=%u ACCEPT=%u DECLINE=%u BACKWARD=%u PACK_MATCH=%u MAPPER_DIFFS=0\n",
++           (unsigned)CASES205, accepted, declined, backward, pack_checks);
++    return 0;
++}
++
++/* Two disjoint float attributes, aligned and unaligned, ending at a
++ * protected page. The reference for each is the scalar 0204 oracle. */
++static const pack_case204 gap_pairs205[] = {
++#define GAP_CASE205(A,B) {128u + (A) * 8u + (B), 1u, {96u}, {96u - (B)*4u}, {(A)}, {(B)}}
++    GAP_CASE205(1,1), GAP_CASE205(1,2), GAP_CASE205(1,3), GAP_CASE205(1,4),
++    GAP_CASE205(2,3), GAP_CASE205(2,4),
++    GAP_CASE205(3,1), GAP_CASE205(3,2), GAP_CASE205(3,3), GAP_CASE205(3,4),
++    GAP_CASE205(4,1), GAP_CASE205(4,2), GAP_CASE205(4,3), GAP_CASE205(4,4)
++#undef GAP_CASE205
++};
++enum { PAIRS205 = sizeof gap_pairs205 / sizeof gap_pairs205[0] };
++
++static int gaps205(int measure)
++{
++    const u32 count = measure ? 2048u : 2u;
++    u8* src = malloc(96u * count + 32u);
++    u8* dst = malloc(32u * count + 32u);
++    u8* ref = malloc(32u * count + 32u);
++    CHECK151(src && dst && ref);
++    for (u32 i = 0; i < 96u * count + 32u; ++i) src[i] = (u8)(i*219u + (i >> 6u));
++    const u32 repeats = measure ? 32u : 1u;
++    for (u32 k = 0; k < PAIRS205; ++k) {
++        const pack_case204* c = gap_pairs205 + k;
++        const u32 a = c->first_words[0] * 4u, b = c->last_words[0] * 4u;
++        const u32 second = c->second[0];
++        const ld_pack_range204 plan = {96u, a+b, 0, 2u, {{0,a,0},{second,second+b,a}}};
++        const u8* const source = src + (k%7u);
++        const u32 bytes = count * (a+b);
++        memset(ref, 0x5d, bytes + 32u);
++        for (u32 i = 0; i < count; ++i) {
++            memcpy(ref + 3u + i * (a+b), source + i * 96u, a);
++            memcpy(ref + 3u + i * (a+b) + a, source + i * 96u + second, b);
++        }
++        memset(dst, 0x5d, bytes + 32u);
++        CHECK151(ld_pack_pair205(dst + 3u, source, count, &plan));
++        CHECK151(!memcmp(ref, dst, bytes + 32u));
++        for (u32 pair = 0; pair < (measure ? 4u : 1u); ++pair) {
++            ULONG64 cycles[2] = {0};
++            for (u32 v = 0; v < 2; ++v) {
++                const u32 arm = (pair & 1u) ^ v;
++                g_ld_pull_gap205 = (int)arm;
++                memset(dst, 0x5d, bytes + 32u);
++                ULONG64 before = 0, after = 0;
++                if (measure) CHECK151(QueryThreadCycleTime(GetCurrentThread(), &before));
++                for (u32 j = 0; j < repeats; ++j) {
++                    ld_pack_gap_rows204(dst + 3u, source, count, &plan);
++                    _ReadWriteBarrier();
++                }
++                if (measure) CHECK151(QueryThreadCycleTime(GetCurrentThread(), &after));
++                cycles[arm] = after-before;
++                CHECK151(!memcmp(ref, dst, bytes + 32u));
++            }
++            if (measure)
++                printf("ROWS205 widths=%u+%u pair=%u n=%u a=%llu b=%llu\n",
++                       a, b, pair, count * repeats, cycles[0], cycles[1]);
++        }
++    }
++    free(src); free(dst); free(ref);
++    puts("GAP205 EXACT=14 GUARDS=PASS");
++    return 0;
++}
++
++static int test_pull_prepare_0205(int gaps)
++{
++    const u32 CASES205 = gaps ? PAIRS205 : PACK_PRESSURE204, PIXELS205 = 6u * CASES205;
++    const int selected = gaps ? ld_pull_gap_on205() : ld_pull_prep_on205();
++    const u32 old_vb = g_ld_vb_bytes, old_ib = g_ld_ib_bytes;
++    CHECK151(!vm_base && !g.vb);
++    init151(PIXELS205, 1);
++    g_ld_vb_bytes = 4u << 20;
++    g_ld_ib_bytes = 4096u;
++    g.vb_used = g.ib_used = 0;
++    g.vb = upload151(g_ld_vb_bytes, &g.vb_mapped);
++    vm_base = VirtualAlloc(NULL, PACK_VM204, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++    CHECK151(vm_base);
++    for (u32 r = 0; r < 2u; ++r) {
++        DWORD old = 0;
++        CHECK151(VirtualProtect(vm_base + (r + 1u) * PACK_SLOT204 - 4096u,
++                                4096u, PAGE_NOACCESS, &old));
++    }
++    const u32 read_bytes = 2u * CASES205 * PACK_READ204;
++    ID3D12Resource* read = res151(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
++                                  read_bytes, 0, 1, 0);
++    u8* wanted = malloc(read_bytes);
++    CHECK151(wanted);
++    const D3D12_DESCRIPTOR_RANGE range = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 19, 0, 0};
++    D3D12_ROOT_PARAMETER params[2] = {0};
++    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    params[0].DescriptorTable.NumDescriptorRanges = 1;
++    params[0].DescriptorTable.pDescriptorRanges = &range;
++    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    params[1].Constants.Num32BitValues = 1;
++    ID3D12RootSignature* root = root151(params, 2);
++    ID3D12DescriptorHeap* heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, PIXELS205, 1);
++    char vs[8192];
++    const int length = snprintf(vs, sizeof vs, "%s\n"
++        "cbuffer Span:register(b0){uint vertex;}"
++        "struct O{float4 p:SV_Position;nointerpolation float4 c:COLOR;};"
++        "float s(uint a){return dot(vp_pull(a,vertex),float4(1,1,1,1));}"
++        "O main(uint i:SV_VertexID){O o;o.p=float4(i==2u?3:-1,i==1u?-3:1,0,1);"
++        "o.c=float4(s(0)+s(1),s(2)+s(3),vp_pull(1,vertex).x,vp_pull(15,vertex).w);return o;}",
++        rsx_vertex_pull_hlsl);
++    CHECK151(length > 0 && (size_t)length < sizeof vs);
++    ID3D12PipelineState* pso = pipeline151(root, vs,
++        "float4 main(float4 p:SV_Position,nointerpolation float4 c:COLOR):SV_Target{return c;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    u32 lengths[2u * PAIRS205];
++    u32 walked_a = 0, walked_b = 0;
++    pull_guest205 mem = {0};
++    mem.base = vm_base;
++    mem.limit = PACK_VM204;
++    for (u32 k = 0; k < CASES205; ++k) {
++        const pack_case204* c = (gaps ? gap_pairs205 : pack_cases204) + k;
++        rsx_vertex_pull_plan raw, baseline;
++        pack_plan204(&raw, c, k & 1u ? 3u : 0u);
++        pack_seed204(&raw, c);
++        rsx_vertex_fetch_plan f;
++        pull_fetch205(&f, &raw, &mem, (int)(k == 3u));
++        for (u32 arm = 0; arm < 2u; ++arm) {
++            g_ld_pull_prep205 = !gaps && arm ? selected : 0;
++            g_ld_pull_gap205 = gaps && arm ? selected : 0;
++            rsx_vertex_pull_plan p;
++            CHECK151(ld_pull_plan193(&p, &f, 0, c->count));
++            if (arm) CHECK151(!memcmp(&baseline, &p, sizeof p));
++            else baseline = p;
++            const u32 vb = g.vb_used, index = 2u * k + arm;
++            memset(g.vb_mapped + vb, 0xA5, p.bytes + 16u);
++            /* A small split stream deliberately remains RAW until ring pressure. */
++            const u32 capacity = g_ld_vb_bytes;
++            if (c->ranges > 1u) {
++                CHECK151(!ld_pull_pack204(&p, c->count, 3u));
++                g_ld_vb_bytes = vb + 5120u;
++            }
++            const u32 bytes = ld_pull_pack204(&p, c->count, 3u);
++            g_ld_vb_bytes = capacity;
++            CHECK151(bytes && bytes < p.bytes);
++            u8* oracle = wanted + index * PACK_READ204;
++            CHECK151(pack_oracle204(oracle, &p, c) == bytes);
++            memset(oracle + bytes, 0xA5, 16u);
++            lengths[index] = bytes + 16u;
++            g.list->lpVtbl->CopyBufferRegion(g.list, read, (u64)index * PACK_READ204, g.vb, vb, lengths[index]);
++            const u32 ids[] = {0, c->count / 2u, c->count - 1u};
++            for (u32 sample = 0; sample < 3u; ++sample)
++                pack_draw201(root, pso, heap, k * 6u + arm * 3u + sample, vb, bytes, ids[sample]);
++            g.vb_used += lengths[index];
++            if (!arm) {
++                u32 buckets[4] = {0}, live = 0;
++                CHECK151(ld_pack_classify205(&p, buckets, &live));
++                walked_a += 16u + 16u * p.range_count;
++                walked_b += 16u + (u32)__builtin_popcount(live);
++            }
++        }
++    }
++    if (gaps && ld_imm_log_on201()) {
++        u64 rows = 0, bytes = 0;
++        for (u32 j = 0; j < PAIRS205; ++j) {
++            const pack_case204* c = &gap_pairs205[j];
++            rows += c->count;
++            bytes += c->count * 4u * (c->first_words[0] + c->last_words[0]);
++        }
++        CHECK151(g_gap205.ranges == 2u * PAIRS205 && g_gap205.eligible == g_gap205.ranges);
++        CHECK151(g_gap205.rows == 2u * rows && g_gap205.bytes == 2u * bytes);
++        CHECK151(g_gap205.eligible_bytes == g_gap205.bytes);
++        CHECK151(g_gap205.fast == (selected ? PAIRS205 : 0u));
++        CHECK151(g_gap205.fast_bytes == (selected ? bytes : 0u));
++        ld_imm_log201(120u);
++        CHECK151(!g_gap205.ranges && !g_gap205.fast_bytes);
++        ld_imm_log201(240u);
++    } else CHECK151(!g_gap205.ranges);
++    float pixels[6u * PAIRS205][4];
++    pixels151(pixels);
++    for (u32 k = 0; k < CASES205; ++k)
++        for (u32 sample = 0; sample < 3u; ++sample) {
++            CHECK151(pixels[6u * k + sample][3] == 37.f);
++            CHECK151(!memcmp(pixels[6u * k + sample], pixels[6u * k + 3u + sample], sizeof pixels[0]));
++        }
++    const u8* data = NULL;
++    OK151(read->lpVtbl->Map(read, 0, NULL, (void**)&data));
++    for (u32 i = 0; i < 2u * CASES205; ++i)
++        CHECK151(!memcmp(data + i * PACK_READ204, wanted + i * PACK_READ204, lengths[i]));
++    const D3D12_RANGE none = {0, 0};
++    read->lpVtbl->Unmap(read, 0, &none);
++    g.vb->lpVtbl->Unmap(g.vb, 0, NULL);
++    DROP151(g.vb);
++    DROP151(read);
++    DROP151(pso);
++    DROP151(root);
++    DROP151(heap);
++    free(wanted);
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    vm_base = g.vb_mapped = NULL;
++    g.vb_used = g.ib_used = 0;
++    g_ld_vb_bytes = old_vb;
++    g_ld_ib_bytes = old_ib;
++    finish151();
++    if (gaps) {
++        printf("PULL_ROWS_0205 ACTIVE=%u CASES=%u PIXEL_BYTE_DIFFS=0\n", (unsigned)selected, CASES205);
++        return selected ? 0 : 3;
++    }
++    CHECK151(walked_b < walked_a);
++    printf("PULL_PREPARE_0205 ACTIVE=%u CASES=%u SLOT_VISITS_0204=%u SLOT_VISITS_0205=%u PIXEL_BYTE_DIFFS=0\n",
++           (unsigned)selected, (unsigned)CASES205, walked_a, walked_b);
++    return selected ? 0 : 3;
++}
++
++#endif
+diff --git a/tests/test_put_0205.c b/tests/test_put_0205.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_put_0205.c
+@@ -0,0 +1,205 @@
++/* Offline. Exercise the actual submit engine and the lr/tag/PUT publishers.
++ * --bench-205 is separate from correctness and has a fixed amount of work. */
++#include <stdint.h>
++#ifndef PUT205_TIMING
++static void interleave205(uint32_t line);
++#define MFC_WORD_AFTER_STORE_0205(line) interleave205(line)
++#endif
++#define main baseline74_do_not_run
++#include "test_spu_0174.c"
++#undef main
++
++static mfc_engine engine;
++static unsigned calls, started, finished, observed, order, serial, expected, tracing;
++static uint32_t address, operation, local;
++static spu_context* const source = lanes74;
++static const unsigned tag = 19;
++static void publish205(uint32_t ea, uint32_t size)
++{
++    MUST74(ea == address && size == 4 && !(engine.tag_completed & (1u << tag)));
++    MUST74(!memcmp(vm_base + ea, &expected, 4));
++    MUST74(order == (tracing ? 1u : 0u));
++    if (tracing) {
++        MUST74(gcm_current199 && gcm_current199->cmd == operation);
++        MUST74(gcm_current199->issue && gcm_current199->transfer.pc == 0x15b0c);
++    }
++    if (ea >> 16 == SPU_MM_FIRST)
++        MUST74(!g_spu_mm_active[(GetCurrentThreadId() >> 2) & (SPU_MM_SLOTS - 1)].span);
++    order = 2;
++    ++calls;
++}
++static void obs205(uint32_t id, uint32_t img, uint32_t overlay, uint32_t pc, uint32_t ls,
++                   uint32_t ea, uint32_t size, const uint8_t* bytes)
++{
++    (void)overlay;
++    MUST74(order == 2 && id == 0 && img == 249 && pc == 0x15b0c && ls == local);
++    MUST74(ea == address && size == 4 && bytes == source->ls + local);
++    order = 3;
++    ++observed;
++}
++static uint64_t witness205(uint32_t ea, uint32_t n, const uint8_t* data, uint64_t cookie,
++                           const gcm_dma199* record)
++{
++    MUST74(ea == address && n == 4 && data == source->ls + local);
++    if (!record) {
++        MUST74(!order && !cookie);
++        order = 1;
++        return ++started;
++    }
++    MUST74(order == 3 && cookie == started && record->tag == tag);
++    order = 4;
++    ++finished;
++    return 0;
++}
++#ifndef PUT205_TIMING
++static unsigned direct, inject;
++static void interleave205(uint32_t line)
++{
++    ++direct;
++    if (!inject) return;
++    /* A peer reserves after the first copy. A newer value placed there
++     * before pass 2 must survive the notification. */
++    MUST74(!memcmp(vm_base + address, &expected, 4));
++    spu_atomic(&lanes74[1], LSA_A, line, MFC_GETLLAR_CMD);
++    expected ^= 0xd0c0b0a0u;
++    memcpy(vm_base + address, &expected, 4);
++}
++#endif
++static void transfer205(uint32_t ea, uint32_t cmd, int stalled)
++{
++    address = ea;
++    operation = cmd;
++    order = 0;
++    local = 0x2040u | (ea & 15u);
++    source->mfc_lsa = local;
++    source->mfc_eal = ea;
++    source->mfc_size = 4;
++    source->mfc_tag = tag;
++    source->list_stall_mask = stalled ? 1u << tag : 0;
++    expected = 0xa07a6b19u ^ (++serial >> 1);
++    memcpy(source->ls + local, &expected, 4);
++    MUST74(!mfc_submit_ex(MFC_READY80, &engine, source, cmd));
++    MUST74(order == (tracing ? 4u : 3u) && !gcm_current199);
++    MUST74(!!(engine.tag_completed & (1u << tag)) == !stalled);
++}
++static unsigned throughput;
++static void count205(uint32_t ea, uint32_t size)
++{
++    throughput += vm_base[ea] + size;
++}
++static int timing205(void)
++{
++    const unsigned n = 131072;
++    ULONG64 a, b;
++    g_spu_put_hook = count205;
++    source->mfc_tag = tag;
++    source->mfc_size = 4;
++    for (unsigned arm = 0; arm < 2; ++arm) {
++        if (arm) {
++            spu_lockline_lock();
++            for (unsigned j = 0; j < 128; ++j)
++                spu_coh_reserve(NULL, 0x40000 + 128 * j);
++            spu_lockline_unlock();
++        }
++        throughput = 0;
++        for (unsigned i = 0; i < n + 2048; ++i) {
++            if (i == 2048) MUST74(QueryThreadCycleTime(GetCurrentThread(), &a));
++            unsigned ea = 0x40000 + ((i * 188u) & 0x3ffcu);
++            source->mfc_eal = ea;
++            source->mfc_lsa = 0x2040 | (ea & 15u);
++            memcpy(source->ls + source->mfc_lsa, &i, 4);
++            MUST74(!mfc_submit_ex(MFC_READY80, &engine, source, MFC_PUTF_CMD));
++        }
++        MUST74(QueryThreadCycleTime(GetCurrentThread(), &b));
++        MUST74(throughput == (n+2048)/2 * 263u);
++        printf("PUT205 locked=%u n=%u cycles=%llu sum=%u\n", arm, n, b-a, throughput);
++    }
++    return 0;
++}
++
++int main(int argc, char** argv)
++{
++    if (argc != 2) return 2;
++    memset(g_vm_page_bitmap, 0xff, 2);
++    reset_ctx(source, 0);
++    reset_ctx(&lanes74[1], 1);
++    source->image_id = 249;
++    source->pc = 0x15b0c;
++    mfc_engine_init(&engine);
++    if (!strcmp(argv[1], "--bench-205")) return timing205();
++    tracing = gcm_chain199_enabled = 1;
++    gcm_copy202 = witness205;
++    g_spu_put_hook = publish205;
++    spu_dma_set_put_obs_hook(obs205);
++    if (!strcmp(argv[1], "diff")) {
++        for (unsigned i = 0; i < 8192; ++i) {
++            uint32_t ea = 0x20000u + (i * 92u & 0x1fffcu);
++            transfer205(ea, 32 + i % 3, !!(i & 8));
++        }
++        /* Unaligned word and active diagnostic watch must keep the old path. */
++        transfer205(0x31005, 34, 0);
++        g_barrier_sync_watch = 0x60000;
++        transfer205(0x42004, 34, 0);
++        g_barrier_sync_watch = 0;
++        MUST74(calls == 8194 && calls == started && started == finished && calls == observed);
++#ifndef PUT205_TIMING
++        printf("PUT205 claimed=%u total=%u witness=%u order_errors=0\n", direct, calls, finished);
++        return direct == 8192 ? 0 : 3;
++#else
++        return 0;
++#endif
++    }
++    if (!strcmp(argv[1], "reserved")) {
++        for (unsigned i = 0; i < 4096; ++i) {
++            uint32_t ea = 0x68000u + (i * 4u & 124);
++            SPU_EVENT_CLEAR(&lanes74[1], SPU_EVENT_LR);
++            SPU_EVENT_CLEAR(source, SPU_EVENT_LR);
++            spu_atomic(source, LSA_A, ea & ~127u, MFC_GETLLAR_CMD);
++            spu_atomic(&lanes74[1], LSA_A, ea & ~127u, MFC_GETLLAR_CMD);
++            if (i & 1) {
++                uint32_t equal = 0xa07a6b19u ^ ((serial + 1) >> 1);
++                memcpy(vm_base + ea, &equal, 4);
++            }
++            transfer205(ea, 32 + i % 3, 0);
++            MUST74(!lanes74[1].resv_valid && (lanes74[1].event_status & SPU_EVENT_LR));
++            MUST74(source->resv_valid && !(source->event_status & SPU_EVENT_LR));
++        }
++        MUST74(calls == 4096 && calls == started && finished == calls);
++    } else if (!strcmp(argv[1], "race")) {
++#ifndef PUT205_TIMING
++        inject = 1;
++        for (unsigned i = 0; i < 512; ++i) {
++            SPU_EVENT_CLEAR(&lanes74[1], SPU_EVENT_LR);
++            transfer205(0x50000u + i * 128u, 34, 0);
++            MUST74(!lanes74[1].resv_valid && (lanes74[1].event_status & SPU_EVENT_LR));
++        }
++        MUST74(direct == 512);
++#endif
++    } else if (!strcmp(argv[1], "map")) {
++        const unsigned ea = SPU_MM_FIRST << 16;
++        uint8_t* mem = VirtualAlloc(NULL, (SIZE_T)ea+65536, MEM_RESERVE, PAGE_NOACCESS);
++        MUST74(mem && VirtualAlloc(mem + ea, 65536, MEM_COMMIT, PAGE_READWRITE));
++        vm_base = mem;
++        g_spu_mm_page[0] = SPU_MM_LIVE;
++        transfer205(ea + 65532u, 34, 0);
++        mfc_ea_guard guard;
++        g_spu_mm_page[0] = SPU_MM_HOLE;
++        MUST74(!mfc_word_pin199(ea, &guard));
++        g_spu_mm_page[0] = SPU_MM_DENY;
++        MUST74(!mfc_word_pin199(ea, &guard));
++        MUST74(!g_spu_mm_active[(GetCurrentThreadId() >> 2) & (SPU_MM_SLOTS - 1)].span);
++        vm_base = guest74;
++        MUST74(VirtualFree(mem, 0, MEM_RELEASE));
++    } else if (!strcmp(argv[1], "reject")) {
++        source->mfc_lsa = 0x1200;
++        source->mfc_size = 4;
++        source->mfc_eal = 0x54004;
++        MUST74(!mfc_submit_ex(MFC_READY80, &engine, source, 34));
++        source->mfc_eal = 0x80;
++        MUST74(!mfc_submit_ex(MFC_READY80, &engine, source, 34));
++        MUST74(!calls && !started && !finished && !observed);
++    } else return 2;
++    MUST74(calls == serial && observed == serial);
++    printf("PUT205 case=%s n=%u witness=%u mismatch=0\n", argv[1], calls, finished);
++    return 0;
++}

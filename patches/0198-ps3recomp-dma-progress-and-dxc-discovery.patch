@@ -1,0 +1,3276 @@
+diff --git a/runtime/spu/spu_dma.h b/runtime/spu/spu_dma.h
+--- a/runtime/spu/spu_dma.h
++++ b/runtime/spu/spu_dma.h
+@@ -259,12 +259,36 @@
+ /* ---------------------------------------------------------------------------
+  * MFC DMA engine state
+  * -----------------------------------------------------------------------*/
++/* A policy task can move to a new host worker, and one worker can dispatch
++ * different tasks at identical LS/EA addresses. Repeat tracking has the same
++ * lifetime and single execution owner as the tag mask and the DMA queue. */
++typedef struct mfc_scan198 {
++    const spu_context* owner;
++    uint32_t index, cursor, count, tag;
++    int mode;
++} mfc_scan198;
++
++typedef struct mfc_episode198 {
++    uint64_t start_us;
++    uint32_t id, start_pc, size, cmd, link, advanced, sleeps, yields;
++    int image;
++} mfc_episode198;
++
++typedef struct mfc_repeat198 {
++    uint32_t last_ea, last_lsa, rep;
++    int precise;
++    uint64_t since;
++    mfc_scan198 scan;
++    mfc_episode198 report;
++} mfc_repeat198;
++
+ typedef struct mfc_engine {
+     mfc_cmd     queue[MFC_QUEUE_DEPTH];
+     uint32_t    queue_count;
+ 
+     /* Per-tag completion tracking (bitmask: bit N = tag N completed) */
+     uint32_t    tag_completed;
++    mfc_repeat198 watch;
+ } mfc_engine;
+ 
+ /* External: pointer to host mapping of PS3 main memory.
+@@ -1474,10 +1498,23 @@
+ {
+ #ifdef _WIN32
+     if (g_spu_dma_repeat_precise) {
+-        static LARGE_INTEGER f;
+-        if (!f.QuadPart) QueryPerformanceFrequency(&f);
+-        LARGE_INTEGER n; QueryPerformanceCounter(&n);
+-        return (uint64_t)(n.QuadPart / (f.QuadPart / 1000000));
++        static SPU_THREAD_LOCAL uint64_t hz, divisor;
++        if (!hz) {
++            LARGE_INTEGER f;
++            if (!QueryPerformanceFrequency(&f) || f.QuadPart <= 0)
++                return (uint64_t)GetTickCount64() * 1000u;
++            hz = (uint64_t)f.QuadPart;
++            const char* opt = getenv("SPU_DMA_CLOCK_0198");
++            if (hz % 1000000u == 0 || (opt && !strcmp(opt, "0")))
++                divisor = hz / 1000000u;
++        }
++        LARGE_INTEGER n;
++        QueryPerformanceCounter(&n);
++        const uint64_t ticks = (uint64_t)n.QuadPart;
++        if (divisor) return ticks / divisor;
++        /* Divide before scaling the absolute counter. Truncating the
++         * frequency instead advances deadlines on non-integral MHz clocks. */
++        return (ticks / hz) * 1000000u + (ticks % hz) * 1000000u / hz;
+     }
+     return (uint64_t)GetTickCount64() * 1000u;
+ #else
+@@ -1485,37 +1522,171 @@
+     return (uint64_t)ts.tv_sec * 1000000u + (uint64_t)ts.tv_nsec / 1000u;
+ #endif
+ }
++/* A repeated address is not a stalled producer when the job is scanning
++ * a finite list. At 6484 the bound is r108 and 6978/6980 advance r103
++ * and the word cursor r95. 4598 saves the caller link at old SP+16
++ * before subtracting 80, and reads the free-space word at 7624. The
++ * other caller of the same command port issues a PUTF, never a scan.
++ * Classify only above the watchdog threshold. Never suppress DMA, replace
++ * its value, consume a tag or move the absolute halt deadline. */
++static MFC_NI80 int mfc_scan_progress198(mfc_scan198* scan, const spu_context* spu,
++    uint64_t ea, uint32_t lsa, uint32_t cmd, uint32_t size, uint32_t tag,
++    uint32_t repeats, int first)
++{
++    if (!scan->mode) {
++        const char* opt = getenv("SPU_DMA_PROGRESS_0198");
++        scan->mode = opt && !strcmp(opt, "0") ? -1 : 1;
++    }
++    const int prior = !first && scan->owner == spu && scan->tag == tag;
++    scan->owner = NULL;
++    if (scan->mode < 0 || repeats > 512u || cmd != MFC_GET_CMD || size != 4 ||
++        ea > UINT32_MAX || (ea & 3u) || (uint32_t)spu->image_id != 0x15b62b86u ||
++        spu->pc != 0x7624u || spu->gpr[0]._u32[0] != 0x45e0u ||
++        spu->gpr[7]._u32[0] != MFC_GET_CMD || !spu->ls) return 0;
++    const uint32_t sp = spu->gpr[1]._u32[0];
++    if ((sp & 15u) || sp > SPU_LS_SIZE - 0x70u ||
++        lsa != sp + 0x20u + ((uint32_t)ea & 15u)) return 0;
++    uint32_t saved;
++    memcpy(&saved, spu->ls + sp + 0x60u, sizeof saved);
++    const uint32_t caller = SPU_BSWAP32(saved);
++    const uint32_t i = spu->gpr[103]._u32[0];
++    const uint32_t cursor = spu->gpr[95]._u32[0];
++    const uint32_t n = spu->gpr[108]._u32[0];
++    /* 69c4 may do one last read after the scan. It cannot grant
++     * another credit, even if that final instruction itself spins. */
++    if (caller == 0x69c8u)
++        return prior && (i == scan->index || i == scan->index + 1u);
++    if (caller != 0x6488u || i >= n || n > SPU_LS_SIZE / 4u ||
++        (cursor & 3u) || cursor > SPU_LS_SIZE - 4u) return 0;
++    const int progressed = prior && n == scan->count &&
++        i == scan->index + 1u && cursor == scan->cursor + 4u;
++    scan->owner = spu;
++    scan->index = i;
++    scan->count = n;
++    scan->cursor = cursor;
++    scan->tag = tag;
++    return progressed;
++}
++
+ static SPU_THREAD_LOCAL struct {
+-    uint64_t start_us, lines, episodes;
+-    uint32_t start_pc, size;
++    uint64_t lines, slow_lines, episodes;
+     struct { int image; uint64_t n, us; } tot[16];
+ } t_dma_repeat_log;
+-static inline void spu_dma_repeat_log_start(const spu_context* spu)
+-{
+-    t_dma_repeat_log.start_us = spu_dma_repeat_now_us();
+-    t_dma_repeat_log.start_pc = (uint32_t)spu->pc & SPU_LS_MASK;
+-    t_dma_repeat_log.size = spu->mfc_size;   /* the repeated transfer's, not the one that ends the episode */
+-}
+-static inline void spu_dma_repeat_log_end(const spu_context* spu, uint32_t ea, uint32_t lsa, uint32_t reps, int64_t limit)
+-{
+-    const uint64_t us = spu_dma_repeat_now_us() - t_dma_repeat_log.start_us;
+-    if (t_dma_repeat_log.lines < (uint64_t)limit) {
+-        t_dma_repeat_log.lines++;
+-        fprintf(stderr, "[dma-repeat] spu=%u img=%d pc=0x%05X ea=0x%08X lsa=0x%05X size=%u repeats=%u us=%llu\n",
+-                spu->spu_id & 7u, spu->image_id, t_dma_repeat_log.start_pc, ea, lsa, t_dma_repeat_log.size, reps,
+-                (unsigned long long)us);
++static inline void spu_dma_repeat_log_start(mfc_episode198* r, const spu_context* spu, uint32_t cmd)
++{
++    r->cmd = cmd;
++    r->link = spu->gpr[0]._u32[0];
++    r->advanced = r->sleeps = r->yields = 0;
++    r->start_us = spu_dma_repeat_now_us();
++    r->start_pc = (uint32_t)spu->pc & SPU_LS_MASK;
++    r->size = spu->mfc_size;
++    r->id = spu->spu_id & 7u;
++    r->image = spu->image_id;
++}
++
++static MFC_NI80 void spu_dma_repeat_log_end(const mfc_repeat198* state, uint64_t limit, unsigned slow)
++{
++    const mfc_episode198* r = &state->report;
++    const uint64_t end = spu_dma_repeat_now_us();
++    const uint64_t us = end >= r->start_us ? end - r->start_us : 0;
++    const int detail = t_dma_repeat_log.lines < limit;
++    if (detail || (us >= 10000u && t_dma_repeat_log.slow_lines < slow)) {
++        if (detail) ++t_dma_repeat_log.lines;
++        else ++t_dma_repeat_log.slow_lines;
++        fprintf(stderr, "[dma-repeat] spu=%u img=%d pc=0x%05X ea=0x%08X lsa=0x%05X size=%u repeats=%u us=%llu "
++                "cmd=%02X lr=%05X advanced=%u yields=%u sleeps=%u begin_us=%llu end_us=%llu precise=%d late=%d\n",
++                r->id, r->image, r->start_pc, state->last_ea, state->last_lsa, r->size, state->rep,
++                (unsigned long long)us, r->cmd, r->link, r->advanced, r->yields, r->sleeps,
++                (unsigned long long)r->start_us, (unsigned long long)end, state->precise, !detail);
+     }
+     for (int i = 0; i < 16; i++) {
+-        if (t_dma_repeat_log.tot[i].n && t_dma_repeat_log.tot[i].image != spu->image_id) continue;
+-        t_dma_repeat_log.tot[i].image = spu->image_id; t_dma_repeat_log.tot[i].n++; t_dma_repeat_log.tot[i].us += us;
++        if (t_dma_repeat_log.tot[i].n && t_dma_repeat_log.tot[i].image != r->image) continue;
++        t_dma_repeat_log.tot[i].image = r->image; t_dma_repeat_log.tot[i].n++; t_dma_repeat_log.tot[i].us += us;
+         break;
+     }
+     if ((++t_dma_repeat_log.episodes % 4096u) == 0) {
+-        fprintf(stderr, "[dma-repeat] spu=%u %llu episodes:", spu->spu_id & 7u, (unsigned long long)t_dma_repeat_log.episodes);
++        fprintf(stderr, "[dma-repeat] spu=%u %llu episodes:", r->id, (unsigned long long)t_dma_repeat_log.episodes);
+         for (int i = 0; i < 16 && t_dma_repeat_log.tot[i].n; i++)
+             fprintf(stderr, " img%d n=%llu us=%llu", t_dma_repeat_log.tot[i].image,
+                     (unsigned long long)t_dma_repeat_log.tot[i].n, (unsigned long long)t_dma_repeat_log.tot[i].us);
+         fputc(10, stderr);
++    }
++}
++
++typedef struct mfc_watch_config198 {
++    uint64_t seconds, backoff_ms, lines;
++    uint32_t limit, slow;
++    int backoff_set, enabled, legacy, initialized;
++    mfc_repeat198 fallback;
++} mfc_watch_config198;
++
++static MFC_NI80 void mfc_watch_configure198(mfc_watch_config198* cfg)
++{
++    const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
++    cfg->limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
++    e = getenv("SPU_DMA_REPEAT_SECS");
++    cfg->seconds = e ? strtoull(e, 0, 0) : 30u;
++    e = getenv("SPU_DMA_REPEAT_BACKOFF_MS");
++    cfg->backoff_set = e != NULL;
++    cfg->backoff_ms = e ? strtoull(e, 0, 0) : 2u;
++    e = getenv("SPU_DMA_OWNER_0198");
++    cfg->legacy = e && !strcmp(e, "0");
++    /* Keep the original first-N and 4096-episode aggregate per worker.
++     * Optionally retain a bounded tail of >=10 ms episodes after that cap. */
++    e = getenv("SPU_DMA_REPEAT_LOG");
++    cfg->lines = e ? (uint64_t)atoll(e) : 0;
++    e = getenv("SPU_DMA_SLOW_LOG_0198");
++    const unsigned long n = e && *e >= '0' && *e <= '9' ? strtoul(e, 0, 10) : 0;
++    cfg->slow = n > 64u ? 64u : (uint32_t)n;
++    cfg->enabled = cfg->lines || cfg->slow;
++    cfg->initialized = 1;
++}
++
++static MFC_NI80 void mfc_repeat_watch198(const mfc_watch_config198* cfg, mfc_repeat198* state,
++    spu_context* spu, uint64_t ea, uint32_t lsa, uint32_t cmd, uint32_t size, uint32_t tag)
++{
++    extern unsigned long long ps3_ms_now(void);
++    /* In microseconds on a clock that moves (see spu_dma_repeat_now_us); with it the yielding part of an
++     * episode is 10 ms unless SPU_DMA_REPEAT_BACKOFF_MS says otherwise - the old clock's 2 ms were 0 to
++     * 15.6 ms in fact. An episode begun on the other clock starts again (the switch is for measuring). */
++    const int precise = g_spu_dma_repeat_precise;
++    unsigned long long now = precise ? (unsigned long long)spu_dma_repeat_now_us() : ps3_ms_now() * 1000ull;
++    if (!now) now = 1;
++    if (state->since && state->precise != precise) state->since = 0;
++    const int first = !state->since;
++    if (first) {
++        state->since = now;
++        state->precise = precise;
++        if (cfg->enabled) spu_dma_repeat_log_start(&state->report, spu, cmd);
++    }
++    const unsigned long long waited_us = now > state->since ? now - state->since : 0;
++    const unsigned long long yield_us = (precise && !cfg->backoff_set ? 10u : cfg->backoff_ms) * 1000ull;
++    if (waited_us >= cfg->seconds * 1000000ull) {
++        state->rep = 0; state->since = 0;   /* re-arm: the chain may run this job again */
++        extern void spu_halt(spu_context*);
++        fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: %u identical "
++                "transfers to ea=0x%08X -- halting the SPU\n",
++                spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, cfg->limit,
++                (uint32_t)ea);
++        fflush(stderr);
++        spu_halt(spu);
++    }
++    /* A job re-reading a word another agent writes (an RSX label, a
++     * ring-space counter, a peer job's completion flag) is bound by
++     * that write, and a 1 ms sleep per poll lands it up to a
++     * millisecond late -- on the frame's critical path when the
++     * poller is the frame's longest job. Yield for the first
++     * SPU_DMA_REPEAT_BACKOFF_MS (default 10 with QPC) of an episode, where a
++     * healthy wait ends, and back off 1 ms per repeat after that. */
++    else if (precise && !cfg->backoff_set &&
++             mfc_scan_progress198(&state->scan, spu, ea, lsa, cmd, size, tag, state->rep, first)) {
++        if (cfg->enabled) ++state->report.advanced;
++    } else if (waited_us < yield_us) {
++        if (cfg->enabled) ++state->report.yields;
++        SwitchToThread();
++    } else {
++        if (cfg->enabled) ++state->report.sleeps;
++        Sleep(1);
+     }
+ }
+ 
+@@ -2275,73 +2446,23 @@
+      * count-only rule halted a healthy job and wedged the frame. Halt only once
+      * the repeats have also lasted SPU_DMA_REPEAT_SECS (default 30) of wall
+      * time. Below that, back off 1 ms per repeat rather than spinning. */
+-    /* One thread-local object: every Darwin TLV access is a call, and this
+-     * runs on every MFC command. */
+-    { static SPU_THREAD_LOCAL struct { uint32_t last_ea, last_lsa, rep; int precise; unsigned long long since; } t_rep;
+-#define s_last_ea  t_rep.last_ea
+-#define s_last_lsa t_rep.last_lsa
+-#define s_rep      t_rep.rep
+-#define s_since    t_rep.since
+-      static uint32_t s_limit = 0; static unsigned long long s_secs, s_backoff_ms; static int s_backoff_set;
+-      extern unsigned long long ps3_ms_now(void);
+-      if (!s_limit) { const char* e = getenv("SPU_DMA_REPEAT_LIMIT");
+-                      s_limit = e ? (uint32_t)strtoul(e, 0, 0) : 256u;
+-                      e = getenv("SPU_DMA_REPEAT_SECS");
+-                      s_secs = e ? strtoull(e, 0, 0) : 30u;
+-                      e = getenv("SPU_DMA_REPEAT_BACKOFF_MS");
+-                      s_backoff_set = e != NULL;
+-                      s_backoff_ms = e ? strtoull(e, 0, 0) : 2u; }
+-      /* SPU_DMA_REPEAT_LOG=<n>: report the first n repeat episodes per
+-       * thread as they end (image, pc, transfer, repeats, duration), and a
+-       * per-image total every 4096 episodes. Says what a job is polling and
+-       * how long it waits -- the watchdog's back-off is on the critical path
+-       * only when such episodes are. Unset: no cost beyond the existing test. */
+-      static int64_t s_log = -1;
+-      if (s_log < 0) { const char* e = getenv("SPU_DMA_REPEAT_LOG"); s_log = e ? atoll(e) : 0; }
+-      if ((uint32_t)ea == s_last_ea && lsa == s_last_lsa) {
+-          if (++s_rep >= s_limit) {
+-              /* In microseconds on a clock that moves (see spu_dma_repeat_now_us); with it the yielding part of an
+-               * episode is 10 ms unless SPU_DMA_REPEAT_BACKOFF_MS says otherwise - the old clock's 2 ms were 0 to
+-               * 15.6 ms in fact. An episode begun on the other clock starts again (the switch is for measuring). */
+-              const int precise = g_spu_dma_repeat_precise;
+-              unsigned long long now = precise ? (unsigned long long)spu_dma_repeat_now_us() : ps3_ms_now() * 1000ull;
+-              if (!now) now = 1;
+-              if (s_since && t_rep.precise != precise) s_since = 0;
+-              if (!s_since) {
+-                  s_since = now;
+-                  t_rep.precise = precise;
+-                  if (s_log) spu_dma_repeat_log_start(spu);
+-              }
+-              const unsigned long long waited_us = now > s_since ? now - s_since : 0;
+-              const unsigned long long yield_us = (precise && !s_backoff_set ? 10u : s_backoff_ms) * 1000ull;
+-              if (waited_us >= s_secs * 1000000ull) {
+-                  s_rep = 0; s_since = 0;   /* re-arm: the chain may run this job again */
+-                  extern void spu_halt(spu_context*);
+-                  fprintf(stderr, "[spu-dma] img=%d pc=0x%05X: %u identical "
+-                          "transfers to ea=0x%08X -- halting the SPU\n",
+-                          spu->image_id, (uint32_t)spu->pc & SPU_LS_MASK, s_limit,
+-                          (uint32_t)ea);
+-                  fflush(stderr);
+-                  spu_halt(spu);
+-              }
+-              /* A job re-reading a word another agent writes (an RSX label, a
+-               * ring-space counter, a peer job's completion flag) is bound by
+-               * that write, and a 1 ms sleep per poll lands it up to a
+-               * millisecond late -- on the frame's critical path when the
+-               * poller is the frame's longest job. Yield for the first
+-               * SPU_DMA_REPEAT_BACKOFF_MS (default 2) of an episode, where a
+-               * healthy wait ends, and back off 1 ms per repeat after that. */
+-              else if (waited_us < yield_us) SwitchToThread();
+-              else Sleep(1);
+-          }
+-      } else {
+-          if (s_log && s_rep >= s_limit) spu_dma_repeat_log_end(spu, s_last_ea, s_last_lsa, s_rep, s_log);
+-          s_last_ea = (uint32_t)ea; s_last_lsa = lsa; s_rep = 0; s_since = 0;
+-      }
+-#undef s_last_ea
+-#undef s_last_lsa
+-#undef s_rep
+-#undef s_since
++    /* Keep one TLS lookup. Read configuration privately, so another SPU
++     * cannot observe the limit before the timeout has been initialized. */
++    {
++        static SPU_THREAD_LOCAL mfc_watch_config198 cfg;
++        if (!cfg.initialized) mfc_watch_configure198(&cfg);
++        mfc_repeat198* state = cfg.legacy ? &cfg.fallback : &mfc->watch;
++        if ((uint32_t)ea == state->last_ea && lsa == state->last_lsa) {
++            if (++state->rep >= cfg.limit)
++                mfc_repeat_watch198(&cfg, state, spu, ea, lsa, cmd, size, tag);
++        } else {
++            if (cfg.enabled && state->since && state->rep >= cfg.limit)
++                spu_dma_repeat_log_end(state, cfg.lines, cfg.slow);
++            state->last_ea = (uint32_t)ea;
++            state->last_lsa = lsa;
++            state->rep = 0;
++            state->since = 0;
++        }
+     }
+ 
+     /* Mark tag as in-progress */
+diff --git a/libs/video/rsx_dxc_0176.h b/libs/video/rsx_dxc_0176.h
+--- a/libs/video/rsx_dxc_0176.h
++++ b/libs/video/rsx_dxc_0176.h
+@@ -3,6 +3,8 @@
+ #define RSX_DXC_0176_H
+ /* Pure C projection of the SDK's IDxcCompiler3 and IDxcOperationResult
+  * prefixes. No import library, COM apartment or C++ dependency. */
++#include <shlobj.h>
++#include <stdint.h>
+ #include <wchar.h>
+ typedef HRESULT (WINAPI *ld_dxc_factory)(REFCLSID, REFIID, void**);
+ typedef struct { const void* ptr; SIZE_T size; UINT code_page; } ld_dxc_buffer;
+@@ -61,22 +63,16 @@
+ {
+     if (!src) return E_FAIL;
+     SIZE_T n = src->lpVtbl->GetBufferSize(src);
+-    HRESULT hr = D3DCreateBlob(n, dst);
++    HRESULT hr = n && src->lpVtbl->GetBufferPointer(src) ? D3DCreateBlob(n, dst) : E_FAIL;
+     if (SUCCEEDED(hr))
+         memcpy((*dst)->lpVtbl->GetBufferPointer(*dst), src->lpVtbl->GetBufferPointer(src), n);
+     src->lpVtbl->Release(src);
+     return hr;
+ }
+-static HRESULT ld_compile76(const void* src, SIZE_T len, const char* name,
+-    const D3D_SHADER_MACRO* defs, ID3DInclude* inc, const char* entry,
+-    const char* profile, UINT flags, UINT flags2, ID3DBlob** out, ID3DBlob** err)
++static HRESULT ld_dxc_compile76(const void* src, SIZE_T len, const char* profile,
++    ID3DBlob** out, ID3DBlob** err)
+ {
+     static const GUID result = {0x58346cda,0xdde7,0x4497,{0x94,0x61,0x6f,0x87,0xaf,0x5e,0x06,0x59}};
+-#ifdef LD_TEST_DXC76
+-    InterlockedIncrement(&compiled76);
+-#endif
+-    if (!ld_dxc.active)
+-        return D3DCompile(src,len,name,defs,inc,entry,profile,flags,flags2,out,err);
+     *out = NULL;
+     if (err) *err = NULL;
+     ld_dxc_pair* p = ld_dxc_thread();
+@@ -88,7 +84,10 @@
+     IUnknown* res = NULL;
+     const ld_dxc_compiler* c = (const ld_dxc_compiler*)p->compiler->lpVtbl;
+     HRESULT hr = c->compile(p->compiler, &buf, argv, (UINT32)_countof(argv), NULL, &result, (void**)&res);
+-    if (FAILED(hr) || !res) return FAILED(hr) ? hr : E_FAIL;
++    if (FAILED(hr) || !res) {
++        if (res) res->lpVtbl->Release(res);
++        return FAILED(hr) ? hr : E_FAIL;
++    }
+     const ld_dxc_result* r = (const ld_dxc_result*)res->lpVtbl;
+     HRESULT status = E_FAIL;
+     ID3DBlob* blob = NULL;
+@@ -97,11 +96,24 @@
+     if (SUCCEEDED(hr)) {
+         hr = r->result(res, &blob);
+         if (SUCCEEDED(hr)) hr = ld_dxc_copy(blob, out);
+-    } else if (err && SUCCEEDED(r->errors(res, &blob))) {
+-        (void)ld_dxc_copy(blob, err);
++        else if (blob) blob->lpVtbl->Release(blob);
++    } else if (err) {
++        if (SUCCEEDED(r->errors(res, &blob))) (void)ld_dxc_copy(blob, err);
++        else if (blob) blob->lpVtbl->Release(blob);
+     }
+     res->lpVtbl->Release(res);
+     return hr;
++}
++static HRESULT ld_compile76(const void* src, SIZE_T len, const char* name,
++    const D3D_SHADER_MACRO* defs, ID3DInclude* inc, const char* entry,
++    const char* profile, UINT flags, UINT flags2, ID3DBlob** out, ID3DBlob** err)
++{
++#ifdef LD_TEST_DXC76
++    InterlockedIncrement(&compiled76);
++#endif
++    if (!ld_dxc.active)
++        return D3DCompile(src,len,name,defs,inc,entry,profile,flags,flags2,out,err);
++    return ld_dxc_compile76(src, len, profile, out, err);
+ }
+ static int ld_dxc_tag(char* source, size_t capacity)
+ {
+@@ -124,7 +136,36 @@
+     FreeLibrary(ld_dxc.validator);
+     ld_dxc.module = ld_dxc.validator = NULL;
+ }
+-static void ld_dxc_start(ID3D12Device* device)
++static const char* ld_dxc_load(const wchar_t* path, const wchar_t* validator)
++{
++    const DWORD safe = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
++    HMODULE val = LoadLibraryExW(validator, NULL, safe);
++    if (!val) return "dxil-load-failed";
++    HMODULE mod = LoadLibraryExW(path, NULL, safe);
++    if (!mod) {
++        FreeLibrary(val);
++        return "dxcompiler-load-failed";
++    }
++    ld_dxc.validator = val;
++    ld_dxc.module = mod;
++    FARPROC f = GetProcAddress(mod, "DxcCreateInstance");
++    memcpy(&ld_dxc.create, &f, sizeof f);
++    const char* opt = getenv("RSX_DXC_OPT");
++    ld_dxc.opt = opt && *opt >= '0' && *opt <= '3' ? *opt - '0' : 1;
++    const char* reason = "factory-export-missing";
++    if (f) {
++        reason = "fls-allocation-failed";
++        if ((ld_dxc.slot = FlsAlloc(ld_dxc_release)) != FLS_OUT_OF_INDEXES) {
++            ld_dxc.active = 1;
++            if (ld_dxc_thread()) return NULL;
++            reason = "factory-initialization-failed";
++        }
++    }
++    ld_dxc_stop();
++    return reason;
++}
++
++static void ld_dxc_start_0176(ID3D12Device* device)
+ {
+     const char* enabled = getenv("RSX_DXC_FAST");
+     if (!device || ld_dxc.active || (enabled && enabled[0]=='0')) return;
+@@ -155,23 +196,209 @@
+         wchar_t* end = wcsrchr(validator,L'\\');
+         if (!end || end-validator>MAX_PATH-11) return;
+         wcscpy(end+1,L"dxil.dll");
+-        DWORD safe = LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32;
+-        HMODULE val = LoadLibraryExW(validator,NULL,safe);
+-        HMODULE mod = val ? LoadLibraryExW(path,NULL,safe) : NULL;
+-        if (mod) {
+-            ld_dxc.validator = val;
+-            ld_dxc.module = mod;
+-            FARPROC f = GetProcAddress(mod,"DxcCreateInstance");
+-            memcpy(&ld_dxc.create,&f,sizeof f);
+-            const char* opt = getenv("RSX_DXC_OPT");
+-            ld_dxc.opt = opt && *opt>='0' && *opt<='3' ? *opt-'0' : 1;
+-            if (f && (ld_dxc.slot=FlsAlloc(ld_dxc_release))!=FLS_OUT_OF_INDEXES) {
+-                ld_dxc.active = 1;
+-                if (ld_dxc_thread()) return;
+-            }
++        if (!ld_dxc_load(path, validator)) return;
++        if (specified) return;
++    }
++}
++
++static int ld_dxc_absolute(const wchar_t* path)
++{
++    return ((path[0] >= L'A' && path[0] <= L'Z') ||
++            (path[0] >= L'a' && path[0] <= L'z')) &&
++           path[1] == L':' && path[2] == L'\\' && path[3];
++}
++
++static const char* ld_dxc_load_pair(const wchar_t* path)
++{
++    wchar_t validator[MAX_PATH];
++    if (!ld_dxc_absolute(path)) return "invalid-absolute-path";
++    const wchar_t* end = wcsrchr(path, L'\\');
++    if ((size_t)(end - path) + _countof(L"\\dxil.dll") > MAX_PATH)
++        return "path-too-long";
++    const size_t dir_len = (size_t)(end - path);
++    memcpy(validator, path, dir_len * sizeof(*path));
++    wcscpy(validator + dir_len, L"\\dxil.dll");
++    const char* failure = ld_dxc_load(path, validator);
++    if (failure) return failure;
++    const char* probe = getenv("RSX_DXC_PROBE_0198");
++    if (probe && !strcmp(probe, "0")) return NULL;
++    /* A factory can work even when the companion validator cannot compile.
++     * Exercise the same arguments as foreground jobs before starting any
++     * workers or choosing the shader cache namespace. Never mix FXC and DXC
++     * on a per-draw basis. Startup probes do not touch the shader caches. */
++    static const char* const shaders[] = {
++        "float4 main(uint i:SV_VertexID):SV_POSITION{return float4(i,0,0,1);}",
++        "float4 main():SV_TARGET{return float4(1,0,0,1);}"
++    };
++    for (unsigned i = 0; i < _countof(shaders); ++i) {
++        ID3DBlob* blob = NULL;
++        HRESULT hr = ld_dxc_compile76(shaders[i], strlen(shaders[i]),
++            i ? "ps_6_0" : "vs_6_0", &blob, NULL);
++        const int valid = SUCCEEDED(hr) && blob && blob->lpVtbl->GetBufferSize(blob) >= 4 &&
++            !memcmp(blob->lpVtbl->GetBufferPointer(blob), "DXBC", 4);
++        if (blob) blob->lpVtbl->Release(blob);
++        if (!valid) {
+             ld_dxc_stop();
+-        } else if (val) FreeLibrary(val);
+-        if (specified) return;
+-    }
++            return i ? "probe-ps-failed" : "probe-vs-failed";
++        }
++    }
++    return NULL;
++}
++
++static int ld_dxc_sdk_root(wchar_t root[MAX_PATH])
++{
++    /* Query the Windows-defined x86 Program Files path, independently of the
++     * process environment. Resolve shell32 from System32 without a link dependency. */
++    HMODULE shell = LoadLibraryExW(L"shell32.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
++    if (!shell) return 0;
++    typedef HRESULT (WINAPI *folder_path_fn)(HWND, int, HANDLE, DWORD, LPWSTR);
++    FARPROC proc = GetProcAddress(shell, "SHGetFolderPathW");
++    folder_path_fn get_folder;
++    memcpy(&get_folder, &proc, sizeof proc);
++    const int ok = get_folder &&
++        SUCCEEDED(get_folder(NULL, CSIDL_PROGRAM_FILESX86, NULL, SHGFP_TYPE_DEFAULT, root)) &&
++        ld_dxc_absolute(root);
++    FreeLibrary(shell);
++    const wchar_t suffix[] = L"\\Windows Kits\\10\\bin\\";
++    if (!ok || wcslen(root) + _countof(suffix) > MAX_PATH) return 0;
++    wcscat(root, suffix);
++    return 1;
++}
++
++static UINT64 ld_dxc_sdk_version(const wchar_t* name)
++{
++    UINT64 version = 0;
++    for (unsigned int part = 0; part < 4; ++part) {
++        unsigned int value = 0;
++        if (*name < L'0' || *name > L'9' ||
++            (*name == L'0' && name[1] >= L'0' && name[1] <= L'9')) return 0;
++        do {
++            value = value * 10 + (unsigned int)(*name++ - L'0');
++            if (value > 65535) return 0;
++        } while (*name >= L'0' && *name <= L'9');
++        version = (version << 16) | value;
++        if (part == 3) return *name ? 0 : version;
++        if (*name++ != L'.') return 0;
++    }
++    return 0;
++}
++
++typedef struct ld_dxc_failure198 {
++    const char* reason;
++    wchar_t path[MAX_PATH];
++} ld_dxc_failure198;
++
++static const char* ld_dxc_try198(const wchar_t* path, ld_dxc_failure198* first)
++{
++    const char* reason = ld_dxc_load_pair(path);
++    /* A missing DLL in an older kit must not mask a concrete probe failure. */
++    if (reason && !first->reason && !strncmp(reason, "probe-", 6)) {
++        first->reason = reason;
++        wcscpy(first->path, path);
++    }
++    return reason;
++}
++
++static const char* ld_dxc_search198(wchar_t path[MAX_PATH], ld_dxc_failure198* first)
++{
++    const DWORD specified = GetEnvironmentVariableW(L"RSX_DXC_DLL", path, MAX_PATH);
++    if (specified >= MAX_PATH) {
++        path[0] = 0;
++        return "override-path-too-long";
++    }
++    if (specified) return ld_dxc_load_pair(path);
++
++    const wchar_t compiler[] = L"\\dxcompiler.dll";
++    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
++    const char* reason = "executable-path-unavailable";
++    if (n && n < MAX_PATH) {
++        wchar_t* end = wcsrchr(path, L'\\');
++        if (end && (size_t)(end - path) + _countof(compiler) <= MAX_PATH) {
++            wcscpy(end, compiler);
++            reason = ld_dxc_try198(path, first);
++            if (!reason) return NULL;
++        }
++    }
++    n = GetSystemDirectoryW(path, MAX_PATH);
++    if (n && n + _countof(compiler) <= MAX_PATH) {
++        wcscat(path, compiler);
++        reason = ld_dxc_try198(path, first);
++        if (!reason) return NULL;
++    } else {
++        path[0] = 0;
++        reason = "system-path-unavailable";
++    }
++
++    wchar_t root[MAX_PATH], pattern[MAX_PATH];
++    if (!ld_dxc_sdk_root(root) || wcslen(root) + 2 > MAX_PATH) return reason;
++    wcscpy(pattern, root);
++    wcscat(pattern, L"*");
++    const wchar_t suffix[] = L"\\x64\\dxcompiler.dll";
++    const size_t root_len = wcslen(root);
++    UINT64 ceiling = UINT64_MAX;
++    for (;;) {
++        WIN32_FIND_DATAW data;
++        HANDLE search = FindFirstFileW(pattern, &data);
++        if (search == INVALID_HANDLE_VALUE) return reason;
++        UINT64 best = 0;
++        wchar_t version_name[32];
++        do {
++            if (!(data.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) ||
++                (data.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
++            const UINT64 version = ld_dxc_sdk_version(data.cFileName);
++            if (version <= best || version >= ceiling) continue;
++            best = version;
++            wcscpy(version_name, data.cFileName);
++        } while (FindNextFileW(search, &data));
++        FindClose(search);
++        if (!best || root_len + wcslen(version_name) + _countof(suffix) > MAX_PATH)
++            return reason;
++        wcscpy(path, root);
++        wcscat(path, version_name);
++        wcscat(path, suffix);
++        reason = ld_dxc_try198(path, first);
++        if (!reason) return NULL;
++        ceiling = best;
++    }
++}
++
++static const char* ld_dxc_discover(wchar_t path[MAX_PATH])
++{
++    ld_dxc_failure198 first = {0};
++    const char* reason = ld_dxc_search198(path, &first);
++    if (reason && first.reason) {
++        wcscpy(path, first.path);
++        return first.reason;
++    }
++    return reason;
++}
++
++static void ld_dxc_start(ID3D12Device* device)
++{
++    const char* loader = getenv("RSX_DXC_LOADER_0198");
++    if (loader && strcmp(loader, "0") == 0) {
++        ld_dxc_start_0176(device);
++        return;
++    }
++    if (!device || ld_dxc.active) return;
++    wchar_t path[MAX_PATH] = {0};
++    const char* reason = "disabled-by-RSX_DXC_FAST";
++    const char* enabled = getenv("RSX_DXC_FAST");
++    if (!(enabled && enabled[0] == '0')) {
++        D3D12_FEATURE_DATA_SHADER_MODEL model = {D3D_SHADER_MODEL_6_0};
++        reason = "shader-model-6-unavailable";
++        if (SUCCEEDED(device->lpVtbl->CheckFeatureSupport(device, D3D12_FEATURE_SHADER_MODEL,
++                &model, sizeof model)) && model.HighestShaderModel >= D3D_SHADER_MODEL_6_0)
++            reason = ld_dxc_discover(path);
++    }
++    static volatile LONG reported;
++    if (InterlockedCompareExchange(&reported, 1, 0) != 0) return;
++    char display[MAX_PATH * 4] = "";
++    if (path[0] && !WideCharToMultiByte(CP_UTF8, 0, path, -1, display, sizeof display, NULL, NULL))
++        display[0] = 0;
++    if (reason)
++        fprintf(stderr, "[dxc] fallback: FXC (reason=%s, path=%s)\n", reason, display[0] ? display : "-");
++    else
++        fprintf(stderr, "[dxc] active (opt=%d, source=%s)\n", ld_dxc.opt, display);
+ }
+ #endif
+diff --git a/tests/test_dxc_0198.c b/tests/test_dxc_0198.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_dxc_0198.c
+@@ -0,0 +1,336 @@
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <shlobj.h>
++#include <d3d12.h>
++#include <d3dcompiler.h>
++#include <stdarg.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++
++/* Run once per case in separate processes so startup log state stays real. */
++static int log_count, searches, feature_checks, dll_loads, bad_load;
++static int reject_sdk, old_candidate_loads, new_candidate_loads, invalid_candidate_loads;
++static int search_index, unsupported, broken_pair, releases;
++static int compile_fail, status_fail, new_compiler, vs_probes, ps_probes, bad_probe;
++static int live_objects, live_results, bad_release, result_blobs;
++static char log_line[2048];
++
++static int capture_log(FILE* stream, const char* format, ...)
++{
++    (void)stream;
++    ++log_count;
++    va_list args;
++    va_start(args, format);
++    const int count = vsnprintf(log_line, sizeof log_line, format, args);
++    va_end(args);
++    return count;
++}
++
++static HRESULT STDMETHODCALLTYPE check_model(ID3D12Device* device, D3D12_FEATURE feature,
++                                              void* data, UINT size)
++{
++    (void)device;
++    if (unsupported && data && size == sizeof(D3D12_FEATURE_DATA_SHADER_MODEL))
++        ((D3D12_FEATURE_DATA_SHADER_MODEL*)data)->HighestShaderModel = D3D_SHADER_MODEL_5_1;
++    ++feature_checks;
++    return feature == D3D12_FEATURE_SHADER_MODEL &&
++           size == sizeof(D3D12_FEATURE_DATA_SHADER_MODEL) ? S_OK : E_INVALIDARG;
++}
++
++static HRESULT WINAPI folder_path(HWND window, int folder, HANDLE token, DWORD flags, LPWSTR out)
++{
++    (void)window;
++    (void)token;
++    if (folder != CSIDL_PROGRAM_FILESX86 || flags != SHGFP_TYPE_DEFAULT) return E_FAIL;
++    wcscpy(out, L"C:\\FixtureProgramFiles");
++    return S_OK;
++}
++
++static DWORD WINAPI exe_path(HMODULE module, LPWSTR path, DWORD size)
++{
++    (void)module;
++    const wchar_t value[] = L"C:\\FixtureExe\\test.exe";
++    if (size < _countof(value)) return size;
++    wcscpy(path, value);
++    return (DWORD)wcslen(value);
++}
++
++static UINT WINAPI system_path(LPWSTR path, UINT size)
++{
++    const wchar_t value[] = L"C:\\FixtureWindows\\System32";
++    if (size < _countof(value)) return (UINT)_countof(value);
++    wcscpy(path, value);
++    return (UINT)wcslen(value);
++}
++
++static BOOL WINAPI next_version(HANDLE search, LPWIN32_FIND_DATAW data)
++{
++    (void)search;
++    const wchar_t* names[] = { L"10.0.99999.0", L"10.0.22621.0", L"10.0.26100.0",
++                               L"10.0.9999.0", L"10.0.50000.0" };
++    if (search_index == (int)_countof(names)) return FALSE;
++    data->dwFileAttributes = FILE_ATTRIBUTE_DIRECTORY;
++    if (search_index == 4) data->dwFileAttributes |= FILE_ATTRIBUTE_REPARSE_POINT;
++    wcscpy(data->cFileName, names[search_index++]);
++    return TRUE;
++}
++
++static HANDLE WINAPI first_version(LPCWSTR pattern, LPWIN32_FIND_DATAW data)
++{
++    ++searches;
++    if (wcscmp(pattern, L"C:\\FixtureProgramFiles\\Windows Kits\\10\\bin\\*") != 0)
++        return INVALID_HANDLE_VALUE;
++    search_index = 0;
++    if (!next_version(NULL, data)) return INVALID_HANDLE_VALUE;
++    return (HANDLE)(UINT_PTR)1;
++}
++
++static BOOL WINAPI close_search(HANDLE search)
++{
++    return search == (HANDLE)(UINT_PTR)1;
++}
++
++static HRESULT WINAPI create_object(REFCLSID clsid, REFIID iid, void** out);
++
++static HMODULE WINAPI load_module(LPCWSTR path, HANDLE file, DWORD flags)
++{
++    (void)file;
++    if (wcscmp(path, L"shell32.dll") == 0) {
++        if (flags != LOAD_LIBRARY_SEARCH_SYSTEM32) ++bad_load;
++        return (HMODULE)(UINT_PTR)1;
++    }
++    ++dll_loads;
++    if (flags != (LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32) ||
++        wcsncmp(path, L"C:\\", 3) != 0) ++bad_load;
++    if (wcsstr(path, L"\\10.0.26100.0\\")) {
++        ++new_candidate_loads;
++        if ((broken_pair || compile_fail || status_fail) && wcsstr(path, L"\\x64\\dxil.dll")) return (HMODULE)(UINT_PTR)4;
++        if ((broken_pair == 2 || compile_fail || status_fail) && wcsstr(path, L"\\x64\\dxcompiler.dll")) return (HMODULE)(UINT_PTR)5;
++    }
++    if (wcsstr(path, L"\\10.0.99999.0\\") || wcsstr(path, L"\\10.0.50000.0\\"))
++        ++invalid_candidate_loads;
++    if (wcsstr(path, L"\\10.0.22621.0\\")) {
++        ++old_candidate_loads;
++        if (!reject_sdk) {
++            if (wcsstr(path, L"\\x64\\dxcompiler.dll")) return (HMODULE)(UINT_PTR)2;
++            if (wcsstr(path, L"\\x64\\dxil.dll")) return (HMODULE)(UINT_PTR)3;
++            ++bad_load;
++        }
++    }
++    return NULL;
++}
++
++static FARPROC WINAPI module_proc(HMODULE module, LPCSTR name)
++{
++    FARPROC proc = NULL;
++    if (module == (HMODULE)(UINT_PTR)1 && strcmp(name, "SHGetFolderPathW") == 0) {
++        HRESULT (WINAPI *fn)(HWND, int, HANDLE, DWORD, LPWSTR) = folder_path;
++        memcpy(&proc, &fn, sizeof proc);
++    }
++    if ((module == (HMODULE)(UINT_PTR)2 ||
++         (module == (HMODULE)(UINT_PTR)5 && (compile_fail || status_fail))) &&
++        strcmp(name, "DxcCreateInstance") == 0) {
++        new_compiler = module == (HMODULE)(UINT_PTR)5;
++        HRESULT (WINAPI *fn)(REFCLSID, REFIID, void**) = create_object;
++        memcpy(&proc, &fn, sizeof proc);
++    }
++    return proc;
++}
++
++static BOOL WINAPI free_module(HMODULE module)
++{
++    if (module == (HMODULE)(UINT_PTR)4 || module == (HMODULE)(UINT_PTR)5) ++releases;
++    if (module != (HMODULE)(UINT_PTR)1 && (live_objects || live_results)) ++bad_release;
++    return module != NULL;
++}
++
++#define fprintf capture_log
++#define GetModuleFileNameW exe_path
++#define GetSystemDirectoryW system_path
++#define FindFirstFileW first_version
++#define FindNextFileW next_version
++#define FindClose close_search
++#define LoadLibraryExW load_module
++#define GetProcAddress module_proc
++#define FreeLibrary free_module
++#include "../libs/video/rsx_dxc_0176.h"
++#undef fprintf
++
++static ULONG STDMETHODCALLTYPE release_object(IUnknown* object)
++{
++    (void)object;
++    if (--live_objects < 0) ++bad_release;
++    return 0;
++}
++
++static ULONG STDMETHODCALLTYPE release_result(IUnknown* object)
++{
++    (void)object;
++    if (--live_results < 0) ++bad_release;
++    return 0;
++}
++
++static HRESULT WINAPI shader_ok(IUnknown* object, HRESULT* status)
++{
++    (void)object;
++    *status = S_OK;
++    return S_OK;
++}
++
++static HRESULT WINAPI shader_status_error(IUnknown* object, HRESULT* status)
++{
++    (void)object;
++    *status = E_FAIL;
++    return E_FAIL;
++}
++
++static HRESULT WINAPI shader_bytecode(IUnknown* object, ID3DBlob** out)
++{
++    (void)object;
++    const HRESULT hr = D3DCreateBlob(4, out);
++    if (SUCCEEDED(hr)) {
++        memcpy((*out)->lpVtbl->GetBufferPointer(*out), "DXBC", 4);
++        ++result_blobs;
++    }
++    return hr;
++}
++
++static HRESULT WINAPI shader_errors(IUnknown* object, ID3DBlob** out)
++{
++    (void)object;
++    *out = NULL;
++    return E_FAIL;
++}
++
++static HRESULT WINAPI compile_shader(IUnknown* object, const ld_dxc_buffer* source,
++    LPCWSTR const* argv, UINT32 count, void* include, REFIID iid, void** out)
++{
++    static ld_dxc_result result_ok = {
++        .unknown = { .Release = release_result },
++        .status = shader_ok, .result = shader_bytecode, .errors = shader_errors
++    };
++    static ld_dxc_result result_error = {
++        .unknown = { .Release = release_result },
++        .status = shader_status_error, .result = shader_bytecode, .errors = shader_errors
++    };
++    static IUnknown success = { &result_ok.unknown };
++    static IUnknown failure = { &result_error.unknown };
++    (void)object;
++    (void)include;
++    (void)iid;
++    *out = NULL;
++    const wchar_t* entry = NULL;
++    const wchar_t* target = NULL;
++    for (UINT32 i = 0; i + 1 < count; ++i) {
++        if (wcscmp(argv[i], L"-E") == 0) entry = argv[i + 1];
++        if (wcscmp(argv[i], L"-T") == 0) target = argv[i + 1];
++    }
++    const int ps = target && wcscmp(target, L"ps_6_0") == 0;
++    const int vs = target && wcscmp(target, L"vs_6_0") == 0;
++    if (!entry || wcscmp(entry, L"main") != 0 || (!ps && !vs) ||
++        !source || !source->ptr || source->size < 4 || source->code_page != CP_UTF8) {
++        ++bad_probe;
++        return E_INVALIDARG;
++    }
++    vs_probes += vs;
++    ps_probes += ps;
++    if (compile_fail && new_compiler) return E_FAIL;
++    ++live_results;
++    *out = status_fail && ps ? &failure : &success;
++    return S_OK;
++}
++
++static HRESULT WINAPI create_object(REFCLSID clsid, REFIID iid, void** out)
++{
++    static IUnknownVtbl utils_vtbl = { .Release = release_object };
++    static ld_dxc_compiler compiler_vtbl = {
++        .unknown = { .Release = release_object }, .compile = compile_shader
++    };
++    static IUnknown utils = { &utils_vtbl }, compiler = { &compiler_vtbl.unknown };
++    (void)clsid;
++    ++live_objects;
++    *out = iid->Data1 == 0x228b4687u ? &compiler : &utils;
++    return S_OK;
++}
++
++#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #expr); return 1; } } while (0)
++
++int main(int argc, char** argv)
++{
++    static ID3D12DeviceVtbl vtbl = { .CheckFeatureSupport = check_model };
++    static ID3D12Device device = { &vtbl };
++    (void)first_version;
++    (void)close_search;
++    (void)capture_log;
++    (void)ld_compile76;
++    (void)ld_dxc_tag;
++    CHECK(argc == 2);
++    const char* mode = argv[1];
++    CHECK(_putenv("RSX_DXC_LOADER_0198=00") == 0);
++    CHECK(_putenv("RSX_DXC_OPT=0") == 0);
++    CHECK(_putenv("RSX_DXC_FAST=1") == 0);
++    CHECK(SetEnvironmentVariableW(L"RSX_DXC_DLL", L"unused"));
++    CHECK(SetEnvironmentVariableW(L"RSX_DXC_DLL", NULL));
++    CHECK(SetEnvironmentVariableW(L"ProgramFiles(x86)", L"C:\\FixtureLegacyProgramFiles"));
++    unsupported = !strcmp(mode, "sm5");
++    compile_fail = !strcmp(mode, "compilefail");
++    status_fail = !strcmp(mode, "statusfail");
++    const int noprobe = !strcmp(mode, "noprobe");
++    CHECK(_putenv(noprobe ? "RSX_DXC_PROBE_0198=0" : "RSX_DXC_PROBE_0198=1") == 0);
++    if (!strcmp(mode, "partial")) broken_pair = 1;
++    if (!strcmp(mode, "noexport")) broken_pair = 2;
++    if (strcmp(mode, "fallback") == 0) reject_sdk = 1;
++    if (strcmp(mode, "rollback") == 0) CHECK(_putenv("RSX_DXC_LOADER_0198=0") == 0);
++    if (strcmp(mode, "disabled") == 0) CHECK(_putenv("RSX_DXC_FAST=0") == 0);
++    if (strcmp(mode, "relative") == 0) CHECK(SetEnvironmentVariableW(L"RSX_DXC_DLL", L"relative.dll"));
++    ld_dxc_start(&device);
++    const int first_loads = dll_loads;
++    const int first_vs = vs_probes, first_ps = ps_probes;
++    ld_dxc_start(&device);
++    CHECK(bad_load == 0 && invalid_candidate_loads == 0 && bad_probe == 0);
++    CHECK(live_results == 0 && live_objects == (ld_dxc.active ? 2 : 0) && bad_release == 0);
++    if (unsupported) {
++        CHECK(!ld_dxc.active && log_count == 1 && dll_loads == 0);
++        CHECK(strstr(log_line, "shader-model-6-unavailable"));
++    } else if (broken_pair) {
++        CHECK(ld_dxc.active && releases == broken_pair && new_candidate_loads == 2);
++        CHECK(old_candidate_loads == 2 && log_count == 1 && strstr(log_line, "10.0.22621.0"));
++    } else if (compile_fail) {
++        CHECK(ld_dxc.active && releases == 2 && new_candidate_loads == 2);
++        CHECK(old_candidate_loads == 2 && log_count == 1 && strstr(log_line, "10.0.22621.0"));
++        CHECK(vs_probes == 2 && ps_probes == 1 && result_blobs == 2 && dll_loads == first_loads);
++    } else if (status_fail) {
++        CHECK(!ld_dxc.active && log_count == 1 && result_blobs == vs_probes);
++        CHECK(first_vs == 2 && first_ps == 2 && vs_probes == ps_probes);
++        CHECK(strstr(log_line, "[dxc] fallback: FXC") && strstr(log_line, "probe-ps-failed"));
++        CHECK(strstr(log_line, "10.0.26100.0") || strstr(log_line, "10.0.22621.0"));
++    } else if (noprobe) {
++        CHECK(ld_dxc.active && log_count == 1 && old_candidate_loads == 2);
++        CHECK(vs_probes == 0 && ps_probes == 0 && result_blobs == 0);
++    } else if (strcmp(mode, "sdk") == 0) {
++        CHECK(ld_dxc.active && ld_dxc.opt == 0 && log_count == 1);
++        CHECK(feature_checks == 1 && dll_loads == first_loads);
++        CHECK(new_candidate_loads == 1 && old_candidate_loads == 2 && searches == 2);
++        CHECK(strstr(log_line, "[dxc] active (opt=0") && strstr(log_line, "10.0.22621.0"));
++    } else if (strcmp(mode, "fallback") == 0) {
++        CHECK(!ld_dxc.active && log_count == 1 && old_candidate_loads == 2);
++        CHECK(strstr(log_line, "[dxc] fallback: FXC") && strstr(log_line, "dxil-load-failed"));
++    } else if (strcmp(mode, "rollback") == 0) {
++        CHECK(!ld_dxc.active && log_count == 0 && searches == 0 && old_candidate_loads == 0);
++        CHECK(new_candidate_loads == 2 && dll_loads == 6);
++        CHECK(vs_probes == 0 && ps_probes == 0 && result_blobs == 0);
++    } else if (strcmp(mode, "disabled") == 0) {
++        CHECK(!ld_dxc.active && log_count == 1 && feature_checks == 0 && dll_loads == 0);
++        CHECK(strstr(log_line, "disabled-by-RSX_DXC_FAST"));
++    } else if (strcmp(mode, "relative") == 0) {
++        CHECK(!ld_dxc.active && log_count == 1 && searches == 0 && dll_loads == 0);
++        CHECK(strstr(log_line, "invalid-absolute-path"));
++    } else CHECK(0);
++    ld_dxc_stop();
++    CHECK(!ld_dxc.module && !ld_dxc.validator && !ld_dxc.active && !ld_dxc.live);
++    CHECK(live_objects == 0 && live_results == 0 && bad_release == 0);
++    return 0;
++}
+diff --git a/tests/test_dma_progress_0198.c b/tests/test_dma_progress_0198.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_dma_progress_0198.c
+@@ -0,0 +1,204 @@
++/* 0198: replay a bounded stream of identical-address reads through the real
++ * channel, tag, transfer and watchdog code. Only the scheduler and time are
++ * virtual. A pause after the first yield crosses the normal 10 ms threshold. */
++#include <windows.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++static unsigned yields198, sleeps198;
++static int real_sleep198;
++static LONGLONG now198 = 1000000, hz198 = 1000000, pause198 = 11000;
++static BOOL WINAPI counter198(LARGE_INTEGER *v) { v->QuadPart = now198; return TRUE; }
++static BOOL WINAPI frequency198(LARGE_INTEGER *v) { v->QuadPart = hz198; return TRUE; }
++static BOOL WINAPI yield198(void) { ++yields198; now198 += pause198; return TRUE; }
++static void WINAPI sleep198(DWORD ms)
++{
++    if (ms) ++sleeps198;
++    if (real_sleep198) Sleep(ms);
++    now198 += 1800 * (LONGLONG)ms;
++}
++#define QueryPerformanceCounter counter198
++#define QueryPerformanceFrequency frequency198
++#define SwitchToThread yield198
++#define Sleep sleep198
++#define main earlier_main198
++#include "test_spu_0174.c"
++#undef main
++#undef Sleep
++#undef SwitchToThread
++#undef QueryPerformanceFrequency
++#undef QueryPerformanceCounter
++
++static void set198(spu_context *c, unsigned reg, uint32_t v)
++{
++    c->gpr[reg] = spu_make_preferred_u32(v);
++}
++static void read198(spu_context *c, unsigned ea, unsigned i, unsigned count, unsigned mode)
++{
++    const uint32_t ls = 0x3f1d0u + (ea & 15u);
++    const uint32_t fill = 0x10203040u ^ i;
++    const uint32_t cmd = mode == 4 ? MFC_PUTF_CMD : MFC_GET_CMD;
++    const uint32_t value = SPU_BSWAP32(i == count && mode == 8 ? 0x69c8u : 0x6488u);
++    memcpy(c->ls + 0x3f210, &value, 4);
++    c->pc = mode == 3 ? 0x7628u : 0x7624u;
++    c->image_id = mode == 5 ? 22 : 0x15b62b86;
++    set198(c, 0, mode == 4 ? 0x6ea8 : 0x45e0);
++    set198(c, 1, 0x3f1b0);
++    set198(c, 7, cmd);
++    set198(c, 95, mode == 2 ? 0x1000u : 0x1000u + 4u*i);
++    set198(c, 103, mode == 1 ? 0u : i);
++    set198(c, 108, mode == 6 ? 1u : count + 1u);
++    if (mode == 7 && i==290) set198(c, 95, 0x5ef0u);
++    if (mode == 8 && i==count) {
++        set198(c, 95, 10u);
++        set198(c, 108, 23u);
++    }
++    if (mode == 10) set198(c, 0, 0x45e4u);
++    if (mode == 11) set198(c, 1, 0x3fff0u);
++    if (mode == 12) set198(c, 7, MFC_PUTF_CMD);
++    if (mode == 13 && i>=count-1u) {
++        const uint32_t last = SPU_BSWAP32(0x69c8u);
++        memcpy(c->ls+0x3f210,&last,4);
++    }
++    if (mode == 9) memset(c->ls + 0x3f210, 0, 4);
++    memcpy(guest74 + ea, &fill, 4);
++    memcpy(c->ls + ls, &fill, 4);
++    if (cmd == MFC_GET_CMD) memset(c->ls + ls, 0, 4);
++    else memset(guest74 + ea, 0, 4);
++    spu_wrch(c, MFC_LSA, spu_make_preferred_u32(ls));
++    spu_wrch(c, MFC_EAL, spu_make_preferred_u32(ea));
++    spu_wrch(c, MFC_Size, spu_make_preferred_u32(4));
++    spu_wrch(c, MFC_TagID, spu_make_preferred_u32(mode==14 ? (i&1u) : 3u));
++    spu_wrch(c, MFC_Cmd, spu_make_preferred_u32(cmd));
++    MUST74(mfc_for(c)->tag_completed & (mode==14 ? (1u<<(i&1u)) : 8u));
++    MUST74(!memcmp(c->ls+ls,&fill,4) && !memcmp(guest74+ea,&fill,4));
++}
++static unsigned episode198(spu_context *c, unsigned count, unsigned mode, unsigned run)
++{
++    unsigned ea = 0x2d878u + (run&3)*4u;
++    unsigned before = sleeps198;
++    for (unsigned i=0; i<=count; ++i) read198(c,ea,i,count,mode);
++    read198(c,0x2d980,0,1,0);
++    return sleeps198-before;
++}
++static DWORD WINAPI resume198(void *p)
++{
++    spu_context *c=(spu_context*)p;
++    for (unsigned i=150; i<300; ++i) read198(c,0x2d878,i,300,1);
++    read198(c,0x2d980,0,1,0);
++    return 0;
++}
++
++static int owner198(spu_context *c, const char *mode)
++{
++    spu_context *d=&lanes74[1];
++    reset_ctx(d,1);
++    unsigned want_sleep=0, want_yield=0;
++    if (!strcmp(mode,"interleave")) {
++        /* A real stall on A stays armed through unrelated traffic on B. */
++        for (unsigned i=0; i<260; ++i) {
++            read198(c,0x2d878,i,260,1);
++            read198(d,0x2d87c,i,260,1);
++        }
++        read198(d,0x2d980,0,1,5);
++        read198(c,0x2d980,0,1,5);
++        want_sleep=6; want_yield=2;
++    } else {
++        for (unsigned i=0; i<150; ++i) read198(c,0x2d878,i,300,1);
++        if (!strcmp(mode,"migration")) {
++            /* Hand over the same live context. No concurrent guest writers. */
++            HANDLE t=CreateThread(NULL,0,resume198,c,0,NULL);
++            MUST74(t && WaitForSingleObject(t,5000)==WAIT_OBJECT_0);
++            MUST74(CloseHandle(t));
++            want_sleep=43; want_yield=1;
++        } else {
++            if (!strcmp(mode,"recycle")) {
++                spu_mfc_release(c);
++                reset_ctx(c,0);
++                d=c;
++            }
++            /* Same numeric addresses, different MFC lifetime. */
++            for (unsigned i=0; i<150; ++i) read198(d,0x2d878,i,300,1);
++        }
++    }
++    printf("MODE=%s SLEEPS=%u YIELDS=%u TAG_DIFFS=0 DATA_DIFFS=0\n", mode,sleeps198,yields198);
++    if (d!=c) spu_mfc_release(d);
++    spu_mfc_release(c);
++    return sleeps198!=want_sleep || yields198!=want_yield ? 5 : 0;
++}
++
++int main(int argc, char **argv)
++{
++    if (argc != 2) return 2;
++    spu_context *c=&lanes74[0];
++    reset_ctx(c,0);
++    if (!strcmp(argv[1],"owners") || !strcmp(argv[1],"recycle") ||
++        !strcmp(argv[1],"interleave") || !strcmp(argv[1],"migration"))
++        return owner198(c,argv[1]);
++    if (!strcmp(argv[1],"clock") || !strcmp(argv[1],"slowclock")) {
++        hz198=!strcmp(argv[1],"clock") ? 3579545 : 32768;
++        now198=987654*hz198 + (hz198+1)/2;
++        const uint64_t t=spu_dma_repeat_now_us();
++        printf("HZ=%lld AT_US=%llu\n",hz198,(unsigned long long)t);
++        return t==987654500000ull ? 0 : 6;
++    } else if (!strcmp(argv[1],"slowlog")) {
++        for (unsigned i=0;i<6;++i) {
++            pause198=i<2 ? 100 : 11000;
++            episode198(c,338,0,i);
++        }
++        MUST74(!sleeps198 && yields198==6);
++        puts("SHORT=2 LONG=4");
++    } else if (!strcmp(argv[1],"halt")) {
++        if (!SPU_SETJMP(s_spu_halt_env)) {
++            s_spu_halt_armed=1;
++            for (unsigned i=0; i<280; ++i) read198(c,0x2d878,i,400,0);
++            return 4;
++        }
++        s_spu_halt_armed=0;
++        puts("TIMEOUT=1");
++    } else if (!strcmp(argv[1],"negative")) {
++        const int old=getenv("SPU_DMA_REPEAT_BACKOFF_MS")!=NULL;
++        for (unsigned m=1; m<=14; ++m) {
++            unsigned n=episode198(c,338,m,m);
++            if (m==7 && !old) MUST74(n==2);
++            else if (m==8 && !old) MUST74(n==0);
++            else if (m==13 && !old) MUST74(n==1);
++            else MUST74(n==82);
++        }
++        MUST74(episode198(c,540,0,0)==(old ? 284u : 28u));
++        puts("NEGATIVES=11 DISCONTINUITY=1 FINAL_READ=2 BOUND=1 TAG_DIFFS=0 DATA_DIFFS=0");
++    } else if (!strcmp(argv[1],"histogram")) {
++        /* Run the six observed lengths, with a forced pause in EVERY episode.
++         * This tests the worst-case schedule, not actual elapsed game time. */
++        static const unsigned hist[][2]={{273,9},{274,12},{338,27},{339,13},{361,27},{362,12}};
++        unsigned reads=0, episodes=0;
++        for (unsigned j=0;j<6;++j) {
++            for (unsigned i=0;i<hist[j][1];++i) {
++                episode198(c,hist[j][0],8,episodes++);
++                reads+=hist[j][0]+1u;
++            }
++        }
++        printf("EPISODES=%u GETS=%u YIELDS=%u SLEEPS=%u TAG_DIFFS=0 DATA_DIFFS=0\n",
++               episodes,reads,yields198,sleeps198);
++        spu_mfc_release(c);
++        return sleeps198 ? 3 : 0;
++    } else if (!strcmp(argv[1],"screen")) {
++        /* Only this optional mode executes host sleeps. */
++        ULONG64 begin, end;
++        real_sleep198=1;
++        MUST74(QueryThreadCycleTime(GetCurrentThread(),&begin));
++        episode198(c,338,0,0);
++        episode198(c,361,0,1);
++        MUST74(QueryThreadCycleTime(GetCurrentThread(),&end));
++        printf("GETS=701 YIELDS=%u SLEEPS=%u CYCLES=%llu TAG_DIFFS=0 DATA_DIFFS=0\n",
++            yields198,sleeps198,(unsigned long long)(end-begin));
++    } else if (!strcmp(argv[1],"gate")) {
++        unsigned a=episode198(c,338,0,0), b=episode198(c,361,0,1);
++        printf("GETS=701 REPEATS=338,361 YIELDS=%u SLEEPS=%u,%u TAG_DIFFS=0 DATA_DIFFS=0\n",yields198,a,b);
++        spu_mfc_release(c);
++        return (a || b) ? 3 : 0;
++    } else return 2;
++    spu_mfc_release(c);
++    return 0;
++}
+diff --git a/tests/test_offscreen_0198.c b/tests/test_offscreen_0198.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_offscreen_0198.c
+@@ -0,0 +1,62 @@
++/* Regression for the cold offscreen targets reported in issue 76.
++ * Real admission and miss diagnostics, guest dimensions, 4x4 WARP backing.
++ * Never treat repeated use alone as permission to discard an atlas draw. */
++#include "rsx_0151_warp.h"
++
++int main(void)
++{
++    static const u32 dims[][2] = {{2048,2176},{258,530},{258,534}};
++    init151(4,4);
++    CHECK151(ld_ap_on());
++    ID3D12RootSignature* root=root151(NULL,0);
++    ID3D12PipelineState* pso=pipeline151(root,
++        "float4 main(uint i:SV_VertexID):SV_POSITION{return float4(i==1?3:-1,i==2?3:-1,0,1);}",
++        "float4 main():SV_TARGET{return float4(.75,.5,.25,1);}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    g.n_surfaces = 1;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = 1;
++    for (u32 k = 0; k < 3; ++k) {
++        const u32 w = dims[k][0], h = dims[k][1];
++        g.surfaces[0] = (surface_t){.tex=target151,.gw=w,.gh=h,.w=4,.h=4,
++            .offset=0x2560000u,.location=RSX_LOCATION_LOCAL};
++        rsx_ap_note_surface_reset(&g_ld_ap_rec,0);
++        ld_pso_origin origin = {.slot=0,.color=1,.w=w,.h=h};
++        render_state_t rs = {.depth_test=1};
++        const float zero[4]={0};
++        g.list->lpVtbl->ClearRenderTargetView(g.list,cpu151(rtv151),zero,0,NULL);
++        if (!ld_ap_target_can_defer(0)) {
++            g.list->lpVtbl->SetGraphicsRootSignature(g.list,root);
++            g.list->lpVtbl->SetPipelineState(g.list,pso);
++            g.list->lpVtbl->IASetPrimitiveTopology(g.list,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            g.list->lpVtbl->DrawInstanced(g.list,3,1,0,0);
++        }
++        for (u32 frame=1; frame<=4; ++frame) {
++            g_ld_frames=frame;
++            for (u32 draw=0; draw<8; ++draw)
++                rsx_ap_note_color_draw(&g_ld_ap_rec,0,frame);
++            if (frame==4 && k==2) {
++                CHECK151(ld_ap_target_can_defer(0));
++                g.rsx.regs[M_STENCIL_TEST_ENABLE >> 2]=1;
++                CHECK151(!ld_ap_target_can_defer(0));
++                g.rsx.regs[M_STENCIL_TEST_ENABLE >> 2]=0;
++            } else {
++                CHECK151(!ld_ap_target_can_defer(0));
++                CHECK151(!strcmp(ld_miss_reason(&origin,&rs,0),"offscreen_protected"));
++            }
++        }
++        rsx_ap_note_color_download(&g_ld_ap_rec,0);
++        CHECK151(!ld_ap_target_can_defer(0));
++        CHECK151(!strcmp(ld_miss_reason(&origin,&rs,0),"target_downloaded"));
++        const float color[4]={0.75f,0.5f,0.25f,1.0f};
++        float data[16][4];
++        pixels151(data);
++        for (u32 p=0;p<16;++p) CHECK151(!memcmp(data[p],color,sizeof color));
++        attach151();
++    }
++    g.surfaces[0].tex=NULL;
++    g.n_surfaces=0;
++    DROP151(pso); DROP151(root);
++    finish151();
++    puts("SHAPES=3 COLD_BLOCKS=11 ELIGIBLE=1 STENCIL_BLOCKS=1 READBACK_BLOCKS=3 PIXEL_DIFFS=0");
++    return 0;
++}
+diff --git a/tests/run_0198.py b/tests/run_0198.py
+new file mode 100644
+--- /dev/null
++++ b/tests/run_0198.py
+@@ -0,0 +1,184 @@
++"""Windows x64 developer prompt: py -3 -B tests/run_0198.py NEW_OUTPUT_DIRECTORY.
++
++Build only isolated fixtures. No performance loops, game files or host required.
++The caller owns the output directory, including logs from negative controls.
++"""
++import os
++from pathlib import Path
++import re
++import shutil
++import subprocess
++import sys
++
++
++def main():
++    if len(sys.argv) != 2:
++        raise SystemExit(__doc__)
++    out = Path(sys.argv[1]).resolve()
++    cc = shutil.which("clang-cl")
++    if not cc:
++        raise SystemExit("Use an x64 developer prompt with clang-cl and clang on PATH")
++    out.mkdir(parents=True, exist_ok=False)
++    tests = Path(__file__).resolve().parent
++    root = tests.parent
++    video = root / "libs/video"
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ("LD_", "SPU_", "GCM_", "GT6_", "PS3_", "RSX_", "PIXELS151", "LLVM_PROFILE"))}
++    env.update(TEMP=str(out), TMP=str(out), TMPDIR=str(out), LD_NO_PSO_LIBRARY="1")
++    inc = [video, tests] + [root / part for part in (
++        "runtime/spu", "include", "runtime", "libs/input", ".", "runtime/ppu",
++        "libs/video/rsx", "libs/sys", "libs", "runtime/platform", "libs/system",
++        "runtime/syscalls", "libs/sync", "runtime/spu/tests", "libs/misc", "runtime/memory")]
++    c = [cc, "/nologo", "/TC", "/std:c11", "/O2", "/W4", "/WX", "/Gy", "/Gw",
++         "/arch:AVX2", "/clang:-ffp-contract=off", *("/I" + str(p) for p in inc)]
++    link = ["/link", "/WX", "/opt:ref", "/incremental:no"]
++
++    def run(label, *args, expected=0, **extra):
++        result = subprocess.run(args, cwd=out, env={**env, **extra}, timeout=120,
++                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (out / (label + ".log")).write_bytes(result.stdout)
++        if result.returncode != expected:
++            raise RuntimeError(label + " exit " + str(result.returncode) + "\n" +
++                               result.stdout.decode(errors="replace")[-1600:])
++        print(label, "PASS", flush=True)
++        return result.stdout
++
++    # Like run_0179.py, localize unused host entry points for standalone linking.
++    run("dma_ir", *c, "/D_CRT_SECURE_NO_WARNINGS", "/DNDEBUG", "/DSPU_DIRECT_TAILCALLS",
++        "-fno-strict-aliasing", "/clang:-fwrapv", "-msse4.1", "-mavx2", "-mfma",
++        "/DSPU_ASSUME_RZ=1", "/clang:-S", "/clang:-emit-llvm",
++        tests / "test_dma_progress_0198.c", "/clang:-o", "/clang:dma.ll")
++    ir = (out / "dma.ll").read_bytes()
++    ir = re.sub(rb"(?m)^define dso_local (?![^\n]*@main\()", b"define internal ", ir)
++    ir = re.sub(rb"(?m)^(@[^ \n]+ = )dso_local (?!dllexport)", rb"\1internal ", ir)
++    ir = re.sub(rb"(?m)^(define internal [^\n]+?) comdat(?:\(\$[^)]+\))?", rb"\1", ir)
++    ir = re.sub(rb"(?m)^(@[\w.$]+ = internal [^\n]+?), comdat(?:\(\$[^)]+\))?", rb"\1", ir)
++    (out / "fixture.ll").write_bytes(ir)
++    run("dma_coff", Path(cc).with_name("clang.exe"), "-Werror", "-O2", "-c",
++        "fixture.ll", "-o", "fixture.obj")
++    run("dma_link", cc, "/nologo", "fixture.obj", "synchronization.lib", "/Fe:dma.exe", *link)
++    dma = out / "dma.exe"
++    trace = run("progress", dma, "gate", SPU_DMA_REPEAT_LOG="3")
++    if trace.count(b"cmd=40 lr=045E0 advanced=") != 2 or b"SLEEPS=0,0" not in trace:
++        raise RuntimeError("unexpected progress trace")
++    run("frozen", dma, "negative")
++    run("override", dma, "negative", SPU_DMA_REPEAT_BACKOFF_MS="10")
++    run("timeout", dma, "halt", SPU_DMA_REPEAT_SECS="0")
++    run("histogram", dma, "histogram")
++    run("legacy", dma, "histogram", SPU_MFC_FASTPATH="0")
++    control = run("rollback", dma, "histogram", SPU_DMA_PROGRESS_0198="0", expected=3)
++    if b"SLEEPS=7769 " not in control:
++        raise RuntimeError("incorrect rollback cost")
++
++    for case in ("owners", "recycle", "migration", "interleave"):
++        report = run("dma_" + case, dma, case, SPU_DMA_REPEAT_LOG="8")
++        if case == "interleave" and (report.count(b"img=364260230") != 2 or
++                                     report.count(b"sleeps=3 ") != 2):
++            raise RuntimeError("interleaved report assigned to wrong image")
++        run("revert_" + case, dma, case, SPU_DMA_OWNER_0198="0", expected=5)
++    run("dma_clock", dma, "clock")
++    run("dma_clock_revert", dma, "clock", SPU_DMA_CLOCK_0198="0", expected=6)
++    run("dma_subMHz", dma, "slowclock")
++    late = run("dma_slow", dma, "slowlog", SPU_DMA_REPEAT_LOG="1", SPU_DMA_SLOW_LOG_0198="2")
++    if late.count(b"[dma-repeat]") != 3 or late.count(b"late=1") != 2 or late.count(b"us=11000 cmd=") != 2:
++        raise RuntimeError("late episode cap")
++    run("gcm_link", *c, "/D_CRT_SECURE_NO_WARNINGS", "/DNDEBUG", "/DSPU_DIRECT_TAILCALLS",
++        "-fno-strict-aliasing", "/clang:-fwrapv", "-msse4.1", "-mavx2", "-mfma",
++        "/DSPU_ASSUME_RZ=1", tests / "test_gcm_0156_halt_trace.c", "/Fe:gcm.exe", *link)
++    for trace, bounds in (("0", "1"), ("1", "0"), ("1", "1")):
++        buf = run("gcm_" + trace + bounds, out / "gcm.exe", GCM_HALT_TRACE=trace,
++                  GCM_HALT_BOUNDS_0198=bounds)
++        if buf.count(b" peak_qpc=") != int(trace == bounds == "1"):
++            raise RuntimeError("HALT bounds activation")
++        if b" peak_qpc=" in buf and (b" peak_kind=2 " not in buf or b"QPC=2+2+3+2" not in buf):
++            raise RuntimeError("unexpected HALT timestamps")
++
++    run("loader", *c, "/D_CRT_SECURE_NO_WARNINGS", tests / "test_dxc_0198.c",
++        "d3dcompiler.lib", "/Fe:dxc.exe", *link)
++    for case in ("sdk", "fallback", "rollback", "disabled", "relative", "sm5", "partial", "noexport",
++                 "compilefail", "statusfail", "noprobe"):
++        run("dxc_" + case, out / "dxc.exe", case)
++
++    deps = ["rsx_" + s for s in ("dispatch", "vertex_compact", "vp_decompiler",
++                                 "fp_decompiler", "texture_layout")]
++    libs = ("d3d12 dxgi d3dcompiler dxguid uuid user32 ole32 synchronization "
++            "advapi32 gdi32 shlwapi winmm psapi ws2_32 dbghelp").split()
++    run("rsx_deps", *c, "/D_CRT_SECURE_NO_WARNINGS=", "/c", *(video / (n + ".c") for n in deps))
++    objects = [n + ".obj" for n in deps] + [n + ".lib" for n in libs]
++    run("warp_link", *c, "/D_CRT_SECURE_NO_WARNINGS=", tests / "test_offscreen_0198.c", *objects,
++        "/Fe:offscreen.exe", *link)
++    warp = run("guard", out / "offscreen.exe", LD_ASYNC_PSO="1")
++    if (b"WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" not in warp
++            or b"PIXEL_DIFFS=0" not in warp):
++        raise RuntimeError("incomplete WARP result")
++
++
++    # Private RGBA8 backing and per-PSO write mask. Do not change 0151.
++    fixture = (tests / "rsx_0151_warp.h").read_text(encoding="utf-8")
++    for before, after in [("#define FORMAT151 DXGI_FORMAT_R32G32B32A32_FLOAT",
++                            "#define FORMAT151 DXGI_FORMAT_R8G8B8A8_UNORM"),
++                           ("RenderTargetWriteMask=15;", "RenderTargetWriteMask=mask198;"),
++                           ("width*16u", "width*4u"), ("16u*y*width151", "4u*y*width151"),
++                           ("width151*16u", "width151*4u"), ("height151*16u", "height151*4u")]:
++        if fixture.count(before) != 1:
++            raise RuntimeError("unexpected 0151 fixture layout " + before)
++        fixture = fixture.replace(before, after)
++    (out / "warp_clear_0198.h").write_text(fixture, encoding="utf-8")
++    run("clear_link", *c, "/I" + str(out), "/D_CRT_SECURE_NO_WARNINGS=",
++        tests / "test_clear_0198.c", *objects, "/Fe:clear.exe", *link)
++    def check_debug(buf, *tokens):
++        assert_debug = b"WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0"
++        if assert_debug not in buf or not all(tok in buf for tok in tokens):
++            raise RuntimeError("incomplete WARP/negative-control evidence")
++
++    check_debug(run("clear_reference", out / "clear.exe"),
++                b"TEST_ONLY_REFERENCE=1 PIXEL_DIFFS=0 TOTAL=512")
++    check_debug(run("clear_live", out / "clear.exe", "observe"),
++                b"TEST_ONLY_REFERENCE=0 PIXEL_DIFFS=0 TOTAL=512",
++                b"CHANNEL_PIXELS=896 DRAW_MASK_ZERO=1 STATE_INVALIDATED=1 PIXEL_DIFFS=0")
++    check_debug(run("clear_rollback", out / "clear.exe", "observe", expected=3,
++                    LD_MASKED_CLEAR_0198="0"), b"PIXEL_DIFFS=280 TOTAL=512")
++    check_debug(run("mirror", out / "clear.exe", "mirror"),
++                b"MIRROR_RELOAD=1 RECORDED=1 FULL_CLEAR=16 PIXEL_DIFFS=0")
++    check_debug(run("mirror_rollback", out / "clear.exe", "mirror", expected=3,
++                    LD_MASKED_CLEAR_0198="0"), b"MIRROR_RELOAD=0 RECORDED=1 FULL_CLEAR=16 PIXEL_DIFFS=16")
++    for name in ("sync_owner", "tex_refresh", "cube"):
++        run(name + "_link", *c, "/D_CRT_SECURE_NO_WARNINGS=", tests / ("test_" + name + "_0198.c"),
++            *objects, "/Fe:" + name + ".exe", *link)
++    check_debug(run("cube_layers", out / "cube.exe"),
++                b"CUBE_NULL_VIEW=64 PIXEL_DIFFS=0",
++                b"COLD_UNPUBLISHED=1 LAYERS=6 SNAPSHOTS=3 DIRTY_REUSE=1 REFRESH=1 PIXEL_DIFFS=0")
++    check_debug(run("cube_rollback", out / "cube.exe", expected=3, LD_CUBE_FIRST_FILL_0198="0"),
++                b"REPRO cold SRV published before first fill")
++    for watch in ("ww-off", "ww-on"):
++        check_debug(run("tiny_" + watch, out / "tex_refresh.exe", watch, LD_TINY_REFRESH_0198="1"),
++                    b"SAME_EPOCH_STALE=0 NEXT_EPOCH_FRESH=1 PIXEL_DIFFS=0", b"BIND_MEMO=0 OPT_IN=1")
++        check_debug(run("legacy_" + watch, out / "tex_refresh.exe", watch, expected=3,
++                        LD_TINY_REFRESH_0198="0"),
++                    b"SAME_EPOCH_STALE=1 NEXT_EPOCH_FRESH=1 PIXEL_DIFFS=0", b"BIND_MEMO=1 OPT_IN=0")
++    owner = run("sync_claim", out / "sync_owner.exe")
++    revoked = run("sync_rollback", out / "sync_owner.exe", expected=3, LD_SYNC_OWNER_0198="0")
++    if b"A=-2 B=-1 B_PUBLISHED=0 C=0" not in owner or b"A=-2 B=0 B_PUBLISHED=1 C=0" not in revoked:
++        raise RuntimeError("unexpected readback handoff")
++
++
++    run("prepare_link", *c, "/D_CRT_SECURE_NO_WARNINGS=", tests / "test_prepare_0198.c",
++        *objects, "/Fe:prepare.exe", *link)
++    for key, mode, opt in (("fxc", "fxc", "1"), ("dxc0", "dxc", "0"), ("dxc1", "dxc", "1"),
++                           ("dxc2", "dxc", "2"), ("dxc3", "dxc", "3"), ("rollback", "rollback", "1")):
++        raw = run("prepare_" + key, out / "prepare.exe", out / ("seed_" + key), mode, RSX_DXC_OPT=opt)
++        check_debug(raw, b"EXACT=1")
++        if mode != "rollback" and (b"FIRST_PREPARED_DRAW=64 PIXEL_DIFFS=0" not in raw
++                                   or b"waits=0" not in raw or b"foreground=0" not in raw):
++            raise RuntimeError("prepare " + key)
++        if mode == "dxc":
++            check_debug(raw, b"rejected=1", b"STALE=0 DIRECT=1 ASYNC=1 PACKED=1",
++                        b"STALE=1 DIRECT=0 ASYNC=0 PACKED=0")
++    check_debug(run("prepare_cache_revert", out / "prepare.exe", out / "seed_revert", "dxc",
++                    expected=3, RSX_DXC_CACHE_0198="0"),
++                b"STALE=0 DIRECT=1 ASYNC=1 PACKED=1", b"STALE=1 DIRECT=1 ASYNC=1 PACKED=1",
++                b"EXACT=0", b"FIRST_PREPARED_DRAW=64 PIXEL_DIFFS=0")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -3396,7 +3396,10 @@
+ typedef struct {
+     gcm_halt_site sites[128], all;
+     u32 frame, used;
++    u64 first_qpc, last_qpc, peak_begin_qpc, peak_end_qpc, freq, ticket;
++    u32 peak_ea, peak_kind;
+ } gcm_halt_window;
++static int s_halt_bounds198;
+ static gcm_halt_window s_halt_window;
+ 
+ static void gcm_halt_add(gcm_halt_site* site, u64 us, int hit, int timeout)
+@@ -3427,10 +3430,17 @@
+         if (n <= 0 || (size_t)n >= sizeof top - len) break;
+         len += (size_t)n;
+     }
++    char bounds[224] = {0};
++    if (w->freq)
++        snprintf(bounds, sizeof bounds,
++            " qpc_hz=%llu span_qpc=%llu..%llu peak_qpc=%llu..%llu peak_kind=%u peak_ea=%08X ticket=%llu",
++            (unsigned long long)w->freq, (unsigned long long)w->first_qpc, (unsigned long long)w->last_qpc,
++            (unsigned long long)w->peak_begin_qpc, (unsigned long long)w->peak_end_qpc,
++            w->peak_kind, w->peak_ea, (unsigned long long)w->ticket);
+     fprintf(stderr, "[gcm-halt] frame=%u halt_count=%u halt_us_sum=%llu halt_us_max=%llu "
+-        "spin_hits=%u timeouts=%u%s\n", w->frame, a->count,
++        "spin_hits=%u timeouts=%u%s%s\n", w->frame, a->count,
+         (unsigned long long)a->sum, (unsigned long long)a->peak,
+-        a->hits, a->timeouts, top);
++        a->hits, a->timeouts, top, bounds);
+     memset(w, 0, sizeof *w);
+ }
+ 
+@@ -3549,7 +3559,27 @@
+     else if (result == WAIT_OBJECT_0) ++st->event_wakes;
+     else if (result == WAIT_TIMEOUT) { ++st->timeouts; if (halt) ++st->halt_timeouts; }
+     else ++st->early_returns; /* wait failed, neither signalled nor timed out */
+-    if (trace) gcm_halt_note(halt, us, hit, !early && !hit && result == WAIT_TIMEOUT);
++    if (trace) {
++        /* Reuse the measured endpoints under the existing walker lock.
++         * The outer span contains gaps. Only the saved longest wait is a
++         * continuous interval. A time overlap alone does not name a writer. */
++        if (halt && s_halt_bounds198) {
++            gcm_halt_window* w = &s_halt_window;
++            if (w->frame != s_flip_request_count) gcm_halt_flush(w);
++            w->frame = s_flip_request_count;
++            if (!w->all.count) w->first_qpc = (u64)start.QuadPart;
++            w->last_qpc = (u64)end.QuadPart;
++            w->freq = (u64)freq.QuadPart;
++            if (!w->all.count || us > w->all.peak) {
++                w->peak_begin_qpc = (u64)start.QuadPart;
++                w->peak_end_qpc = (u64)end.QuadPart;
++                w->peak_ea = s_wait_ea;
++                w->peak_kind = s_wait_kind;
++                w->ticket = s_w2_wait ? s_w2_armed : 0;
++            }
++        }
++        gcm_halt_note(halt, us, hit, !early && !hit && result == WAIT_TIMEOUT);
++    }
+     atomic_store_explicit(&s_kick_last, kind, memory_order_release);
+     ReleaseSRWLockExclusive(&s_kick_lock);
+     if (s_w2_wait && (halt || kind == CELL_GCM_WAIT_SEMA)) {
+@@ -3599,6 +3629,10 @@
+             const int kick = !(e && *e == '0');
+             const char* flag = getenv("GCM_HALT_TRACE");
+             on = flag && !strcmp(flag, "1") ? -2 - kick : kick;
++            if (on < 0) {
++                const char* bounds = getenv("GCM_HALT_BOUNDS_0198");
++                s_halt_bounds198 = bounds && !strcmp(bounds, "1");
++            }
+         }
+         if (on < 0) {
+             gcm_kick_wait_traced(ms, -2 - on);
+diff --git a/tests/test_clear_0198.c b/tests/test_clear_0198.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_clear_0198.c
+@@ -0,0 +1,220 @@
++/* Diagnostic, built by run_0198.py using a private RGBA8 version of the
++ * 0151 WARP fixture. 'observe' invokes the production path. The reference
++ * is deliberately limited to an ordinary one-target UNORM render pass. */
++static unsigned char mask198=15;
++#include "warp_clear_0198.h"
++
++static u8 guest198[64];
++static const u8* masked_guest198(void* opaque, u32 loc, u32 off, u32 n)
++{
++    (void)opaque;
++    return loc == RSX_LOCATION_LOCAL && off == 0x00260000u && n <= sizeof guest198 ? guest198 : NULL;
++}
++
++static volatile LONG end198;
++/* Bounded variant of the 0151 consumer, only for command ordering. */
++static DWORD WINAPI consume198(void* arg)
++{
++    (void)arg;
++    u64 r=0;
++    for (;;) {
++        const u64 end=__atomic_load_n(&g_ldr_wpos,__ATOMIC_ACQUIRE);
++        if (r==end) {
++            if (InterlockedCompareExchange(&end198,0,0)) return 0;
++            SwitchToThread();
++            continue;
++        }
++        while (r!=end) {
++            const ldr_hdr* h=(const ldr_hdr*)(g_ldr_ring+(r%LDR_RING_BYTES));
++            if (h->op) ldr_exec_call(h->op,h+1);
++            r+=h->size;
++        }
++        __atomic_store_n(&g_ldr_rpos,r,__ATOMIC_RELEASE);
++    }
++}
++
++static int mirror198(void)
++{
++    CHECK151(!_putenv_s("LD_SURFACE_MIRROR","16"));
++    CHECK151(!_putenv_s("LD_TEX_WRITE_WATCH","0"));
++    g.guest_ptr=masked_guest198;
++    for(unsigned i=0;i<16;i++){
++        guest198[4*i]=255;
++        guest198[4*i+1]=(u8)(10+i);
++        guest198[4*i+2]=90;
++        guest198[4*i+3]=130;
++    }
++    g.surfaces[0].mirror_stale=1;
++    g_ldr_ring=malloc(LDR_RING_BYTES); CHECK151(g_ldr_ring);
++    HANDLE worker=CreateThread(NULL,0,consume198,NULL,0,NULL);
++    CHECK151(worker);
++    g_ld_rec_on=1;
++    sink_clear(NULL,&g.rsx,0x80u);
++    u8 pixels[16][4];
++    pixels151(pixels);
++    unsigned bad=0;
++    for(unsigned i=0;i<16;i++)
++        bad+=pixels[i][0]!=10+i || pixels[i][1]!=90 || pixels[i][2]!=130 || pixels[i][3]!=0;
++    CHECK151(!g.surfaces[0].mirror_stale && !g_ldr_failures && g_ldr_n_records>0);
++    const unsigned long long reloads=g_ld_ul_calls;
++    g.surfaces[0].mirror_stale=1;
++    sink_clear(NULL,&g.rsx,0xf0u);
++    pixels151(pixels);
++    CHECK151(!g.surfaces[0].mirror_stale && g_ld_ul_calls==reloads);
++    for(unsigned i=0;i<16;i++) for(unsigned j=0;j<4;j++) CHECK151(!pixels[i][j]);
++    /* Cover all three staging slots and a reuse after a recorded flush. */
++    for(unsigned i=0;i<4;i++) {
++        guest198[1]=(u8)(100+i);
++        CHECK151(ld_surface_upload(0,guest198,16,4,4));
++        pixels151(pixels);
++        CHECK151(pixels[0][0]==100+i && pixels[0][1]==90 && pixels[0][2]==130 && pixels[0][3]==255);
++    }
++    ld_rec_sync();
++    InterlockedExchange(&end198,1);
++    CHECK151(WaitForSingleObject(worker,5000)==WAIT_OBJECT_0);
++    CHECK151(CloseHandle(worker));
++    g_ld_rec_on=0;
++    free(g_ldr_ring); g_ldr_ring=NULL;
++    g.surfaces[0].tex=NULL; g.n_surfaces=0; g.rtv_heap=NULL;
++    ld_mask_release198();
++    ld_surface_upload_close198();
++    printf("MIRROR_RELOAD=%llu RECORDED=1 FULL_CLEAR=16 PIXEL_DIFFS=%u\n",reloads,bad);
++    finish151();
++    CHECK151((bad && !reloads) || (!bad && reloads==1));
++    return bad ? 3 : 0;
++}
++
++int main(int argc, char** argv) {
++    const int observe=argc==2 && !strcmp(argv[1],"observe");
++    const int mirror=argc==2 && !strcmp(argv[1],"mirror");
++    if (!observe && !mirror && argc!=1) return 2;
++    init151(4,4);
++    g.width=4; g.height=4;
++    g.rtv_heap=rtv151; g.rtv_step=0;
++    ID3D12RootSignature* root=root151(NULL,0);
++    ID3D12PipelineState* pso=pipeline151(root,
++        "float4 main(uint i:SV_VertexID):SV_POSITION{return float4(i==1?3:-1,i==2?3:-1,0,1);}",
++        "float4 main():SV_TARGET{return float4(1,1,1,1);}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    ID3D12PipelineState* masked[16]={0};
++    if (!observe && !mirror) for (unsigned mask=1;mask<16;mask++) {
++        mask198=(unsigned char)mask;
++        masked[mask]=pipeline151(root,
++            "float4 main(uint i:SV_VertexID):SV_POSITION{return float4(i==1?3:-1,i==2?3:-1,0,1);}",
++            "float4 main():SV_TARGET{return float4(0,0,0,0);}",
++            D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    }
++    g.rsx.regs[NV4097_SET_CONTEXT_DMA_COLOR_A>>2]=CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
++    g.rsx.regs[NV4097_SET_SURFACE_FORMAT>>2]=8;
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_HORIZONTAL>>2]=4u<<16;
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_VERTICAL>>2]=4u<<16;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET>>2]=1;
++    g.rsx.regs[NV4097_SET_SURFACE_PITCH_A>>2]=16;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_AOFFSET>>2]=0x00260000u;
++    g.rsx.regs[NV4097_SET_COLOR_CLEAR_VALUE>>2]=0;
++    g.n_surfaces=1;
++    g.surfaces[0]=(surface_t){.tex=target151,.gw=4,.gh=4,.w=4,.h=4,.pitch=16,.guest_bpp=4,
++        .offset=0x00260000u,.location=RSX_LOCATION_LOCAL,.fmt=FORMAT151};
++    CHECK151(current_surface()==0);
++    if (mirror) {
++        DROP151(pso); DROP151(root);
++        return mirror198();
++    }
++    unsigned mismatch=0;
++    for (unsigned sc=0;sc<2;sc++) for (unsigned m=0;m<16;m++) {
++        uint8_t bytes[16][4];
++        attach151();
++        g.list->lpVtbl->SetGraphicsRootSignature(g.list,root);
++        g.list->lpVtbl->SetPipelineState(g.list,pso);
++        g.list->lpVtbl->IASetPrimitiveTopology(g.list,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        g.list->lpVtbl->DrawInstanced(g.list,3,1,0,0);
++        g.rsx.seen[M_SCISSOR_HORIZONTAL>>2]=g.rsx.seen[M_SCISSOR_VERTICAL>>2]=(u8)sc;
++        g.rsx.regs[M_SCISSOR_HORIZONTAL>>2]=g.rsx.regs[M_SCISSOR_VERTICAL>>2]=(2u<<16)|1u;
++        if (observe) {
++            sink_clear(NULL,&g.rsx,m<<4);
++        } else if (m) {
++            const D3D12_RECT crop={1,1,3,3}, full={0,0,4,4};
++            if (sc) g.list->lpVtbl->RSSetScissorRects(g.list,1,&crop);
++            g.list->lpVtbl->SetPipelineState(g.list,masked[m]);
++            g.list->lpVtbl->DrawInstanced(g.list,3,1,0,0);
++            if (sc) g.list->lpVtbl->RSSetScissorRects(g.list,1,&full);
++        }
++        pixels151(bytes);
++        unsigned bad=0;
++        for(unsigned i=0;i<16;i++){
++            int inside=!sc || (i%4>=1 && i%4<3 && i/4>=1 && i/4<3);
++            int diff=0;
++            for(unsigned j=0;j<4;j++){
++                uint8_t want=inside && ((m>>j)&1u) ? 0u : 255u;
++                if(bytes[i][j]!=want)diff=1;
++            }
++            if(diff)++bad;
++        }
++        printf("MASK=%02X SC=%u MISMATCH=%u FIRST_IN=%02x%02x%02x%02x\n",m<<4,sc,bad,bytes[5][0],bytes[5][1],bytes[5][2],bytes[5][3]);
++        mismatch+=bad;
++    }
++    if (observe && !mismatch) {
++        /* Command channels, not draw masks. Two independent targets start
++         * with opposite values. A partial pass must preserve both. */
++        ID3D12DescriptorHeap* table = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, LD_SWAP_BUFFERS+2, 0);
++        ID3D12Resource* other = res151(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_RENDER_TARGET,
++                                      0, 4, 4, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
++        g.rtv_heap = table;
++        memset(&g.rtv_base, 0, sizeof g.rtv_base);
++        g.rtv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++        g.dev->lpVtbl->CreateRenderTargetView(g.dev,target151,NULL,rtv_handle(LD_SWAP_BUFFERS));
++        g.dev->lpVtbl->CreateRenderTargetView(g.dev,other,NULL,rtv_handle(LD_SWAP_BUFFERS+1));
++        g.rsx.regs[NV4097_SET_CONTEXT_DMA_COLOR_B>>2]=CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
++        g.rsx.regs[NV4097_SET_SURFACE_PITCH_B>>2]=16;
++        g.rsx.regs[NV4097_SET_SURFACE_COLOR_BOFFSET>>2]=0x00360000u;
++        g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET>>2]=0x13;
++        g.rsx.regs[M_COLOR_MASK>>2]=g.rsx.regs[M_COLOR_MASK_MRT>>2]=0;
++        g.rsx.regs[NV4097_SET_COLOR_CLEAR_VALUE>>2]=0x71234567u;
++        g.n_surfaces=2;
++        g.surfaces[1]=(surface_t){.tex=other,.gw=4,.gh=4,.w=4,.h=4,.pitch=16,.guest_bpp=4,
++            .offset=0x00360000u,.location=RSX_LOCATION_LOCAL,.fmt=FORMAT151};
++        const float zero[4]={0};
++        const uint8_t rgba[4]={0x23,0x45,0x67,0x71};
++        unsigned checked=0;
++        for (unsigned sc=0;sc<=1;sc++) for(unsigned m=1;m<15;m++) {
++            attach151();
++            LDL_SetGraphicsRootSignature(root);
++            LDL_SetPipelineState(pso);
++            LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            LDL_DrawInstanced(3,1,0,0);
++            LDL_ClearRenderTargetView(rtv_handle(LD_SWAP_BUFFERS+1),zero,0,NULL);
++            g.rsx.seen[M_SCISSOR_HORIZONTAL>>2]=g.rsx.seen[M_SCISSOR_VERTICAL>>2]=(u8)sc;
++            g_ls.valid=g_ls.have_bf=g_ls.vb_valid=1;
++            g_ls.root_valid=1;
++            sink_clear(NULL,&g.rsx,m<<4);
++            CHECK151(!g_ls.valid && !g_ls.have_bf && !g_ls.vb_valid && !g_ls.root_valid);
++            for (unsigned b=0;b<=1;b++) {
++                uint8_t bytes[16][4];
++                ID3D12Resource* first=target151;
++                if (b) target151=other;
++                pixels151(bytes);
++                target151=first;
++                for (unsigned i=0;i<16;i++) {
++                    const int inside=!sc || (i%4>=1 && i%4<3 && i/4>=1 && i/4<3);
++                    for(unsigned j=0;j<4;j++) {
++                        const unsigned want=inside && ((m>>j)&1u) ? rgba[j] : (b?0u:255u);
++                        CHECK151(bytes[i][j]==want);
++                    }
++                    ++checked;
++                }
++            }
++        }
++        CHECK151(checked==896 && g.n_surfaces==2);
++        printf("MRT_MASKS=28 ATTACHMENTS=2 CHANNEL_PIXELS=%u DRAW_MASK_ZERO=1 STATE_INVALIDATED=1 PIXEL_DIFFS=0\n",checked);
++        g.surfaces[1].tex=NULL;
++        DROP151(other);
++        DROP151(table);
++    }
++    g.rtv_heap=NULL;g.surfaces[0].tex=NULL;g.n_surfaces=0;
++    for (unsigned m=1;m<16;++m) if (masked[m]) DROP151(masked[m]);
++    DROP151(pso); DROP151(root);
++    ld_mask_release198();
++    finish151();
++    printf("CLEAR_MASKS=32 TEST_ONLY_REFERENCE=%d PIXEL_DIFFS=%u TOTAL=512\n",!observe,mismatch);
++    return mismatch ? 3 : 0;
++}
+diff --git a/tests/analyze_halt_0198.py b/tests/analyze_halt_0198.py
+new file mode 100644
+--- /dev/null
++++ b/tests/analyze_halt_0198.py
+@@ -0,0 +1,108 @@
++"""Read one process log. Compare recorded DMA episodes to the longest
++continuous FIFO wait in each window. A temporal intersection is NOT proof
++that a DMA provides the value awaited by the walker. Window gaps, older
++logs, coarse clocks and malformed intervals never earn an intersection.
++"""
++import argparse
++from bisect import bisect_left
++import json
++from pathlib import Path
++import re
++
++
++def summarize(lines):
++    episodes, waits = [], []
++    dma_count = halt_count = rejected = 0
++    for number, line in enumerate(lines, 1):
++        dma = "[dma-repeat]" in line and " repeats=" in line
++        halt = "[gcm-halt]" in line and " halt_count=" in line
++        if not (dma or halt):
++            continue
++        dma_count += dma
++        halt_count += halt
++        if dma == halt:
++            rejected += 1
++            continue
++        values = dict(re.findall(r"\b(\w+)=([^\s/]+)", line))
++        try:
++            if dma:
++                if values.get("precise") != "1":
++                    continue
++                start, end = int(values["begin_us"]), int(values["end_us"])
++                if start < 0 or end < start or end - start != int(values["us"]):
++                    raise ValueError
++                # QPC to us is rounded down. Trim the start to the next
++                # microsecond so sub-microsecond adjacency is never a hit.
++                episodes.append((start + 1, end, number))
++            elif "peak_qpc" in values:
++                hz = int(values["qpc_hz"])
++                first, last = map(int, values["span_qpc"].split(".."))
++                start, end = map(int, values["peak_qpc"].split(".."))
++                if (hz <= 0 or not 0 <= first <= start <= end <= last or
++                        (end - start) * 1000000 // hz != int(values["halt_us_max"])):
++                    raise ValueError
++                waits.append(((start * 1000000 + hz - 1) // hz, end * 1000000 // hz,
++                              number, int(values["frame"])))
++        except (ValueError, KeyError):
++            rejected += 1
++
++    # Merge concurrent episodes before counting overlapped time. Preserve
++    # original line numbers as pointers into the user's local capture.
++    merged = []
++    for start, end, _ in sorted(episodes):
++        if start >= end:
++            continue
++        if merged and start <= merged[-1][1]:
++            merged[-1][1] = max(end, merged[-1][1])
++        else:
++            merged.append([start, end])
++    ends = [item[1] for item in merged]
++    hits = []
++    for a, b, number, frame in waits:
++        overlap = 0
++        index = bisect_left(ends, a + 1)
++        while index < len(merged) and merged[index][0] < b:
++            left, right = merged[index]
++            overlap += max(0, min(b, right) - max(a, left))
++            index += 1
++        if overlap:
++            hits.append((overlap, number, frame, a, b))
++    top = []
++    for overlap, line, frame, a, b in sorted(hits, reverse=True)[:16]:
++        top.append(dict(frame=frame, halt_line=line, overlap_us_floor=overlap,
++                        dma_lines=[n for x, y, n in episodes if max(a, x) < min(b, y)][:16]))
++    return dict(dma_records=dma_count, halt_records=halt_count, rejected=rejected,
++                timed_dma=len(episodes), timed_peaks=len(waits),
++                comparable=bool(episodes and waits), overlapping_peaks=len(hits),
++                causal_link_established=False, largest=top)
++
++
++def self_test():
++    dma = "[dma-repeat] repeats=338 precise=1 begin_us={} end_us={} us={}"
++    halt = ("[gcm-halt] frame=77 halt_count=3 halt_us_max=100 qpc_hz=10000000 "
++            "span_qpc=100..9000 peak_qpc=1000..2000")
++    # Arrival order is deliberately different from event order.
++    log = [halt, dma.format(150, 250, 100), dma.format(130, 170, 40),
++           dma.format(200, 220, 20), dma.format(1, 99, 98),
++           dma.format(10, 210, 200).replace("precise=1", "precise=0"),
++           dma.format(12, 11, 1), halt.replace("1000..2000", "9999..10999")]
++    result = summarize(log)
++    assert result["rejected"] == 2 and result["overlapping_peaks"] == 1
++    assert result["largest"] == [dict(frame=77, halt_line=1, overlap_us_floor=69,
++                                      dma_lines=[2, 3])]
++    assert not summarize([halt, log[3], log[4]])["overlapping_peaks"]
++    assert not summarize([halt.replace("peak_qpc", "unavailable"), log[2]])["comparable"]
++    print("ORDER=PASS UNION=PASS GAPS=PASS COARSE=PASS MALFORMED=PASS LEGACY=PASS")
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    group = parser.add_mutually_exclusive_group(required=True)
++    group.add_argument("--log", type=Path)
++    group.add_argument("--self-test", action="store_true")
++    args = parser.parse_args()
++    if args.self_test:
++        self_test()
++    else:
++        with args.log.open("r", encoding="utf-8-sig", errors="replace") as stream:
++            print(json.dumps(summarize(stream), indent=2))
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -8334,6 +8334,23 @@
+ {
+     return span && span <= 512u && t->width <= 16u && t->height <= 16u && ld_bind_memo_on();
+ }
++/* Optional direct validation of small linear guest sprites, even on an
++ * unchanged FIFO publication. A CPU store may have no 2D write event.
++ * Do not rescan whole WW blocks or admit an unchecked binding to a set. */
++static int ld_tiny_refresh198(const rsx_dsp_texture* t)
++{
++    if (t->width > 16u || t->height > 16u || t->cubemap || t->dimension != 2u ||
++        t->mipmaps > 1u || !(t->format & TEX_FMT_LINEAR) ||
++        (t->format & TEX_FMT_BASE_MASK) != TEX_FMT_A8R8G8B8) return 0;
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("LD_TINY_REFRESH_0198");
++        on = e && *e == '1';
++    }
++    if (!on) return 0;
++    const u32 span = texture_source_span(t);
++    return span && span <= 512u;
++}
+ /* Multiple crossbar views can ask about the exact same guest span.
+  * Reuse only the harvest, never the per-view hash or the clean decision. */
+ typedef struct {
+@@ -8430,8 +8447,9 @@
+             const u8* p = span ? guest_ptr(t->location, t->offset, span) : NULL;
+             cube_dirty = !p || !ld_ww_clean_since(p, span, entry->ww_gen);
+         }
++        const int tiny198 = entry->last_hash_frame == g_ld_frames && ld_tiny_refresh198(t);
+         if (refresh_enabled && entry->tex &&
+-            (entry->last_hash_frame != g_ld_frames || same_frame_2d || cube_dirty || entry->last_fifo != fifo)) {
++            (entry->last_hash_frame != g_ld_frames || same_frame_2d || cube_dirty || entry->last_fifo != fifo || tiny198)) {
+             const int same_frame = entry->last_hash_frame == g_ld_frames;
+             /* Write watch (ld_ww_*): skip the hash when none of the
+              * texture's pages were written since its last hash. */
+@@ -8445,7 +8463,7 @@
+              * override adaptive policy (including movie playback). */
+             const int adaptive_hash = adaptive && entry->watch_policy.direct_hash;
+             const u32 watch_span = ww_enabled && !adaptive_hash ? texture_source_span(t) : 0u;
+-            const int direct_hash = adaptive_hash || (!adaptive && ld_bind_tiny(t, watch_span));
++            const int direct_hash = tiny198 || adaptive_hash || (!adaptive && ld_bind_tiny(t, watch_span));
+             if (direct_hash) {
+                 entry->ww_gen = 0;
+                 g.texture_watch.direct_hashes++;
+@@ -9877,6 +9895,28 @@
+     else __atomic_add_fetch(&g_gcm_ww_epoch, 1u, __ATOMIC_RELEASE);
+     return 1;
+ }
++/* Persistent mirror staging belongs to the renderer, not the process.
++ * Call only after the queue drains, or on device teardown. */
++static struct {
++    ID3D12Resource* buffers[3];
++    u8* maps[3];
++    UINT64 capacities[3];
++    u64 submit[3], fence[3];
++    ID3D12Device* device;
++    u32 turn;
++} g_ld_upload198;
++
++static void ld_surface_upload_close198(void)
++{
++    for (u32 i = 0; i < 3; ++i) {
++        ID3D12Resource* r = g_ld_upload198.buffers[i];
++        if (!r) continue;
++        if (g_ld_upload198.maps[i]) r->lpVtbl->Unmap(r, 0, NULL);
++        r->lpVtbl->Release(r);
++    }
++    memset(&g_ld_upload198, 0, sizeof g_ld_upload198);
++}
++
+ /* Guest memory (A8R8G8B8 big-endian or B8 1-bpp rows) -> the top-left w x h of a GPU surface.
+  * Three upload buffers take turns; each slot tracks its submit generation and fence so an
+  * in-open-list slot flushes first and an in-flight submitted slot waits for its fence. */
+@@ -9887,15 +9927,16 @@
+     if (!s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !srcp || w > s->w || h > s->h || !w || !h) return 0;
+     g_ld_ul_calls++; g_ld_ul_px += (unsigned long long)w * h;
+     const u32 pitch = (w * 4u + 255u) & ~255u;
+-    static ID3D12Resource* up[3]; static u8* upm[3]; static UINT64 upcap[3];
+-    static u64 up_submit_gen[3]; static u64 up_fence[3];
+-    static ID3D12Device* up_dev; static u32 turn;
+-    if (up_dev != g.dev) {
+-        memset(up, 0, sizeof up); memset(upm, 0, sizeof upm); memset(upcap, 0, sizeof upcap);
+-        memset(up_submit_gen, 0, sizeof up_submit_gen); memset(up_fence, 0, sizeof up_fence);
+-        turn = 0; up_dev = g.dev;
+-    }
+-    const u32 k = turn++ % 3u;
++    if (g_ld_upload198.device != g.dev) {
++        ld_surface_upload_close198();
++        g_ld_upload198.device = g.dev;
++    }
++    ID3D12Resource** const up = g_ld_upload198.buffers;
++    u8** const upm = g_ld_upload198.maps;
++    UINT64* const upcap = g_ld_upload198.capacities;
++    u64* const up_submit_gen = g_ld_upload198.submit;
++    u64* const up_fence = g_ld_upload198.fence;
++    const u32 k = g_ld_upload198.turn++ % 3u;
+     const UINT64 need = (UINT64)pitch * h;
+     if (!up[k] || upcap[k] < need) {
+         if (up[k]) retire_texture(up[k]);
+@@ -10273,7 +10314,11 @@
+  * every other drawn, not upscaled surface that lies in it). Without it the writer read zeros: every saved photo was an empty
+  * 317 / 901-byte PNG. The D3D12 lists belong to the draw thread, so the asker leaves a request and waits (250 ms at most) for it
+  * to be served at the draw thread's next draw or copy. */
+-static volatile LONG g_ld_sreq_state;          /* 0 free, 1 asked, 2 served, 3 being set up */
++/* 0 free, 1 asked, 2 served, 3 being set up, 4 claimed, 5 claimed but
++ * caller timed out. Only the draw thread may recycle state 5. A late
++ * completion must never satisfy a newer request for another address. */
++static volatile LONG g_ld_sreq_state;
++static int g_ld_sreq_owned = -1;
+ static const u8* g_ld_sreq_lo; static const u8* g_ld_sreq_hi; static u32 g_ld_sreq_n;
+ /* The request is in HOST pointers: surfaces of location 1 are addressed by RSX io offsets, the game's buffer by its effective
+  * address; guest_ptr(loc, offset) is the one translation both sides share. */
+@@ -10283,6 +10328,7 @@
+ static void ld_sync_req_service(void)
+ {
+     if (g_ld_sreq_state != 1) return;
++    if (g_ld_sreq_owned && InterlockedCompareExchange(&g_ld_sreq_state, 4, 1) != 1) return;
+     const u8* const lo = g_ld_sreq_lo; const u8* const hi = g_ld_sreq_hi;
+     u32 n = 0;
+     static int all = -1;
+@@ -10329,15 +10375,28 @@
+         }
+     }
+     g_ld_sreq_n = n;
+-    InterlockedCompareExchange(&g_ld_sreq_state, 2, 1);   /* (an asker that gave up meanwhile left it free: it stays free) */
++    if (g_ld_sreq_owned) {
++        if (InterlockedCompareExchange(&g_ld_sreq_state, 2, 4) == 5)
++            InterlockedExchange(&g_ld_sreq_state, 0);
++    } else {
++        InterlockedCompareExchange(&g_ld_sreq_state, 2, 1);
++    }
+ }
+ int rsx_live_draw_sync_host_range(const void* lo, const void* hi)
+ {
+     if (!g.ready || (const u8*)lo >= (const u8*)hi || InterlockedCompareExchange(&g_ld_sreq_state, 3, 0) != 0) return -1;
++    if (g_ld_sreq_owned < 0) {
++        const char* e = getenv("LD_SYNC_OWNER_0198");
++        g_ld_sreq_owned = !(e && *e == '0');
++    }
+     g_ld_sreq_lo = (const u8*)lo; g_ld_sreq_hi = (const u8*)hi; g_ld_sreq_n = 0;
+     InterlockedExchange(&g_ld_sreq_state, 1);
+-    for (int ms = 0; ms < 250 && g_ld_sreq_state == 1; ms++) Sleep(1);
+-    if (InterlockedCompareExchange(&g_ld_sreq_state, 0, 1) == 1) return -2;   /* not served in time: the request is withdrawn */
++    for (int ms = 0; ms < 250 && g_ld_sreq_state != 2; ms++) Sleep(1);
++    /* Cancel an unclaimed request. Once claimed, leave the descriptor
++     * exclusively with the service until it has stopped touching it. */
++    const LONG state = InterlockedCompareExchange(&g_ld_sreq_state, 0, 1);
++    if (state == 1) return -2;
++    if (state == 4 && InterlockedCompareExchange(&g_ld_sreq_state, 5, 4) == 4) return -2;
+     const int n = (int)g_ld_sreq_n;
+     InterlockedExchange(&g_ld_sreq_state, 0);
+     return n;
+@@ -10506,6 +10565,19 @@
+  * W16Z16Y16X16 float - and only where all six faces are surfaces of that size and format; otherwise as before.
+  * LD_CUBE_FACES=0: as before. */
+ #define LD_SWIN_CUBE_FACES 0x100u
++#define LD_CUBE_COLD_FEEDBACK_198 (-2)
++
++/* If the optional six-pixel resource could not be created, write a typed
++ * null descriptor in the same slot. A white Texture2D is not a cube. */
++static void ld_black_cube_view198(void)
++{
++    D3D12_SHADER_RESOURCE_VIEW_DESC view = {0};
++    view.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
++    view.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
++    view.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    view.TextureCube.MipLevels = 1;
++    LDD_CreateShaderResourceView(g.black_cube_tex, &view, srv_cpu_write(SRV_BLACK_CUBE));
++}
+ /* (tests) LD_LIGHT_DIAG=1: while the frame-dump gate is open, the fragment constants of the draws that bind such a
+  * cube are written out (the lamps' places and fall-off, which the road's shader divides the cube's value by) */
+ static u32 g_ld_light_units;                       /* the units of the draw being bound that hold such a cube */
+@@ -10575,6 +10647,16 @@
+     for (u32 j = 0; j < LD_SWIN_PER; j++)
+         if (s->swin[j].tex && s->swin[j].src == s->tex && s->swin[j].cube == LD_SWIN_CUBE_FACES && s->swin[j].w == t->width) { k = j; break; }
+     if (k == LD_SWIN_PER) {
++        /* A self-read forbids filling the cube. Until there is a completed
++         * snapshot, never evict a window or expose uninitialized layers. */
++        if (drawing) {
++            static int guard = -1;
++            if (guard < 0) {
++                const char* e = getenv("LD_CUBE_FIRST_FILL_0198");
++                guard = !(e && *e == '0');
++            }
++            if (guard) return LD_CUBE_COLD_FEEDBACK_198;
++        }
+         k = 0;
+         for (u32 j = 1; j < LD_SWIN_PER; j++)
+             if (!s->swin[j].tex || (s->swin[k].tex && s->swin[j].used < s->swin[k].used)) k = j;
+@@ -13546,6 +13628,26 @@
+     g_ld_mc_enabled = g_ld_mc_thread != NULL;
+ }
+ /* Live lock-free shader blob lookup from RAM (available immediately without waiting for scan completion). */
++/* A loose entry can be read before discovery publishes the prepare
++ * manifest, or arrive from an older packed cache. Never use an FXC
++ * program for a DXC-tagged VS just because the container is "DXBC". */
++static int ld_vs_cache_match198(u32 stage, const char* source, u32 n, ID3DBlob* blob)
++{
++    static const char prefix[] = "\n// RSX DXC60 v1 O";
++    const size_t k = sizeof(prefix)-1u;
++    if (stage != 'V' || !ld_dxc.active || n < k+2u ||
++        memcmp(source+n-k-2u,prefix,k) || source[n-1u] != '\n' ||
++        source[n-2u] < '0' || source[n-2u] > '3') return 1;
++    static volatile LONG mode;
++    LONG value = InterlockedCompareExchange(&mode,0,0);
++    if (!value) {
++        const char* v = getenv("RSX_DXC_CACHE_0198");
++        value = v && *v == '0' ? -1 : 1;
++        InterlockedCompareExchange(&mode,value,0);
++    }
++    return value < 0 || ld_sp_backend198(blob);
++}
++
+ static ID3DBlob* ld_mc_take(char stage, const char* source, u32 length, u64 hash, u32 vs_flags)
+ {
+     if (!g_ld_mc_pack.lock_ready) return NULL;
+@@ -13554,6 +13656,10 @@
+     ID3DBlob* blob = NULL;
+     if (FAILED(D3DCreateBlob(e->blob_length, &blob)) || !blob) return NULL;
+     memcpy(blob->lpVtbl->GetBufferPointer(blob), e->source + e->length, e->blob_length);
++    if (!ld_vs_cache_match198(stage,source,length,blob)) {
++        blob->lpVtbl->Release(blob);
++        return NULL;
++    }
+     InterlockedIncrement(&g_ld_mc_pack.hits);
+     return blob;
+ }
+@@ -13626,6 +13732,13 @@
+     free(stored_source);
+     fclose(file);
+ 
++    if (valid && !ld_vs_cache_match198(stage,source,source_length,blob)) {
++        /* Another worker may already have replaced this file. */
++        blob->lpVtbl->Release(blob);
++        g_ld_shader_disk_rejects++;
++        shader_disk_cache_progress(++g_ld_shader_disk_misses[stage_index]);
++        return NULL;
++    }
+     if (!valid) {
+         if (blob)
+             blob->lpVtbl->Release(blob);
+@@ -13759,6 +13872,7 @@
+             fread(blob->lpVtbl->GetBufferPointer(blob), 1, header.blob_length, file) == header.blob_length;
+     free(stored);
+     fclose(file);
++    if (valid) valid = ld_vs_cache_match198(stage,source,length,blob);
+     if (!valid && blob) { blob->lpVtbl->Release(blob); blob = NULL; }
+     if (valid && blob && stage != 'G' && g_ld_mc_enabled && g_ld_mc_pack.lock_ready) {
+         rsx_spk_store(&g_ld_mc_pack, stage, source, length, hash, header.reserved,
+@@ -25149,7 +25263,7 @@
+         ld_tex_reads_depth(t->format) || g.surface_key_index_failed ||
+         value->smp >= SMP_TRANSIENT_BASE || value->index >= g.n_textures ||
+         !g.textures[value->index].tex || value->key.views != g_ld_bind_srv_gen ||
+-        value->key.textures != g_ld_tex_cache_gen) return;
++        value->key.textures != g_ld_tex_cache_gen || ld_tiny_refresh198(t)) return;
+     /* The only caller admits guest uploads, never a surface/depth
+      * snapshot. A cube also requires a live WW stamp for all six faces. */
+     if (t->cubemap) {
+@@ -26872,6 +26986,12 @@
+         /* ... or its six faces are six surfaces ([GT6 0149]: the cars' light maps) */
+         if (t.cubemap) {
+             const int cf = surface_cube_faces(&t, target);
++            if (cf == LD_CUBE_COLD_FEEDBACK_198) {
++                /* A 2D surface alias is not a valid TextureCube descriptor. */
++                slots[u] = ld_null_tex_bind(u, SRV_BLACK_CUBE, &t);
++                ld_sb_note(target, u, &t, "cube-cold-feedback", sb_found, slots[u]);
++                continue;
++            }
+             if (cf >= 0) {
+                 const u32 cf_idx = (u32)cf - SRV_SURF_WIN_BASE;
+                 const u32 cf_si = cf_idx / LD_SWIN_PER, cf_k = cf_idx % LD_SWIN_PER;
+@@ -27839,6 +27959,8 @@
+ #endif
+ }
+ 
++#include "rsx_masked_clear_0198.h"
++
+ static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask)
+ {
+     (void)user; (void)r;
+@@ -27924,17 +28046,23 @@
+             if (color_rect.right <= color_rect.left || color_rect.bottom <= color_rect.top) continue;
+             const UINT color_partial = color_rect.left != 0 || color_rect.top != 0 ||
+                 color_rect.right < (LONG)color_surface->w || color_rect.bottom < (LONG)color_surface->h;
+-            /* A full clear defines all pixels: drop any stale guest reload before
+-             * stepping, then flush prev BEFORE clearing so an overlapping peer
+-             * cannot overwrite the freshly cleared target on the next draw. */
+-            if (!color_partial) color_surface->mirror_stale = 0;
++            /* A full rectangle with a partial channel mask still needs the old
++             * pixels. Keep the fast clear for whole colors and other formats. */
++            ID3D12PipelineState* masked = NULL;
++            if ((mask & 0xf0u) != 0xf0u && sf.color_format == 0x08u &&
++                color_surface->fmt == DXGI_FORMAT_R8G8B8A8_UNORM)
++                masked = ld_mask_pso198((mask >> 4) & 15u);
++            if (!color_partial && !masked) color_surface->mirror_stale = 0;
+             ld_surface_mirror_step(slot);
+-            LDL_ClearRenderTargetView(rtv_handle(LD_SWAP_BUFFERS + slot), col,
+-                                      color_partial, color_partial ? &color_rect : NULL);
++            if (masked)
++                ld_mask_draw198(slot, masked, color_rect, col);
++            else
++                LDL_ClearRenderTargetView(rtv_handle(LD_SWAP_BUFFERS + slot), col,
++                                          color_partial, color_partial ? &color_rect : NULL);
+             ld_surface_note_write(slot, LD_SURFACE_WRITE_CLEAR);
+             /* A full clear defines the complete contents: a later draw
+              * must not reload the old guest bytes over it. */
+-            if (!color_partial) color_surface->mirror_stale = 0;
++            if (!color_partial && !masked) color_surface->mirror_stale = 0;
+             ld_surface_mirror_note_draw(slot, color_rect);
+         }
+     }
+@@ -28852,14 +28980,7 @@
+             cube_lv[f].src_pitch = 0u;
+         }
+         g.black_cube_tex = create_texture_cube(DXGI_FORMAT_R8G8B8A8_UNORM, cube_lv, 1u);
+-        if (g.black_cube_tex) {
+-            D3D12_SHADER_RESOURCE_VIEW_DESC csd = {0};
+-            csd.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+-            csd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+-            csd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+-            csd.TextureCube.MipLevels = 1;
+-            LDD_CreateShaderResourceView(g.black_cube_tex, &csd, srv_cpu_write(SRV_BLACK_CUBE));
+-        }
++        ld_black_cube_view198();
+     }
+ 
+     /* dispatcher + sink */
+@@ -28908,7 +29029,7 @@
+             if (ld_scj_begin(&g_ld_compile_jobs,!(trim && *trim=='0'),!(scalar && *scalar=='0'),ld_vs_compile_flags()))
+                 fprintf(stderr,"[pipeline-lookahead] enabled: bounded read-only FIFO hints, exact shader/descriptor validation\n");
+         }
+-        if (!ld_dxc.active && ld_vertex_pull_on() && ld_sp_should_run(ld_pw_low_io_on()))
++        if (ld_vertex_pull_on() && ld_sp_should_run(ld_pw_low_io_on()))
+             ld_sp_start(g_ld_shader_disk_dir, rsx_vertex_pull_hlsl,
+                         SHADER_DISK_CACHE_MAGIC, SHADER_DISK_CACHE_VERSION, ld_vs_compile_flags());
+     }
+@@ -31195,6 +31316,8 @@
+     }
+     free(g_flag_capture); g_flag_capture = NULL;
+     if (!g.ready) {
++        ld_mask_release198();
++        ld_surface_upload_close198();
+         ld_delta_release197();
+         ld_vc_clear();
+         ld_fp_release();
+@@ -31216,6 +31339,8 @@
+     /* let the GPU drain, then release. (Best-effort; process teardown also
+      * reclaims.) */
+     ld_flush(LD_FLUSH_SHUTDOWN);
++    ld_mask_release198();
++    ld_surface_upload_close198();
+     if (ld_perf190_on()) ld_delta_log197(g_ld_frames);
+     ld_delta_release197();
+     ld_vc_clear();
+diff --git a/libs/video/rsx_masked_clear_0198.h b/libs/video/rsx_masked_clear_0198.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_masked_clear_0198.h
+@@ -0,0 +1,113 @@
++/* Partial NV4097 CLEAR_SURFACE masks on ordinary A8R8G8B8 targets.
++ * The four command bits select channels independently of SET_COLOR_MASK.
++ * Record through LDL so the clear stays ordered with queued draws. */
++#ifndef RSX_MASKED_CLEAR_0198_H
++#define RSX_MASKED_CLEAR_0198_H
++
++static struct {
++    ID3D12RootSignature* root;
++    ID3DBlob* vs;
++    ID3DBlob* ps;
++    ID3D12PipelineState* pso[16];
++    u32 failed;
++} g_ld_mask198;
++
++static void ld_mask_release198(void)
++{
++    for (u32 i = 1; i < 15; ++i)
++        if (g_ld_mask198.pso[i])
++            g_ld_mask198.pso[i]->lpVtbl->Release(g_ld_mask198.pso[i]);
++    if (g_ld_mask198.ps) g_ld_mask198.ps->lpVtbl->Release(g_ld_mask198.ps);
++    if (g_ld_mask198.vs) g_ld_mask198.vs->lpVtbl->Release(g_ld_mask198.vs);
++    if (g_ld_mask198.root) g_ld_mask198.root->lpVtbl->Release(g_ld_mask198.root);
++    memset(&g_ld_mask198, 0, sizeof g_ld_mask198);
++}
++
++static HRESULT ld_mask_init198(void)
++{
++    static const char src[] =
++        "cbuffer Values : register(b0) {float4 rgba;};"
++        "float4 vs(uint v:SV_VertexID):SV_Position {return float4(v==1?3:-1,v==2?3:-1,0,1);}"
++        "float4 ps():SV_Target {return rgba;}";
++    D3D12_ROOT_PARAMETER p = {0};
++    p.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    p.Constants.Num32BitValues = 4;
++    p.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    D3D12_ROOT_SIGNATURE_DESC desc = {0};
++    desc.NumParameters = 1;
++    desc.pParameters = &p;
++    ID3DBlob* sig = NULL;
++    HRESULT hr = D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &sig, NULL);
++    if (SUCCEEDED(hr))
++        hr = g.dev->lpVtbl->CreateRootSignature(g.dev, 0, sig->lpVtbl->GetBufferPointer(sig),
++            sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&g_ld_mask198.root);
++    if (sig) sig->lpVtbl->Release(sig);
++    if (SUCCEEDED(hr))
++        hr = D3DCompile(src, sizeof(src)-1, "masked_clear", NULL, NULL,
++                        "vs", "vs_5_0", 0, 0, &g_ld_mask198.vs, NULL);
++    if (SUCCEEDED(hr))
++        hr = D3DCompile(src, sizeof(src)-1, "masked_clear", NULL, NULL,
++                        "ps", "ps_5_0", 0, 0, &g_ld_mask198.ps, NULL);
++    return hr;
++}
++
++static ID3D12PipelineState* ld_mask_pso198(u32 channels)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("LD_MASKED_CLEAR_0198");
++        enabled = !(e && *e == '0');
++    }
++    if (!enabled || !channels || channels >= 15 || (g_ld_mask198.failed & (1u << channels))) return NULL;
++    if (g_ld_mask198.pso[channels]) return g_ld_mask198.pso[channels];
++    if (!g_ld_mask198.root) {
++        const HRESULT init = ld_mask_init198();
++        if (FAILED(init)) {
++            ld_mask_release198();
++            g_ld_mask198.failed = 0xffffu;
++            fprintf(stderr, "[clear-mask] init failed 0x%08lX, using legacy clear\n", (unsigned long)init);
++            return NULL;
++        }
++    }
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {0};
++    d.pRootSignature = g_ld_mask198.root;
++    d.VS.pShaderBytecode = g_ld_mask198.vs->lpVtbl->GetBufferPointer(g_ld_mask198.vs);
++    d.VS.BytecodeLength = g_ld_mask198.vs->lpVtbl->GetBufferSize(g_ld_mask198.vs);
++    d.PS.pShaderBytecode = g_ld_mask198.ps->lpVtbl->GetBufferPointer(g_ld_mask198.ps);
++    d.PS.BytecodeLength = g_ld_mask198.ps->lpVtbl->GetBufferSize(g_ld_mask198.ps);
++    d.BlendState.RenderTarget[0].RenderTargetWriteMask = (UINT8)channels;
++    d.SampleMask = UINT_MAX;
++    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++    d.RasterizerState.DepthClipEnable = TRUE;
++    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    d.NumRenderTargets = 1;
++    d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++    d.SampleDesc.Count = 1;
++    const HRESULT hr = g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &d,
++        &IID_ID3D12PipelineState, (void**)&g_ld_mask198.pso[channels]);
++    if (FAILED(hr)) {
++        g_ld_mask198.failed |= 1u << channels;
++        fprintf(stderr, "[clear-mask] channels=%X failed 0x%08lX, using legacy clear\n",
++                channels, (unsigned long)hr);
++        return NULL;
++    }
++    return g_ld_mask198.pso[channels];
++}
++
++static void ld_mask_draw198(u32 slot, ID3D12PipelineState* pso, D3D12_RECT rect, const float* rgba)
++{
++    const surface_t* s = &g.surfaces[slot];
++    D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_handle(LD_SWAP_BUFFERS + slot);
++    D3D12_VIEWPORT vp = {0, 0, (float)s->w, (float)s->h, 0, 1};
++    LDL_OMSetRenderTargets(1, &rtv, FALSE, NULL);
++    LDL_SetPipelineState(pso);
++    LDL_SetGraphicsRootSignature(g_ld_mask198.root);
++    LDL_SetGraphicsRoot32BitConstants(0, 4, rgba, 0);
++    LDL_RSSetViewports(1, &vp);
++    LDL_RSSetScissorRects(1, &rect);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_DrawInstanced(3, 1, 0, 0);
++    ld_ls_invalidate();
++}
++#endif
+diff --git a/tests/test_cube_0198.c b/tests/test_cube_0198.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_cube_0198.c
+@@ -0,0 +1,237 @@
++/* WARP Debug regression for the six-render-target cube's first self-read. */
++#include "rsx_0151_warp.h"
++
++enum {
++    CUBE_SIDE = 32, FACE_COUNT = 6, TEST_FACE = 2, CUBE_PITCH = CUBE_SIDE * 8,
++    FACE_BYTES = CUBE_PITCH * CUBE_SIDE, CUBE_BYTES = FACE_COUNT * FACE_BYTES,
++    READ_PHASES = 3
++};
++
++static const DXGI_FORMAT cube_format = DXGI_FORMAT_R16G16B16A16_FLOAT;
++
++static void expected_pixel(u32 color, u16 pixel[4])
++{
++    for (u32 channel = 0; channel < 3; ++channel)
++        pixel[channel] = (color & (1u << channel)) ? 0x3c00u : 0;
++    pixel[3] = 0x3c00u;
++}
++
++static D3D12_TEXTURE_COPY_LOCATION footprint(ID3D12Resource* buffer, u64 offset)
++{
++    D3D12_TEXTURE_COPY_LOCATION location = {0};
++    location.pResource = buffer;
++    location.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    location.PlacedFootprint.Offset = offset;
++    location.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){
++        cube_format, CUBE_SIDE, CUBE_SIDE, 1, CUBE_PITCH
++    };
++    return location;
++}
++
++static void write_face(u32 face, ID3D12Resource* upload, u32 offset)
++{
++    D3D12_TEXTURE_COPY_LOCATION dst = {0};
++    dst.pResource = g.surfaces[face].tex;
++    const D3D12_TEXTURE_COPY_LOCATION src = footprint(upload, offset);
++    g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
++    barrier151(dst.pResource, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_RENDER_TARGET);
++    ld_surface_note_write(face, LD_SURFACE_WRITE_COPY);
++}
++
++static void record_cube(ID3D12Resource* cube, ID3D12Resource* read, u32 phase)
++{
++    barrier151(cube, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    D3D12_TEXTURE_COPY_LOCATION src = {0};
++    src.pResource = cube;
++    for (u32 face = 0; face < FACE_COUNT; ++face) {
++        src.SubresourceIndex = face;
++        const D3D12_TEXTURE_COPY_LOCATION dst = footprint(read, phase * CUBE_BYTES + face * FACE_BYTES);
++        g.list->lpVtbl->CopyTextureRegion(g.list, &dst, 0, 0, 0, &src, NULL);
++    }
++    barrier151(cube, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++}
++
++static u32 cube_windows(void)
++{
++    u32 count = 0;
++    for (u32 k = 0; k < LD_SWIN_PER; ++k)
++        if (g.surfaces[0].swin[k].tex) ++count;
++    return count;
++}
++
++#define REQUIRE_CUBE(condition) do { \
++    if (!(condition)) { \
++        fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, #condition); \
++        goto cleanup; \
++    } \
++} while (0)
++
++static void check_null_cube(const rsx_dsp_texture* t)
++{
++    CHECK151(!g.black_cube_tex && t->cubemap);
++    ld_black_cube_view198();
++    ld_rec_sync();
++    CHECK151(ld_null_tex_bind(0, SRV_BLACK_CUBE, t) == SRV_BLACK_CUBE);
++    ID3D12DescriptorHeap* heaps[2] = {
++        heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,1),
++        heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,1,1)
++    };
++    g.dev->lpVtbl->CopyDescriptorsSimple(g.dev,1,cpu151(heaps[0]),srv_cpu(SRV_BLACK_CUBE),
++                                         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    D3D12_SAMPLER_DESC sampler = {0};
++    sampler.AddressU=sampler.AddressV=sampler.AddressW=D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    sampler.MaxAnisotropy=1;
++    g.dev->lpVtbl->CreateSampler(g.dev,&sampler,cpu151(heaps[1]));
++    D3D12_DESCRIPTOR_RANGE ranges[2] = {
++        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0},
++        {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,1,0,0,0}
++    };
++    D3D12_ROOT_PARAMETER params[2] = {0};
++    for (unsigned i=0;i<2;i++) {
++        params[i].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++        params[i].DescriptorTable=(D3D12_ROOT_DESCRIPTOR_TABLE){1,&ranges[i]};
++    }
++    ID3D12RootSignature* root=root151(params,2);
++    ID3D12PipelineState* ps=pipeline151(root,
++        "float4 main(uint i:SV_VertexID):SV_POSITION{return float4(i==1?3:-1,i==2?3:-1,0,1);}",
++        "TextureCube<float4> c:register(t0);SamplerState s:register(s0);"
++        "float4 main():SV_Target {return c.SampleLevel(s,float3(1,0,0),0)+0.25;}",
++        D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    attach151();
++    LDL_SetDescriptorHeaps(2,heaps);
++    LDL_SetGraphicsRootSignature(root);
++    LDL_SetGraphicsRootDescriptorTable(0,gpu151(heaps[0]));
++    LDL_SetGraphicsRootDescriptorTable(1,gpu151(heaps[1]));
++    LDL_SetPipelineState(ps);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_DrawInstanced(3,1,0,0);
++    float rgba[8*8][4];
++    pixels151(rgba);
++    for (unsigned i=0;i<64;i++) for (unsigned j=0;j<4;j++) CHECK151(rgba[i][j]==.25f);
++    DROP151(ps); DROP151(root); DROP151(heaps[0]); DROP151(heaps[1]);
++    puts("CUBE_NULL_VIEW=64 PIXEL_DIFFS=0");
++}
++
++int main(void)
++{
++    /* Keep optional probes from changing copy content or creating capture files. */
++    CHECK151(!_putenv_s("LD_CUBE_FACES", "1"));
++    CHECK151(!_putenv_s("LD_CUBE_FACES_GATE", ""));
++    CHECK151(!_putenv_s("LD_CUBE_FACES_TEST_GATE", ""));
++    CHECK151(!_putenv_s("LD_CUBE_FACES_FLIP_GATE", ""));
++    CHECK151(!_putenv_s("LD_CUBE_FACES_BLINK", ""));
++    init151(8, 8);
++
++    g.srv_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_CPU_HEAP_SLOTS, 0);
++    g.srv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(
++        g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++
++    u8* upload_data = NULL;
++    ID3D12Resource* upload = upload151(CUBE_BYTES + FACE_BYTES, &upload_data);
++    for (u32 color = 0; color <= FACE_COUNT; ++color) {
++        u16 pixel[4];
++        expected_pixel(color + 1, pixel);
++        for (u32 offset = 0; offset < FACE_BYTES; offset += sizeof pixel)
++            memcpy(upload_data + color * FACE_BYTES + offset, pixel, sizeof pixel);
++    }
++    const D3D12_RANGE written = {0, CUBE_BYTES + FACE_BYTES};
++    upload->lpVtbl->Unmap(upload, 0, &written);
++    ID3D12Resource* read = res151(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
++                                READ_PHASES * CUBE_BYTES, 0, 1, 0);
++
++    rsx_dsp_texture texture = {0};
++    texture.offset = 0x40000;
++    texture.width = texture.height = CUBE_SIDE;
++    texture.pitch = CUBE_PITCH;
++    texture.format = RSX_TEX_FMT_W16Z16Y16X16_FLOAT | TEX_FMT_LINEAR;
++    texture.dimension = 2;
++    texture.mipmaps = texture.cubemap = texture.border_type = 1;
++
++    D3D12_RESOURCE_DESC desc = {0};
++    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    desc.Width = desc.Height = CUBE_SIDE;
++    desc.DepthOrArraySize = desc.MipLevels = 1;
++    desc.SampleDesc.Count = 1;
++    desc.Format = cube_format;
++    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    const D3D12_HEAP_PROPERTIES heap = { .Type = D3D12_HEAP_TYPE_DEFAULT };
++    g.n_surfaces = FACE_COUNT;
++    for (u32 i = 0; i < FACE_COUNT; ++i) {
++        surface_t* s = &g.surfaces[i];
++        s->w = s->h = s->gw = s->gh = CUBE_SIDE;
++        s->offset = texture.offset + i * FACE_BYTES;
++        s->pitch = CUBE_PITCH;
++        s->guest_bpp = 8;
++        s->fmt = cube_format;
++        OK151(g.dev->lpVtbl->CreateCommittedResource(g.dev, &heap, D3D12_HEAP_FLAG_NONE, &desc,
++             D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&s->tex));
++        write_face(i, upload, i * FACE_BYTES);
++    }
++
++    int status = 1;
++    const unsigned long long copies = g_ld_cube_copies;
++    const int cold = surface_cube_faces(&texture, TEST_FACE);
++    if (cold >= 0) {
++        REQUIRE_CUBE((u32)cold - SRV_SURF_WIN_BASE < LD_SWIN_PER);
++        REQUIRE_CUBE(cube_windows() == 1 && g_ld_cube_copies == copies);
++        puts("CUBE_0198 REPRO cold SRV published before first fill");
++        status = 3;
++        goto cleanup;
++    }
++    REQUIRE_CUBE(cold == LD_CUBE_COLD_FEEDBACK_198 && !cube_windows() && g_ld_cube_copies == copies);
++    check_null_cube(&texture);
++    const int ready = surface_cube_faces(&texture, LD_INVALID_SURFACE);
++    REQUIRE_CUBE(ready >= 0 && (u32)ready - SRV_SURF_WIN_BASE < LD_SWIN_PER);
++    REQUIRE_CUBE(cube_windows() == 1 && g_ld_cube_copies == copies + 1);
++    ID3D12Resource* cube = g.surfaces[0].swin[(u32)ready - SRV_SURF_WIN_BASE].tex;
++    REQUIRE_CUBE(cube != NULL);
++    D3D12_RESOURCE_DESC cube_desc;
++    cube->lpVtbl->GetDesc(cube, &cube_desc);
++    REQUIRE_CUBE(cube_desc.DepthOrArraySize == FACE_COUNT && cube_desc.Format == cube_format);
++    record_cube(cube, read, 0);
++
++    barrier151(g.surfaces[TEST_FACE].tex, D3D12_RESOURCE_STATE_RENDER_TARGET,
++               D3D12_RESOURCE_STATE_COPY_DEST);
++    write_face(TEST_FACE, upload, CUBE_BYTES);
++    REQUIRE_CUBE(surface_cube_faces(&texture, TEST_FACE) == ready && g_ld_cube_copies == copies + 1);
++    record_cube(cube, read, 1);
++    REQUIRE_CUBE(surface_cube_faces(&texture, LD_INVALID_SURFACE) == ready &&
++                 g_ld_cube_copies == copies + 2);
++    REQUIRE_CUBE(surface_cube_faces(&texture, TEST_FACE) == ready && g_ld_cube_copies == copies + 2);
++    record_cube(cube, read, 2);
++    ld_flush(LD_FLUSH_READBACK);
++    REQUIRE_CUBE(g.ready && !g_ldr_failures);
++
++    const u8* pixels = NULL;
++    OK151(read->lpVtbl->Map(read, 0, NULL, (void**)&pixels));
++    u32 differences = 0;
++    for (u32 phase = 0; phase < READ_PHASES; ++phase)
++        for (u32 face = 0; face < FACE_COUNT; ++face) {
++            u16 pixel[4];
++            expected_pixel(phase == 2 && face == TEST_FACE ? FACE_COUNT + 1u : face + 1u, pixel);
++            const u8* layer = pixels + phase * CUBE_BYTES + face * FACE_BYTES;
++            for (u32 offset = 0; offset < FACE_BYTES; offset += sizeof pixel)
++                differences += memcmp(layer + offset, pixel, sizeof pixel) != 0;
++        }
++    const D3D12_RANGE no_writes = {0, 0};
++    read->lpVtbl->Unmap(read, 0, &no_writes);
++    REQUIRE_CUBE(differences == 0);
++    puts("CUBE_0198 COLD_UNPUBLISHED=1 LAYERS=6 SNAPSHOTS=3 DIRTY_REUSE=1 REFRESH=1 PIXEL_DIFFS=0");
++    status = 0;
++
++cleanup:
++    if (g.ready) ld_flush(LD_FLUSH_READBACK);
++    for (u32 i = 0; i < g.n_surfaces; ++i) {
++        surface_t* s = &g.surfaces[i];
++        for (u32 k = 0; k < LD_SWIN_PER; ++k)
++            if (s->swin[k].tex) DROP151(s->swin[k].tex);
++        DROP151(s->tex);
++        memset(s, 0, sizeof *s);
++    }
++    g.n_surfaces = 0;
++    DROP151(read);
++    DROP151(upload);
++    DROP151(g.srv_cpu_heap);
++    finish151();
++    return status;
++}
+diff --git a/tests/test_tex_refresh_0198.c b/tests/test_tex_refresh_0198.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_tex_refresh_0198.c
+@@ -0,0 +1,160 @@
++/* Standalone ordinary texture publication diagnostic, using the D3D12 WARP
++ * Debug Layer. The three samples share a frame and a guest texture address. */
++#include "rsx_0151_warp.h"
++
++enum {
++    SIDE = 8, GUEST_ROW = SIDE * 4, GUEST_BYTES = SIDE * GUEST_ROW,
++    GPU_ROW = 256, GPU_BYTES = SIDE * GPU_ROW, PHASES = 3,
++    VM_BYTES = 4u << 20
++};
++
++static const u8* resolve_texture(void* user, u32 location, u32 offset, u32 bytes)
++{
++    (void)user;
++    if (location != RSX_LOCATION_LOCAL || offset > VM_BYTES || bytes > VM_BYTES - offset)
++        return NULL;
++    return vm_base + offset;
++}
++
++static void record_copy(ID3D12Resource* target, ID3D12Resource* image, u32 phase)
++{
++    D3D12_RESOURCE_DESC desc;
++    image->lpVtbl->GetDesc(image, &desc);
++    CHECK151(desc.Width == SIDE && desc.Height == SIDE &&
++             desc.MipLevels == 1 && desc.DepthOrArraySize == 1);
++    D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
++    from.pResource = image;
++    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    to.pResource = target;
++    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    to.PlacedFootprint.Offset = phase * GPU_BYTES;
++    to.PlacedFootprint.Footprint =
++        (D3D12_SUBRESOURCE_FOOTPRINT){desc.Format, SIDE, SIDE, 1, GPU_ROW};
++    barrier151(image, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
++               D3D12_RESOURCE_STATE_COPY_SOURCE);
++    g.list->lpVtbl->CopyTextureRegion(g.list, &to, 0, 0, 0, &from, NULL);
++    barrier151(image, D3D12_RESOURCE_STATE_COPY_SOURCE,
++               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++}
++
++int main(int argc, char** argv)
++{
++    if (argc != 2 || (strcmp(argv[1], "ww-off") && strcmp(argv[1], "ww-on"))) {
++        fputs("usage: test_tex_refresh_0198 ww-off|ww-on\n", stderr);
++        return 2;
++    }
++    const int watch = !strcmp(argv[1], "ww-on");
++    CHECK151(_putenv_s("LD_TEX_WRITE_WATCH", watch ? "1" : "0") == 0);
++    CHECK151(_putenv_s("RSX_NO_TEX_REFRESH", "") == 0);
++    /* These fixture helpers support drawing; this test copies the real SRV
++     * resource directly, so it does not need an additional graphics PSO. */
++    (void)root151;
++    (void)pipeline151;
++    (void)pixels151;
++    vm_base = VirtualAlloc(NULL, VM_BYTES, MEM_RESERVE | MEM_COMMIT |
++                           (watch ? MEM_WRITE_WATCH : 0u), PAGE_READWRITE);
++    CHECK151(vm_base && ld_ww_enabled() == watch);
++    init151(1, 1);
++    g.guest_ptr = resolve_texture;
++    g_ph.on = -1;
++    g_ld_upload_bytes = 4u * GPU_BYTES;
++    g.upload = upload151(g_ld_upload_bytes, &g.upload_mapped);
++    g.srv_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
++                             SRV_CPU_HEAP_SLOTS, 0);
++    g.srv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(
++        g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    ID3D12Resource* read = res151(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
++                                  PHASES * GPU_BYTES, 0, 1, 0);
++
++    rsx_dsp_texture texture = {0};
++    texture.offset = 0x10000u;
++    texture.width = texture.height = SIDE;
++    texture.pitch = GUEST_ROW;
++    texture.dimension = 2;
++    texture.format = TEX_FMT_A8R8G8B8 | TEX_FMT_LINEAR;
++    texture.mipmaps = texture.border_type = 1;
++    CHECK151(texture_source_span(&texture) == GUEST_BYTES);
++    u8* const guest = vm_base + texture.offset;
++    CHECK151(guest_ptr(texture.location, texture.offset, GUEST_BYTES) == guest);
++    for (u32 i = 0; i < GUEST_BYTES; i += 4u) guest[i] = 255;
++    g_ld_frames = 1;
++    g_gcm_ww_epoch = 1;
++    int admitted = -1;
++    const char* opt = getenv("LD_TINY_REFRESH_0198");
++    const int enabled = opt && *opt == '1';
++    CHECK151(ld_tiny_refresh198(&texture) == enabled);
++    rsx_dsp_texture excluded = texture;
++    excluded.pitch = 128;
++    CHECK151(!ld_tiny_refresh198(&excluded));
++    excluded = texture; excluded.cubemap = 1;
++    CHECK151(!ld_tiny_refresh198(&excluded));
++    excluded = texture; excluded.mipmaps = 2;
++    CHECK151(!ld_tiny_refresh198(&excluded));
++    excluded = texture; excluded.format &= ~TEX_FMT_LINEAR;
++    CHECK151(!ld_tiny_refresh198(&excluded));
++    u64 guest_hash[PHASES], cache_hash[PHASES];
++    for (u32 phase = 0; phase < PHASES; ++phase) {
++        if (phase == 1) memset(guest, 255, GUEST_BYTES);
++        if (phase == 2) ++g_gcm_ww_epoch;
++        int readable = 0;
++        guest_hash[phase] = texture_content_hash(&texture, &readable);
++        CHECK151(readable);
++        CHECK151(texture_srv_slot(&texture) == SRV_TEXTURE_BASE && g.n_textures == 1);
++        CHECK151(g.textures[0].tex);
++        if (!phase) {
++            g.rsx.regs[0x1a00/4] = texture.offset;
++            ld_unit_key k = ld_unit_key_for(0, 0, 1, 4);
++            const ld_unit_tex v = {k, SRV_TEXTURE_BASE, 0, 0, 0, 1};
++            ld_bind_store(0, &texture, &v);
++            admitted = ld_bind_find(0, &k, 0) != NULL;
++            CHECK151(admitted == !enabled);
++        }
++        cache_hash[phase] = g.textures[0].content_hash;
++        record_copy(read, g.textures[0].tex, phase);
++    }
++    CHECK151(guest_hash[0] != guest_hash[1] && guest_hash[1] == guest_hash[2]);
++    CHECK151(cache_hash[0] == guest_hash[0] && cache_hash[2] == guest_hash[2]);
++    const int stale = cache_hash[1] == guest_hash[0];
++    CHECK151(stale || cache_hash[1] == guest_hash[1]);
++
++    tex_hash_unlink(0);
++    retire_texture(g.textures[0].tex);
++    memset(&g.textures[0], 0, sizeof g.textures[0]);
++    g.n_textures = 0;
++    ld_flush(LD_FLUSH_READBACK);
++    CHECK151(g.ready && !g.n_retired_textures && !g_ldr_failures);
++    const u8* result = NULL;
++    OK151(read->lpVtbl->Map(read, 0, NULL, (void**)&result));
++    unsigned mismatches = 0;
++    for (u32 phase = 0; phase < PHASES; ++phase) {
++        const u8 expected = phase == 0 || (phase == 1 && stale) ? 0u : 255u;
++        for (u32 y = 0; y < SIDE; ++y)
++            for (u32 x = 0; x < SIDE; ++x) {
++                const u8* pixel = result + phase * GPU_BYTES + y * GPU_ROW + x * 4u;
++                mismatches += pixel[0] != expected || pixel[1] != expected ||
++                              pixel[2] != expected || pixel[3] != 255u;
++            }
++    }
++    const D3D12_RANGE no_writes = {0, 0};
++    read->lpVtbl->Unmap(read, 0, &no_writes);
++    DROP151(read);
++    while (g_tex_pool_n) {
++        --g_tex_pool_n;
++        ld_ph_release(g_tex_pool[g_tex_pool_n].r);
++        memset(&g_tex_pool[g_tex_pool_n], 0, sizeof g_tex_pool[0]);
++    }
++    g_tex_pool_bytes = 0;
++    g.upload->lpVtbl->Unmap(g.upload, 0, NULL);
++    DROP151(g.upload);
++    g.upload_mapped = NULL;
++    DROP151(g.srv_cpu_heap);
++    free(g_ww_page_epoch);
++    free(g_ww_page_gen);
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    vm_base = NULL;
++    finish151();
++    printf("TEX_REFRESH_0198 WW=%d SAME_EPOCH_STALE=%d NEXT_EPOCH_FRESH=1 PIXEL_DIFFS=%u\n",
++           watch, stale, mismatches);
++    printf("BIND_MEMO=%d OPT_IN=%d\n", admitted, enabled);
++    return mismatches ? 1 : stale ? 3 : 0;
++}
+diff --git a/tests/test_sync_owner_0198.c b/tests/test_sync_owner_0198.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_sync_owner_0198.c
+@@ -0,0 +1,112 @@
++/* Thumbnail CPU readback ownership diagnostic. A known-disjoint sentinel
++ * surface enters the actual renderer service without issuing GPU work. */
++#include "rsx_0151_warp.h"
++
++static u8 memory198[64];
++static HANDLE entered198, release198;
++static int gate198 = 1;
++
++typedef struct {
++    const u8* range;
++    int result;
++} request198;
++
++static const u8* resolve198(void* user, u32 location, u32 offset, u32 bytes)
++{
++    (void)user;
++    CHECK151(location == RSX_LOCATION_LOCAL && offset == 32u && bytes == 4u);
++    if (gate198) {
++        CHECK151(SetEvent(entered198));
++        CHECK151(WaitForSingleObject(release198, 5000) == WAIT_OBJECT_0);
++    }
++    return memory198 + offset;
++}
++
++static DWORD WINAPI request_thread198(void* arg)
++{
++    request198* request = (request198*)arg;
++    request->result = rsx_live_draw_sync_host_range(request->range, request->range + 4);
++    return 0;
++}
++
++static DWORD WINAPI service_thread198(void* arg)
++{
++    (void)arg;
++    ld_sync_req_service();
++    return 0;
++}
++
++/* The publication bit is checked before joining the request thread because
++ * old code waits for service, whereas an occupied new slot returns busy. */
++static int published198(HANDLE thread)
++{
++    for (unsigned i = 0; i < 5000u; ++i) {
++        if (InterlockedCompareExchange(&g_ld_sreq_state, 1, 1) == 1) return 1;
++        const DWORD status = WaitForSingleObject(thread, 1);
++        if (status == WAIT_OBJECT_0) return 0;
++        CHECK151(status == WAIT_TIMEOUT);
++    }
++    CHECK151(0 && "request did not complete or publish");
++    return 0;
++}
++
++static void join198(HANDLE thread)
++{
++    CHECK151(WaitForSingleObject(thread, 5000) == WAIT_OBJECT_0);
++    CHECK151(CloseHandle(thread));
++}
++
++int main(void)
++{
++    /* Keep the common fixture's standalone helpers available without making
++     * this state-machine test depend on a GPU or a window. */
++    (void)init151;
++    (void)root151;
++    (void)pipeline151;
++    (void)pixels151;
++    (void)finish151;
++
++    entered198 = CreateEventW(NULL, TRUE, FALSE, NULL);
++    release198 = CreateEventW(NULL, TRUE, FALSE, NULL);
++    CHECK151(entered198 && release198);
++    g.ready = 1;
++    g.guest_ptr = resolve198;
++    g.n_surfaces = 1;
++    surface_t* const sentinel = &g.surfaces[0];
++    sentinel->tex = (ID3D12Resource*)(void*)memory198;
++    sentinel->location = RSX_LOCATION_LOCAL;
++    sentinel->offset = 32;
++    sentinel->pitch = 4;
++    sentinel->w = sentinel->h = 1;
++    sentinel->guest_bpp = 4;
++
++    request198 a = {memory198, -99}, b = {memory198 + 8, -99};
++    request198 c = {memory198 + 16, -99};
++    HANDLE thread = CreateThread(NULL, 0, request_thread198, &a, 0, NULL);
++    CHECK151(thread && published198(thread));
++    HANDLE service = CreateThread(NULL, 0, service_thread198, NULL, 0, NULL);
++    CHECK151(service && WaitForSingleObject(entered198, 5000) == WAIT_OBJECT_0);
++    join198(thread);
++    CHECK151(a.result == -2);
++
++    thread = CreateThread(NULL, 0, request_thread198, &b, 0, NULL);
++    CHECK151(thread);
++    const int b_published = published198(thread);
++    CHECK151(SetEvent(release198));
++    join198(service);
++    join198(thread);
++
++    gate198 = 0;
++    thread = CreateThread(NULL, 0, request_thread198, &c, 0, NULL);
++    CHECK151(thread && published198(thread));
++    ld_sync_req_service();
++    join198(thread);
++    CHECK151(c.result == 0);
++    sentinel->tex = NULL;
++    CHECK151(CloseHandle(release198) && CloseHandle(entered198));
++    printf("SYNC_OWNER_0198 A=%d B=%d B_PUBLISHED=%d C=%d\n",
++           a.result, b.result, b_published, c.result);
++    if (b_published && b.result == 0) return 3;
++    CHECK151(!b_published && b.result == -1);
++    return 0;
++}
+diff --git a/libs/video/rsx_shader_prepare.h b/libs/video/rsx_shader_prepare.h
+--- a/libs/video/rsx_shader_prepare.h
++++ b/libs/video/rsx_shader_prepare.h
+@@ -131,6 +131,54 @@
+                            (unsigned long long)e->hash, e->length);
+     return n > 0 && n < MAX_PATH;
+ }
++#ifdef RSX_DXC_0176_H
++/* The prep worker may discover compact VS entries from either compiler.
++ * Only a complete, recognized suffix may be replaced. The key and the
++ * compiler both follow the current session, exactly as on the draw path. */
++static int ld_sp_canonical198(char* src, size_t capacity, size_t* size)
++{
++    static const char prefix[] = "\n// RSX DXC60 v1 O";
++    char* tag = strstr(src, "// RSX DXC");
++    if (tag) {
++        if (tag == src) return 0;
++        --tag;
++        const size_t n = sizeof(prefix) - 1u;
++        if (strlen(tag) != n + 2u || memcmp(tag,prefix,n) || tag[n] < '0' ||
++            tag[n] > '3' || tag[n+1] != '\n') return 0;
++        *tag = 0;
++    }
++    if (!ld_dxc_tag(src,capacity)) return 0;
++    *size = strlen(src);
++    return 1;
++}
++
++/* FXC and DXC both use the DXBC container signature. Inspect the executable
++ * part instead so an old FXC worker's tagged seed cannot be accepted as DXIL. */
++static int ld_sp_backend198(ID3DBlob* blob)
++{
++    const unsigned char* b = blob->lpVtbl->GetBufferPointer(blob);
++    const size_t size = blob->lpVtbl->GetBufferSize(blob);
++    uint32_t bytes, count;
++    if (size < 32u || memcmp(b,"DXBC",4)) return 0;
++    memcpy(&bytes, b+24, 4);
++    memcpy(&count, b+28, 4);
++    if (bytes != size || count > (size-32u)/4u) return 0;
++    int program = 0;
++    for (uint32_t i=0; i<count; ++i) {
++        uint32_t off, length;
++        memcpy(&off,b+32+4u*i,4);
++        if (off < 32u+4u*count || off > size-8u) return 0;
++        memcpy(&length,b+off+4,4);
++        if (length > size-off-8u) return 0;
++        const int dxil = !memcmp(b+off,"DXIL",4);
++        if (dxil || !memcmp(b+off,"SHDR",4) || !memcmp(b+off,"SHEX",4)) {
++            if (program || length < 4u || dxil != !!ld_dxc.active) return 0;
++            program = 1;
++        }
++    }
++    return program;
++}
++#endif
+ static ID3DBlob* ld_sp_disk_load(const ld_sp_entry* e)
+ {
+     char path[MAX_PATH]; if (!ld_sp_path(path, e)) return NULL;
+@@ -150,6 +198,9 @@
+         fread(blob->lpVtbl->GetBufferPointer(blob), 1, h.blob_length, f) == h.blob_length &&
+         !memcmp(blob->lpVtbl->GetBufferPointer(blob), "DXBC", 4) && fgetc(f) == EOF;
+     fclose(f); free(source);
++#ifdef RSX_DXC_0176_H
++    if (valid) valid = ld_sp_backend198(blob);
++#endif
+     if (!valid) { if (blob) blob->lpVtbl->Release(blob); InterlockedIncrement(&g_ld_sp.rejected); return NULL; }
+     return blob;
+ }
+@@ -189,8 +240,13 @@
+         ID3DBlob *blob = ld_sp_disk_load(e), *error = NULL;
+         if (blob) InterlockedIncrement(&g_ld_sp.disk_hits);
+         else if (!InterlockedCompareExchange(&g_ld_sp.stop, 0, 0)) {
++#ifdef RSX_DXC_0176_H
++            const HRESULT hr = ld_compile76(e->source, e->length, "xvs", NULL, NULL,
++                "main", "vs_5_0", g_ld_sp.flags, 0, &blob, &error);
++#else
+             const HRESULT hr = D3DCompile(e->source, e->length, "xvs", NULL, NULL,
+                 "main", "vs_5_0", g_ld_sp.flags, 0, &blob, &error);
++#endif
+             if (SUCCEEDED(hr) && blob) {
+                 InterlockedIncrement(&g_ld_sp.compiled);
+                 ld_sp_disk_store(e, blob);
+@@ -221,6 +277,12 @@
+     if (!derived || !rsx_vp_pull_prepare(source, h.source_length, g_ld_sp.pull_helper,
+             derived, LD_SP_MAX_SOURCE + 1u, &length)) { free(derived); free(source); return; }
+     free(source);
++#ifdef RSX_DXC_0176_H
++    if (!ld_sp_canonical198(derived, LD_SP_MAX_SOURCE + 1u, &length)) {
++        free(derived);
++        return;
++    }
++#endif
+     const uint64_t hash = ld_sp_hash(derived, length);
+     if (m->source_bytes + length + 1u > LD_SP_MAX_SOURCE_MEMORY ||
+         ld_sp_find(m, derived, (uint32_t)length, hash)) { free(derived); return; }
+@@ -423,6 +485,12 @@
+ static void ld_sp_start(const char* directory, const char* pull_helper,
+     uint32_t magic, uint32_t version, UINT flags)
+ {
++#ifdef RSX_DXC_0176_H
++    if (ld_dxc.active) {
++        const char* flag = getenv("LD_DXC_PREPARE_0198");
++        if (flag && *flag == '0') return;
++    }
++#endif
+     const char* setting = getenv("LD_SHADER_PREPARE");
+     /* Opt in until movie playback and cold-track scheduling pass the same
+      * cache-seed A/B. The source/DXBC gate alone does not prove CPU contention. */
+@@ -517,7 +585,7 @@
+         CloseHandle(g_ld_sp.discovery);
+         g_ld_sp.discovery = NULL;
+     }
+-    /* FXC has no per-call cancellation. Finish only the at-most-two in-flight
++    /* The compilers have no per-call cancellation. Finish at most two in-flight
+      * calls, skip all queued work, then release source and bytecode ownership. */
+     if (g_ld_sp.threads_count)
+         WaitForMultipleObjects(g_ld_sp.threads_count, g_ld_sp.threads, TRUE, INFINITE);
+diff --git a/tests/test_prepare_0198.c b/tests/test_prepare_0198.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_prepare_0198.c
+@@ -0,0 +1,245 @@
++/* Exercise actual prepare discovery, worker, and foreground shader cache
++ * paths using an owned cache and the WARP fixture. */
++#include "rsx_0151_warp.h"
++
++static void mov198(u32* words, u32 dest, u32 attr, int constant, int end)
++{
++    const u32 src = 0x1B00u | (constant ? 3u : 2u);
++    words[0] = (1u << 30) | (63u << 15);
++    words[1] = (1u << 22) | (attr << 8) | (src >> 9);
++    words[2] = (src & 511u) << 23;
++    words[3] = (15u << 13) | (dest << 2) | (end ? 1u : 0u);
++}
++
++static ID3DBlob* compile198(const char* source, UINT flags, int legacy)
++{
++    ID3DBlob *blob = NULL, *errors = NULL;
++    const SIZE_T length = strlen(source);
++    const HRESULT hr = legacy
++        ? D3DCompile(source, length, "xvs", NULL, NULL, "main", "vs_5_0", flags, 0, &blob, &errors)
++        : ld_compile76(source, length, "xvs", NULL, NULL, "main", "vs_5_0", flags, 0, &blob, &errors);
++    if (errors) {
++        if (FAILED(hr))
++            fputs((const char*)errors->lpVtbl->GetBufferPointer(errors), stderr);
++        DROP151(errors);
++    }
++    CHECK151(SUCCEEDED(hr) && blob);
++    return blob;
++}
++
++static int equal198(ID3DBlob* a, ID3DBlob* b)
++{
++    if (!a || !b) return 0;
++    const SIZE_T bytes = a->lpVtbl->GetBufferSize(a);
++    return bytes == b->lpVtbl->GetBufferSize(b) &&
++        !memcmp(a->lpVtbl->GetBufferPointer(a), b->lpVtbl->GetBufferPointer(b), bytes);
++}
++
++static ID3DBlob* lookup198(const char* source)
++{
++    const u32 length = (u32)strlen(source);
++    const u64 hash = fnv1a(source, length, 1469598103934665603ull);
++    return shader_disk_cache_load_ex('V', source, length, hash, 0);
++}
++
++static void seed198(const char* source, ID3DBlob* blob, UINT flags)
++{
++    const u32 length = (u32)strlen(source);
++    const u64 key = fnv1a(source, length, 1469598103934665603ull);
++    char path[MAX_PATH];
++    CHECK151(shader_disk_cache_path(path, 'V', key, length));
++    CHECK151(GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES);
++    const ld_sp_header header = {
++        SHADER_DISK_CACHE_MAGIC, SHADER_DISK_CACHE_VERSION, 'V', length,
++        (u32)blob->lpVtbl->GetBufferSize(blob), ld_sp_cache_flags(flags), key
++    };
++    FILE* file = fopen(path, "wb");
++    CHECK151(file);
++    CHECK151(fwrite(&header, sizeof(header), 1, file) == 1 &&
++             fwrite(source, 1, length, file) == length &&
++             fwrite(blob->lpVtbl->GetBufferPointer(blob), 1, header.blob_length, file) == header.blob_length);
++    CHECK151(fclose(file) == 0);
++}
++
++/* The same pull shader as the cache hit. Supply positions as guest BE
++ * floats, a fallback color and a unit clip-space transform. */
++static void draw198(ID3DBlob* vertex)
++{
++    static const char pixel[]="float4 main(float4 p:SV_Position,float4 c:COLOR0):SV_Target{return c;}";
++    D3D12_ROOT_PARAMETER param[2]={0};
++    param[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
++    param[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_SRV;
++    param[1].Descriptor.ShaderRegister=19;
++    ID3D12RootSignature* root=root151(param,2);
++    ID3DBlob* ps=NULL;
++    OK151(ld_compile76(pixel,sizeof pixel-1,"xps",NULL,NULL,"main","ps_5_0",0,0,&ps,NULL));
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC d={0};
++    d.pRootSignature=root;
++    d.VS=(D3D12_SHADER_BYTECODE){vertex->lpVtbl->GetBufferPointer(vertex),vertex->lpVtbl->GetBufferSize(vertex)};
++    d.PS=(D3D12_SHADER_BYTECODE){ps->lpVtbl->GetBufferPointer(ps),ps->lpVtbl->GetBufferSize(ps)};
++    d.BlendState.RenderTarget[0].RenderTargetWriteMask=15;
++    d.SampleMask=UINT_MAX;
++    d.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
++    d.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
++    d.RasterizerState.DepthClipEnable=TRUE;
++    d.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    d.NumRenderTargets=d.SampleDesc.Count=1;
++    d.RTVFormats[0]=FORMAT151;
++    ID3D12PipelineState* pso=NULL;
++    const HRESULT hr=g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev,&d,&IID_ID3D12PipelineState,(void**)&pso);
++    if (FAILED(hr)) {
++        for (u64 i=0;i<info151->lpVtbl->GetNumStoredMessages(info151);i++) {
++            SIZE_T n=0;
++            OK151(info151->lpVtbl->GetMessage(info151,i,NULL,&n));
++            D3D12_MESSAGE* msg=(D3D12_MESSAGE*)malloc(n); CHECK151(msg);
++            OK151(info151->lpVtbl->GetMessage(info151,i,msg,&n));
++            fprintf(stderr,"%s\n",msg->pDescription);
++            free(msg);
++        }
++    }
++    OK151(hr);
++    u8* bytes=NULL;
++    ID3D12Resource* data=upload151(65536,&bytes);
++    memset(bytes,0,65536);
++    const float ones[4]={1,1,1,1}, color[4]={.25f,.5f,.75f,1};
++    memcpy(bytes+512*16,ones,16);
++    const u32 attrib[4]={512,16,2,4};
++    const u32 addr=16384;
++    memcpy(bytes+addr+32,attrib,16);
++    memcpy(bytes+addr+80,color,16);
++    const float pos[]={-1,-1,0,1, 3,-1,0,1, -1,3,0,1};
++    for (unsigned i=0;i<sizeof pos;i++) bytes[addr+512+i]=((const u8*)pos)[i^3u];
++    data->lpVtbl->Unmap(data,0,NULL);
++    attach151();
++    g.list->lpVtbl->SetGraphicsRootSignature(g.list,root);
++    g.list->lpVtbl->SetPipelineState(g.list,pso);
++    g.list->lpVtbl->SetGraphicsRootConstantBufferView(g.list,0,va151(data));
++    g.list->lpVtbl->SetGraphicsRootShaderResourceView(g.list,1,va151(data)+addr);
++    g.list->lpVtbl->IASetPrimitiveTopology(g.list,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    g.list->lpVtbl->DrawInstanced(g.list,3,1,0,0);
++    float rgba[64][4];
++    pixels151(rgba);
++    for(unsigned i=0;i<64;i++) CHECK151(!memcmp(rgba[i],color,sizeof color));
++    DROP151(data); DROP151(pso); DROP151(root); DROP151(ps);
++    puts("FIRST_PREPARED_DRAW=64 PIXEL_DIFFS=0");
++}
++
++/* No prepare manifest yet. The same stale tagged VS must also miss in
++ * direct, asynchronous and packed lookups. Keep a valid DXIL control. */
++static int direct198(const char* src, ID3DBlob* bytecode, UINT flags, int stale)
++{
++    const u32 n = (u32)strlen(src);
++    const u64 key = fnv1a(src, n, 1469598103934665603ull);
++    g_ld_scj_vs_cache_flags = ld_sp_cache_flags(flags);
++    ID3DBlob* async_blob = ld_scj_disk_load('V', src, n, key);
++    ID3DBlob* direct = lookup198(src);
++    rsx_spk_init(&g_ld_mc_pack, g_ld_shader_disk_dir,
++                 SHADER_DISK_CACHE_MAGIC, SHADER_DISK_CACHE_VERSION, 1024u*1024u);
++    CHECK151(rsx_spk_store(&g_ld_mc_pack, 'V', src, n, key, g_ld_scj_vs_cache_flags,
++                           (const u8*)bytecode->lpVtbl->GetBufferPointer(bytecode),
++                           (u32)bytecode->lpVtbl->GetBufferSize(bytecode)));
++    ID3DBlob* packed = ld_mc_take('V', src, n, key, g_ld_scj_vs_cache_flags);
++    const int good = stale ? !async_blob && !direct && !packed :
++        equal198(async_blob, bytecode) && equal198(direct, bytecode) && equal198(packed, bytecode);
++    printf("CACHE_0198 STALE=%d DIRECT=%d ASYNC=%d PACKED=%d\n", stale, !!direct, !!async_blob, !!packed);
++    if (direct) DROP151(direct);
++    if (packed) DROP151(packed);
++    if (async_blob) DROP151(async_blob);
++    rsx_spk_destroy_for_test(&g_ld_mc_pack);
++    return good;
++}
++
++static int prepared198(const char* pull, ID3DBlob* reference, int rollback)
++{
++    if (rollback) {
++        ID3DBlob* unexpected = lookup198(pull);
++        const int ok = !g_ld_sp.active && !unexpected;
++        if (unexpected) DROP151(unexpected);
++        return ok;
++    }
++    if (!g_ld_sp.active || WaitForSingleObject(g_ld_sp.discovery, 10000) != WAIT_OBJECT_0)
++        return 0;
++    ld_sp_manifest* manifest = ld_sp_published();
++    if (!manifest || manifest->count != 1u) return 0;
++    ld_sp_entry* entry = &manifest->entries[0];
++    if (entry->length != strlen(pull) || strcmp(entry->source, pull)) return 0;
++    for (unsigned i = 0; i < 10000u && InterlockedCompareExchange(&entry->state, 0, 0) < 2; ++i)
++        Sleep(1);
++    if (InterlockedCompareExchange(&entry->state, 0, 0) != 2) return 0;
++
++    ID3DBlob* hit = lookup198(pull);
++    const int ready = equal198(hit, reference) && g_ld_sp.hits == 1u &&
++                      g_ld_sp.waits == 0u;
++    if (ready) draw198(hit);
++    if (hit) DROP151(hit);
++    static char other[262144];
++    const int n = snprintf(other, sizeof(other), "%s\n// unmatched source\n", pull);
++    CHECK151(n > 0 && (size_t)n < sizeof(other));
++    ID3DBlob* miss = lookup198(other);
++    const int isolated = !miss;
++    if (miss) DROP151(miss);
++    ld_sp_stop();
++    ID3DBlob* disk = lookup198(pull);
++    const int reopened = equal198(disk, reference);
++    if (disk) DROP151(disk);
++    return ready && isolated && reopened;
++}
++
++int main(int argc, char** argv)
++{
++    if (argc != 3 || (strcmp(argv[2], "fxc") && strcmp(argv[2], "dxc") && strcmp(argv[2], "rollback"))) {
++        fputs("usage: test_prepare_0198 new-cache-dir fxc|dxc|rollback\n", stderr);
++        return 2;
++    }
++    const int dxc = strcmp(argv[2], "fxc") != 0;
++    const int rollback = !strcmp(argv[2], "rollback");
++    CHECK151(strlen(argv[1]) < sizeof(g_ld_shader_disk_dir) - 64u);
++    CHECK151(CreateDirectoryA(argv[1], NULL));
++    strcpy(g_ld_shader_disk_dir, argv[1]);
++    g_ld_shader_disk_ready = 1;
++    CHECK151(_putenv_s("LD_SHADER_PREPARE", "1") == 0);
++    CHECK151(_putenv_s("RSX_DXC_FAST", dxc ? "1" : "0") == 0);
++    if (rollback) CHECK151(_putenv_s("LD_DXC_PREPARE_0198", "0") == 0);
++
++    (void)pipeline151;
++    init151(8, 8);
++    ld_dxc_start(g.dev);
++    CHECK151(!!ld_dxc.active == dxc);
++    const UINT flags = ld_vs_compile_flags();
++
++    u32 words[12];
++    mov198(words, 0, 0, 1, 0);
++    mov198(words + 4, 0, 1, 0, 0);
++    mov198(words + 8, 1, 2, 0, 1);
++    static char ia[262144], pull[262144];
++    CHECK151(rsx_vp_decompile_compact_ex((u8*)words, sizeof(words), 0, 6, ia, sizeof(ia)) == 3);
++    CHECK151(rsx_vp_decompile_pull_ex((u8*)words, sizeof(words), 0, 6, pull, sizeof(pull)) == 3);
++    ID3DBlob* legacy = compile198(ia, flags, 1);
++    seed198(ia, legacy, flags);
++    int direct_ok = 1;
++    if (dxc) {
++        CHECK151(ld_dxc_tag(ia, sizeof(ia)) && ld_dxc_tag(pull, sizeof(pull)));
++        ID3DBlob* tagged = compile198(ia, flags, 0);
++        seed198(ia, tagged, flags);
++        if (!rollback) {
++            direct_ok = direct198(ia, tagged, flags, 0);
++            /* Same HLSL and key, wrong compiler. No source mismatch shortcut. */
++            ID3DBlob* stale = compile198(pull, flags, 1);
++            seed198(pull, stale, flags);
++            direct_ok &= direct198(pull, stale, flags, 1);
++            DROP151(stale);
++        }
++        DROP151(tagged);
++    }
++    DROP151(legacy);
++    ID3DBlob* reference = compile198(pull, flags, 0);
++    ld_sp_start(g_ld_shader_disk_dir, rsx_vertex_pull_hlsl, SHADER_DISK_CACHE_MAGIC,
++                SHADER_DISK_CACHE_VERSION, flags);
++    const int ok = prepared198(pull, reference, rollback) && direct_ok;
++    ld_sp_stop();
++    DROP151(reference);
++    ld_dxc_stop();
++    finish151();
++    printf("PREPARE_0198 DXC=%d ROLLBACK=%d EXACT=%d\n", dxc, rollback, ok);
++    return ok ? 0 : 3;
++}

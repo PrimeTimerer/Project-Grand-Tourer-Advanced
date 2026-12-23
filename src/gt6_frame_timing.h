@@ -151,9 +151,11 @@ struct Gt6FrameTimingStats {
  * (20 .. 38); the results panel and the replay's own display in every picture; game time 0.96 .. 1.02 s a second.
  * What the game chose is kept for code that must know that a scene is a replay (gt6_scene_interval_game). */
 static volatile LONG g_gt6_scene_interval_game = 0;
+static void gt6_lod_0190_on_scene_interval(int game);
 extern "C" int gt6_scene_interval(int game)
 {
     InterlockedExchange(&g_gt6_scene_interval_game, game);
+    gt6_lod_0190_on_scene_interval(game);
     if (game == 2 && gt6_frame_timing_config().own) {
         static bool reported = false;
         if (!reported) {
@@ -267,6 +269,16 @@ extern "C" int gt6_smooth_lod_interval(int interval)
     return interval;
 }
 
+#include "gt6_lod_0190.h"
+
+static void gt6_lod_0190_on_scene_interval(int game)
+{
+    const Gt6SmoothLodEnv& env = gt6_smooth_lod_env();
+    const int eff_mode = env.has_override ? (env.custom_max_y >= 1.0f ? 2 : env.mode) : gt6_smooth_lod_get_mode();
+    const int full_selected = (eff_mode == 2 && (!env.has_override || env.custom_max_y <= 1.0f)) ? 1 : 0;
+    gt6_lod_0190_observe_scene_divisor(full_selected, game == 1 ? 1 : 0);
+}
+
 extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
 {
     const Gt6SmoothLodEnv& env = gt6_smooth_lod_env();
@@ -288,8 +300,10 @@ extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
         else if (mode == 2 || (mode == 1 && !in_race))
             max_y = 1.0f;
     }
-    if ((max_y <= 0.0f && min_y <= 0.0f) || !peek_ok(ea, 4))
+    if ((max_y <= 0.0f && min_y <= 0.0f) || !peek_ok(ea, 4)) {
+        if (kind == 1) gt6_lod_0190_observe_scene_divisor(0, in_race);
         return;
+    }
     const uint32_t raw = vm_read32(ea);
     float y = 1.0f;
     memcpy(&y, &raw, 4);
@@ -321,6 +335,9 @@ extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
             }
         }
     }
+    /* Scene quality can veto a link, but cannot prove ownership or focus. */
+    if (kind == 1)
+        gt6_lod_0190_observe_scene_divisor(max_y == 1.0f && out_f == 1.0f, in_race);
 }
 
 extern "C" void gt6_render_wait_target(ppu_context* ctx)

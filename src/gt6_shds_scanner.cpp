@@ -60,8 +60,11 @@ std::atomic<int> g_enabled{1};
 std::atomic<bool> g_async_started{false};
 
 bool env_disabled() {
-    const char* e = std::getenv("GT6_SHDS_PRECOMPILE");
-    return e && e[0] == '0' && e[1] == '\0';
+    static const bool disabled = []() {
+        const char* e = std::getenv("GT6_SHDS_PRECOMPILE");
+        return e && e[0] == '0' && e[1] == '\0';
+    }();
+    return disabled;
 }
 
 inline uint32_t be32(const uint8_t* p) {
