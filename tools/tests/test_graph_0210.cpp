@@ -154,6 +154,88 @@ void stress210() {
     std::printf("GRAPH_STRESS_0210 ATTEMPTS=49152 LEASES=%u REJECTS=%llu DUPLICATE=0 STALE=0\n",
         acquired.load(),h.conflicts.load()+h.unmatched.load());
 }
+
+void cancellation212() {
+    Hub h;
+    cohort_index206=0;
+    bind206(0);
+    const auto p=Packet210::current();
+    Hub::Lease first,other;
+    REQUIRE206(h.publish(root210(retained206[0])) && h.acquire(first,p));
+    bind206(1);
+    const auto q=Packet210::current();
+    REQUIRE206(h.publish(root210(retained206[1])) && h.acquire(other,q) && h.current(other));
+    h.rebind(p.owner);
+    REQUIRE206(h.current(other));
+    bind206(0);
+    REQUIRE206(!h.current(first));
+    h.release(first);
+    REQUIRE206(!h.acquire(first,p));
+    bind206(1);
+    REQUIRE206(h.current(other));
+    h.reset();
+    REQUIRE206(!h.current(other));
+    h.release(other);
+    REQUIRE206(!h.acquire(other,q));
+    std::puts("GRAPH_CANCEL_0212 REBOUND=DENY OTHER=LIVE SCENE_RESET=DENY");
+}
+
+void admission212() {
+    gt6_v86_config cfg{};
+    cfg.workers=cfg.vspu=1;
+    auto* local=gt6_v86_create(&cfg,1);
+    REQUIRE206(local);
+    const auto expiry=gt6_v86_now_us()+10000000u;
+    const auto book=[&](uint64_t key,gt6_v86_ticket* ticket) {
+        for (unsigned attempt=0;attempt<64;++attempt) {
+            if (gt6_v86_book210(local,1,expiry,key,ticket)) return true;
+            SwitchToThread();
+        }
+        return false;
+    };
+    gt6_v86_ticket tickets[GT6_V86_MAX_BATCH]{},empty{},replacement{};
+    for (unsigned i=0;i<GT6_V86_MAX_BATCH;++i)
+        REQUIRE206(book(i+1u,tickets+i) && tickets[i].slot==i);
+    REQUIRE206(!gt6_v86_book210(local,1,expiry,99,&empty) && !empty.generation);
+    gt6_v86_counters counts{};
+    REQUIRE206(gt6_v86_stats(local,&counts) && counts.pending==GT6_V86_MAX_BATCH && !counts.running);
+    REQUIRE206(gt6_v86_retire(local,tickets[1]) && gt6_v86_retire(local,tickets[3]));
+    REQUIRE206(book(99,&replacement) && replacement.slot==1u && replacement.generation!=tickets[1].generation);
+    REQUIRE206(!gt6_v86_retire(local,tickets[1]));
+    // The retired slot still has a private snapshot in flight. First free
+    // moves to slot 3 until that old producer releases its seal lease.
+    struct Seal212 { HANDLE entered, resume; } seal{
+        CreateEventW(nullptr,TRUE,FALSE,nullptr), CreateEventW(nullptr,TRUE,FALSE,nullptr)};
+    REQUIRE206(seal.entered && seal.resume);
+    const auto snapshot=[](const void* owner,void* packet,uint32_t cap)->uint32_t {
+        const auto& events=*static_cast<const Seal212*>(owner);
+        REQUIRE206(cap && SetEvent(events.entered));
+        REQUIRE206(WaitForSingleObject(events.resume,5000u)==WAIT_OBJECT_0);
+        *static_cast<uint8_t*>(packet)=1;
+        return 1;
+    };
+    const auto forbidden=[](const void*,uint32_t,void*,uint32_t)->uint32_t { std::abort(); };
+    const gt6_v86_car206 car{1,1,1,1,1,1};
+    std::thread producer([&] {
+        REQUIRE206(!gt6_v86_activate_car206(local,replacement,forbidden,snapshot,&seal,1,0,99,&car));
+    });
+    REQUIRE206(WaitForSingleObject(seal.entered,5000u)==WAIT_OBJECT_0);
+    REQUIRE206(gt6_v86_retire(local,replacement));
+    gt6_v86_ticket peer{};
+    REQUIRE206(book(100,&peer) && peer.slot==3u);
+    REQUIRE206(SetEvent(seal.resume));
+    producer.join();
+    REQUIRE206(CloseHandle(seal.entered) && CloseHandle(seal.resume));
+    REQUIRE206(gt6_v86_retire(local,peer));
+    REQUIRE206(book(101,&peer) && peer.slot==1u && gt6_v86_retire(local,peer));
+    REQUIRE206(gt6_v86_stats(local,&counts) && counts.pending==GT6_V86_MAX_BATCH-2u);
+    REQUIRE206(gt6_v86_advance(local,2) && !gt6_v86_retire(local,tickets[0]));
+    REQUIRE206(gt6_v86_stats(local,&counts) && !counts.pending && !counts.running);
+    gt6_v86_destroy(local);
+    const char* setting=std::getenv("GT6_VH_BOOK_SCAN_0212");
+    std::printf("BOOK_SCAN_0212 ACTIVE=%d CAPACITY=%u FIRST_FREE=1 STALE_RETIRE=DENY EPOCH=PASS SEAL_HELD=PASS\n",
+                int(!setting || std::strcmp(setting,"0")), unsigned(GT6_V86_MAX_BATCH));
+}
 }
 
 int main(int argc,char** argv) {
@@ -185,7 +267,7 @@ int main(int argc,char** argv) {
     test_pipe_owners207(owner_count);
     __atomic_store_n(&gcm_wait_query210,waiting210,__ATOMIC_RELEASE);
     replay210();
-    if (!off && !measure && !wake) { contracts210(); stress210(); }
+    if (!off && !measure && !wake) { contracts210(); stress210(); cancellation212(); admission212(); }
     if (wake) prewake203=true;
     const unsigned order[][3]={{0,1,2},{1,2,0},{2,0,1},{2,1,0},{1,0,2},{0,2,1}};
     LARGE_INTEGER hz{};

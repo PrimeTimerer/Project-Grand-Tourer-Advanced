@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <mutex>
@@ -340,6 +341,28 @@ struct gt6_v86_pool {
                 else if (w.open && !((w.plan.done|w.plan.failed)&flag86(i))) ++pending;
             }
         }
+    }
+    uint32_t graph_book_slot212(uint32_t limit) const {
+        uint32_t pending=0,free=0;
+        for (uint32_t i=0;i<windows;++i) {
+            const auto& w=slots[i];
+            if (!w.open) {
+                if (!w.plan.running) free|=flag86(i);
+                continue;
+            }
+            const uint32_t active=flag86(w.plan.count)-1u;
+            const uint32_t unavailable=w.plan.running|w.plan.done|w.plan.failed;
+            pending+=w.plan.count ? static_cast<uint32_t>(__builtin_popcount(active&~unavailable)) : 1u;
+            if (pending>=limit) return windows;
+        }
+        // A canceled seal may finish without the gate. Check these leases
+        // after accounting, in the original first-free order.
+        while (free) {
+            const auto slot=static_cast<uint32_t>(__builtin_ctz(free));
+            if (!slots[slot].seal206.load(std::memory_order_acquire)) return slot;
+            free&=free-1u;
+        }
+        return windows;
     }
     Choice choose(uint64_t now) {
         reap();
@@ -880,20 +903,32 @@ int gt6_v86_reserve187(gt6_v86_pool* p,uint64_t epoch,w2_compute fn,
     return submit86(p,epoch,jobs,n,urgent ? (1u<<n)-1u : 0u,t,fn);
 }
 
+static bool graph_book_scan212() {
+    static const bool enabled=[] {
+        const char* s=std::getenv("GT6_VH_BOOK_SCAN_0212");
+        return !s || std::strcmp(s,"0");
+    }();
+    return enabled;
+}
+
 static int book_input206(gt6_v86_pool* p,uint64_t epoch,uint64_t expire,uint64_t key,
                          gt6_v86_ticket* out,bool wide=false,bool graph=false) {
     if (!p || !p->cfg.vspu || !out || !expire || expire==UINT64_MAX) return 0;
+    const bool scan=graph && graph_book_scan212();
     std::unique_lock<std::mutex> lock(p->gate,std::try_to_lock);
     if (!lock) return 0;
     p->reap();
-    uint64_t pending,running;
-    p->counts(pending,running);
-    uint32_t slot=0;
-    while (slot<windows && (p->slots[slot].open || p->slots[slot].plan.running ||
-           p->slots[slot].seal206.load(std::memory_order_acquire))) ++slot;
     const uint32_t limit=(wide ? windows : key ? 4u : 2u)*p->cfg.workers;
-    if (slot==windows || p->stop || p->epoch!=epoch || pending>=limit ||
-        gt6_v86_now_us()>=expire) return 0;
+    uint32_t slot=0;
+    if (scan) slot=p->graph_book_slot212(limit);
+    else {
+        uint64_t pending,running;
+        p->counts(pending,running);
+        while (slot<windows && (p->slots[slot].open || p->slots[slot].plan.running ||
+               p->slots[slot].seal206.load(std::memory_order_acquire))) ++slot;
+        if (pending>=limit) return 0;
+    }
+    if (slot==windows || p->stop || p->epoch!=epoch || gt6_v86_now_us()>=expire) return 0;
     const auto gen=new_generation();
     if (!gen) return 0;
     auto& w=p->slots[slot];

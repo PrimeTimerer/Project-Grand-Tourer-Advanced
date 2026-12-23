@@ -1,0 +1,2365 @@
+Patch 0212: prioritize watched PUT retirement, compact coarse write stamps,
+reject noncanonical index plans early, and isolate opt-in DXC preparation.
+Also scope FAT utime retries (#99), Fanatec selection (#101), and PSO startup (#98).
+Base: 0211. No host-side files. See tests/run_0212.py for fixture checks.
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index 198efc94d8b79f382a468c720b7187ee43b34f49..f4cee0dcd3f97f380c5634848531b7bb719b308a 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -868,6 +868,11 @@
+     Sint16         log_axis[16];
+     u64            log_buttons[2];  /* 128 buttons */
+     u8             log_hat;
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    u8             native_interface;
++    uint64_t       native_axis_until;
++    Sint16         native_axis_min[4], native_axis_max[4];
++#endif
+ } PadRig;
+ static PadRig     s_rig[PAD_RIG_MAX];
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+@@ -890,6 +895,7 @@
+     int have_sample;
+     int need_attach;
+     int need_torque;
++    int direct_haptic;
+     int use_generic;
+     int ffb_invert;
+     SDL_Joystick* joy;
+@@ -1333,6 +1339,21 @@
+     fprintf(stderr, "[cellPad] wheel table written: %s (edit it to change what the wheel's axes and buttons do)\n", path);
+ }
+ 
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++enum { RIG_NATIVE_LEGACY, RIG_NATIVE_SKIP, RIG_NATIVE_EXACT };
++
++/* Same name and VID/PID can identify two different PC-mode SDL interfaces.
++ * A user-selected axes/buttons/hats tuple leaves the mapping untouched. */
++static int rig_fanatec_interface212(int axes, int buttons, int hats)
++{
++    const char* wanted = getenv("PAD_FANATEC_0020_INTERFACE");
++    if (!wanted || !*wanted || !strcmp(wanted, "0")) return RIG_NATIVE_LEGACY;
++    if ((!strcmp(wanted, "12/63/4") && axes == 12 && buttons == 63 && hats == 4) ||
++        (!strcmp(wanted, "8/108/1") && axes == 8 && buttons == 108 && hats == 1)) return RIG_NATIVE_EXACT;
++    return RIG_NATIVE_SKIP;
++}
++#endif
++
+ /* A joystick SDL does not take for a game controller: use it as a wheel? */
+ static void pad_rig_consider(int idx)
+ {
+@@ -1378,21 +1399,27 @@
+     else rig_builtin(&r->map, vendor, product);
+     rig_recover_clutch(&r->map, SDL_JoystickNumAxes(joy));
+     const char* nm = SDL_JoystickName(joy);
++    const char* route = "plays as controller 1 (no force feedback)";
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+     const int native_mode = gt6_native_g27_enabled() &&
+                             (pad_is_native_wheel_device(vendor, product, type, 0, r->map.from_file) ||
+                              known_aux);
+-#else
+-    const int native_mode = 0;
++    if (native_mode) {
++        route = r->map.steer.kind == RIG_NONE ? "auxiliary pedals/shifter for native USB wheel bridge (GT6_NATIVE_G27=1)"
++                                             : "native USB wheel bridge (GT6_NATIVE_G27=1)";
++        if (vendor == 0x0EB7 && product == 0x0020 && r->map.steer.kind != RIG_NONE) {
++            r->native_interface = (u8)rig_fanatec_interface212(SDL_JoystickNumAxes(joy),
++                SDL_JoystickNumButtons(joy), SDL_JoystickNumHats(joy));
++            if (r->native_interface == RIG_NATIVE_EXACT) route = "requested native USB interface (direct haptic only)";
++            else if (r->native_interface == RIG_NATIVE_SKIP)
++                route = "unselected native USB interface (PAD_FANATEC_0020_INTERFACE accepts 0, 12/63/4, 8/108/1)";
++        }
++    }
+ #endif
+     fprintf(stderr, "[cellPad] wheel connected: \"%s\" (%04x:%04x), %d axes, %d buttons, %d hats; table: %s; %s\n",
+             nm ? nm : "?", vendor, product, SDL_JoystickNumAxes(joy), SDL_JoystickNumButtons(joy), SDL_JoystickNumHats(joy),
+             own ? "its own section of the table file" : any ? "the [*] section of the table file" : "built in",
+-            native_mode
+-                ? (r->map.steer.kind == RIG_NONE
+-                       ? "auxiliary pedals/shifter for native USB wheel bridge (GT6_NATIVE_G27=1)"
+-                       : "native USB wheel bridge (GT6_NATIVE_G27=1)")
+-                : "plays as controller 1 (no force feedback)");
++            route);
+     if (r->map.steer.kind != RIG_NONE)
+         rig_write_file(&r->map, nm);
+ }
+@@ -1595,6 +1622,37 @@
+     return 0;
+ }
+ 
++static int rig_native_discard_event212(const PadRig* r)
++{
++    return r->native_interface == RIG_NATIVE_SKIP ||
++        (r->native_interface == RIG_NATIVE_EXACT && r->joy != s_native_g29);
++}
++
++/* One raw min/max report for each mapped axis after ten seconds of samples.
++ * These observations never feed calibration or the motor path. */
++static void rig_native_axis_probe212(PadRig* r, uint64_t now)
++{
++    if (r->native_axis_until == UINT64_MAX) return;
++    const int first = r->native_axis_until == 0;
++    if (first) r->native_axis_until = now + 10000u;
++    const int done = now >= r->native_axis_until;
++    const int axes = SDL_JoystickNumAxes(r->joy);
++    const PadRigSrc mapped[] = {r->map.steer, r->map.throttle, r->map.brake, r->map.clutch};
++    const char* const names[] = {"steer", "throttle", "brake", "clutch"};
++    for (unsigned i = 0; i < 4u; ++i) {
++        const PadRigSrc src = mapped[i];
++        if (src.kind != RIG_AXIS || (int)src.index >= axes) continue;
++        const Sint16 raw = SDL_JoystickGetAxis(r->joy, src.index);
++        if (first || raw < r->native_axis_min[i]) r->native_axis_min[i] = raw;
++        if (first || raw > r->native_axis_max[i]) r->native_axis_max[i] = raw;
++        if (done)
++            fprintf(stderr, "[cellPad] Fanatec 0eb7:0020 instance %d %s axis %u raw range %d..%d (first 10 s)\n",
++                    (int)r->id, names[i], (unsigned)src.index,
++                    (int)r->native_axis_min[i], (int)r->native_axis_max[i]);
++    }
++    if (done) r->native_axis_until = UINT64_MAX;
++}
++
+ /* Native physical wheel -> virtual G27 USB input, not a synthesized DualShock pad.
+  * Legacy G29/G923 without a custom GT6Wheel.txt section stays on the exact
+  * Gt6G29RawInput fast path; all other classified wheels (and custom sections)
+@@ -1604,6 +1662,7 @@
+ static int rig_native_sample_locked(PadRig* r, PadNativePollPlan* plan)
+ {
+     if (!gt6_native_g27_enabled()) return 0;
++    if (r->native_interface == RIG_NATIVE_SKIP) return 0;
+     if (r->map.steer.kind == RIG_NONE) return 0; /* auxiliary pedal/shifter rig: merged by primary wheel */
+     const u16 vid = SDL_JoystickGetVendor(r->joy);
+     const u16 pid = SDL_JoystickGetProduct(r->joy);
+@@ -1616,6 +1675,7 @@
+             const char* nm = SDL_JoystickName(r->joy);
+             plan->need_attach = 1;
+             plan->need_torque = gt6_native_g27_torque_requested();
++            plan->direct_haptic = r->native_interface == RIG_NATIVE_EXACT;
+             plan->joy = r->joy;
+             plan->ffb_invert = r->map.ffb_invert ? 1 : 0;
+             if (nm && *nm) {
+@@ -1634,6 +1694,7 @@
+     const uint64_t sample_now = rig_native_clock_ms();
+     if (s_native_last_sample && sample_now - s_native_last_sample < 8u) return 1;
+     s_native_last_sample = sample_now;
++    if (r->native_interface == RIG_NATIVE_EXACT) rig_native_axis_probe212(r, sample_now);
+ 
+     const int wlog = pad_wheel_log_enabled();
+     if (wlog) rig_log_changes(r, (int)(r - s_rig));
+@@ -1777,8 +1838,12 @@
+         Gt6FfbPumpSend send = NULL;
+         Gt6FfbPumpStop stop = NULL;
+         if (plan->need_torque) {
+-            if ((s_native_haptic_ready || SDL_WasInit(SDL_INIT_HAPTIC)) &&
+-                gt6_sdl_ffb_open_name_fallback(&s_native_haptic, plan->joy, plan->name) == 0) {
++            int opened = 0;
++            if (s_native_haptic_ready || SDL_WasInit(SDL_INIT_HAPTIC)) {
++                opened = (plan->direct_haptic ? gt6_sdl_ffb_open(&s_native_haptic, plan->joy)
++                    : gt6_sdl_ffb_open_name_fallback(&s_native_haptic, plan->joy, plan->name)) == 0;
++            }
++            if (opened) {
+                 send = gt6_sdl_ffb_send;
+                 stop = gt6_sdl_ffb_stop;
+             } else {
+@@ -2041,6 +2106,7 @@
+             if (!r->joy || r->id != e->jbutton.which) continue;
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+             if (rig_is_native_owned_locked(r, e->jbutton.which)) {
++                if (rig_native_discard_event212(r)) continue;
+                 if (e->type == SDL_JOYBUTTONDOWN) {
+                     for (int i = 0; i < 16; i++) {
+                         if (r->map.btn[i].kind == RIG_BUTTON && r->map.btn[i].index == e->jbutton.button) {
+@@ -2071,6 +2137,7 @@
+             if (!r->joy || r->id != e->jhat.which) continue;
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+             if (rig_is_native_owned_locked(r, e->jhat.which)) {
++                if (rig_native_discard_event212(r)) continue;
+                 if (e->jhat.value) {
+                     int any_hat_map = 0;
+                     for (int i = 0; i < 16; i++) {
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+index f6b5220f47b34eb6d98bd7a475a27ba9935f17fe..f2a217134d1ce935a4fcf35103f859533625ba6b 100644
+--- a/libs/input/tests/test_pad_ldd_gt6.c
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -138,6 +138,14 @@
+     (void)joy_name;
+     return -1;
+ }
++#ifndef GT6_PAD_TEST_DIRECT_HAPTIC
++int gt6_sdl_ffb_open(Gt6SdlFfbBackend *b, struct _SDL_Joystick *joy)
++{
++    (void)b;
++    (void)joy;
++    return -1;
++}
++#endif
+ void gt6_sdl_ffb_close(Gt6SdlFfbBackend *out) { (void)out; }
+ int gt6_sdl_ffb_send(void *context, int16_t level, uint32_t duration_ms)
+ {
+@@ -287,6 +295,9 @@
+     (void)id;
+     return s_fake_pad;
+ }
++#if SDL_VERSION_ATLEAST(2,24,0)
++const char *SDLCALL SDL_GameControllerPath(SDL_GameController *pad) { (void)pad; return NULL; }
++#endif
+ const char *SDLCALL SDL_GameControllerName(SDL_GameController *pad)
+ {
+     (void)pad;
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index 539bd7b50d333237cb33f67559fb5cb73ef03a96..e15ec6ef2290281bd9c5a41f58e63fb0f54cc72c 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -2152,7 +2152,27 @@
+     }
+ }
+ 
+-static void gcm_spu_record_0185(u32 io, u32 size)
++#include "gcm_halt_route_0212.h"
++static gcm_blocked_write_watch s_gcm_blocked_write;
++static atomic_int s_put_priority212 = -1;
++
++/* A mapped PUT must publish its IO record before waking the FIFO. Under
++ * backpressure only the predecessor occupying this slot has to retire.
++ * Leave the suffix to the next normal producer or ordered resync. Never
++ * advance past an unready predecessor or drain an already recycled slot. */
++static inline u64 gcm_put_stop212(u64 ticket, u32 ea, u32 size)
++{
++    gcm_blocked_write_ticket t;
++    if (size == 4u && !(ea & 3u) && ticket >= GCM_PUT_RING_SIZE &&
++        gcm_bww_snapshot(&s_gcm_blocked_write, &t) && t.kind == 2u && t.address == ea &&
++        gcm_fast_0185_enabled(&s_put_priority212, "GCM_PUT_PRIORITY_0212")) {
++        const u64 stop = ticket - GCM_PUT_RING_SIZE + 1u;
++        return s_put_consumed < stop ? stop : s_put_consumed;
++    }
++    return ticket;
++}
++
++static void gcm_spu_record_0185(u32 io, u32 size, u32 ea)
+ {
+     const u64 ticket = atomic_fetch_add_explicit(&s_put_ticket, 1, memory_order_relaxed);
+     struct gcm_put_record* item = &s_put_ring[ticket % GCM_PUT_RING_SIZE];
+@@ -2162,7 +2182,14 @@
+          * already hold the lock while waiting for this ticket, so never block
+          * on the lock between reserving a ticket and publishing its record. */
+         if (!atomic_flag_test_and_set_explicit(&s_spu_blk_guard, memory_order_acquire)) {
+-            gcm_spu_drain_locked(ticket, 0);
++            const u64 stop = gcm_put_stop212(ticket, ea, size);
++            const u64 initial = s_put_consumed;
++            gcm_spu_drain_locked(stop, 0);
++            /* Count a successful priority retirement once, not every
++             * unsuccessful lock acquisition or blocked predecessor. */
++            if (stop != ticket && stop != initial && s_put_consumed == stop &&
++                atomic_load_explicit(&s_priority_trace212, memory_order_relaxed))
++                atomic_fetch_add_explicit(&s_priority_count212, 1, memory_order_relaxed);
+             gcm_spu_blocks_unlock();
+         }
+ #ifdef _WIN32
+@@ -2324,7 +2351,7 @@
+             /* Coalesce with the previous block when an SPU emits one buffer
+              * in several transfers, so a resync sees the complete stream. */
+             if (gcm_fast_0185_enabled(&s_spu_put_fast_0185, "GCM_SPU_PUT_FAST_0185")) {
+-                gcm_spu_record_0185(io, size);
++                gcm_spu_record_0185(io, size, ea);
+             } else {
+                 gcm_spu_blocks_lock();
+                 gcm_spu_record_locked(io, size);
+@@ -2768,7 +2795,6 @@
+ #include "gcm_put_trace_0196.h"
+ #include "gcm_halt_chain_0199.h"
+ #include "../../include/gcm_queue_hint_0210.h"
+-static gcm_blocked_write_watch s_gcm_blocked_write;
+ static uint64_t gcm_query_fifo210(uint32_t address)
+ {
+     gcm_blocked_write_ticket t;
+@@ -2807,6 +2833,11 @@
+         memset(&s_stamp_stats196, 0, sizeof s_stamp_stats196);
+         memset(&s_put_counts196, 0, sizeof s_put_counts196);
+     }
++    const char* route = reason_enabled ? getenv("GCM_HALT_ROUTE_0212") : NULL;
++    s_route_on212 = route && !strcmp(route, "1");
++    memset(&s_route212, 0, sizeof s_route212);
++    atomic_store_explicit(&s_priority_trace212, s_route_on212, memory_order_relaxed);
++    atomic_store_explicit(&s_priority_count212, 0, memory_order_relaxed);
+     s_halt_reason196_enabled = reason_enabled;
+     s_w2_put = sink;
+     w2_track_put = sink != NULL;
+@@ -2874,6 +2905,9 @@
+ static void gcm_halt_phase_read(u32 ea, u32 word)
+ {
+     if (!s_halt_phase.returned) return;
++    if (s_route_on212)
++        gcm_route_read212(&s_route212, s_halt_phase.ea, s_halt_phase.jump, ea, word,
++            atomic_load_explicit(&s_w2_put_generation, memory_order_acquire));
+     if (s_flow_pending202) gcm_flow_read202(ea, word);
+     if (gcm_trace192) {
+         gcm_probe192* p = &s_halt_phase.probe;
+@@ -2960,6 +2994,8 @@
+         }
+         if (s_halt_reason196_enabled) {
+             const gcm_halt_reasons196* r = &s_halt_reason196;
++            if (s_route_on212) gcm_route_log212(&s_route212, (uint64_t)freq.QuadPart,
++                r->count[GCM_HALT_NOTIFY_BEHIND196], r->qpc[GCM_HALT_NOTIFY_BEHIND196]);
+             const gcm_halt_unpaired196 sum = gcm_halt_sum196(r);
+             const uint64_t paired_qpc = s_halt_phase.wait_to_put + s_halt_phase.put_to_return;
+             const gcm_halt_balance196 balance = gcm_halt_balance_for196(r->total,
+@@ -3090,9 +3126,11 @@
+     if (s_halt_reason196_enabled) {
+         const uint64_t notified = atomic_load_explicit(&s_w2_put_generation, memory_order_acquire);
+         const int paired = put && put <= end;
+-        gcm_halt_count196(&s_halt_reason196,
+-            gcm_halt_classify196(paired, locked, generation, last_paired,
+-                reason_generation, s_w2_recheck, notified, put, start, end), start, end);
++        const enum gcm_halt_reason196 reason212 = gcm_halt_classify196(paired, locked,
++            generation, last_paired, reason_generation, s_w2_recheck, notified, put, start, end);
++        gcm_halt_count196(&s_halt_reason196, reason212, start, end);
++        if (s_route_on212) gcm_route_begin212(&s_route212, reason212 == GCM_HALT_NOTIFY_BEHIND196,
++            generation, (uint64_t)start, (uint64_t)end, parked);
+         if (!paired) {
+             s_put_pending196 = gcm_put_begin196(&s_put_memo196, generation, s_w2_recheck, start, end);
+             s_put_pending196.parked = (unsigned)parked;
+@@ -3709,6 +3747,9 @@
+             const u32 address = s_wait_self_jump ? s_wait_ea : 0u;
+             const int paired = gcm_halt_put_phase_wait(id, start.QuadPart, end.QuadPart,
+                                                        parked, skipped_park, address, s_wait_word);
++            if (s_route_on212) gcm_route_end212(&s_route212, s_fifo_getoff, s_wait_progress,
++                !early && !hit && result == WAIT_TIMEOUT,
++                atomic_load_explicit(&s_gcm_blocked_write.generation, memory_order_acquire));
+             if (s_flow_on202)
+                 gcm_flow_wait202(id, start.QuadPart, end.QuadPart, address, s_wait_word, paired,
+                     parked, !early && !hit && result == WAIT_TIMEOUT, armed199 != s_w2_armed);
+diff --git a/libs/video/gcm_halt_route_0212.h b/libs/video/gcm_halt_route_0212.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..37dbf68d90233d1ee1139bfaa30a8659d9204fed
+--- /dev/null
++++ b/libs/video/gcm_halt_route_0212.h
+@@ -0,0 +1,97 @@
++#ifndef GCM_HALT_ROUTE_0212_H
++#define GCM_HALT_ROUTE_0212_H
++
++/* Single FIFO owner. The old timeout, overlap and notify gauges are
++ * marginals. Partition ONLY notify_behind by the first actual walker read.
++ * Never infer a writer identity from adjacent tickets. An uninterrupted
++ * same-target retry is context, not an additional sample of elapsed time. */
++enum {
++    R212_UNREAD, R212_TIMER_SAME, R212_TIMER_CHANGED, R212_EVENT_SAME,
++    R212_EVENT_CHANGED, R212_FAST_SAME, R212_FAST_CHANGED, R212_BINS
++};
++typedef struct {
++    unsigned n[R212_BINS], retry, armed, consumed, retired, late;
++    uint64_t ticks[R212_BINS], retry_ticks, armed_ticks, consumed_ticks, retired_ticks;
++    uint64_t start, end, ticket;
++    uint32_t previous_ea, previous_jump, io, previous_io;
++    int behind, parked, timeout, blocked, continuing, state;
++} gcm_route212;
++static gcm_route212 s_route212;
++static int s_route_on212;
++static atomic_int s_priority_trace212;
++static _Atomic(uint64_t) s_priority_count212;
++
++static inline void gcm_route_begin212(gcm_route212* r, int behind, uint64_t ticket,
++    uint64_t start, uint64_t end, int parked)
++{
++    r->behind = behind;
++    r->ticket = ticket;
++    r->start = start;
++    r->end = end;
++    r->parked = parked;
++    r->timeout = r->continuing = r->state = 0;
++}
++static inline void gcm_route_end212(gcm_route212* r, uint32_t io, int progress,
++    int timeout, uint64_t generation)
++{
++    r->io = io;
++    r->continuing = !progress;
++    r->timeout = timeout;
++    /* The low bit is the watch's arm bit. A consumed publication is not
++     * proof that its producer has yet completed the notification. */
++    r->state = (r->ticket & 1u) && generation == r->ticket ? 1 :
++               (r->ticket & 1u) && generation == r->ticket - 1u ? 2 : 0;
++}
++static inline void gcm_route_read212(gcm_route212* r, uint32_t target, uint32_t jump,
++    uint32_t ea, uint32_t actual, uint64_t notified)
++{
++    const int read = target && target == ea;
++    const int changed = read && actual != jump;
++    if (r->behind) {
++        const unsigned bin = !read ? R212_UNREAD : (unsigned)(r->timeout ? R212_TIMER_SAME :
++            r->parked ? R212_EVENT_SAME : R212_FAST_SAME) + (unsigned)changed;
++        const uint64_t ticks = r->end > r->start ? r->end - r->start : 0;
++        ++r->n[bin];
++        r->ticks[bin] += ticks;
++        if (r->state == 1) { ++r->armed; r->armed_ticks += ticks; }
++        else if (r->state == 2) { ++r->consumed; r->consumed_ticks += ticks; }
++        else { ++r->retired; r->retired_ticks += ticks; }
++        if (notified && notified == r->ticket) ++r->late;
++        if (r->continuing && r->blocked && target && r->previous_ea == target &&
++            r->previous_jump == jump && r->previous_io == r->io) {
++            ++r->retry;
++            r->retry_ticks += ticks;
++        }
++    }
++    r->blocked = read && !changed;
++    r->previous_ea = target;
++    r->previous_jump = jump;
++    r->previous_io = r->io;
++    r->behind = 0;
++}
++static void gcm_route_log212(gcm_route212* r, uint64_t hz, unsigned count, uint64_t ticks)
++{
++    const uint64_t priority = atomic_exchange_explicit(&s_priority_count212, 0, memory_order_relaxed);
++    unsigned n = 0;
++    uint64_t q = 0;
++    for (unsigned i = 0; i < R212_BINS; ++i) { n += r->n[i]; q += r->ticks[i]; }
++#define ROUTE_PAIR212(i) r->n[i], (unsigned long long)r->ticks[i]
++    fprintf(stderr, "[gcm-route212] hz=%llu behind=%u/%llu unread=%u/%llu "
++        "timer_same=%u/%llu timer_changed=%u/%llu event_same=%u/%llu event_changed=%u/%llu "
++        "fast_same=%u/%llu fast_changed=%u/%llu armed=%u/%llu consumed=%u/%llu retired=%u/%llu "
++        "retry=%u/%llu late_notify=%u priority=%llu exact=%d\n",
++        (unsigned long long)hz, count, (unsigned long long)ticks,
++        ROUTE_PAIR212(R212_UNREAD), ROUTE_PAIR212(R212_TIMER_SAME), ROUTE_PAIR212(R212_TIMER_CHANGED),
++        ROUTE_PAIR212(R212_EVENT_SAME), ROUTE_PAIR212(R212_EVENT_CHANGED),
++        ROUTE_PAIR212(R212_FAST_SAME), ROUTE_PAIR212(R212_FAST_CHANGED),
++        r->armed, (unsigned long long)r->armed_ticks, r->consumed, (unsigned long long)r->consumed_ticks,
++        r->retired, (unsigned long long)r->retired_ticks, r->retry, (unsigned long long)r->retry_ticks,
++        r->late, (unsigned long long)priority,
++        n == count && q == ticks && r->armed + r->consumed + r->retired == n &&
++        r->armed_ticks + r->consumed_ticks + r->retired_ticks == q);
++#undef ROUTE_PAIR212
++    const gcm_route212 next = { .previous_ea = r->previous_ea, .previous_jump = r->previous_jump,
++        .previous_io = r->previous_io, .blocked = r->blocked };
++    *r = next;
++}
++#endif
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 9a5c8e6a1bd66c7c0e2df6e00ec2f5aa6b0f3294..a213e95a60b30b2f8cc44d596baaa571986c56b7 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5922,7 +5922,7 @@
+ /* 64 KB spatial generation map (4 GB / 64 KB = 65536 buckets) so frequent
+  * NV308A FP-constant writes into shader VRAM never trigger false same-frame
+  * GetWriteWatch/hash storms on unrelated textures or render surfaces. */
+-static _Atomic u64 g_ld_2d_sub_gen[65536];
++#include "rsx_pull_map_0212.h"
+ #include "rsx_pull_producer_0210.h"
+ static int ld_2d_written_since(const u8* p, u32 bytes, u32 since_gen)
+ {
+@@ -5932,8 +5932,9 @@
+     const u32 s0 = (u32)(rel >> 16);
+     u32 s1 = (u32)((rel + (u64)bytes - 1u) >> 16);
+     if (s1 >= 65536u) s1 = 65535u;
++    const int mode = ld_pull_map_select212();
+     for (u32 sb = s0; sb <= s1; sb++)
+-        if ((int32_t)((u32)g_ld_2d_sub_gen[sb] - since_gen) > 0) return 1;
++        if ((int32_t)(ld_pull_map_gen212(sb, mode) - since_gen) > 0) return 1;
+     return 0;
+ }
+ /* This thread wrote guest bytes [ea, ea+bytes) itself in the middle of a FIFO pass. */
+@@ -5999,18 +6000,22 @@
+ {
+     ld_ww_own_note(ea, bytes);
+     if (!bytes) return;
++    const int mode = ld_pull_map_select212();
+     const u32 gen = atomic_fetch_add_explicit(&g_ld_2d_write_gen, 1u, memory_order_acq_rel) + 1u;
+     {
+         const u32 s0 = ea >> 16;
+         const u64 last = (u64)ea + bytes - 1u;
+-        const int precise = ld_pull_producer_precise210(bytes, gen, last);
+         u32 s1 = (u32)(last >> 16);
+         if (s1 >= 65536u) s1 = 65535u;
+-        for (u32 sb = s0; sb <= s1; ++sb) {
+-            const u64 stamp = ld_pull_producer_stamp210(gen, sb, ea, (u32)last, precise);
+-            u64 was = atomic_load_explicit(&g_ld_2d_sub_gen[sb], memory_order_relaxed);
+-            while ((int32_t)(gen - (u32)was) > 0 && !atomic_compare_exchange_weak_explicit(
+-                &g_ld_2d_sub_gen[sb], &was, stamp, memory_order_release, memory_order_relaxed)) {}
++        if (mode == LD_PULL_COMPACT212) ld_pull_map_publish212(s0, s1, gen);
++        else {
++            const int precise = ld_pull_producer_precise210(mode, bytes, gen, last);
++            for (u32 sb = s0; sb <= s1; ++sb) {
++                const u64 stamp = ld_pull_producer_stamp210(gen, sb, ea, (u32)last, precise);
++                u64 was = atomic_load_explicit(&g_ld_2d_sub_gen[sb], memory_order_relaxed);
++                while ((int32_t)(gen - (u32)was) > 0 && !atomic_compare_exchange_weak_explicit(
++                    &g_ld_2d_sub_gen[sb], &was, stamp, memory_order_release, memory_order_relaxed)) {}
++            }
+         }
+     }
+     ld_note_pages85(ea, bytes);
+@@ -6072,15 +6077,19 @@
+         const u32 k = atomic_load_explicit(&g_ww_own_n, memory_order_relaxed);
+         atomic_store_explicit(&g_ww_own_n, k + 1u, memory_order_relaxed);
+         ld_ww_own_at85(k & 31u, ea, bytes);
++        const int mode = ld_pull_map_select212();
+         const u32 gen = atomic_load_explicit(&g_ld_2d_write_gen, memory_order_relaxed) + 1u;
+         atomic_store_explicit(&g_ld_2d_write_gen, gen, memory_order_release);
+         const u64 last = (u64)ea + bytes - 1u;
+-        const int precise = ld_pull_producer_precise210(bytes, gen, last);
+         const u64 last_bucket = last >> 16;
+         const u32 hi = last_bucket > 65535u ? 65535u : (u32)last_bucket;
+-        for (u32 sb = ea >> 16; sb <= hi; ++sb)
+-            atomic_store_explicit(&g_ld_2d_sub_gen[sb],
+-                ld_pull_producer_stamp210(gen, sb, ea, (u32)last, precise), memory_order_release);
++        if (mode == LD_PULL_COMPACT212) ld_pull_map_store212(ea >> 16, hi, gen);
++        else {
++            const int precise = ld_pull_producer_precise210(mode, bytes, gen, last);
++            for (u32 sb = ea >> 16; sb <= hi; ++sb)
++                atomic_store_explicit(&g_ld_2d_sub_gen[sb],
++                    ld_pull_producer_stamp210(gen, sb, ea, (u32)last, precise), memory_order_release);
++        }
+         ld_note_pages85(ea, bytes);
+         atomic_store_explicit(&g_ld_2d_done, gen, memory_order_release);
+         atomic_store_explicit(&g_note_active85, 0u, memory_order_release);
+@@ -16311,7 +16320,8 @@
+     const u32 ep = __atomic_load_n(&g_gcm_ww_epoch, __ATOMIC_ACQUIRE) + 1u;
+     if (!ep || g_ww_physical[ea >> 18] != ep) return 0;
+     const u32 sb = (u32)(ea >> 16);
+-    const ld_fp_watch now = {ep, cellGcm_iomap_generation(), g_ld_reset_sub[sb], (u32)g_ld_2d_sub_gen[sb]};
++    const ld_fp_watch now = {ep, cellGcm_iomap_generation(), g_ld_reset_sub[sb],
++        ld_pull_map_gen212(sb, ld_pull_map_select212())};
+     if (memcmp(&g_fp_watch[i], &now, sizeof now)) { g_fp_watch[i] = now; return 0; }
+     return ld_program_equal(ld_image_data(m), p, m->size);
+ }
+@@ -23684,7 +23694,15 @@
+     return 1;
+ }
+ 
+-static void sink_begin(void* u, const rsx_dispatch* r, u32 prim) { (void)u; (void)r; (void)prim; dc_reset(); g_ld_imm.n = 0; }
++static void sink_begin(void* u, const rsx_dispatch* r, u32 prim)
++{
++    (void)u; (void)r; (void)prim;
++    /* One ingress for scalar, run and burst draws. State-only methods do
++     * not read the clock. Activity is dormant outside DXC idle prepare. */
++    ld_sp_activity212();
++    dc_reset();
++    g_ld_imm.n = 0;
++}
+ static void sink_draw_arrays(void* u, const rsx_dispatch* r, u32 first, u32 count)
+ {
+     (void)u; (void)r; g_ld_stats.packets_seen++;
+@@ -29704,6 +29722,7 @@
+         }
+         return;
+     }
++    ld_sp_activity212();
+     if (composite && !ld_movie_overlay_ensure()) {
+         ReleaseSRWLockExclusive(&g_ld_access_lock);
+         InterlockedExchange(&g_ld_host_waiting, 0);
+@@ -30131,6 +30150,7 @@
+ void rsx_live_draw_present(u32 buffer_id)
+ {
+     if (!g.ready) return;
++    ld_sp_activity212();
+     ld_sync_req_service();
+     ld_rec_update();   /* [GT6 0183] the recording thread on or off, as the switch says (at a frame's start) */
+ 
+diff --git a/libs/video/rsx_pso_warmup.h b/libs/video/rsx_pso_warmup.h
+index 2ae4e4b09e534ca13db27187846783a645c5f635..c714391834a5513e5e447f27bf75466b659c260c 100644
+--- a/libs/video/rsx_pso_warmup.h
++++ b/libs/video/rsx_pso_warmup.h
+@@ -54,6 +54,8 @@
+ #endif
+ #define LD_PW_MAGIC 0x31575047u /* GPW1 */
+ #define LD_PW_MAX_SHADER (4u * 1024u * 1024u)
++#define LD_PW_NORMAL_WORKERS 8u
++#define LD_PW_MAX_WORKERS_0212 12u
+ #ifndef LD_PW_MAX_RETAINED
+ #define LD_PW_MAX_RETAINED (1024ull * 1024u * 1024u)   /* [GT6 0112] (256 MiB held 16,384 recipes' shaders at 210 MiB) */
+ #endif
+@@ -114,8 +116,9 @@
+     struct ld_pw_job* next;
+     ld_pw_entry* entry; /* non-NULL: load/build. NULL: write record, or (hot_write) write the hot-key file. */
+     ld_pw_record* record;
+-    int urgent; /* [GT6 0266] a recipe a draw is waiting for (put at the head); never held back */
+-    int hot_write; /* [GT6 0269, Phase 6A-2] entry == NULL and record == NULL: write hot_keys_v1.bin */
++    unsigned char urgent; /* [GT6 0266] a recipe a draw is waiting for (put at the head); never held back */
++    unsigned char hot_write; /* [GT6 0269, Phase 6A-2] entry == NULL and record == NULL: write hot_keys_v1.bin */
++    unsigned char startup_catalog;
+ } ld_pw_job;
+ 
+ static struct {
+@@ -125,7 +128,8 @@
+     ID3D12PipelineLibrary* library;
+     ID3D12RootSignature* roots[2];
+     char dir[MAX_PATH];
+-    HANDLE threads[8];
++    HANDLE threads[LD_PW_MAX_WORKERS_0212];
++    unsigned regular_workers, extra_workers;
+     unsigned thread_count, entry_count, new_records;
+     ld_pw_entry entries[LD_PW_LIMIT];
+     ld_pw_blob* blobs[LD_PW_HASH];
+@@ -148,6 +152,22 @@
+     uint64_t runtime_submitted, runtime_full, record_quota_full;
+ } g_ld_pw;
+ 
++static unsigned ld_pw_worker_count212(unsigned logical, unsigned allowed, const char* setting,
++    int expand, int low_io, unsigned* regular)
++{
++    unsigned base = logical / 4u;
++    if (base < 2u) base = 2u;
++    if (base > LD_PW_NORMAL_WORKERS) base = LD_PW_NORMAL_WORKERS;
++    char* end = NULL;
++    const long requested = setting ? strtol(setting, &end, 10) : 0;
++    if (requested >= 1 && requested <= (long)LD_PW_NORMAL_WORKERS) base = (unsigned)requested;
++    *regular = base;
++    if (expand && !low_io && allowed >= 16u && end && !*end &&
++        requested > (long)LD_PW_NORMAL_WORKERS && requested <= (long)LD_PW_MAX_WORKERS_0212)
++        return (unsigned)requested;
++    return base;
++}
++
+ /* [GT6 0266] GT6_LOWCORE_PRIO=1 (default off; in-run A/B: GT6_AB=lowprio; busy threshold GT6_LOWCORE_BUSY=<50..100>, default 80).
+  * Measured on a 4-core / 8-thread PC: the two warm-up workers take about 20 % of one core through a whole race, while the
+  * process as a whole uses 87 % of its 8 logical processors and cannot hold 60 fps. With the switch on, a BACKGROUND recipe
+@@ -181,20 +201,22 @@
+ /* The share (0..100) of its allowed logical processors this process used since the previous measurement (a quarter second
+  * or more ago; the performance counter, not the 16 ms tick, so the share is not off by several per cent). Called only with
+  * g_ld_pw.lock held, so there is one caller at a time and the static state needs no lock of its own. */
+-static int ld_pw_cpu_percent(void)
++static int ld_pw_cpu_percent(int require_sample)
+ {
+     static LONGLONG last_qpc, qpf;
+     static ULONGLONG last_cpu;
+-    static int have;
++    static int have, measured;
+     FILETIME creation, exit_time, kernel, user;
+     LARGE_INTEGER now;
+     if (!qpf) { LARGE_INTEGER f; qpf = (QueryPerformanceFrequency(&f) && f.QuadPart > 0) ? f.QuadPart : 1; }
+-    QueryPerformanceCounter(&now);
+-    if (have && (now.QuadPart - last_qpc) * 4 < qpf) return g_ld_pw_lp_last_cpu;
+-    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user)) return g_ld_pw_lp_last_cpu;
++    if (!QueryPerformanceCounter(&now)) return require_sample ? 100 : g_ld_pw_lp_last_cpu;
++    if (have && (now.QuadPart - last_qpc) * 4 < qpf)
++        return require_sample && !measured ? 100 : g_ld_pw_lp_last_cpu;
++    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit_time, &kernel, &user))
++        return require_sample ? 100 : g_ld_pw_lp_last_cpu;
+     const ULONGLONG cpu = (((ULONGLONG)kernel.dwHighDateTime << 32) | kernel.dwLowDateTime) +
+                           (((ULONGLONG)user.dwHighDateTime << 32) | user.dwLowDateTime); /* 100 ns units */
+-    if (!have) { have = 1; last_qpc = now.QuadPart; last_cpu = cpu; g_ld_pw_lp_last_cpu = 0; return 0; }
++    if (!have) { have = 1; last_qpc = now.QuadPart; last_cpu = cpu; g_ld_pw_lp_last_cpu = 0; return require_sample ? 100 : 0; }
+     DWORD_PTR pmask = 0, smask = 0;
+     unsigned procs = 0;
+     if (GetProcessAffinityMask(GetCurrentProcess(), &pmask, &smask))
+@@ -205,7 +227,7 @@
+     const double used_s = (double)(cpu >= last_cpu ? cpu - last_cpu : 0) / 1e7;
+     int pct = (int)(used_s * 100.0 / (wall_s * (double)procs) + 0.5);
+     if (pct > 100) pct = 100;
+-    last_qpc = now.QuadPart; last_cpu = cpu; g_ld_pw_lp_last_cpu = pct;
++    last_qpc = now.QuadPart; last_cpu = cpu; g_ld_pw_lp_last_cpu = pct; measured = 1;
+     return pct;
+ }
+ 
+@@ -1352,9 +1374,19 @@
+     free(r);
+ }
+ 
++/* Caller holds the queue lock. Extra workers consume only on-disk startup
++ * recipes and observe the same movie, I/O and CPU pressure as normal work. */
++static int ld_pw_extra_admit212(const ld_pw_job* job)
++{
++    return job->startup_catalog && !job->urgent && !ld_pw_low_io_on() &&
++        !InterlockedCompareExchange(&g_ld_prepare_paused, 0, 0) &&
++        ld_pw_cpu_percent(1) < g_ld_pw_busy_percent;
++}
++
+ static DWORD WINAPI ld_pw_worker(LPVOID param)
+ {
+     const unsigned index = (unsigned)(uintptr_t)param;
++    const int extra = index >= g_ld_pw.regular_workers;
+     ULONGLONG last_trickle = 0; /* worker 0 only: when it last took a background recipe while the process was busy */
+     ULONGLONG last_note = 0;    /* worker 0 only: when it last wrote the [pso-lowprio] line */
+     t_ld_pw_worker = 1;         /* [GT6 0269, Phase 6A-2] tells a worker's wait for the library lock from the drawing thread's */
+@@ -1365,9 +1397,21 @@
+         int idle = 0;     /* [GT6 0266] a background recipe taken with the switch on while the process is not busy */
+         int switched = 0; /* [GT6 0266] the taken job is a background recipe and the switch was on */
+         for (;;) {
+-            if (g_ld_pw.stop) { job = g_ld_pw.head; break; }
+-            if (!g_ld_pw.head) { SleepConditionVariableSRW(&g_ld_pw.wake, &g_ld_pw.lock, INFINITE, 0); continue; }
++            if (g_ld_pw.stop) { if (!extra) job = g_ld_pw.head; break; }
++            if (!g_ld_pw.head) {
++                if (extra && InterlockedCompareExchange(&g_ld_pw.discovered, 0, 0)) break;
++                SleepConditionVariableSRW(&g_ld_pw.wake, &g_ld_pw.lock, INFINITE, 0);
++                continue;
++            }
+             ld_pw_job* h = g_ld_pw.head;
++            if (extra) {
++                /* Extra threads take only catalog work below the CPU-pressure
++                 * threshold. Below-normal priority remains safe for a draw
++                 * that later needs the same recipe. */
++                if (ld_pw_extra_admit212(h)) { job = h; break; }
++                SleepConditionVariableSRW(&g_ld_pw.wake, &g_ld_pw.lock, LD_PW_HOLD_MS, 0);
++                continue;
++            }
+             if (ld_pw_low_io_on() && h->entry && !h->urgent && !h->entry->pending) {
+                 const unsigned max_io_workers = h->entry->packed ? 2u : 1u;
+                 if (index >= max_io_workers) {
+@@ -1377,7 +1421,7 @@
+             }
+             if (!(h->entry && !h->urgent) || !ld_pw_lowprio()) { job = h; break; }
+             switched = 1;
+-            if (ld_pw_cpu_percent() < g_ld_pw_busy_percent) { job = h; idle = 1; break; }
++            if (ld_pw_cpu_percent(0) < g_ld_pw_busy_percent) { job = h; idle = 1; break; }
+             if (index == 0) {
+                 const ULONGLONG now = GetTickCount64();
+                 if (now - last_trickle >= LD_PW_HOLD_MS) {
+@@ -1424,11 +1468,11 @@
+ /* g_ld_pw_front (renderer owner only): the next recipes go to the head of the queue. A draw that is being
+  * skipped until its pipeline exists must not wait behind the thousands of start-up recipes. */
+ static int g_ld_pw_front;
+-static int ld_pw_enqueue(ld_pw_entry* entry, ld_pw_record* record)
++static int ld_pw_enqueue(ld_pw_entry* entry, ld_pw_record* record, int startup_catalog)
+ {
+     ld_pw_job* job = (ld_pw_job*)calloc(1, sizeof(*job));
+     if (!job) return 0;
+-    job->entry = entry; job->record = record;
++    job->entry = entry; job->record = record; job->startup_catalog = startup_catalog != 0;
+     AcquireSRWLockExclusive(&g_ld_pw.lock);
+     const int was_empty = g_ld_pw.head == NULL;
+     const int low_io = ld_pw_low_io_on();
+@@ -1446,7 +1490,9 @@
+         if (g_ld_pw.tail) g_ld_pw.tail->next = job; else g_ld_pw.head = job;
+         g_ld_pw.tail = job;
+     }
+-    if (head_insert || (low_io && was_empty)) WakeAllConditionVariable(&g_ld_pw.wake);
++    /* A wake for an empty queue must reach a regular worker even if an extra
++     * worker wakes first and cannot take a runtime job. */
++    if (head_insert || ((low_io || g_ld_pw.extra_workers) && was_empty)) WakeAllConditionVariable(&g_ld_pw.wake);
+     else WakeConditionVariable(&g_ld_pw.wake);
+     ReleaseSRWLockExclusive(&g_ld_pw.lock);
+     return 1;
+@@ -2111,7 +2157,7 @@
+         g_ld_pw.index[slot] = (++g_ld_pw.entry_count);
+         /* [GT6 0271, Phase 6B-0] counted as a start-up recipe BEFORE it can be taken by a worker */
+         e->startup = 1; InterlockedIncrement(&g_ld_pw_startup_left);
+-        if (!ld_pw_enqueue(e, NULL)) {
++        if (!ld_pw_enqueue(e, NULL, 1)) {
+             InterlockedExchange(&e->state, 3);
+             InterlockedIncrement(&g_ld_pw.rejected); InterlockedIncrement(&g_ld_pw.rejected_budget);
+             InterlockedIncrement(&g_ld_pw.completed);
+@@ -2205,11 +2251,17 @@
+     /* [GT6 0112] a quarter of the processor's threads (2 .. 8): the catalog is built while the game boots and sits in
+      * its menus, and three times the recipes are not to take three times as long */
+     SYSTEM_INFO si; GetSystemInfo(&si);
+-    unsigned count = si.dwNumberOfProcessors / 4u;
+-    if (count < 2u) count = 2u;
+-    if (count > 8u) count = 8u;
+     setting = getenv("LD_PSO_PREWARM_THREADS");
+-    if (setting) { const int n = atoi(setting); if (n >= 1 && n <= 8) count = (unsigned)n; }
++    const char* extra = getenv("LD_PSO_PREWARM_EXTRA_0212");
++    const int expand = extra && !strcmp(extra, "1");
++    unsigned allowed = 0;
++    if (expand) {
++        DWORD_PTR process_mask = 0, system_mask = 0;
++        if (GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask))
++            for (; process_mask; process_mask &= process_mask - 1u) ++allowed;
++    }
++    const unsigned count = ld_pw_worker_count212(si.dwNumberOfProcessors, allowed, setting,
++        expand, expand && ld_pw_low_io_on(), &g_ld_pw.regular_workers);
+     /* [GT6 0266] the switch and its counters, set before any worker exists */
+     { const char* lp = getenv("GT6_LOWCORE_PRIO");
+       g_ld_pw_lowprio_env = (lp && lp[0] == '1') ? 1 : 0;
+@@ -2218,8 +2270,12 @@
+       if (lp) { const int b = atoi(lp); if (b >= 50 && b <= 100) g_ld_pw_busy_percent = b; }
+       g_ld_pw_lp_idle_builds = g_ld_pw_lp_stood_back = g_ld_pw_lp_trickle = 0; g_ld_pw_lp_last_cpu = 0; }
+     for (unsigned i = 0; i < count; ++i) {
++        if (i == g_ld_pw.regular_workers && !g_ld_pw.thread_count) break;
+         HANDLE t = CreateThread(NULL, 0, ld_pw_worker, (LPVOID)(uintptr_t)i, 0, NULL);
+-        if (t) g_ld_pw.threads[g_ld_pw.thread_count++] = t;
++        if (t) {
++            g_ld_pw.threads[g_ld_pw.thread_count++] = t;
++            if (i >= g_ld_pw.regular_workers) ++g_ld_pw.extra_workers;
++        }
+     }
+     if (!g_ld_pw.thread_count) return;
+     /* Own all COM objects used by asynchronous jobs until every worker joins. */
+@@ -2250,7 +2306,7 @@
+             unsigned slot = (unsigned)(key ^ (key >> 32)) & (LD_PW_HASH - 1u);
+             while (g_ld_pw.index[slot]) slot = (slot + 1u) & (LD_PW_HASH - 1u);
+             g_ld_pw.index[slot] = (++g_ld_pw.entry_count);
+-            if (!ld_pw_enqueue(e, NULL)) {
++            if (!ld_pw_enqueue(e, NULL, 1)) {
+                 InterlockedExchange(&e->state, 3);
+                 InterlockedIncrement(&g_ld_pw.rejected); InterlockedIncrement(&g_ld_pw.rejected_budget);
+                 InterlockedIncrement(&g_ld_pw.completed);
+@@ -2263,11 +2319,17 @@
+             (unsigned)LD_PW_LIMIT, (unsigned)LD_PW_RUNTIME_RESERVE);
+     if (ld_pw_disk_cache_on())
+         fprintf(stderr, " pack=%u loose_only=%u hot=%u", g_ld_pw.pack_count, g_ld_pw.loose_only, g_ld_pw.hot_ordered);
++    if (g_ld_pw.extra_workers) fprintf(stderr, " startup_extra=%u", g_ld_pw.extra_workers);
+     fputc('\n', stderr);
+     if (g_ld_pw_lowprio_env || ld_pw_lowprio_ab())
+         fprintf(stderr, "[pso-lowprio] switch env=%d ab_mask=%d busy_percent=%d hold_ms=%u\n",
+                 g_ld_pw_lowprio_env, ld_pw_lowprio_ab(), g_ld_pw_busy_percent, (unsigned)LD_PW_HOLD_MS);
+     InterlockedExchange(&g_ld_pw.discovered, 1); ld_pw_progress();
++    if (g_ld_pw.extra_workers) {
++        AcquireSRWLockExclusive(&g_ld_pw.lock);
++        WakeAllConditionVariable(&g_ld_pw.wake);
++        ReleaseSRWLockExclusive(&g_ld_pw.lock);
++    }
+ }
+ 
+ /* What the last ld_pw_take_ex found for its descriptor: -1 no recipe, 0 queued, 1 being prepared, 2 ready,
+@@ -2366,7 +2428,7 @@
+         memcpy(b, pd->VS.pShaderBytecode, pd->VS.BytecodeLength); b += pd->VS.BytecodeLength;
+         memcpy(b, pd->PS.pShaderBytecode, pd->PS.BytecodeLength); b += pd->PS.BytecodeLength;
+         if (pd->GS.BytecodeLength) memcpy(b, pd->GS.pShaderBytecode, pd->GS.BytecodeLength);
+-        if (ld_pw_enqueue(NULL, r)) {
++        if (ld_pw_enqueue(NULL, r, 0)) {
+             g_ld_pw.recorded[slot] = key;
+             g_ld_pw.new_records++;
+             if (protect) {
+@@ -2412,7 +2474,7 @@
+       if (known) {
+           /* Known but still queued (a start-up recipe not reached yet): a second job at the head. ld_pw_prepare
+            * takes an entry once (state 0 -> 1), so whichever job comes second does nothing. */
+-          if (g_ld_pw_front && InterlockedCompareExchange(&known->state, 0, 0) == 0) ld_pw_enqueue(known, NULL);
++          if (g_ld_pw_front && InterlockedCompareExchange(&known->state, 0, 0) == 0) ld_pw_enqueue(known, NULL, 0);
+           return 1;
+       } }
+     if (g_ld_pw.entry_count >= LD_PW_LIMIT) { g_ld_pw.runtime_full++; return 0; }
+@@ -2440,7 +2502,7 @@
+     unsigned slot=(unsigned)(key^(key>>32)) & (LD_PW_HASH-1u);
+     while (g_ld_pw.index[slot]) slot=(slot+1u)&(LD_PW_HASH-1u);
+     g_ld_pw.index[slot]=(++g_ld_pw.entry_count);
+-    if (!ld_pw_enqueue(e, NULL)) {
++    if (!ld_pw_enqueue(e, NULL, 0)) {
+         e->pending=NULL; free(r); InterlockedExchange(&e->state,3);
+         AcquireSRWLockExclusive(&g_ld_pw.lock); g_ld_pw.queued_bytes -= n; ReleaseSRWLockExclusive(&g_ld_pw.lock);
+         InterlockedIncrement(&g_ld_pw.rejected); InterlockedIncrement(&g_ld_pw.rejected_budget);
+diff --git a/libs/video/rsx_pull_index_0209.h b/libs/video/rsx_pull_index_0209.h
+index eaebbfdcb2fa67acf89d5a9613855a74031a8762..8436113b994c5c1893426dd3912cf127311bd9d0 100644
+--- a/libs/video/rsx_pull_index_0209.h
++++ b/libs/video/rsx_pull_index_0209.h
+@@ -51,6 +51,18 @@
+         s->narrow==narrow && count<=s->count && s->end<=g.ib_used &&
+         (u64)s->offset+ld_ib_reserve195(count,(int)narrow)<=s->end;
+ }
++/* A canonical draw needs one source vertex per element. For a different
++ * span only the opt-in exact matcher can reuse an IB. Keep the original
++ * accounting when detailed capture is enabled. No raw pointer is read. */
++static _Thread_local int g_ld_index_guard212 = -1;
++static inline int ld_index_guard212(void)
++{
++    if (g_ld_index_guard212 < 0) {
++        const char* value = getenv("LD_INDEX_GUARD_0212");
++        g_ld_index_guard212 = !value || strcmp(value, "0");
++    }
++    return g_ld_index_guard212;
++}
+ static void ld_index_plan209(ld_index_draw209* d,const ld_vs_draw* vs,u32 prim,
+                              const u32* raw,int narrow,u64 vb_advance)
+ {
+@@ -61,6 +73,8 @@
+     if (!ld_index_on209() || !g.ib || !n || n>(1u<<24) || total<3u ||
+         total>(1u<<24) || g.ib_used>g_ld_ib_bytes || g.vb_used>g_ld_vb_bytes ||
+         vb_advance>g_ld_vb_bytes-g.vb_used) return;
++    if (raw && vs->span != total && ld_index_guard212() &&
++        !ld_index_match_on209() && !ld_detail_on192()) return;
+     u32 src_count=total,kind;
+     switch (prim) {
+     case PRIM_TRIANGLES:
+diff --git a/libs/video/rsx_pull_map_0212.h b/libs/video/rsx_pull_map_0212.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..7e18c6f7e38dac97120c97b258efbde44d1b0aab
+--- /dev/null
++++ b/libs/video/rsx_pull_map_0212.h
+@@ -0,0 +1,66 @@
++#ifndef PS3RECOMP_RSX_PULL_MAP_0212_H
++#define PS3RECOMP_RSX_PULL_MAP_0212_H
++
++enum {
++    LD_PULL_PACKED_OFF212 = -1,
++    LD_PULL_COMPACT212 = -2,
++    LD_PULL_PACKED_PENDING212 = -3,
++    LD_PULL_PACKED_ON212 = 1
++};
++
++/* Once selected, the layout is fixed for the process. Only the packed
++ * layout can transition between pending, active and disabled. The two
++ * views share zero-initialized storage and are never used together. */
++_Alignas(64) static union {
++    _Atomic u64 packed[65536];
++    _Atomic u32 compact[65536];
++} g_ld_producer_map212;
++#define g_ld_2d_sub_gen (g_ld_producer_map212.packed)
++
++static _Atomic int g_ld_pull_producer210;
++
++static __declspec(noinline) int ld_pull_map_start212(void)
++{
++    const char* precise = getenv("LD_PULL_PRODUCER_0210");
++    int selected = LD_PULL_PACKED_OFF212;
++    if (precise && !strcmp(precise, "1")) selected = LD_PULL_PACKED_PENDING212;
++    else {
++        const char* compact = getenv("LD_PULL_PRODUCER_MAP_0212");
++        if (!compact || strcmp(compact, "0")) selected = LD_PULL_COMPACT212;
++    }
++    int mode = 0;
++    if (atomic_compare_exchange_strong_explicit(&g_ld_pull_producer210, &mode, selected,
++            memory_order_relaxed, memory_order_relaxed)) return selected;
++    return mode;
++}
++
++static inline int ld_pull_map_select212(void)
++{
++    const int mode = atomic_load_explicit(&g_ld_pull_producer210, memory_order_relaxed);
++    return mode ? mode : ld_pull_map_start212();
++}
++
++static inline u32 ld_pull_map_gen212(u32 bucket, int mode)
++{
++    if (mode == LD_PULL_COMPACT212)
++        return atomic_load_explicit(g_ld_producer_map212.compact + bucket, memory_order_seq_cst);
++    return (u32)atomic_load_explicit(g_ld_2d_sub_gen + bucket, memory_order_seq_cst);
++}
++
++static inline void ld_pull_map_store212(u32 first, u32 last, u32 gen)
++{
++    for (u32 bucket = first; bucket <= last; ++bucket)
++        atomic_store_explicit(g_ld_producer_map212.compact + bucket, gen, memory_order_release);
++}
++
++static inline void ld_pull_map_publish212(u32 first, u32 last, u32 gen)
++{
++    for (u32 bucket = first; bucket <= last; ++bucket) {
++        _Atomic u32* slot = g_ld_producer_map212.compact + bucket;
++        u32 was = atomic_load_explicit(slot, memory_order_relaxed);
++        while ((int32_t)(gen - was) > 0 && !atomic_compare_exchange_weak_explicit(
++                slot, &was, gen, memory_order_release, memory_order_relaxed)) {}
++    }
++}
++
++#endif
+diff --git a/libs/video/rsx_pull_producer_0210.h b/libs/video/rsx_pull_producer_0210.h
+index 46430f7b7948ccba51f50c519393fe857f71fae3..466563c0b55b9241846803ab7c5fbe0a0fa39cb2 100644
+--- a/libs/video/rsx_pull_producer_0210.h
++++ b/libs/video/rsx_pull_producer_0210.h
+@@ -4,34 +4,27 @@
+ /* Each 64 KiB bucket publishes its original generation and an optional
+  * interval together. Only a positive overlap is useful. An overwritten,
+  * missing or late publication does not certify any byte as unchanged. */
+-static _Atomic int g_ld_pull_producer210;
+-
+ static inline int ld_pull_producer_on210(void)
+ {
+-    int mode = atomic_load_explicit(&g_ld_pull_producer210, memory_order_relaxed);
+-    if (!mode) {
+-        const char* setting = getenv("LD_PULL_PRODUCER_0210");
+-        /* A narrow upload is not necessarily a CPU win. The 0209 stream
+-         * switch alone keeps the original admission policy. */
+-        const int startup = setting && !strcmp(setting, "1") ? 1 : -1;
+-        if (atomic_compare_exchange_strong_explicit(&g_ld_pull_producer210, &mode, startup,
++    int mode = ld_pull_map_select212();
++    if (mode == LD_PULL_PACKED_PENDING212) {
++        if (atomic_compare_exchange_strong_explicit(&g_ld_pull_producer210, &mode, LD_PULL_PACKED_ON212,
+                 memory_order_relaxed, memory_order_relaxed))
+-            mode = startup;
++            mode = LD_PULL_PACKED_ON212;
+     }
+-    return mode > 0;
++    return mode == LD_PULL_PACKED_ON212;
+ }
+ 
+-static inline int ld_pull_producer_precise210(u32 bytes, u32 gen, u64 last)
++static inline int ld_pull_producer_precise210(int mode, u32 bytes, u32 gen, u64 last)
+ {
+-    /* Activate the writer only after the first eligible pull consumer. */
+-    if (atomic_load_explicit(&g_ld_pull_producer210, memory_order_relaxed) <= 0) return 0;
+     if (!gen) {
+         /* Stop accepting fine tags after the 32-bit producer generation
+-         * wraps. An old tag must not alias a new write in this process. */
+-        atomic_store_explicit(&g_ld_pull_producer210, -1, memory_order_release);
++         * wraps, even when the first eligible pull has not run yet. */
++        atomic_store_explicit(&g_ld_pull_producer210, LD_PULL_PACKED_OFF212, memory_order_release);
+         return 0;
+     }
+-    return bytes <= 65536u && last <= UINT32_MAX;
++    /* Activate the writer only after the first eligible pull consumer. */
++    return mode == LD_PULL_PACKED_ON212 && bytes <= 65536u && last <= UINT32_MAX;
+ }
+ 
+ static inline u64 ld_pull_producer_stamp210(u32 gen, u32 bucket, u32 ea, u32 last, int precise)
+@@ -52,6 +45,7 @@
+     u32 since, u32 now, u32* offset)
+ {
+     const u32 age = now - since;
++    if (atomic_load_explicit(&g_ld_pull_producer210, memory_order_acquire) != LD_PULL_PACKED_ON212) return 0;
+     if (now <= since || age > INT32_MAX || !vm_base || !r->bytes || r->bytes > 262144u) return 0;
+     const uintptr_t base = (uintptr_t)vm_base, address = (uintptr_t)r->source;
+     if (address < base || (u64)(address - base) > 0x100000000ull - r->bytes) return 0;
+diff --git a/libs/video/rsx_shader_prepare.h b/libs/video/rsx_shader_prepare.h
+index 9a43ec6982ab096012b06c2878ba38f4caffce51..797e3a7f03943e2040b15fcd97c2a142a687971f 100644
+--- a/libs/video/rsx_shader_prepare.h
++++ b/libs/video/rsx_shader_prepare.h
+@@ -19,6 +19,7 @@
+ #define LD_SP_MAX_BLOB (4u * 1024u * 1024u)
+ #define LD_SP_MAX_SOURCE_MEMORY (32u * 1024u * 1024u)
+ #define LD_SP_MAX_BLOB_MEMORY (128u * 1024u * 1024u)
++#define LD_SP_IDLE_MS_0212 2000u
+ 
+ typedef struct ld_sp_header {
+     uint32_t magic, version, stage, source_length, blob_length, reserved;
+@@ -45,7 +46,7 @@
+     ld_sp_entry entries[LD_SP_LIMIT];
+ } ld_sp_manifest;
+ static struct {
+-    int active;
++    int active, idle212;
+     volatile LONG stop, next;
+     /* Discovery owns its manifest exclusively until one release publication.
+      * After publication count/source/index are immutable; only entry states
+@@ -69,6 +70,55 @@
+  * Yield outside prepare admission and bound each delay even on a track
+  * with a continuous stream of new materials. */
+ static volatile LONG g_ld_sp_pressure;
++static volatile LONG g_ld_sp_activity_enabled212;
++static volatile ULONGLONG g_ld_sp_last_activity212;
++
++/* Owner and host-present callbacks publish renderer activity. A delayed caller
++ * must not move the quiet-window origin backwards. No worker wake is needed:
++ * a new timestamp only moves the current admission deadline later. */
++static inline void ld_sp_activity212(void)
++{
++    if (!__atomic_load_n(&g_ld_sp_activity_enabled212, __ATOMIC_RELAXED)) return;
++    const ULONGLONG now = GetTickCount64();
++    ULONGLONG old = __atomic_load_n(&g_ld_sp_last_activity212, __ATOMIC_RELAXED);
++    while (old < now && !__atomic_compare_exchange_n(&g_ld_sp_last_activity212,
++               &old, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
++}
++
++static int ld_sp_quiet212(void)
++{
++    const ULONGLONG last = __atomic_load_n(&g_ld_sp_last_activity212, __ATOMIC_RELAXED);
++    return GetTickCount64() >= last + LD_SP_IDLE_MS_0212 &&
++        !__atomic_load_n(&g_ld_sp_pressure, __ATOMIC_RELAXED) &&
++        !InterlockedCompareExchange(&g_ld_prepare_paused, 0, 0) &&
++        !InterlockedCompareExchange(&g_ld_sp.stop, 0, 0);
++}
++
++static int ld_sp_enter212(ULONGLONG earliest)
++{
++    const LONG running = 0;
++    while (!InterlockedCompareExchange(&g_ld_sp.stop, 0, 0)) {
++        const ULONGLONG now = GetTickCount64();
++        const ULONGLONG quiet_at = __atomic_load_n(&g_ld_sp_last_activity212, __ATOMIC_RELAXED) + LD_SP_IDLE_MS_0212;
++        const ULONGLONG admit_at = earliest > quiet_at ? earliest : quiet_at;
++        if (now >= admit_at && !__atomic_load_n(&g_ld_sp_pressure, __ATOMIC_RELAXED)) {
++            AcquireSRWLockShared(&g_ld_prepare_control_lock);
++            const int admitted = ld_sp_quiet212();
++            if (admitted) InterlockedIncrement(&g_ld_prepare_in_flight);
++            ReleaseSRWLockShared(&g_ld_prepare_control_lock);
++            if (admitted) return 1;
++        }
++        /* Check an uncleared pressure hint at a bounded cadence. A stop
++         * changes this address, so shutdown never depends on the timeout. */
++        const DWORD delay = now < admit_at ? (DWORD)(admit_at - now) : 250u;
++#ifdef LD_SP_IDLE_WAIT_TEST_HOOK
++        LD_SP_IDLE_WAIT_TEST_HOOK();
++#endif
++        WaitOnAddress(&g_ld_sp.stop, (PVOID)&running, sizeof(running), delay);
++    }
++    return 0;
++}
++
+ static int ld_sp_throttle(void)
+ {
+     static _Thread_local int enabled = -1;
+@@ -80,6 +130,7 @@
+ }
+ static int ld_sp_enter(void)
+ {
++    if (g_ld_sp.idle212) return ld_sp_enter212(0);
+     if (ld_sp_throttle() && __atomic_load_n(&g_ld_sp_pressure, __ATOMIC_RELAXED) &&
+         !__atomic_load_n(&g_ld_sp.stop, __ATOMIC_RELAXED)) Sleep(1);
+     return ld_prepare_enter(&g_ld_sp.stop);
+@@ -204,7 +255,7 @@
+     if (!valid) { if (blob) blob->lpVtbl->Release(blob); InterlockedIncrement(&g_ld_sp.rejected); return NULL; }
+     return blob;
+ }
+-static void ld_sp_disk_store(const ld_sp_entry* e, ID3DBlob* blob)
++static void ld_sp_disk_store(ld_sp_entry* e, ID3DBlob* blob)
+ {
+     char path[MAX_PATH], temporary[MAX_PATH + 64];
+     if (!ld_sp_path(path, e)) return;
+@@ -219,7 +270,8 @@
+         fwrite(e->source, 1, e->length, f) == e->length &&
+         fwrite(blob->lpVtbl->GetBufferPointer(blob), 1, bytes, f) == bytes;
+     if (fclose(f)) ok = 0;
+-    if (ok && !InterlockedCompareExchange(&g_ld_sp.stop, 0, 0))
++    if (ok && !InterlockedCompareExchange(&g_ld_sp.stop, 0, 0) &&
++        (!g_ld_sp.idle212 || (ld_sp_quiet212() && InterlockedCompareExchange(&e->state, 0, 0) == 1)))
+         ok = MoveFileExA(temporary, path, MOVEFILE_REPLACE_EXISTING) != 0;
+     else ok = 0;
+     if (ok) InterlockedIncrement(&g_ld_sp.written);
+@@ -228,11 +280,14 @@
+ static DWORD WINAPI ld_sp_worker(LPVOID unused)
+ {
+     (void)unused;
+-    SetThreadPriority(GetCurrentThread(), ld_sp_throttle() ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
++    const int idle = g_ld_sp.idle212;
++    SetThreadPriority(GetCurrentThread(), (idle || ld_sp_throttle()) ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+     ld_sp_manifest* m = ld_sp_published();
+     if (!m) return 0;
++    ULONGLONG next_at = 0;
+     while (!InterlockedCompareExchange(&g_ld_sp.stop, 0, 0)) {
+-        if (!ld_sp_enter()) break;
++        if (idle && (unsigned)g_ld_sp.next >= m->count) break; /* idle mode has one worker */
++        if (!(idle ? ld_sp_enter212(next_at) : ld_sp_enter())) break;
+         const LONG index = InterlockedIncrement(&g_ld_sp.next) - 1;
+         if ((unsigned)index >= m->count) { ld_prepare_leave(); break; }
+         ld_sp_entry* e = &m->entries[index];
+@@ -240,6 +295,16 @@
+         ID3DBlob *blob = ld_sp_disk_load(e), *error = NULL;
+         if (blob) InterlockedIncrement(&g_ld_sp.disk_hits);
+         else if (!InterlockedCompareExchange(&g_ld_sp.stop, 0, 0)) {
++            /* A cache miss may finish after renderer work has resumed. Return
++             * the entry to the queue unless the foreground already owns it. */
++            if (idle && (!ld_sp_quiet212() || InterlockedCompareExchange(&e->state, 0, 0) != 1)) {
++                if (InterlockedCompareExchange(&e->state, 0, 1) == 1) InterlockedDecrement(&g_ld_sp.next);
++                ld_prepare_leave();
++                continue;
++            }
++#ifdef LD_SP_COMPILE_TEST_HOOK
++            LD_SP_COMPILE_TEST_HOOK();
++#endif
+ #ifdef RSX_DXC_0176_H
+             const HRESULT hr = ld_compile76(e->source, e->length, "xvs", NULL, NULL,
+                 "main", "vs_5_0", g_ld_sp.flags, 0, &blob, &error);
+@@ -249,7 +314,8 @@
+ #endif
+             if (SUCCEEDED(hr) && blob) {
+                 InterlockedIncrement(&g_ld_sp.compiled);
+-                ld_sp_disk_store(e, blob);
++                if (!idle || (ld_sp_quiet212() && InterlockedCompareExchange(&e->state, 0, 0) == 1))
++                    ld_sp_disk_store(e, blob);
+             } else { if (blob) blob->lpVtbl->Release(blob); blob = NULL; InterlockedIncrement(&g_ld_sp.failed); }
+         }
+         if (error) error->lpVtbl->Release(error);
+@@ -261,10 +327,21 @@
+             }
+         }
+         if (retain) {
+-            e->blob = blob; InterlockedIncrement(&g_ld_sp.ready); InterlockedExchange(&e->state, 2);
+-        } else { if (blob) blob->lpVtbl->Release(blob); InterlockedExchange(&e->state, 3); }
++            e->blob = blob;
++            InterlockedIncrement(&g_ld_sp.ready);
++            if (InterlockedCompareExchange(&e->state, 2, 1) != 1) {
++                e->blob = NULL;
++                InterlockedDecrement(&g_ld_sp.ready);
++                InterlockedAdd64(&g_ld_sp.blob_bytes, -(LONG64)blob->lpVtbl->GetBufferSize(blob));
++                blob->lpVtbl->Release(blob);
++            }
++        } else {
++            if (blob) blob->lpVtbl->Release(blob);
++            InterlockedCompareExchange(&e->state, 3, 1);
++        }
+         WakeByAddressAll((PVOID)&e->state);
+         ld_prepare_leave();
++        if (idle) next_at = GetTickCount64() + LD_SP_IDLE_MS_0212;
+     }
+     return 0;
+ }
+@@ -403,7 +480,7 @@
+ static DWORD WINAPI ld_sp_discover(LPVOID unused)
+ {
+     (void)unused;
+-    SetThreadPriority(GetCurrentThread(), ld_sp_throttle() ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
++    SetThreadPriority(GetCurrentThread(), (g_ld_sp.idle212 || ld_sp_throttle()) ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+     ld_sp_manifest* m = (ld_sp_manifest*)calloc(1, sizeof(*m));
+     HANDLE find = INVALID_HANDLE_VALUE;
+     if (!m) goto done;
+@@ -427,7 +504,7 @@
+ #endif
+     }
+     if (find != INVALID_HANDLE_VALUE) { FindClose(find); find = INVALID_HANDLE_VALUE; }
+-    if (!ld_prepare_enter(&g_ld_sp.stop)) goto done;
++    if (!(g_ld_sp.idle212 ? ld_sp_enter212(0) : ld_prepare_enter(&g_ld_sp.stop))) goto done;
+     /* This private index becomes immutable before any draw or worker sees it.
+      * Existing variants remain first, followed by recent original sources. */
+     qsort(m->entries, m->count, sizeof(m->entries[0]), ld_sp_order);
+@@ -445,7 +522,7 @@
+     if (InterlockedCompareExchange(&g_ld_sp.stop, 0, 0)) goto done;
+     InterlockedExchangePointer((PVOID volatile*)&g_ld_sp.manifest, m);
+     m = NULL; /* shared ownership; only owner stop may free after all joins */
+-    for (unsigned i = 0; i < 2 && ld_sp_published()->count &&
++    for (unsigned i = 0; i < (g_ld_sp.idle212 ? 1u : 2u) && ld_sp_published()->count &&
+             !InterlockedCompareExchange(&g_ld_sp.stop, 0, 0); ++i) {
+         HANDLE t = CreateThread(NULL, 0, ld_sp_worker, NULL, 0, NULL);
+         if (t) g_ld_sp.threads[g_ld_sp.threads_count++] = t;
+@@ -485,10 +562,13 @@
+ static void ld_sp_start(const char* directory, const char* pull_helper,
+     uint32_t magic, uint32_t version, UINT flags)
+ {
++    int idle212 = 0;
+ #ifdef RSX_DXC_0176_H
+     if (ld_dxc.active) {
+         const char* flag = getenv("LD_DXC_PREPARE_0198");
+         if (!flag || *flag != '1') return;
++        const char* idle = getenv("LD_DXC_PREPARE_IDLE_0212");
++        idle212 = !(idle && !strcmp(idle, "0"));
+     }
+ #endif
+     const char* setting = getenv("LD_SHADER_PREPARE");
+@@ -507,13 +587,18 @@
+     memset(&g_ld_sp, 0, sizeof(g_ld_sp));
+     strcpy(g_ld_sp.dir, directory); g_ld_sp.pull_helper = owned_helper;
+     g_ld_sp.magic = magic; g_ld_sp.version = version; g_ld_sp.flags = flags;
+-    g_ld_sp.start_tick = GetTickCount64(); g_ld_sp.active = 1;
++    g_ld_sp.start_tick = GetTickCount64(); g_ld_sp.active = 1; g_ld_sp.idle212 = idle212;
++    if (idle212) {
++        __atomic_store_n(&g_ld_sp_last_activity212, g_ld_sp.start_tick, __ATOMIC_RELAXED);
++        __atomic_store_n(&g_ld_sp_activity_enabled212, 1, __ATOMIC_RELAXED);
++    }
+     g_ld_sp.discovery = CreateThread(NULL, 0, ld_sp_discover, NULL, 0, NULL);
+     if (!g_ld_sp.discovery) {
++        __atomic_store_n(&g_ld_sp_activity_enabled212, 0, __ATOMIC_RELAXED);
+         free(owned_helper); memset(&g_ld_sp, 0, sizeof(g_ld_sp)); return;
+     }
+     QueryPerformanceCounter(&last);
+-    fprintf(stderr, "[shader-prepare] discovery queued asynchronously; flags=0x%X owner_us=%llu\n", flags,
++    fprintf(stderr, "[shader-prepare] discovery queued asynchronously; flags=0x%X idle212=%d owner_us=%llu\n", flags, idle212,
+         (unsigned long long)((last.QuadPart - first.QuadPart) * 1000000 / frequency.QuadPart));
+ }
+ 
+@@ -526,13 +611,19 @@
+     /* A speculative lookup may only borrow an already published blob. It
+      * neither waits for a worker nor takes ownership of queued work (0->4).
+      * Ready is terminal until owner-thread shutdown, as in normal take(). */
+-    if (!wait && InterlockedCompareExchange(&e->state, 0, 0) != 2) return NULL;
+-    /* A not-yet-started variant belongs to the normal draw compile now; this
+-     * prevents a worker duplicating that exact first-use compilation. */
+-    if (InterlockedCompareExchange(&e->state, 4, 0) == 0) {
+-        InterlockedIncrement(&g_ld_sp.foreground); return NULL;
+-    }
+     LONG state = InterlockedCompareExchange(&e->state, 0, 0);
++    if (!wait && state != 2) return NULL;
++    while (state == 0 || (state == 1 && g_ld_sp.idle212)) {
++        /* The compiler is not cancellable. The draw continues through its
++         * normal cache/compile path and the worker drops a superseded result.
++         * Retry the claim if the worker yielded and requeued the entry. */
++        const LONG previous = InterlockedCompareExchange(&e->state, 4, state);
++        if (previous == state) {
++            InterlockedIncrement(&g_ld_sp.foreground);
++            return NULL;
++        }
++        state = previous;
++    }
+     if (state == 1) {
+         LARGE_INTEGER first, last, frequency;
+         QueryPerformanceCounter(&first); QueryPerformanceFrequency(&frequency); g_ld_sp.waits++;
+@@ -553,11 +644,18 @@
+ {
+     return ld_sp_take_ex(source, length, hash, 1);
+ }
++static void ld_sp_request_stop(void)
++{
++    __atomic_store_n(&g_ld_sp_activity_enabled212, 0, __ATOMIC_RELAXED);
++    InterlockedExchange(&g_ld_sp.stop, 1);
++    WakeByAddressAll((PVOID)&g_ld_sp.stop);
++    ld_prepare_wake();
++}
++
+ static void ld_sp_atexit(void)
+ {
+     if (!g_ld_sp.active) return;
+-    InterlockedExchange(&g_ld_sp.stop, 1);
+-    ld_prepare_wake();
++    ld_sp_request_stop();
+     if (g_ld_sp.discovery) {
+         if (WaitForSingleObject(g_ld_sp.discovery, 1000) != WAIT_OBJECT_0) return;
+         CloseHandle(g_ld_sp.discovery);
+@@ -576,8 +674,7 @@
+ static void ld_sp_stop(void)
+ {
+     if (!g_ld_sp.active) return;
+-    InterlockedExchange(&g_ld_sp.stop, 1);
+-    ld_prepare_wake();
++    ld_sp_request_stop();
+     /* The discovery join also fixes the final worker handle set. No discovery
+      * publication or worker creation can race destruction after this point. */
+     if (g_ld_sp.discovery) {
+diff --git a/runtime/ppu/fs_utime_0212.h b/runtime/ppu/fs_utime_0212.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..013a80b3a5b4dbcc3bc258df8dd54985454b236b
+--- /dev/null
++++ b/runtime/ppu/fs_utime_0212.h
+@@ -0,0 +1,35 @@
++#ifndef PS3RECOMP_FS_UTIME_0212_H
++#define PS3RECOMP_FS_UTIME_0212_H
++#include <windows.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++
++/* Issue #99, informed by the report and PR #100. Keep errors observable.
++ * Probe the actual open volume only after an out-of-range timestamp failed.
++ * Never clamp timestamps preemptively on NTFS or mask unrelated I/O errors. */
++static inline bool fs_set_utime212(HANDLE h, FILETIME a, FILETIME m,
++    decltype(&SetFileTime) store = SetFileTime,
++    decltype(&GetVolumeInformationByHandleW) volume = GetVolumeInformationByHandleW)
++{
++    if (store(h, nullptr, &a, &m)) return true;
++    if (GetLastError() != ERROR_INVALID_PARAMETER) return false;
++    const uint64_t lower = 119600064000000000ULL; // 1980-01-01 UTC
++    const bool early_a = (((uint64_t)a.dwHighDateTime << 32) | a.dwLowDateTime) < lower;
++    const bool early_m = (((uint64_t)m.dwHighDateTime << 32) | m.dwLowDateTime) < lower;
++    if (!early_a && !early_m) return false;
++    const char* flag = getenv("PS3_FS_FAT_UTIME_0212");
++    if (flag && !strcmp(flag, "0")) return false;
++    wchar_t fs[32] = {};
++    if (!volume(h, nullptr, 0, nullptr, nullptr, nullptr, fs, 32) ||
++        (_wcsicmp(fs, L"exFAT") && _wcsicmp(fs, L"FAT32") && _wcsicmp(fs, L"FAT")))
++        return false;
++    // Keep the local calendar in 1980 even in time zones west of UTC.
++    const uint64_t safe = lower + 86400ULL * 10000000ULL;
++    const FILETIME first = {(DWORD)safe, (DWORD)(safe >> 32)};
++    if (early_a) a = first;
++    if (early_m) m = first;
++    return store(h, nullptr, &a, &m) != FALSE;
++}
++#endif
+diff --git a/runtime/ppu/ppu_fs.cpp b/runtime/ppu/ppu_fs.cpp
+index b139a282a70c29866ca8825668f8f55db42d49f4..ef9034186a839c7e4708b87fd48ff362550d9ca8 100644
+--- a/runtime/ppu/ppu_fs.cpp
++++ b/runtime/ppu/ppu_fs.cpp
+@@ -41,6 +41,7 @@
+ #include <fcntl.h>
+ #ifdef _WIN32
+ #include "ps3_win32_fs.h"
++#include "fs_utime_0212.h"
+ #define FS_FDOPEN _fdopen
+ #define FS_CLOSE_FD _close
+ #else
+@@ -1391,7 +1392,7 @@
+                 a.dwLowDateTime = (DWORD)ta; a.dwHighDateTime = (DWORD)(ta >> 32);
+                 m.dwLowDateTime = (DWORD)tm; m.dwHighDateTime = (DWORD)(tm >> 32);
+             }
+-            if (!SetFileTime(h, NULL, &a, &m)) err = CELL_FS_EIO;
++            if (!fs_set_utime212(h, a, m)) err = CELL_FS_EIO;
+             CloseHandle(h);
+         }
+     }
+diff --git a/tests/run_0212.py b/tests/run_0212.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..e88fb5b748c5d23406c7d775a253b7426f689269
+--- /dev/null
++++ b/tests/run_0212.py
+@@ -0,0 +1,72 @@
++"""Extend the existing isolated 0198/0210 fixtures. No timing modes here."""
++from pathlib import Path
++import argparse
++import hashlib
++import os
++import re
++import subprocess
++
++
++def main():
++    ap = argparse.ArgumentParser(description=__doc__)
++    ap.add_argument('suite', choices=('dxc', 'pull'))
++    ap.add_argument('fixture', type=Path, help='new private output from run_0198.py or run_producer_0210.py')
++    ap.add_argument('out', type=Path, help='fresh log and cache directory')
++    arg = ap.parse_args()
++    home = arg.out.resolve()
++    exe = arg.fixture.resolve() / ('prepare.exe' if arg.suite == 'dxc' else 'pull201.exe')
++    if not exe.is_file():
++        ap.error('missing isolated fixture')
++    home.mkdir(exist_ok=False)
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ('LD_', 'SPU_', 'GCM_', 'GT6_', 'PS3_', 'RSX_', 'LLVM_PROFILE', 'PIXELS151'))}
++    env.update(TEMP=str(home), TMP=str(home), TMPDIR=str(home), LD_NO_PSO_LIBRARY='1')
++    debug = 'WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0'
++
++    def run(name, args, *tokens, **flags):
++        job = subprocess.run([exe, *args], cwd=home, env=env | flags, timeout=60,
++                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (home / (name + '.log')).write_bytes(job.stdout)
++        result = job.stdout.decode('utf8', 'replace')
++        if job.returncode or not all(x in result for x in tokens):
++            raise RuntimeError(f'{name} {job.returncode} {tokens}\n' + result[-1300:])
++        print('PASS', name, hashlib.sha256(job.stdout).hexdigest()[:12], flush=True)
++        return result
++
++    if arg.suite == 'dxc':
++        for mode, token in [('default', 'EXACT=1'), ('idle_rollback', 'FIRST_PREPARED_DRAW=64 PIXEL_DIFFS=0'),
++                            ('idle_foreground', 'IN_FLIGHT_FALLBACK=1 SPECULATIVE_NO_CLAIM=1 DISCARDED=1 WAITS=0'),
++                            ('idle_stop', 'DISCOVERY_BLOCKED=1 STOPPED=1')]:
++            run(mode, [home / ('seed_' + mode), mode], debug, token, RSX_DXC_OPT='1')
++        return
++
++    env.update(LD_GPU_VERTEX_PULL='1', LD_PULL_STREAM_0209='1', LD_PULL_IMMUTABLE_0201='0',
++               LD_PULL_DELTA_0197='0', LD_PULL_LOG_0201='1')
++    hashes = {}
++    for setting in ('unset', '0', '1'):
++        options = {} if setting == 'unset' else {'LD_PULL_PRODUCER_MAP_0212': setting}
++        run('map_' + setting, ['map212'], 'CROSS_BUCKET=PASS OVERFLOW=PASS WRAP=PASS', **options)
++    for value in ('0', '1'):
++        flags = dict(LD_PULL_PRODUCER_MAP_0212=value, LD_INDEX_GUARD_0212=value)
++        for precise in ('0', '1'):
++            raw = run('pixels_' + value + precise, ['producer210'], debug, 'MISSED_WRITE_REJECTED=1',
++                      'PIXEL_BYTE_DIFFS=0', 'ACTIVE=' + precise, **flags,
++                      GT6_PERF_0190='1', LD_RSX_DETAIL_0192='1', LD_PULL_PRODUCER_0210=precise)
++            hashes.setdefault('producer', set()).add(re.search(r'RGBA bytes=.*', raw)[0])
++        for match in ('0', '1'):
++            raw = run('index_' + value + match, ['index209'], debug, 'PIXEL_BYTE_DIFFS=0',
++                      **flags, LD_INDEX_MATCH_0209=match)
++            hashes.setdefault('index', set()).add(re.search(r'RGBA bytes=.*', raw)[0])
++        run('verify_' + value, ['verify212'], debug, 'TIMING=0', 'BYPASSED=' + ('192' if value == '1' else '0'),
++            **flags, LD_RSX_DETAIL_0192='0')
++    run('detail_guard', ['verify212'], debug, 'BYPASSED=0', LD_INDEX_GUARD_0212='1',
++        GT6_PERF_0190='1', LD_RSX_DETAIL_0192='1')
++    run('fine_stress', ['stress210'], 'OBSERVATIONS=49152', 'MISSED_WRITE_REJECTED=1 TIMING=0',
++        LD_PULL_PRODUCER_0210='1', LD_PULL_PRODUCER_MAP_0212='1')
++    if any(len(h) != 1 for h in hashes.values()):
++        raise RuntimeError('WARP output mismatch ' + str(hashes))
++    print('MAP212 INDEPENDENT_ARMS=4 INDEX_ARMS=4 PIXEL_DIFFS=0')
++
++
++if __name__ == '__main__':
++    main()
+diff --git a/tests/run_producer_0210.py b/tests/run_producer_0210.py
+index 72cbceea33819be720bf61b229a8ca636ba59399..7d5926c4b514f19fcff4460d33c0abe2dc7679ce 100644
+--- a/tests/run_producer_0210.py
++++ b/tests/run_producer_0210.py
+@@ -21,9 +21,14 @@
+         # The stream runner has inserted the fixture helpers by this point.
+         run_pull_0207.DRIVER = run_pull_0207.DRIVER.replace(
+             "int main(int argc, char** argv)",
+-            '#include "test_pull_producer_0210.h"\n#include "test_pull_cost_0210.h"\nint main(int argc, char** argv)',
++            '#include "test_pull_producer_0210.h"\n#include "test_pull_cost_0210.h"\n#include "test_pull_map_0212.h"\nint main(int argc, char** argv)',
+         ).replace(
+             "    if (argc == 1)",
++            '    if (argc == 2 && !strcmp(argv[1], "map212")) return test_pull_map_0212();\n'
++            '    if (argc == 2 && !strcmp(argv[1], "writer212")) return test_pull_writer_0212();\n'
++            '    if (argc == 2 && !strcmp(argv[1], "verify212")) return test_pull_coupled_0212(0);\n'
++            '    if (argc == 2 && !strcmp(argv[1], "coupled212")) return test_pull_coupled_0212(1);\n'
++            '    if (argc == 2 && !strcmp(argv[1], "shape212")) return test_index_shape_0212(1);\n'
+             '    if (argc == 2 && !strcmp(argv[1], "producer210")) return test_pull_producer_0210();\n'
+             '    if (argc == 2 && !strcmp(argv[1], "stress210")) return test_pull_producer_stress_0210();\n'
+             '    if (argc == 2 && !strcmp(argv[1], "writer210")) return test_pull_writer_0210();\n'
+diff --git a/tests/test_fs_utime_0212.cpp b/tests/test_fs_utime_0212.cpp
+new file mode 100644
+index 0000000000000000000000000000000000000000..b813dd317322f29b27ff832d09f9ae4922a8ea32
+--- /dev/null
++++ b/tests/test_fs_utime_0212.cpp
+@@ -0,0 +1,81 @@
++// Exercise the actual Windows retry helper with controlled filesystem responses.
++// Run from an isolated empty working directory, no existing file is opened.
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <wchar.h>
++#define CHECK(x) do { if (!(x)) { fprintf(stderr,"UTIME212 assertion line %d\n",__LINE__); return 2; } } while (0)
++static const wchar_t* fs;
++static DWORD failure;
++static bool reject_retry;
++static unsigned attempts, queries;
++static FILETIME given_a, given_m;
++static uint64_t ticks(FILETIME t) { return ((uint64_t)t.dwHighDateTime << 32) | t.dwLowDateTime; }
++static FILETIME filetime(uint64_t n) { return FILETIME{(DWORD)n,(DWORD)(n >> 32)}; }
++static BOOL WINAPI fake_volume(HANDLE, LPWSTR, DWORD, LPDWORD, LPDWORD, LPDWORD, LPWSTR out, DWORD n)
++{
++    ++queries;
++    return fs && wcscpy_s(out, n, fs) == 0;
++}
++static BOOL WINAPI fake_set(HANDLE, const FILETIME* create, const FILETIME* a, const FILETIME* m)
++{
++    if (create || !a || !m) abort();
++    ++attempts; given_a = *a; given_m = *m;
++    if (attempts == 1 && failure) { SetLastError(failure); return FALSE; }
++    if (reject_retry) { SetLastError(ERROR_ACCESS_DENIED); return FALSE; }
++    return TRUE;
++}
++#ifndef FS_TEST_BEFORE_0212
++#include "../runtime/ppu/fs_utime_0212.h"
++#endif
++static bool run_case(const wchar_t* name, DWORD error, uint64_t a, uint64_t m, bool reject=false)
++{
++    fs = name; failure = error; reject_retry = reject; attempts = queries = 0;
++    FILETIME at=filetime(a), mt=filetime(m);
++#ifdef FS_TEST_BEFORE_0212
++    (void)&fake_volume;
++    return fake_set(nullptr, nullptr, &at, &mt) != FALSE;
++#else
++    return fs_set_utime212(nullptr, at, mt, fake_set, fake_volume);
++#endif
++}
++int main(int argc, char** argv)
++{
++    const uint64_t epoch=116444736000000000ULL, valid=133000000000000000ULL;
++    const uint64_t fat_floor=119600064000000000ULL; // 1980-01-01 UTC
++    const DWORD bad=ERROR_INVALID_PARAMETER;
++    const bool on=argc<2 || strcmp(argv[1],"0")!=0;
++    const bool fixed=run_case(L"exFAT",bad,epoch,epoch);
++    printf("UTIME212 RETRY_OK=%u CALLS=%u QUERIES=%u\n",(unsigned)fixed,attempts,queries);
++    if (fixed!=on) return 3;
++    if (!on) { CHECK(attempts==1 && !queries); puts("UTIME212 ROLLBACK=PASS"); return 0; }
++    CHECK(attempts==2 && queries==1 && ticks(given_a)>=fat_floor && ticks(given_a)==ticks(given_m));
++    CHECK(run_case(L"FAT32",bad,epoch,valid) && ticks(given_m)==valid && ticks(given_a)>=fat_floor);
++    CHECK(run_case(L"fat",bad,valid,epoch) && ticks(given_a)==valid && ticks(given_m)>=fat_floor);
++    CHECK(run_case(L"exFAT",0,epoch,epoch) && attempts==1 && !queries && ticks(given_a)==epoch);
++    CHECK(run_case(L"NTFS",0,epoch,epoch) && attempts==1 && !queries && ticks(given_m)==epoch);
++    CHECK(!run_case(L"NTFS",bad,epoch,epoch) && attempts==1 && queries==1);
++    CHECK(!run_case(nullptr,bad,epoch,epoch) && attempts==1 && queries==1);
++    CHECK(!run_case(L"exFAT",bad,valid,valid) && attempts==1 && !queries);
++    CHECK(!run_case(L"exFAT",ERROR_ACCESS_DENIED,epoch,epoch) && attempts==1 && !queries);
++    CHECK(!run_case(L"FAT32",ERROR_DISK_FULL,epoch,epoch) && attempts==1 && !queries);
++    CHECK(!run_case(L"exFAT",bad,epoch,epoch,true) && attempts==2);
++    CHECK(!run_case(L"xFAT",bad,epoch,epoch) && attempts==1);
++#ifndef FS_TEST_BEFORE_0212
++    HANDLE h=CreateFileW(L"utime212.fixture",GENERIC_READ|GENERIC_WRITE,0,nullptr,CREATE_NEW,
++        FILE_ATTRIBUTE_TEMPORARY|FILE_FLAG_DELETE_ON_CLOSE,nullptr);
++    CHECK(h!=INVALID_HANDLE_VALUE);
++    FILETIME a{},m{};
++    wchar_t kind[32]={};
++    const BOOL known=GetVolumeInformationByHandleW(h,nullptr,0,nullptr,nullptr,nullptr,kind,32);
++    const bool applied=fs_set_utime212(h,filetime(epoch),filetime(valid));
++    const BOOL seen=GetFileTime(h,nullptr,&a,&m);
++    CloseHandle(h);
++    CHECK(known && applied && seen && ticks(m)==valid);
++    if (!_wcsicmp(kind,L"NTFS")) CHECK(ticks(a)==epoch);
++    printf("UTIME212 MOCK_CASES=12 REAL=%ls REAL_VERIFIED=1 IO_ERRORS=KEPT\n",kind);
++#endif
++    return 0;
++}
+diff --git a/tests/test_halt_priority_0212.c b/tests/test_halt_priority_0212.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8e01c28375d6121ead4a2166f23999052eac08c7
+--- /dev/null
++++ b/tests/test_halt_priority_0212.c
+@@ -0,0 +1,73 @@
++/* End-to-end mapped PUT. Saturate the real ring before publishing the
++ * exact word. Count all predecessor records completed before the kick. */
++#define main gcm181_fixture
++#include "test_gcm_0185.c"
++#undef main
++
++static u64 run212(int target, unsigned kind, unsigned n)
++{
++    const u32 base = IO_EA + 0x2000u, size = 4u;
++    const u32 off = GCM_PUT_RING_SIZE * 4u;
++    const u32 dst = base + off;
++    HANDLE ev = (HANDLE)cellGcm_fifo_kick_event();
++    CHECK(ev != NULL);
++    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
++    const u64 start = s_put_consumed;
++    for (u32 i = 0; i < GCM_PUT_RING_SIZE; ++i)
++        gcm_note_spu_put(base + i*size, size);
++    CHECK(s_put_consumed == start);
++    const u32 watch = target ? dst : dst + 8u;
++    vm_write32(watch, 0x20001000u);
++    gcm_blocked_write_arm(watch, kind == 2u ? 0x20001000u : 0u, kind);
++    vm_write32(dst, 0);
++    gcm_note_spu_put(dst, n);
++    CHECK(WaitForSingleObject(ev, 0) == (target ? WAIT_OBJECT_0 : WAIT_TIMEOUT));
++    CHECK(WaitForSingleObject(ev, 0) == WAIT_TIMEOUT);
++    const u64 drained = s_put_consumed - start;
++    gcm_blocked_write_clear();
++    CHECK(gcm_spu_block_for_put(IO_BASE + 0x2000u + off + n) == IO_BASE + 0x2000u);
++    CHECK(s_put_consumed == start + GCM_PUT_RING_SIZE + 1);
++    return drained;
++}
++
++int main(void)
++{
++    CHECK(_putenv_s("GCM_FIFO_KICK", "1") == 0);
++    CHECK(_putenv_s("GCM_BLOCKED_WRITE_KICK", "1") == 0);
++    CHECK(_putenv_s("GCM_SPU_PUT_FAST_0185", "1") == 0);
++    s_io_mappings[0].ea = IO_EA; s_io_mappings[0].io = IO_BASE;
++    s_io_mappings[0].size = 0x10000; s_io_mappings[0].active = 1;
++    s_ea_page_slot[IO_EA >> 20] = 1;
++    atomic_store(&s_priority_trace212, 1);
++    unsigned long long critical = 0, other = 0;
++    for (unsigned i=0; i<32; ++i) {
++        critical += run212(1,2,4);
++        other += run212(0,2,4);
++        other += run212(1,1,4);
++        other += run212(1,2,1);
++    }
++    printf("HALT212 PRE_WAKE=%llu ORDINARY=%llu ROUNDS=128 ORDERED=131200 LOST=0 STALE=0 DUP=0\n",
++        critical, other);
++    CHECK(other == 96u * GCM_PUT_RING_SIZE);
++    const int enabled = gcm_fast_0185_enabled(&s_put_priority212, "GCM_PUT_PRIORITY_0212");
++    CHECK(atomic_load(&s_priority_count212) == (enabled ? 32u : 0u));
++    /* A helper arriving after another producer made the slot available
++     * must not walk a stale stop value. A reserving writer cannot pass an
++     * unpublished predecessor, even while an exact watch is armed. */
++    const u64 cur = s_put_consumed;
++    const u32 ea = IO_EA + 0x80u;
++    vm_write32(ea, 0x20001000u);
++    gcm_blocked_write_arm(ea, 0x20001000u, 2u);
++    const u64 ticket = cur + GCM_PUT_RING_SIZE;
++    CHECK(gcm_put_stop212(ticket-2u, ea, 4) == (enabled ? cur : ticket-2u));
++    CHECK(gcm_put_stop212(ticket, ea+4u, 4) == ticket);
++    CHECK(gcm_put_stop212(ticket, ea, 8) == ticket);
++    CHECK(gcm_put_stop212(ticket, ea, 4) == (enabled ? cur+1u : ticket));
++    gcm_spu_drain_locked(gcm_put_stop212(ticket, ea, 4), 0);
++    CHECK(s_put_consumed == cur);
++    gcm_blocked_write_clear();
++    CHECK(gcm_put_stop212(ticket, ea, 4) == ticket);
++    printf("PRIORITY212 ACTIVE=%d RETIRED=%llu BLOCKED=PASS CLEARED=PASS ALREADY_FREE=PASS\n",
++        enabled, (unsigned long long)atomic_load(&s_priority_count212));
++    return critical == 32 ? 0 : 3;
++}
+diff --git a/tests/test_halt_route_0212.c b/tests/test_halt_route_0212.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..575516edc9c651f03172801f2d672d06efd99ce8
+--- /dev/null
++++ b/tests/test_halt_route_0212.c
+@@ -0,0 +1,43 @@
++/* Synthetic QPC endpoints and the actual 0196 waiter/read pipeline. */
++#define main gcm_0185_fixture
++#include "test_gcm_0185.c"
++#undef main
++
++int main(void)
++{
++    const u32 ea = IO_EA, jump = 0x20001000u;
++    s_halt_reason196_enabled = s_route_on212 = 1;
++    for (unsigned i=0; i<256u; ++i) {
++        const unsigned type = i % 8u;
++        const uint64_t ticket = 7u + (uint64_t)i * 4u;
++        const int timer = type == 1u || type == 2u;
++        const int park = timer || type == 3u || type == 4u;
++        const int changed = type == 2u || type == 4u || type == 6u;
++        const LONGLONG begin = 500 + i*50;
++        /* Last row of each group is a non-behind recheck. */
++        s_w2_recheck = type==7u ? ticket : 0;
++        CHECK(!gcm_halt_put_phase_wait(ticket, begin, begin + 10, park, 0, ea, jump));
++        gcm_route_end212(&s_route212, 0x1000u, type == 0u, timer,
++                         type==1u ? ticket-1u : type==2u ? ticket+2u : ticket);
++        if (type == 4u) atomic_store_explicit(&s_w2_put_generation, ticket, memory_order_release);
++        gcm_halt_phase_read(!type ? ea+4u : ea, changed ? 0u : jump);
++        if (i == 254u) {
++            for (unsigned b=0; b<R212_BINS; ++b)
++                CHECK(s_route212.n[b] == 32 && s_route212.ticks[b] == 320);
++            CHECK(s_route212.retry == 96 && s_route212.retry_ticks == 960);
++            CHECK(s_route212.late == 32 && s_route212.armed == 160 &&
++                  s_route212.consumed == 32 && s_route212.retired == 32);
++        }
++    }
++    CHECK(!s_route212.n[0] && !s_route212.retry && !s_route212.armed);
++    /* A different IO, progress, or changed target cannot be called a retry. */
++    for (unsigned i=0; i<3u; ++i) {
++        gcm_route_begin212(&s_route212, 1, 1027, 9, 10, 1);
++        gcm_route_end212(&s_route212, i==0 ? 0x2000u : 0x1000u, i==1u, 1, 1027);
++        const u32 base = i==2u ? ea+4u : ea;
++        gcm_route_read212(&s_route212, base, jump, base, jump, 0);
++        CHECK(!s_route212.retry);
++    }
++    puts("ROUTE212 BATCH=256 BEHIND=224 TICKS=2240 RETRY=96 LATE=32 FLAGS=PASS RESET=PASS");
++    return 0;
++}
+diff --git a/tests/test_prepare_0198.c b/tests/test_prepare_0198.c
+index 624a3ca6911b22b6080b250db9f991ee5b9fc138..37c0f42099f58f42330ec14d28977631191abde6 100644
+--- a/tests/test_prepare_0198.c
++++ b/tests/test_prepare_0198.c
+@@ -1,6 +1,24 @@
+ /* Exercise actual prepare discovery, worker, and foreground shader cache
+  * paths using an owned cache and the WARP fixture. */
++static void idle_wait212(void);
++static void idle_compile212(void);
++#define LD_SP_IDLE_WAIT_TEST_HOOK() idle_wait212()
++#define LD_SP_COMPILE_TEST_HOOK() idle_compile212()
+ #include "rsx_0151_warp.h"
++
++static HANDLE waiting212, compiling212, release212;
++
++static void idle_wait212(void)
++{
++    if (waiting212) CHECK151(SetEvent(waiting212));
++}
++
++static void idle_compile212(void)
++{
++    if (!compiling212) return;
++    CHECK151(SetEvent(compiling212));
++    CHECK151(WaitForSingleObject(release212, 10000) == WAIT_OBJECT_0);
++}
+ 
+ static void mov198(u32* words, u32 dest, u32 attr, int constant, int end)
+ {
+@@ -149,7 +167,7 @@
+     return good;
+ }
+ 
+-static int prepared198(const char* pull, ID3DBlob* reference, int rollback)
++static int prepared198(const char* pull, ID3DBlob* reference, int rollback, int idle)
+ {
+     if (rollback) {
+         ID3DBlob* unexpected = lookup198(pull);
+@@ -159,6 +177,7 @@
+     }
+     if (!g_ld_sp.active || WaitForSingleObject(g_ld_sp.discovery, 10000) != WAIT_OBJECT_0)
+         return 0;
++    CHECK151(g_ld_sp.idle212 == idle && g_ld_sp.threads_count == (idle ? 1u : 2u));
+     ld_sp_manifest* manifest = ld_sp_published();
+     if (!manifest || manifest->count != 1u) return 0;
+     ld_sp_entry* entry = &manifest->entries[0];
+@@ -185,21 +204,77 @@
+     return ready && isolated && reopened;
+ }
+ 
++static DWORD WINAPI first_use212(LPVOID param)
++{
++    const ld_sp_entry* entry = param;
++    ID3DBlob* blob = ld_sp_take(entry->source, entry->length, entry->hash);
++    if (!blob) return 0;
++    DROP151(blob);
++    return 1;
++}
++
++static int foreground212(void)
++{
++    CHECK151(g_ld_sp.active && g_ld_sp.idle212);
++    CHECK151(WaitForSingleObject(compiling212, 10000) == WAIT_OBJECT_0);
++    ld_sp_manifest* m = ld_sp_published();
++    CHECK151(m && m->count == 1u);
++    ld_sp_entry* entry = &m->entries[0];
++    CHECK151(InterlockedCompareExchange(&entry->state, 0, 0) == 1);
++    CHECK151(!ld_sp_take_ex(entry->source, entry->length, entry->hash, 0));
++    CHECK151(InterlockedCompareExchange(&entry->state, 0, 0) == 1);
++    HANDLE foreground = CreateThread(NULL, 0, first_use212, entry, 0, NULL);
++    CHECK151(foreground);
++    const DWORD result = WaitForSingleObject(foreground, 1000);
++    CHECK151(SetEvent(release212));
++    CHECK151(result == WAIT_OBJECT_0);
++    DWORD returned;
++    CHECK151(GetExitCodeThread(foreground, &returned) && returned == 0);
++    CloseHandle(foreground);
++    CHECK151(WaitForSingleObject(g_ld_sp.discovery, 10000) == WAIT_OBJECT_0);
++    CHECK151(g_ld_sp.threads_count == 1u && WaitForSingleObject(g_ld_sp.threads[0], 10000) == WAIT_OBJECT_0);
++    CHECK151(entry->state == 4 && !entry->blob && g_ld_sp.compiled == 1 && g_ld_sp.foreground == 1 &&
++             !g_ld_sp.waits && !g_ld_sp.hits && !g_ld_sp.written && !g_ld_sp.ready && !g_ld_sp.blob_bytes);
++    puts("DXC_IDLE_0212 IN_FLIGHT_FALLBACK=1 SPECULATIVE_NO_CLAIM=1 DISCARDED=1 WAITS=0");
++    return 1;
++}
++
++static int stop212(void)
++{
++    CHECK151(g_ld_sp.active && g_ld_sp.idle212);
++    CHECK151(WaitForSingleObject(waiting212, 10000) == WAIT_OBJECT_0);
++    ld_sp_activity212();
++    CHECK151(!ld_sp_quiet212() && !ld_sp_published() && !g_ld_sp.scanned);
++    ld_sp_stop();
++    CHECK151(!g_ld_sp.active && !g_ld_sp.discovery && !g_ld_sp.threads_count && !g_ld_prepare_in_flight);
++    __atomic_store_n(&g_ld_sp_pressure, 0, __ATOMIC_RELAXED);
++    CHECK151(ld_prepare_set_paused(0));
++    puts("DXC_IDLE_0212 DISCOVERY_BLOCKED=1 STOPPED=1");
++    return 1;
++}
++
+ int main(int argc, char** argv)
+ {
+-    if (argc != 3 || (strcmp(argv[2], "fxc") && strcmp(argv[2], "dxc") && strcmp(argv[2], "rollback"))) {
+-        fputs("usage: test_prepare_0198 new-cache-dir fxc|dxc|rollback\n", stderr);
++    if (argc != 3 || (strcmp(argv[2], "fxc") && strcmp(argv[2], "dxc") && strcmp(argv[2], "rollback") &&
++                     strcmp(argv[2], "default") && strcmp(argv[2], "idle_rollback") &&
++                     strcmp(argv[2], "idle_foreground") && strcmp(argv[2], "idle_stop"))) {
++        fputs("usage: test_prepare_0198 new-cache-dir fxc|dxc|rollback|default|idle_rollback|idle_foreground|idle_stop\n", stderr);
+         return 2;
+     }
+     const int dxc = strcmp(argv[2], "fxc") != 0;
+-    const int rollback = !strcmp(argv[2], "rollback");
++    const int no_opt_in = !strcmp(argv[2], "default");
++    const int rollback = no_opt_in || !strcmp(argv[2], "rollback");
++    const int idle = dxc && strcmp(argv[2], "idle_rollback") != 0;
++    const int foreground = !strcmp(argv[2], "idle_foreground");
++    const int stop = !strcmp(argv[2], "idle_stop");
+     CHECK151(strlen(argv[1]) < sizeof(g_ld_shader_disk_dir) - 64u);
+     CHECK151(CreateDirectoryA(argv[1], NULL));
+     strcpy(g_ld_shader_disk_dir, argv[1]);
+     g_ld_shader_disk_ready = 1;
+     CHECK151(_putenv_s("LD_SHADER_PREPARE", "1") == 0);
+     CHECK151(_putenv_s("RSX_DXC_FAST", dxc ? "1" : "0") == 0);
+-    CHECK151(_putenv_s("LD_DXC_PREPARE_0198", rollback ? "0" : "1") == 0);
++    CHECK151(_putenv_s("LD_DXC_PREPARE_0198", no_opt_in ? "" : rollback ? "0" : "1") == 0);
++    CHECK151(_putenv_s("LD_DXC_PREPARE_IDLE_0212", idle ? "" : "0") == 0);
+ 
+     (void)pipeline151;
+     init151(8, 8);
+@@ -233,10 +308,24 @@
+     }
+     DROP151(legacy);
+     ID3DBlob* reference = compile198(pull, flags, 0);
++    if (foreground) {
++        compiling212 = CreateEventW(NULL, TRUE, FALSE, NULL);
++        release212 = CreateEventW(NULL, TRUE, FALSE, NULL);
++        CHECK151(compiling212 && release212);
++    }
++    if (stop) {
++        waiting212 = CreateEventW(NULL, TRUE, FALSE, NULL);
++        CHECK151(waiting212 && ld_prepare_set_paused(1));
++        __atomic_store_n(&g_ld_sp_pressure, 1, __ATOMIC_RELAXED);
++    }
+     ld_sp_start(g_ld_shader_disk_dir, rsx_vertex_pull_hlsl, SHADER_DISK_CACHE_MAGIC,
+                 SHADER_DISK_CACHE_VERSION, flags);
+-    const int ok = prepared198(pull, reference, rollback) && direct_ok;
++    const int ok = (foreground ? foreground212() : stop ? stop212() :
++                    prepared198(pull, reference, rollback, idle)) && direct_ok;
+     ld_sp_stop();
++    if (compiling212) CloseHandle(compiling212);
++    if (release212) CloseHandle(release212);
++    if (waiting212) CloseHandle(waiting212);
+     DROP151(reference);
+     ld_dxc_stop();
+     finish151();
+diff --git a/tests/test_prewarm_0212.c b/tests/test_prewarm_0212.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..8a63e72985876fb50cc46136d2ba65eec5006cfe
+--- /dev/null
++++ b/tests/test_prewarm_0212.c
+@@ -0,0 +1,91 @@
++/* Isolated worker admission and shutdown fixture. No game, cache, or GPU. */
++#define _CRT_SECURE_NO_WARNINGS
++#define _WIN32_WINNT 0x0A00
++#include <windows.h>
++#include <initguid.h>
++#define LD_PW_STARTUP_LIMIT 4u
++#define LD_PW_RUNTIME_RESERVE 2u
++#define LD_PW_MAX_NEW_RECORDS 4u
++#define LD_PW_HASH 16u
++#include "../libs/video/rsx_pso_warmup.h"
++
++#define CHECK212(c) do { if (!(c)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #c); return 1; } } while (0)
++
++int main(void)
++{
++    /* Keep the rest of this private header checked in the isolated translation unit. */
++    (void)&ld_pw_remaining;
++    (void)&ld_pw_lib_exclusive_enter;
++    (void)&ld_pw_lib_exclusive_leave;
++    (void)&ld_pw_meta_load;
++    (void)&ld_pw_meta_same;
++    (void)&ld_pw_meta_write;
++    (void)&ld_pw_load_recipe;
++    (void)&ld_pw_disk_tick;
++    (void)&ld_pw_disk_atexit;
++    (void)&ld_pw_start;
++    (void)&ld_pw_take;
++    (void)&ld_pw_submit;
++    (void)&ld_pw_stop;
++    unsigned base;
++    CHECK212(ld_pw_worker_count212(16, 16, NULL, 0, 0, &base) == 4 && base == 4);
++    CHECK212(ld_pw_worker_count212(16, 16, "12", 0, 0, &base) == 4 && base == 4);
++    CHECK212(ld_pw_worker_count212(16, 16, "8", 1, 0, &base) == 8 && base == 8);
++    CHECK212(ld_pw_worker_count212(16, 16, "9", 1, 0, &base) == 9 && base == 4);
++    CHECK212(ld_pw_worker_count212(16, 16, "12", 1, 0, &base) == 12 && base == 4);
++    CHECK212(ld_pw_worker_count212(16, 16, "12", 1, 1, &base) == 4 && base == 4);
++    CHECK212(ld_pw_worker_count212(16, 8, "12", 1, 0, &base) == 4 && base == 4);
++    CHECK212(ld_pw_worker_count212(16, 16, "12bad", 1, 0, &base) == 4 && base == 4);
++    CHECK212(ld_pw_worker_count212(16, 16, "99", 1, 0, &base) == 4 && base == 4);
++
++    CHECK212(_putenv_s("LD_PSO_LOW_IO", "0") == 0);
++    InitializeSRWLock(&g_ld_pw.lock);
++    InitializeConditionVariable(&g_ld_pw.wake);
++    g_ld_pw.regular_workers = 1;
++    g_ld_pw.extra_workers = 1;
++    g_ld_pw_busy_percent = 101; /* deterministic admission regardless of host CPU usage */
++    ld_pw_job job = {0};
++    job.startup_catalog = 1;
++    AcquireSRWLockExclusive(&g_ld_pw.lock);
++    CHECK212(ld_pw_extra_admit212(&job));
++    job.urgent = 1;
++    CHECK212(!ld_pw_extra_admit212(&job));
++    job.urgent = 0;
++    job.startup_catalog = 0;
++    CHECK212(!ld_pw_extra_admit212(&job));
++    job.startup_catalog = 1;
++    g_ld_pw_busy_percent = 0;
++    CHECK212(!ld_pw_extra_admit212(&job));
++    g_ld_pw_busy_percent = 101;
++    CHECK212(ld_prepare_set_paused(1) && !ld_pw_extra_admit212(&job));
++    CHECK212(ld_prepare_set_paused(0));
++    CHECK212(_putenv_s("LD_PSO_LOW_IO", "1") == 0 && !ld_pw_extra_admit212(&job));
++    CHECK212(_putenv_s("LD_PSO_LOW_IO", "0") == 0);
++    ReleaseSRWLockExclusive(&g_ld_pw.lock);
++
++    /* A terminal entry gives the worker a real catalog queue item with no
++     * driver call or file I/O. It retires after discovery and queue drain. */
++    ld_pw_entry* entry = &g_ld_pw.entries[0];
++    entry->state = 2;
++    CHECK212(ld_pw_enqueue(entry, NULL, 1));
++    InterlockedExchange(&g_ld_pw.discovered, 1);
++    HANDLE extra = CreateThread(NULL, 0, ld_pw_worker, (LPVOID)(uintptr_t)1u, 0, NULL);
++    CHECK212(extra && WaitForSingleObject(extra, 5000) == WAIT_OBJECT_0);
++    CloseHandle(extra);
++    CHECK212(!g_ld_pw.head && !g_ld_pw.tail && !g_ld_prepare_in_flight && entry->state == 2);
++
++    /* The extra worker leaves a runtime job to the regular worker on stop. */
++    entry->state = 0;
++    CHECK212(ld_pw_enqueue(entry, NULL, 0));
++    InterlockedExchange(&g_ld_pw.stop, 1);
++    extra = CreateThread(NULL, 0, ld_pw_worker, (LPVOID)(uintptr_t)1u, 0, NULL);
++    CHECK212(extra && WaitForSingleObject(extra, 5000) == WAIT_OBJECT_0);
++    CloseHandle(extra);
++    CHECK212(g_ld_pw.head && entry->state == 0);
++    HANDLE regular = CreateThread(NULL, 0, ld_pw_worker, NULL, 0, NULL);
++    CHECK212(regular && WaitForSingleObject(regular, 5000) == WAIT_OBJECT_0);
++    CloseHandle(regular);
++    CHECK212(!g_ld_pw.head && !g_ld_pw.tail && !g_ld_prepare_in_flight && entry->state == 3);
++    puts("PREWARM_0212 MAX=12 ROLLBACK=1 PRESSURE=1 HDD=1 PAUSE=1 CATALOG_ONLY=1 STOP_JOIN=1");
++    return 0;
++}
+diff --git a/tests/test_pull_cost_0210.h b/tests/test_pull_cost_0210.h
+index 610bb21895a6a9fc90410cdf2ab7b389d47870d3..743149cb57ba07b4b9cc5e925df2a165d2fd2815 100644
+--- a/tests/test_pull_cost_0210.h
++++ b/tests/test_pull_cost_0210.h
+@@ -11,7 +11,7 @@
+ {
+     g.vb_used=g.ib_used=0;
+     ld_upload_reset();
+-    atomic_store_explicit(&g_ld_pull_producer210,active?1:-1,memory_order_relaxed);
++    if (active >= 0) atomic_store_explicit(&g_ld_pull_producer210,active?1:-1,memory_order_relaxed);
+     for (unsigned j=0;j<2;++j)
+         producer_set210(j,PRODUCER_ROW210,40.f+(float)j,0);
+     const unsigned long long begin=cost_cycle209(timing);
+@@ -44,8 +44,49 @@
+     }
+     part->cycles+=cost_cycle209(timing)-begin;
+ }
+-static int test_pull_cost_0210(int timing)
++/* 0212 runs each map in a fresh process. Never reinterpret an active
++ * atomic table by flipping a layout in the middle of a workload. */
++static __declspec(noinline) u64 shape_batch212(u32 count, u32* skipped)
+ {
++    u32 raw[192];
++    for (u32 i=0; i<192; ++i) raw[i]=(i*7u)%73u;
++    u64 total=0;
++    for (u32 j=0; j<count; ++j) {
++        const u32 n=96u+3u*(j&31u);
++        ld_vs_draw vs={.n_index=n,.total=n,.span=73u};
++        ld_index_draw209 ix={0};
++        ld_index_plan209(&ix,&vs,PRIM_TRIANGLES,raw,(int)(j&1u),0);
++        CHECK151(!ix.skip && !ix.hit && !ix.learn && ix.offset==g.ib_used);
++        CHECK151(ix.advance==ld_ib_reserve195(n,(int)(j&1u)));
++        *skipped+=ix.logical==0;
++        ld_index_commit209(&ix,raw);
++        total+=ix.advance;
++    }
++    return total;
++}
++static int test_index_shape_0212(int timing)
++{
++    CHECK151(!g.ib && ld_index_on209() && !ld_detail_on192() && !ld_index_match_on209());
++    const int fast=ld_index_guard212();
++    g_ld_ib_bytes=4u<<20;
++    g.ib=(ID3D12Resource*)(void*)&g; /* presence check only, never dereferenced */
++    u32 rejected=0;
++    const unsigned n=timing?524288u:96u;
++    const u64 c0=cost_cycle209(timing);
++    const u64 bytes=shape_batch212(n,&rejected);
++    const u64 c1=cost_cycle209(timing);
++    g.ib=NULL;
++    CHECK151(rejected==(fast?n:0u));
++    printf("SHAPE212 ACTIVE=%d CALLS=%u BYPASSED=%u BYTES=%llu CYCLES=%llu\n",
++        fast,n,rejected,(unsigned long long)bytes,(unsigned long long)(c1-c0));
++    return 0;
++}
++
++static int test_pull_cost_0210(int mode)
++{
++    const int timing=mode&1, special=(mode&2)!=0;
++    u32 bypassed=0;
++    u64 ib212=0;
+     const ULONGLONG limit=GetTickCount64()+45000u;
+     init151(1,1);
+     g_ld_vb_bytes=4u<<20;
+@@ -73,8 +114,8 @@
+     LARGE_INTEGER hz;
+     CHECK151(QueryPerformanceFrequency(&hz));
+     const char* names[COST_CASES210]={"hidden","both","whole","silent","sampled"};
+-    CHECK151(ld_imm_log_on201() && ld_stream_on209());
+-    for (unsigned pair=0;pair<(timing ? 4u : 1u);++pair) for (unsigned order=0;order<2u;++order) {
++    CHECK151((special || ld_imm_log_on201()) && ld_stream_on209());
++    for (unsigned pair=0;pair<((timing && !special) ? 4u : 1u);++pair) for (unsigned order=0;order<(special?1u:2u);++order) {
+         const int active=(int)((pair+order)&1u);
+         cost_part209 parts[COST_CASES210]={0};
+         unsigned long long wall[COST_FRAMES209]={0},cycles[COST_FRAMES209]={0};
+@@ -84,8 +125,9 @@
+             if (timing) CHECK151(QueryPerformanceCounter(&t0));
+             const unsigned long long c0=cost_cycle209(timing);
+             for (unsigned k=0;k<COST_CASES210;++k) {
+-                cost_v210(active,timing,k,&plan,&draw,pso,parts+k);
++                cost_v210(special?-1:active,timing,k,&plan,&draw,pso,parts+k);
+             }
++            if (special) ib212+=shape_batch212(96u,&bypassed);
+             const unsigned long long c1=cost_cycle209(timing);
+             if (timing) CHECK151(QueryPerformanceCounter(&t1));
+             if (!f) { memset(parts,0,sizeof parts); continue; }
+@@ -108,6 +150,13 @@
+         ld_stream_log209(120);
+         ld_index_log209(120);
+     }
++    if (special) {
++        const u32 expected=ld_index_guard212() && !ld_detail_on192() ? (frames+1u)*96u : 0;
++        CHECK151(bypassed==expected);
++        printf("COUPLED212 COMPACT=%d INDEX=%d BYPASSED=%u IB=%llu FRAMES=%u\n",
++            ld_pull_map_select212()==LD_PULL_COMPACT212,ld_index_guard212(),bypassed,
++            (unsigned long long)ib212,frames);
++    }
+     free(g_pull_pool);
+     g_pull_pool=NULL;
+     free(g_vs_raw);
+@@ -122,4 +171,5 @@
+     printf("COST_CHECK210 OK TIMING=%d\n",timing);
+     return 0;
+ }
++static int test_pull_coupled_0212(int timing) { return test_pull_cost_0210(2|timing); }
+ #endif
+diff --git a/tests/test_pull_map_0212.h b/tests/test_pull_map_0212.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..2231fa470d2b639268ec36ffd262035602713861
+--- /dev/null
++++ b/tests/test_pull_map_0212.h
+@@ -0,0 +1,119 @@
++#ifndef TEST_PULL_MAP_0212_H
++#define TEST_PULL_MAP_0212_H
++
++enum { MAP_BUCKET212 = 65536u, MAP_ROUNDS212 = 8192u };
++typedef struct {
++    HANDLE start;
++    u32 own;
++} map_worker212;
++
++static DWORD WINAPI map_worker_run212(void* arg)
++{
++    const map_worker212* worker = arg;
++    CHECK151(WaitForSingleObject(worker->start, 10000u) == WAIT_OBJECT_0);
++    for (u32 i = 0; i < MAP_ROUNDS212; ++i) {
++        rsx_ww_note_write(worker->own, 4u);
++        rsx_ww_note_write(3u * MAP_BUCKET212 + 7u, 4u);
++    }
++    return 0;
++}
++
++static int test_pull_map_0212(void)
++{
++    const char* setting = getenv("LD_PULL_PRODUCER_MAP_0212");
++    const int compact = !setting || strcmp(setting, "0");
++    CHECK151(!vm_base && !g_ld_pull_producer210 && !g_ld_2d_write_gen && !g_ld_2d_done);
++    g_ww_state = 0;
++    vm_base = VirtualAlloc(NULL, 5u * MAP_BUCKET212, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
++    CHECK151(vm_base);
++    const HANDLE start = CreateEventW(NULL, TRUE, FALSE, NULL);
++    CHECK151(start);
++    map_worker212 worker[2] = {{start, MAP_BUCKET212 + 7u}, {start, 2u * MAP_BUCKET212 + 7u}};
++    HANDLE threads[2];
++    for (u32 i = 0; i < 2u; ++i) {
++        threads[i] = CreateThread(NULL, 0, map_worker_run212, worker + i, 0, NULL);
++        CHECK151(threads[i]);
++    }
++    CHECK151(SetEvent(start));
++    const int mode = ld_pull_map_select212();
++    CHECK151(mode == (compact ? LD_PULL_COMPACT212 : LD_PULL_PACKED_OFF212));
++    u32 previous = 0;
++    for (u32 i = 0; i < MAP_ROUNDS212; ++i) {
++        const u32 generation = ld_pull_map_gen212(3u, mode);
++        CHECK151(generation >= previous && generation <= 4u * MAP_ROUNDS212);
++        previous = generation;
++        if (!(i & 31u)) SwitchToThread();
++    }
++    CHECK151(WaitForMultipleObjects(2, threads, TRUE, 10000u) == WAIT_OBJECT_0);
++    for (u32 i = 0; i < 2u; ++i) CHECK151(CloseHandle(threads[i]));
++    CHECK151(CloseHandle(start));
++    const u32 last = g_ld_2d_write_gen;
++    CHECK151(last == 4u * MAP_ROUNDS212 && g_ld_2d_done == last && !ld_pull_producer_on210());
++    CHECK151(ld_pull_map_gen212(3u, mode) == last);
++    CHECK151(ld_pull_map_gen212(0u, mode) == 0u && ld_pull_map_gen212(4u, mode) == 0u);
++    CHECK151(ld_2d_written_since(vm_base + MAP_BUCKET212, 2u * MAP_BUCKET212, 0u));
++    CHECK151(!ld_2d_written_since(vm_base, MAP_BUCKET212, 0u));
++    CHECK151(!ld_2d_written_since(vm_base + 3u * MAP_BUCKET212, MAP_BUCKET212, last));
++    if (compact) {
++        ld_pull_map_publish212(3u, 3u, last - 1u);
++        CHECK151(ld_pull_map_gen212(3u, mode) == last);
++    }
++
++    rsx_ww_note_write(4u * MAP_BUCKET212 - 2u, 4u);
++    CHECK151(ld_pull_map_gen212(3u, mode) == last + 1u && ld_pull_map_gen212(4u, mode) == last + 1u);
++    const rsx_vertex_pull_range range = {vm_base + 4u * MAP_BUCKET212, 4u, 0u};
++    u32 offset = UINT32_MAX;
++    CHECK151(!ld_pull_producer_overlap210(&range, last, last + 1u, &offset) && offset == UINT32_MAX);
++    rsx_ww_note_write(UINT32_MAX - 1u, 4u);
++    CHECK151(ld_pull_map_gen212(65535u, mode) == last + 2u && ld_pull_map_gen212(0u, mode) == 0u);
++
++    /* Seed a recent pre-wrap stamp, then drive the real shared writer
++     * through wrap so both layouts must retain the same modular order. */
++    const u32 bucket = 4u;
++    if (compact) ld_pull_map_store212(bucket, bucket, UINT32_MAX - 1u);
++    else atomic_store_explicit(g_ld_2d_sub_gen + bucket, UINT32_MAX - 1u, memory_order_release);
++    g_ld_2d_write_gen = g_ld_2d_done = UINT32_MAX - 1u;
++    for (u32 i = 0; i < 3u; ++i) {
++        rsx_ww_note_write(bucket * MAP_BUCKET212, 4u);
++        const u32 current = UINT32_MAX + i;
++        CHECK151(g_ld_2d_done == current && ld_pull_map_gen212(bucket, mode) == current);
++        CHECK151(ld_2d_written_since(range.source, range.bytes, UINT32_MAX - 1u));
++    }
++    CHECK151(ld_pull_map_select212() == mode);
++    CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
++    vm_base = NULL;
++    printf("MAP_0212 COMPACT=%d WRITES=%u OBSERVATIONS=%u CROSS_BUCKET=PASS OVERFLOW=PASS WRAP=PASS\n",
++           compact, 4u * MAP_ROUNDS212, (u32)MAP_ROUNDS212);
++    return 0;
++}
++
++static int test_pull_writer_0212(void)
++{
++    enum { WRITES = 65536u };
++    g_ww_state = 0;
++    const int mode = ld_pull_map_select212();
++    CHECK151(mode == LD_PULL_PACKED_OFF212 || mode == LD_PULL_COMPACT212);
++    for (u32 wide = 0; wide < 2u; ++wide) {
++        const u32 before = g_ld_2d_write_gen;
++        ULONG64 begin, end;
++        CHECK151(QueryThreadCycleTime(GetCurrentThread(), &begin));
++        for (u32 i = 0; i < WRITES; ++i) {
++            const u32 ea = wide ? i * 0x9e370000u : (i & 15u) * MAP_BUCKET212;
++            rsx_ww_note_write(ea | 128u, 4u);
++        }
++        CHECK151(QueryThreadCycleTime(GetCurrentThread(), &end) && end > begin);
++        CHECK151(g_ld_2d_write_gen == before + WRITES && g_ld_2d_done == before + WRITES);
++        if (wide) {
++            for (u32 i = 0; i < WRITES; ++i)
++                CHECK151(ld_pull_map_gen212((i * 0x9e370000u) >> 16, mode) == before + i + 1u);
++        } else {
++            for (u32 i = 0; i < 16u; ++i)
++                CHECK151(ld_pull_map_gen212(i, mode) == before + WRITES - 15u + i);
++        }
++        printf("WRITER_0212 COMPACT=%d WIDE=%u WRITES=%u CYCLES=%llu\n",
++               mode == LD_PULL_COMPACT212, wide, (u32)WRITES, end - begin);
++    }
++    return 0;
++}
++
++#endif
+diff --git a/tests/test_pull_producer_0210.h b/tests/test_pull_producer_0210.h
+index d4c681818ec700aa3d62133cca77d111e6a7fb0c..ad8f69cac0b8bc0096b4c1507d61c1090613049f 100644
+--- a/tests/test_pull_producer_0210.h
++++ b/tests/test_pull_producer_0210.h
+@@ -93,7 +93,9 @@
+     for (u32 v = 0; v < 8u; ++v) {
+         producer_set210(1u, PRODUCER_ROW210, (float)(100u + 17u * v), 1);
+         if (!v) {
+-            const u64 stamp = atomic_load_explicit(g_ld_2d_sub_gen, memory_order_relaxed);
++            const u64 stamp = ld_pull_map_select212() == LD_PULL_COMPACT212 ?
++                ld_pull_map_gen212(0u, LD_PULL_COMPACT212) :
++                atomic_load_explicit(g_ld_2d_sub_gen, memory_order_relaxed);
+             CHECK151(!(stamp >> 32) && (u32)stamp == g_ld_2d_write_gen);
+         }
+         CHECK151(ld_stream_mark209(plan.ranges + 1) == mark);
+@@ -145,7 +147,8 @@
+     if (enabled) CHECK151(offset == 0u);
+     CHECK151(!ld_pull_producer_overlap210(plan.ranges, before, now, &offset));
+     CHECK151(!ld_pull_producer_overlap210(&left, now, before, &offset));
+-    atomic_store_explicit(g_ld_2d_sub_gen + 1, now + 1u, memory_order_release);
++    if (ld_pull_map_select212() == LD_PULL_COMPACT212) ld_pull_map_store212(1u, 1u, now + 1u);
++    else atomic_store_explicit(g_ld_2d_sub_gen + 1, now + 1u, memory_order_release);
+     CHECK151(!ld_pull_producer_overlap210(&right, before, now + 1u, &offset));
+     const u32 endpoints[] = {0u, 65535u};
+     for (u32 i = 0; i < 2u; ++i) {
+diff --git a/tests/test_reuse_0196.h b/tests/test_reuse_0196.h
+index a1127f196005ce258c80507c5861eaf46f923b78..8e763bc9623a261bcda9a4aeabea1d8f5c5e7274 100644
+--- a/tests/test_reuse_0196.h
++++ b/tests/test_reuse_0196.h
+@@ -102,7 +102,8 @@
+             const u32 cursor = g.vb_used;
+             const u32 cap = g_ld_vb_bytes;
+             const u32 old2d = g_ld_2d_write_gen;
+-            const u64 sub = g_ld_2d_sub_gen[0];
++            const int compact212 = ld_pull_map_select212() == LD_PULL_COMPACT212;
++            const u64 sub = compact212 ? ld_pull_map_gen212(0u, LD_PULL_COMPACT212) : g_ld_2d_sub_gen[0];
+             const u64 seq = __atomic_load_n(&g_ww_seq, __ATOMIC_RELAXED);
+             ID3D12Resource* saved = g.vb;
+             u8* change = NULL;
+@@ -119,7 +120,8 @@
+             else if (reason == 7u) __atomic_store_n(&g_ww_seq, seq | 1u, __ATOMIC_RELEASE);
+             else if (reason == 8u) {
+                 g_ld_2d_write_gen = old2d + 1u;
+-                g_ld_2d_sub_gen[0] = old2d + 1u;
++                if (compact212) ld_pull_map_store212(0u, 0u, old2d + 1u);
++                else g_ld_2d_sub_gen[0] = old2d + 1u;
+             } else if (reason == 9u) g_ww_state = 0;
+             else if (reason == 10u) {
+                 int hit, admitted;
+@@ -153,7 +155,8 @@
+             g.vb = saved;
+             g_ww_state = 1;
+             g_ld_2d_write_gen = old2d;
+-            g_ld_2d_sub_gen[0] = sub;
++            if (compact212) ld_pull_map_store212(0u, 0u, (u32)sub);
++            else g_ld_2d_sub_gen[0] = sub;
+             __atomic_store_n(&g_ww_seq, seq, __ATOMIC_RELEASE);
+             g_pull_mapping = cellGcm_iomap_generation();
+             ++cases;
+diff --git a/tests/test_rsx_0185.h b/tests/test_rsx_0185.h
+index 4682368bc84422bfd06c7e55db515033a531d423..b52e052153a69ed7b6b0f5f391e98704a04791f0 100644
+--- a/tests/test_rsx_0185.h
++++ b/tests/test_rsx_0185.h
+@@ -98,13 +98,13 @@
+     for (u32 i = 0; i < n; ++i) rsx_ww_note_write(ea + (i & 127u)*16u, 16u);
+     const u64 elapsed = timing ? ticks183()-begin : 0;
+     CHECK151(g_ld_2d_write_gen - old == n && g_ld_2d_done == g_ld_2d_write_gen);
+-    CHECK151(g_ld_2d_sub_gen[ea >> 16] == old+n);
++    CHECK151(ld_pull_map_gen212(ea >> 16, ld_pull_map_select212()) == old+n);
+     CHECK151(!g_note_shared85 && !g_note_active85);
+     CHECK151(!!g_note_owner85 == ld_note_enabled85());
+     rsx_ww_note_write(ea-1, 2);
+-    CHECK151(g_ld_2d_sub_gen[(ea>>16)-1] == old+n+1 && g_ld_2d_sub_gen[ea>>16] == old+n+1);
++    CHECK151(ld_pull_map_gen212((ea>>16)-1, ld_pull_map_select212()) == old+n+1 && ld_pull_map_gen212(ea>>16, ld_pull_map_select212()) == old+n+1);
+     rsx_ww_note_write(UINT32_MAX-7u, 32);
+-    CHECK151(g_ld_2d_sub_gen[65535] == old+n+2 && g_ld_2d_done == old+n+2);
++    CHECK151(ld_pull_map_gen212(65535, ld_pull_map_select212()) == old+n+2 && g_ld_2d_done == old+n+2);
+     printf("NOTE fast=%d writes=%u writes_per_frame=10000 generation_rmw=%u cycles=%llu\n",
+         ld_note_enabled85(), n, ld_note_enabled85() ? 0 : n*3u, elapsed);
+     CHECK151(VirtualFree(vm_base, 0, MEM_RELEASE));
+diff --git a/tests/test_tex_0184.h b/tests/test_tex_0184.h
+index 4c08b118fa6be28f69d956433ffe6db586e53a61..13cece5394996f1122d755c11b7b339fd70ce62b 100644
+--- a/tests/test_tex_0184.h
++++ b/tests/test_tex_0184.h
+@@ -108,7 +108,10 @@
+         ld_bind_store(UNIT, &q, &binding);
+         CHECK151(ld_bind_find(UNIT, &key, 0));
+         /* Isolate an in-FIFO 2D generation change from WW and FIFO changes. */
+-        g_ld_2d_sub_gen[last >> 16] = ++g_ld_2d_write_gen;
++        const u32 tagged212 = ++g_ld_2d_write_gen;
++        if (ld_pull_map_select212() == LD_PULL_COMPACT212)
++            ld_pull_map_store212(last >> 16, last >> 16, tagged212);
++        else g_ld_2d_sub_gen[last >> 16] = tagged212;
+         ++g_ld_2d_done;
+         key = ld_unit_key_for(UNIT, 0, 1, 4);
+         CHECK151(!ld_bind_find(UNIT, &key, 0));
+diff --git a/tests/test_wheel_0212.c b/tests/test_wheel_0212.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..d9fc13f251331e4de2020e3b56e2baf83e25cb6b
+--- /dev/null
++++ b/tests/test_wheel_0212.c
+@@ -0,0 +1,128 @@
++/* Synthetic SDL endpoints. The FFB calls below resolve to mocks. */
++#define GT6_PAD_TEST_DIRECT_HAPTIC 1
++#define main compatibility_pad_main212
++#include "../libs/input/tests/test_pad_ldd_gt6.c"
++#undef main
++
++static unsigned direct_opens212;
++static SDL_Joystick* direct_joy212;
++
++int gt6_sdl_ffb_open(Gt6SdlFfbBackend* out, SDL_Joystick* joy)
++{
++    (void)out;
++    ++direct_opens212;
++    direct_joy212 = joy;
++    return -1;
++}
++
++static void setup212(const char* setting, int reversed)
++{
++    reset_pad_and_sdl();
++    CHECK(!_putenv_s("PAD_FANATEC_0020_INTERFACE", setting));
++    configure_device_at(reversed, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                        12, 63, 4, "FANATEC Wheel");
++    configure_device_at(!reversed, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                        8, 108, 1, "FANATEC Wheel");
++    s_rig_file[0] = (PadRigMap){0};
++    s_rig_file[0].vendor = 0x0EB7;
++    s_rig_file[0].product = 0x0020;
++    s_rig_file[0].steer = (PadRigSrc){RIG_AXIS, 7, 0, 0};
++    s_rig_file[0].throttle = (PadRigSrc){RIG_AXIS, 6, 0, 1};
++    s_rig_file[0].brake = (PadRigSrc){RIG_AXIS, 5, 0, 2};
++    s_rig_file[0].btn[14] = (PadRigSrc){RIG_BUTTON, 42, 0, 0};
++    s_rig_file[0].deadzone = 3;
++    s_rig_file[0].range = 85;
++    s_rig_file[0].ffb_invert = 1;
++    s_rig_file[0].clutch_off = 1;
++    s_rig_file_n = s_rig_file_exists = 1;
++    s_pad_initialized = 1;
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 2u && s_pad_opens == 0u);
++    for (unsigned i = 0; i < 2u; ++i) {
++        const PadRigMap* m = &s_rig[i].map;
++        CHECK(m->from_file && m->steer.kind == RIG_AXIS && m->steer.index == 7);
++        CHECK(m->throttle.index == 6 && m->throttle.invert == 1);
++        CHECK(m->brake.index == 5 && m->brake.invert == 2);
++        CHECK(m->btn[14].index == 42 && m->brake.kind == RIG_AXIS && m->throttle.kind == RIG_AXIS);
++        CHECK(m->deadzone == 3 && m->range == 85 && m->ffb_invert && m->clutch_off);
++    }
++}
++
++static PadNativePollPlan choose212(void)
++{
++    PadNativePollPlan plan = {0};
++    for (unsigned i = 0; i < 2u; ++i) (void)rig_native_sample_locked(&s_rig[i], &plan);
++    return plan;
++}
++
++static void event212(int slot, int hat)
++{
++    SDL_Event event = {0};
++    if (hat) {
++        event.type = SDL_JOYHATMOTION;
++        event.jhat.which = s_rig[slot].id;
++        event.jhat.value = SDL_HAT_UP;
++    } else {
++        event.type = SDL_JOYBUTTONDOWN;
++        event.jbutton.which = s_rig[slot].id;
++        event.jbutton.button = 42;
++    }
++    pad_latch_sdl_event(&event);
++}
++
++int main(void)
++{
++    CHECK(!_putenv_s("PAD_WHEEL_LOG", "0"));
++    setup212("0", 0);
++    PadNativePollPlan plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[0] && !plan.direct_haptic && !plan.need_torque);
++    rig_native_finish_unlocked(&plan, 0);
++
++    setup212("12/63/4", 1);
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[1] && plan.direct_haptic && !plan.need_torque && plan.ffb_invert);
++    rig_native_finish_unlocked(&plan, 0);
++    CHECK(!direct_opens212);
++
++    setup212("invalid", 0);
++    plan = choose212();
++    CHECK(!plan.joy && !s_native_g29);
++
++    setup212("8/108/1", 0);
++    s_devs[1].axes[5] = -32768;
++    s_devs[1].axes[7] = 12345;
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[1] && plan.direct_haptic && !plan.need_torque && plan.have_sample);
++    CHECK(s_rig[1].native_axis_min[0] == 12345 && s_rig[1].native_axis_max[2] == -32768);
++    s_devs[1].axes[5] = 32767;
++    rig_native_axis_probe212(&s_rig[1], s_rig[1].native_axis_until);
++    CHECK(s_rig[1].native_axis_until == UINT64_MAX && s_rig[1].native_axis_max[2] == 32767);
++    event212(0, 0);
++    event212(0, 1);
++    CHECK(!s_native_btn_latch && !s_native_hat_latch);
++    event212(1, 0);
++    event212(1, 1);
++    CHECK(s_native_btn_latch == GT6_G27_CROSS && s_native_hat_latch == SDL_HAT_UP);
++
++    /* Exercise the user's separate motor opt-in with a failing direct-only
++     * mock, then disconnect the selected input while the other remains. */
++    plan.need_torque = 1;
++    rig_native_finish_unlocked(&plan, 0);
++    CHECK(direct_opens212 == 1u && direct_joy212 == s_fake_wheels[1]);
++    s_num_joysticks = 1;
++    s_mock_clock_ms += 200u;
++    gt6_native_g27_host_tick();
++    CHECK(!s_native_g29 && !s_native_joy_refs && !s_native_detach_pending && !s_native_closing_joy);
++    CHECK(!s_native_btn_latch && !s_native_hat_latch);
++    configure_device_at(1, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE, 8, 108, 1, "FANATEC Wheel");
++    s_sdl_scan_ms = 0;
++    s_mock_clock_ms += 200u;
++    gt6_native_g27_host_tick();
++    CHECK(s_native_g29 == s_fake_wheels[1] && direct_opens212 == 1u);
++    gt6_native_g27_host_shutdown();
++    CHECK(!s_native_g29);
++
++    if (g_failed) return 1;
++    printf("WHEEL_0212 CHECKS=%d ORDER=PASS MAPPING=PASS LATCH=PASS HOTPLUG=PASS TORQUE_MOCK=PASS\n", g_passed);
++    return 0;
++}

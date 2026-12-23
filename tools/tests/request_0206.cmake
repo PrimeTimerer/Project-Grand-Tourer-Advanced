@@ -20,7 +20,9 @@ function(gt6_stage_request206 input output kind result)
     endif()
     file(SHA256 "${input}" pin)
     if(kind STREQUAL "026")
-        if(NOT pin STREQUAL "457ccbeb6e27e6a239574c482cbedaa6ad4e80561a5380ea48d934ea934da37d" OR NOT EXISTS "${ARGV4}")
+        # The public 026 owner stage differs by one unrelated omitted hook.
+        if((NOT pin STREQUAL "457ccbeb6e27e6a239574c482cbedaa6ad4e80561a5380ea48d934ea934da37d" AND
+            NOT pin STREQUAL "dd6cf4077208e93e213ef8de1a8a11eccc9b4f8b4c6d3f1a5d7da6516fee3733") OR NOT EXISTS "${ARGV4}")
             return()
         endif()
         file(SHA256 "${ARGV4}" callee)
