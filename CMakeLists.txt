@@ -1191,11 +1191,20 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_link_libraries(${PROJECT_NAME} PRIVATE user32)
 endif()
 message(STATUS "PPU / port instruction set: ${GT6_PPU_ARCH}")
-# GT6_PGO (OFF | GEN | USE): profile-guided optimisation. GEN builds the instrumented exe (it writes its counters to
-# default_*.profraw in the working directory every 20 s, gt6_pgo.cpp); merge them with llvm-profdata and build again
-# with USE and GT6_PGO_DATA=<file.profdata>.
-set(GT6_PGO "OFF" CACHE STRING "Profile-guided optimisation: OFF, GEN (instrumented) or USE (optimised with GT6_PGO_DATA)")
-set(GT6_PGO_DATA "" CACHE FILEPATH "The merged profile (.profdata) for GT6_PGO=USE")
+# AUTO uses the measured 0215 shader preparation and replay profile for Clang releases.
+# Profiles stay local. A source checkout without one still builds normally.
+# GEN writes default_*.profraw every 20 s. Merge with llvm-profdata and select
+# a custom profile with -DGT6_PGO=USE -DGT6_PGO_DATA=<file.profdata>.
+set(GT6_PGO "AUTO" CACHE STRING "Profile-guided optimisation: AUTO, OFF, GEN or USE")
+set(GT6_PGO_DATA "" CACHE FILEPATH "Override the default release profile (.profdata)")
+set(_gt6_release_profile "${CMAKE_CURRENT_SOURCE_DIR}/pgo/gt6_0215_replay_20261225_061823.profdata")
+if(GT6_PGO STREQUAL "AUTO")
+    set(GT6_PGO "OFF")
+    if(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"
+       AND (GT6_PGO_DATA OR EXISTS "${_gt6_release_profile}"))
+        set(GT6_PGO "USE")
+    endif()
+endif()
 if(GT6_PGO STREQUAL "GEN" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     foreach(_t ${_gt6_tuned_targets})
         target_compile_options(${_t} PRIVATE /clang:-fprofile-generate)
@@ -1207,9 +1216,17 @@ if(GT6_PGO STREQUAL "GEN" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     file(GLOB _gt6_prof_lib "${_gt6_cl_dir}/../lib/clang/*/lib/windows/clang_rt.profile-x86_64.lib")
     target_link_libraries(${PROJECT_NAME} PRIVATE ${_gt6_prof_lib})
 elseif(GT6_PGO STREQUAL "USE" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    if(NOT GT6_PGO_DATA AND EXISTS "${_gt6_release_profile}")
+        file(SHA256 "${_gt6_release_profile}" _gt6_profile_sha256)
+        if(NOT _gt6_profile_sha256 STREQUAL "4b75292af5036d5984357033370ff89a6b2be5528d7acf97e5fc6f7256a7fdaf")
+            message(FATAL_ERROR "Unexpected 0215 release profile. Restore the measured file or set GT6_PGO_DATA explicitly.")
+        endif()
+        get_filename_component(GT6_PGO_DATA "${_gt6_release_profile}" REALPATH)
+    endif()
     if(NOT EXISTS "${GT6_PGO_DATA}")
         message(FATAL_ERROR "GT6_PGO=USE needs GT6_PGO_DATA=<file.profdata>")
     endif()
+    message(STATUS "PGO profile: ${GT6_PGO_DATA}")
     set(_gt6_pgo_use_targets ${_gt6_tuned_targets})
     if(EXISTS "${PS3RECOMP_DIR}/libs/video/rsx_live_draw.c" AND "${PS3RECOMP_DIR}/libs/video/rsx_live_draw.c" IS_NEWER_THAN "${GT6_PGO_DATA}")
         message(STATUS "PGO: ${GT6_PGO_DATA} is older than rsx_live_draw.c; skipping stale IR-PGO on ps3recomp_runtime (re-run GT6_PGO=GEN to refresh)")
