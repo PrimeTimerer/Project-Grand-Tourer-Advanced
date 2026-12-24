@@ -1,0 +1,790 @@
+Patch 0213: accept the visible GT6 depth window and present native DLAA (issue 102).
+LD_UPSCALE_FIX102=0 restores 0212. No external SDK or game assets required.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index a213e95a60b30b2f8cc44d596baaa571986c56b7..4f0a4f5854476f3d2a98931a00b6a5ae791bf3ff 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -30487,7 +30487,10 @@ void rsx_live_draw_present(u32 buffer_id)
+               stretch_table = srv_table(slots);
+           if (!stretch_table.ptr) stretch_pso = NULL;
+       } }
+-    if (ld_up76.plugin && ld_up_scan76(target,scanout,bb,bb_w,bb_h)) {
++    const int up_ok=ld_up76.plugin && ld_up_scan76(target,scanout,bb,bb_w,bb_h);
++    const int native_aa=up_ok && ld_up76.native_blit;
++    if (native_aa && ld_up_blit213(&srcimg,&stretch_pso,&stretch_table,toned)) stretched=1;
++    if (up_ok && !native_aa) {
+         const int overlay = rsx_live_draw_overlay_on && rsx_live_draw_overlay_draw && rsx_live_draw_overlay_on();
+         if (!overlay || !ld_overlay_draw(bb,(size_t)rtv_handle(bbi).ptr,bb_w,bb_h))
+             ld_up_transition76(bb,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
+@@ -30504,7 +30507,9 @@ void rsx_live_draw_present(u32 buffer_id)
+         sb[0].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+         sb[0].Transition.pResource = srcimg;
+         sb[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+-        sb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        const D3D12_RESOURCE_STATES src_state=native_aa ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS :
++                                                        D3D12_RESOURCE_STATE_RENDER_TARGET;
++        sb[0].Transition.StateBefore = src_state;
+         sb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+         sb[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+         sb[1].Transition.pResource = bb;
+@@ -30514,7 +30519,7 @@ void rsx_live_draw_present(u32 buffer_id)
+         LDL_ResourceBarrier(2, sb);
+         D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_handle(bbi);
+         LDL_OMSetRenderTargets(1, &rtv, FALSE, NULL);
+-        ID3D12DescriptorHeap* heaps[] = {g.srv_heap, g.smp_heap};
++        ID3D12DescriptorHeap* heaps[] = {native_aa ? ld_up76.native_srv : g.srv_heap, g.smp_heap};
+         LDL_SetDescriptorHeaps(2, heaps);
+         LDL_SetPipelineState(stretch_pso);
+         LDL_SetGraphicsRootSignature(g_sblit_rs);
+@@ -30527,8 +30532,8 @@ void rsx_live_draw_present(u32 buffer_id)
+         }
+         /* [GT6 0103] fitted: the whole picture (the scanout, or the copy's region) into the fitted rectangle */
+         const float r[4] = {0.0f, 0.0f,
+-                            (float)(fitted ? fit_src_w : stretched ? scan_w : cw) / (float)presented_surface->w,
+-                            (float)(fitted ? fit_src_h : stretched ? scan_h : ch) / (float)presented_surface->h};
++                            native_aa ? 1.f : (float)(fitted ? fit_src_w : stretched ? scan_w : cw) / (float)presented_surface->w,
++                            native_aa ? 1.f : (float)(fitted ? fit_src_h : stretched ? scan_h : ch) / (float)presented_surface->h};
+         LDL_SetGraphicsRoot32BitConstants(0, 4, r, 0);
+         if (toned) { const float t[4] = {tone, 0.0f, 0.0f, 0.0f}; LDL_SetGraphicsRoot32BitConstants(0, 4, t, 4); }
+         LDL_SetGraphicsRootDescriptorTable(1, stretch_table);
+@@ -30544,7 +30549,7 @@ void rsx_live_draw_present(u32 buffer_id)
+         LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+         LDL_DrawInstanced(3, 1, 0, 0);
+         sb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+-        sb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
++        sb[0].Transition.StateAfter = src_state;
+         LDL_ResourceBarrier(1, &sb[0]);
+         /* (the back buffer is a render target now: the overlay draws into it as it is) */
+         const int separate = rsx_live_draw_overlay_on && rsx_live_draw_overlay_draw && rsx_live_draw_overlay_on() &&
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+index c0b2ab654ecd3f8d759740fe3d239633f0b9a74a..06f9a4d1c8753940377a2045c39354b5227723ab 100644
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -25,6 +25,10 @@ static struct {
+     u32 skips;
+     int logged_configure, logged_evaluate;
+     u64 scene_pixels;
++    int fix102, native_blit, logged_window, logged_rejection, scene_screen;
++    u32 guest_w, guest_h, render_w, render_h, depth_location, depth_serial;
++    const char* skip_reasons[16];
++    ID3D12DescriptorHeap* native_srv;
+ } ld_up76;
+ static volatile LONG ld_cut76;
+ void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1); }
+@@ -43,6 +47,7 @@ static void ld_up_free76(void)
+ {
+ #define LD_UP_RELEASE76(field) do { if (ld_up76.field) { \
+     ld_up76.field->lpVtbl->Release(ld_up76.field); ld_up76.field=NULL; } } while(0)
++    LD_UP_RELEASE76(native_srv);
+     LD_UP_RELEASE76(output);
+     LD_UP_RELEASE76(mv);
+     LD_UP_RELEASE76(current);
+@@ -77,6 +82,8 @@ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+     ld_up76.use_mv=mv && *mv=='1';
+     const char* fix=getenv("LD_UPSCALE_FIX92");
+     ld_up76.fix92=!fix || *fix!='0';
++    const char* window=getenv("LD_UPSCALE_FIX102");
++    ld_up76.fix102=ld_up76.fix92 && (!window || *window!='0');
+ }
+ static ID3D12Resource* ld_up_tex76(u32 w,u32 h,DXGI_FORMAT fmt,D3D12_RESOURCE_FLAGS flags,
+                                   D3D12_RESOURCE_STATES state)
+@@ -150,12 +157,12 @@ static int ld_mv_init76(u32 w,u32 h,DXGI_FORMAT fmt)
+     g.dev->lpVtbl->CreateUnorderedAccessView(g.dev,ld_up76.mv,NULL,NULL,cpu);
+     return 1;
+ }
+-static void ld_mv_dispatch76(ID3D12Resource* color,UINT reset)
++static void ld_mv_dispatch76(ID3D12Resource* color,D3D12_RESOURCE_STATES before,UINT reset)
+ {
+     const D3D12_RESOURCE_STATES read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     const D3D12_RESOURCE_STATES src=D3D12_RESOURCE_STATE_COPY_SOURCE;
+     const D3D12_RESOURCE_STATES dst=D3D12_RESOURCE_STATE_COPY_DEST;
+-    ld_up_transition76(color,D3D12_RESOURCE_STATE_RENDER_TARGET,src);
++    ld_up_transition76(color,before,src);
+     LDL_CopyResource(ld_up76.current,color);
+     ld_up_transition76(ld_up76.current,dst,read);
+     ld_up_transition76(color,src,read);
+@@ -176,6 +183,14 @@ static void ld_mv_dispatch76(ID3D12Resource* color,UINT reset)
+     ld_up_transition76(ld_up76.history,dst,read);
+ }
+ 
++static int ld_up_display213(u32 w,u32 h)
++{
++    if (w==g.width && h==g.height) return 1;
++    for (u32 i=0;i<8;i++)
++        if (g.display_buffers[i].valid && g.display_buffers[i].width==w &&
++            g.display_buffers[i].height==h) return 1;
++    return 0;
++}
+ static int ld_up_main76(const rsx_dsp_surface* sf,u32 target,u32 zslot)
+ {
+     if ((ld_up76.fix92 ? !(sf->color_target&1u) : sf->color_target!=1) ||
+@@ -186,7 +201,10 @@ static int ld_up_main76(const rsx_dsp_surface* sf,u32 target,u32 zslot)
+         (rsx_dsp_reg(&g.rsx,M_DEPTH_FUNC)&7u)==7u) return 0;
+     const surface_t* rt=&g.surfaces[target];
+     const zdepth_t* z=&g.zdepths[zslot-1u];
+-    if (!rt->w || !rt->h || rt->gw!=sf->clip_w || rt->gh!=sf->clip_h) return 0;
++    if (!rt->w || !rt->h) return 0;
++    const int padded=rt->gw!=sf->clip_w || rt->gh!=sf->clip_h;
++    if (padded && (!ld_up76.fix102 || rt->gw<sf->clip_w || rt->gh<sf->clip_h ||
++        !ld_is_display_buffer(rt->location,rt->offset) || !ld_up_display213(sf->clip_w,sf->clip_h))) return 0;
+     const int snapshot=z->snapshot && rt->w==z->snapshot_w && rt->h==z->snapshot_h;
+     if (!ld_up76.fix92) {
+         if (!snapshot) return 0;
+@@ -194,15 +212,19 @@ static int ld_up_main76(const rsx_dsp_surface* sf,u32 target,u32 zslot)
+         /* Direct, single-target evaluation can supply a standalone snapshot.
+          * A live zeta always has backing dimensions and is required at scanout. */
+         if (z->w || z->h || sf->color_target!=1 || !snapshot) return 0;
++    } else if (ld_up76.fix102) {
++        /* GT6 shares a zeta between the main view, atlases and cube faces.
++         * Its allocation and R32F snapshot can both exceed the visible view.
++         * Only accept a complete, origin-aligned view, never stretch depth. */
++        const u32 w=ld_hx(rt,sf->clip_w),h=ld_hy(rt,sf->clip_h);
++        if (!w || !h || w>rt->w || h>rt->h || !z->snapshot ||
++            w>z->w || h>z->h || w>z->snapshot_w || h>z->snapshot_h) return 0;
++        if (!padded && snapshot && ld_upscaled(rt)) return 1;
+     } else {
+         if (z->snapshot && !snapshot && (rt->w!=z->w || rt->h!=z->h)) return 0;
+         if (ld_upscaled(rt)) return 1;
+     }
+-    if (sf->clip_w==g.width && sf->clip_h==g.height) return 1;
+-    for (u32 i=0;i<8;i++)
+-        if (g.display_buffers[i].valid && g.display_buffers[i].width==sf->clip_w &&
+-            g.display_buffers[i].height==sf->clip_h) return 1;
+-    return 0;
++    return ld_up_display213(sf->clip_w,sf->clip_h);
+ }
+ static int ld_up_active76(void)
+ {
+@@ -215,17 +237,38 @@ static int ld_up_active76(void)
+ }
+ static int ld_up_skip76(const char* reason)
+ {
+-    if (ld_up76.fix92 && ld_up76.plugin && ld_up76.enabled>0 && ld_up76.skips<3u) {
+-        ++ld_up76.skips;
+-        fprintf(stderr,"[upscale-hook] skip frame=%u %s\n",g_ld_frames,reason);
+-    }
++    if (!ld_up76.fix92 || !ld_up76.plugin) return 0;
++    if (ld_up76.fix102) {
++        /* Static reason strings. Boot frames must not exhaust race diagnostics. */
++        if (ld_up76.skips>=_countof(ld_up76.skip_reasons)) return 0;
++        for (u32 i=0;i<ld_up76.skips;++i) if (ld_up76.skip_reasons[i]==reason) return 0;
++        ld_up76.skip_reasons[ld_up76.skips]=reason;
++    } else if (ld_up76.enabled<=0 || ld_up76.skips>=3u) return 0;
++    ++ld_up76.skips;
++    fprintf(stderr,"[upscale-hook] skip frame=%u %s\n",g_ld_frames,reason);
+     return 0;
+ }
+ static void ld_up_scene76(const rsx_dsp_surface* sf,u32 target,u32 zslot,float xf[8])
+ {
+     if (!ld_up76.plugin) return;
+     /* Only the first eligible scene may latch mode for this frame. */
+-    if (!ld_up_main76(sf,target,zslot) || !ld_up_active76()) return;
++    if (!ld_up_main76(sf,target,zslot)) {
++        if (ld_up76.fix102 && !ld_up76.initialized && !ld_up76.logged_rejection &&
++            zslot && zslot<=g.n_zdepths && target<g.n_surfaces &&
++            !sf->clip_x && !sf->clip_y && sf->clip_w>=640 && sf->clip_h>=360 &&
++            (rsx_dsp_reg(&g.rsx,M_DEPTH_TEST_ENABLE)&1) && (rsx_dsp_reg(&g.rsx,M_DEPTH_WRITE)&1) &&
++            ld_up_display213(sf->clip_w,sf->clip_h)) {
++            const surface_t* rt=&g.surfaces[target];
++            const zdepth_t* z=&g.zdepths[zslot-1];
++            ld_up76.logged_rejection=1;
++            fprintf(stderr,"[upscale-hook] rejected scene frame=%u ct=%x func=%x clip=%ux%u "
++                "color=%ux%u depth=%ux%u snapshot=%ux%u\n",g_ld_frames,sf->color_target,
++                rsx_dsp_reg(&g.rsx,M_DEPTH_FUNC),sf->clip_w,sf->clip_h,rt->w,rt->h,
++                z->w,z->h,z->snapshot_w,z->snapshot_h);
++        }
++        return;
++    }
++    if (!ld_up_active76()) return;
+     if (!ld_up76.pending) {
+         if (!ld_up76.initialized) {
+             const int failed=ld_up76.plugin->init(g.dev,g.queue,s_ld_hwnd);
+@@ -243,20 +286,30 @@ static void ld_up_scene76(const rsx_dsp_surface* sf,u32 target,u32 zslot,float x
+     /* A low resolution effect may precede the main scene. Keep a single
+      * jitter sample for the frame and let only a larger pass take over. */
+     const u64 pixels=(u64)sf->clip_w*sf->clip_h;
+-    if (!ld_up76.pending || (ld_up76.fix92 && pixels>ld_up76.scene_pixels)) {
++    const int same=ld_up76.pending && sf->clip_w==ld_up76.guest_w && sf->clip_h==ld_up76.guest_h;
++    const int screen=same ? ld_up76.scene_screen : ld_up76.fix102 && ld_up_display213(sf->clip_w,sf->clip_h);
++    const int better=screen!=ld_up76.scene_screen ? screen : pixels>ld_up76.scene_pixels;
++    if (!ld_up76.pending || (ld_up76.fix92 && better)) {
++        ld_up76.scene_screen=screen;
+         ld_up76.scene_pixels=pixels;
+         ld_up76.scene_frame=g_ld_frames;
+         ld_up76.target=target;
+         ld_up76.zslot=zslot;
+         ld_up76.depth_offset=g.zdepths[zslot-1].offset;
++        ld_up76.depth_location=g.zdepths[zslot-1].location;
++        ld_up76.depth_serial=g.zdepths[zslot-1].snap_serial;
++        ld_up76.guest_w=sf->clip_w; ld_up76.guest_h=sf->clip_h;
++        ld_up76.render_w=ld_hx(&g.surfaces[target],sf->clip_w);
++        ld_up76.render_h=ld_hy(&g.surfaces[target],sf->clip_h);
+         ld_up76.pending=1;
+     }
+     if (ld_up76.target!=target || ld_up76.zslot!=zslot) return;
+-    xf[4]+=2.0f*ld_up76.jx/(float)g.surfaces[target].w;
+-    xf[5]-=2.0f*ld_up76.jy/(float)g.surfaces[target].h;
++    if (ld_up76.fix102 && (sf->clip_w!=ld_up76.guest_w || sf->clip_h!=ld_up76.guest_h)) return;
++    xf[4]+=2.0f*ld_up76.jx/(float)(ld_up76.fix102 ? ld_up76.render_w : g.surfaces[target].w);
++    xf[5]-=2.0f*ld_up76.jy/(float)(ld_up76.fix102 ? ld_up76.render_h : g.surfaces[target].h);
+ }
+-static int ld_up_eval76(ID3D12Resource* color,ID3D12Resource* depth,D3D12_RESOURCE_STATES ds,
+-                        ID3D12Resource* bb,u32 width,u32 height)
++static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
++    ID3D12Resource* depth,D3D12_RESOURCE_STATES ds,ID3D12Resource* bb,u32 width,u32 height)
+ {
+     if (!ld_up76.plugin || (ld_up76.fix92 && ld_up76.enabled<=0)) return 0;
+     if (!ld_up76.pending || !color || !depth || !bb ||
+@@ -277,7 +330,12 @@ static int ld_up_eval76(ID3D12Resource* color,ID3D12Resource* depth,D3D12_RESOUR
+     cfg.mode=(u32)ld_up76.enabled;
+     cfg.fg_enable=ld_up76.fg && (ld_up76.plugin->caps&RSX_UPSCALE_CAP_FG) && ld_up76.fg()>0;
+     cfg.render_w=(u32)cd.Width;cfg.render_h=cd.Height;
+-    cfg.display_w=width;cfg.display_h=height;
++    /* DLAA is native AA. Scaling from its output to a different window size
++     * belongs to presentation, not to the bridge's DLAA configuration. */
++    const int native=ld_up76.fix102 && cfg.mode==RSX_UPSCALE_DLAA &&
++        (cfg.render_w!=width || cfg.render_h!=height);
++    cfg.display_w=native?cfg.render_w:width;
++    cfg.display_h=native?cfg.render_h:height;
+     cfg.hdr_color=cd.Format==DXGI_FORMAT_R16G16B16A16_FLOAT ||
+         (ld_up76.fix92 && cd.Format==DXGI_FORMAT_R32G32B32A32_FLOAT);
+     const int changed=!ld_up76.configured || memcmp(&cfg,&ld_up76.cfg,sizeof cfg) ||
+@@ -289,13 +347,13 @@ static int ld_up_eval76(ID3D12Resource* color,ID3D12Resource* depth,D3D12_RESOUR
+             ld_up_free76();
+         }
+         ld_up76.configured=0;
+-        ld_up76.output=ld_up_tex76(width,height,bd.Format,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
++        ld_up76.output=ld_up_tex76(cfg.display_w,cfg.display_h,bd.Format,D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS |
+             D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+         const int failed=!ld_up76.output || ld_up76.plugin->configure(&cfg);
+         if (ld_up76.fix92 && !ld_up76.logged_configure) {
+             ld_up76.logged_configure=1;
+             fprintf(stderr,"[upscale-hook] configure %s render %ux%u -> display %ux%u mode=%u fg=%u mv=%d\n",
+-                failed?"fail":"ok",cfg.render_w,cfg.render_h,width,height,cfg.mode,cfg.fg_enable,ld_up76.use_mv);
++                failed?"fail":"ok",cfg.render_w,cfg.render_h,cfg.display_w,cfg.display_h,cfg.mode,cfg.fg_enable,ld_up76.use_mv);
+         }
+         if (failed) {
+             ld_up76.failure=1;
+@@ -306,6 +364,15 @@ static int ld_up_eval76(ID3D12Resource* color,ID3D12Resource* depth,D3D12_RESOUR
+         ld_up76.color_format=cd.Format;
+         if (ld_up76.use_mv) (void)ld_mv_init76(cfg.render_w,cfg.render_h,cd.Format);
+     }
++    if (native && !ld_up76.native_srv) {
++        D3D12_DESCRIPTOR_HEAP_DESC hd={D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,1,
++            D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
++        if (FAILED(g.dev->lpVtbl->CreateDescriptorHeap(g.dev,&hd,&IID_ID3D12DescriptorHeap,
++                (void**)&ld_up76.native_srv))) return ld_up_skip76("DLAA presentation view unavailable");
++        D3D12_CPU_DESCRIPTOR_HANDLE cpu;
++        ld_up76.native_srv->lpVtbl->GetCPUDescriptorHandleForHeapStart(ld_up76.native_srv,&cpu);
++        g.dev->lpVtbl->CreateShaderResourceView(g.dev,ld_up76.output,NULL,cpu);
++    }
+     rsx_upscale_frame_params_v1 p={0};
+     LARGE_INTEGER now,freq;
+     QueryPerformanceCounter(&now);
+@@ -317,7 +384,7 @@ static int ld_up_eval76(ID3D12Resource* color,ID3D12Resource* depth,D3D12_RESOUR
+     p.flags=cut?3u:changed?1u:0u;
+     p.struct_size=sizeof p;
+     p.color_in=color;p.depth_in=depth;p.output_out=ld_up76.output;p.motion_in=ld_up76.mv;
+-    p.render_w=cfg.render_w;p.render_h=cfg.render_h;p.display_w=width;p.display_h=height;
++    p.render_w=cfg.render_w;p.render_h=cfg.render_h;p.display_w=cfg.display_w;p.display_h=cfg.display_h;
+     p.frame_index=ld_up76.index;p.jitter_x=ld_up76.jx;p.jitter_y=ld_up76.jy;
+     p.mv_scale_x=p.mv_scale_y=1.0f;
+     const D3D12_RESOURCE_STATES read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+@@ -325,8 +392,8 @@ static int ld_up_eval76(ID3D12Resource* color,ID3D12Resource* depth,D3D12_RESOUR
+     const D3D12_RESOURCE_STATES write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     ld_ls_invalidate();
+     ld_up_transition76(depth,ds,read);
+-    if (ld_up76.mv) ld_mv_dispatch76(color,p.flags&1u);
+-    else ld_up_transition76(color,rt,read);
++    if (ld_up76.mv) ld_mv_dispatch76(color,cs,p.flags&1u);
++    else ld_up_transition76(color,cs,read);
+     /* Drain the record stream before handing the native list to the ABI. */
+     ld_rec_sync();
+     const int ok=!ld_up76.plugin->evaluate(g.list,&p);
+@@ -334,37 +401,107 @@ static int ld_up_eval76(ID3D12Resource* color,ID3D12Resource* depth,D3D12_RESOUR
+         ld_up76.logged_evaluate=1;
+         fprintf(stderr,"[upscale-hook] evaluate %s\n",ok?"ok":"fail");
+     }
+-    ld_up_transition76(color,read,rt);
++    ld_up_transition76(color,read,cs);
+     ld_up_transition76(depth,read,ds);
+     if (ld_up76.mv) ld_up_transition76(ld_up76.mv,read,write);
+     if (!ok) {
+         ld_up76.failure=1;
+         return 0;
+     }
+-    ld_up_transition76(ld_up76.output,write,D3D12_RESOURCE_STATE_COPY_SOURCE);
+-    ld_up_transition76(bb,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
+-    LDL_CopyResource(bb,ld_up76.output);
+-    ld_up_transition76(ld_up76.output,D3D12_RESOURCE_STATE_COPY_SOURCE,write);
+-    ld_up_transition76(bb,D3D12_RESOURCE_STATE_COPY_DEST,rt);
++    ld_up76.native_blit=native;
++    if (!native) {
++        ld_up_transition76(ld_up76.output,write,D3D12_RESOURCE_STATE_COPY_SOURCE);
++        ld_up_transition76(bb,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_COPY_DEST);
++        LDL_CopyResource(bb,ld_up76.output);
++        ld_up_transition76(ld_up76.output,D3D12_RESOURCE_STATE_COPY_SOURCE,write);
++        ld_up_transition76(bb,D3D12_RESOURCE_STATE_COPY_DEST,rt);
++    }
+     ld_up76.evaluated=1;
+     ld_up76.last_time=now;
+     ld_up76.last_frame=g_ld_frames;
+     ld_up76.index++;
+     return 1;
+ }
++static int ld_up_eval76(ID3D12Resource* color,ID3D12Resource* depth,D3D12_RESOURCE_STATES ds,
++                        ID3D12Resource* bb,u32 width,u32 height)
++{
++    return ld_up_eval_state213(color,D3D12_RESOURCE_STATE_RENDER_TARGET,depth,ds,bb,width,height);
++}
++/* Bind a native-size DLAA result to the normal stretch/tone pass. The
++ * descriptor lives as long as the output, outside the guest's SRV caches. */
++static int ld_up_blit213(ID3D12Resource** src,ID3D12PipelineState** pso,
++                        D3D12_GPU_DESCRIPTOR_HANDLE* table,int toned)
++{
++    *pso=ld_scaled_blit_pso_mode(DXGI_FORMAT_R8G8B8A8_UNORM,toned?2:0);
++    if (!*pso) {
++        ld_up76.evaluated=0;
++        return ld_up_skip76("DLAA presentation pipeline unavailable");
++    }
++    *src=ld_up76.output;
++    ld_up76.native_srv->lpVtbl->GetGPUDescriptorHandleForHeapStart(ld_up76.native_srv,table);
++    return 1;
++}
+ static int ld_up_scan76(u32 target,const display_buffer_t* display,ID3D12Resource* bb,u32 w,u32 h)
+ {
+-    if (!ld_up76.plugin || (ld_up76.fix92 && !ld_up_active76())) return 0;
++    if (!ld_up76.plugin) return 0;
++    if (ld_up76.fix92 && !ld_up_active76())
++        return ld_up76.fix102 && (ld_up76.initialized || ld_up76.failure || ld_up76.skips)
++            ? ld_up_skip76(ld_up76.failure?"bridge failed":"mode inactive") : 0;
+     if (!ld_up76.pending || ld_up76.scene_frame!=g_ld_frames) return ld_up_skip76("no 3D pass");
+     if (target>=g.n_surfaces || ld_up76.target>=g.n_surfaces || !ld_up76.zslot ||
+         ld_up76.zslot>g.n_zdepths) return ld_up_skip76("invalid surface or depth slot");
+     const int direct=target==ld_up76.target || (display && display->resolve_src==(int)ld_up76.target+1);
+     if (!direct && !ld_up76.fix92) return 0;
+     zdepth_t* z=&g.zdepths[ld_up76.zslot-1];
+-    if ((ld_up76.fix92 && !z->tex) || z->offset!=ld_up76.depth_offset || !zdepth_snapshot(ld_up76.zslot) ||
++    if ((ld_up76.fix92 && !z->tex) || z->offset!=ld_up76.depth_offset ||
++        (ld_up76.fix102 && z->location!=ld_up76.depth_location) || !zdepth_snapshot(ld_up76.zslot) ||
+         (ld_up76.fix92 && z->had_write)) return ld_up_skip76("depth snapshot unavailable");
+     /* GT6 tonemaps into a separate display buffer without a resolve_src link. */
+-    const surface_t* color=&g.surfaces[direct ? ld_up76.target : target];
++    const u32 slot=direct ? ld_up76.target : target;
++    const surface_t* color=&g.surfaces[slot];
++    if (ld_up76.fix102) {
++        const u32 gw=ld_up76.guest_w,gh=ld_up76.guest_h;
++        const u32 rw=ld_up76.render_w,rh=ld_up76.render_h;
++        if (!color->tex || !rw || !rh || rw>color->w || rh>color->h ||
++            rw>z->snapshot_w || rh>z->snapshot_h)
++            return ld_up_skip76("scene outside color/depth bounds");
++        const int crop_color=rw!=color->w || rh!=color->h;
++        const int crop_depth=rw!=z->snapshot_w || rh!=z->snapshot_h;
++        if (crop_color || crop_depth) {
++            if (z->snap_serial==ld_up76.depth_serial) return ld_up_skip76("stale depth window");
++            if (!display || !display->valid || display->width!=gw || display->height!=gh ||
++                ld_hx(color,gw)!=rw || ld_hy(color,gh)!=rh ||
++                ld_zhx(z,gw)!=rw || ld_zhy(z,gh)!=rh)
++                return ld_up_skip76("display or depth scale mismatch");
++            ID3D12Resource* depth=z->snapshot;
++            D3D12_RESOURCE_STATES ds=z->snapshot_state;
++            if (crop_depth) {
++                rsx_dsp_texture t={0}; t.width=gw; t.height=gh;
++                depth=zdepth_window(ld_up76.zslot-1,&t);
++                if (!depth || depth==z->snapshot) return ld_up_skip76("depth window unavailable");
++                ds=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++            }
++            ID3D12Resource* tex=color->tex;
++            D3D12_RESOURCE_STATES cs=D3D12_RESOURCE_STATE_RENDER_TARGET;
++            if (crop_color) {
++                if (color->location!=display->location || color->offset!=display->offset ||
++                    color->fmt!=DXGI_FORMAT_R8G8B8A8_UNORM || !display->pitch)
++                    return ld_up_skip76("unrelated padded color surface");
++                rsx_dsp_texture t={0}; t.width=gw; t.height=gh; t.pitch=display->pitch;
++                t.dimension=2; t.format=TEX_FMT_A8R8G8B8|TEX_FMT_LINEAR;
++                const int srv=surface_window_at(slot,&t,0,0,0);
++                if (srv<0) return ld_up_skip76("color window unavailable");
++                tex=color->swin[(u32)srv-SRV_SURF_WIN_BASE-slot*LD_SWIN_PER].tex;
++                cs=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++            }
++            if (!ld_up76.logged_window) {
++                ld_up76.logged_window=1;
++                fprintf(stderr,"[upscale-hook] window frame=%u color=%ux%u depth=%ux%u view=%ux%u backbuffer=%ux%u\n",
++                    g_ld_frames,color->w,color->h,z->snapshot_w,z->snapshot_h,rw,rh,w,h);
++            }
++            return ld_up_eval_state213(tex,cs,depth,ds,bb,w,h);
++        }
++    }
+     if (!direct && (color->w!=z->snapshot_w || color->h!=z->snapshot_h))
+         return ld_up_skip76("scanout/depth size mismatch");
+     return ld_up_eval76(color->tex,z->snapshot,z->snapshot_state,bb,w,h);
+diff --git a/tests/run_upscale_0213.py b/tests/run_upscale_0213.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..b55a3d36f15b15ec7befc86902ec4c309f0cb72b
+--- /dev/null
++++ b/tests/run_upscale_0213.py
+@@ -0,0 +1,77 @@
++"""From an x64 developer prompt with clang-cl: python -B tests/run_upscale_0213.py NEW_OUTPUT_DIRECTORY."""
++import os
++from pathlib import Path
++import shutil
++import subprocess
++import sys
++
++
++def main():
++    if len(sys.argv) != 2:
++        raise SystemExit(__doc__)
++    root = Path(__file__).resolve().parents[1]
++    home = Path(sys.argv[1]).resolve()
++    home.mkdir(exist_ok=False)
++    env = {k: v for k, v in os.environ.items() if not k.startswith(
++        ("LD_", "SPU_", "GCM_", "GT6_", "PS3_", "RSX_", "PIXELS151", "LLVM_PROFILE", "EXPECT81", "OFF81"))}
++    env.update(TEMP=str(home), TMP=str(home), TMPDIR=str(home), LD_NO_PSO_LIBRARY="1",
++               LD_REC_THREAD="0", LD_BACKBUFFER_FOLLOW="0", LD_SURFACE_KEY_INDEX="0",
++               LD_PRESENT_STRETCH="1", LD_GPU_AA="0", LD_PRESENT_MAX_FPS="0")
++
++    def run(label, *args, **flags):
++        job = subprocess.run(args, cwd=home, env=env | flags, timeout=90,
++                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
++        (home / (label + ".log")).write_bytes(job.stdout)
++        raw = job.stdout.decode("utf-8", "replace")
++        if job.returncode:
++            raise RuntimeError(f"{label} exit {job.returncode}\n" + raw[-2800:])
++        return raw
++
++    inc = ["libs/video", "tests", "runtime/spu", "include", "runtime", "libs/input", ".",
++           "runtime/ppu", "libs/video/rsx", "libs/sys", "libs", "runtime/platform",
++           "libs/system", "runtime/syscalls", "libs/sync", "runtime/spu/tests",
++           "libs/misc", "runtime/memory"]
++    cc = [shutil.which("clang-cl") or "clang-cl", "/nologo", "/TC", "/std:c11", "/O2",
++          "/W4", "/WX", "/Gy", "/Gw", "/arch:AVX2", "/clang:-ffp-contract=off",
++          "/D_CRT_SECURE_NO_WARNINGS=", *("/I" + str(root / p) for p in inc)]
++    deps = ["rsx_" + s for s in ("dispatch", "vertex_compact", "vp_decompiler",
++                                  "fp_decompiler", "texture_layout")]
++    libs = ("d3d12 dxgi d3dcompiler dxguid uuid user32 ole32 synchronization "
++            "advapi32 gdi32 shlwapi winmm psapi ws2_32 dbghelp").split()
++    run("compile", *cc, "/c", *(root / "libs/video" / (s+".c") for s in deps+["rsx_live_draw"]))
++    run("link", *cc, root / "tests/test_upscale_0213.c", *(s+".obj" for s in deps),
++        *(s+".lib" for s in libs), "/Fe:upscale.exe", "/link", "/WX", "/opt:ref", "/incremental:no")
++    print("STRICT compile+link PASS", flush=True)
++    cases = [("legacy", "MRT81", dict(EXPECT81="1")),
++             ("no_bridge", "MRT81", dict(OFF81="2")),
++             ("off", "MRT81", dict(OFF81="1")),
++             ("unbound", "MRT81", dict(OFF81="3", LD_UPSCALE_HOOK="0")),
++             ("old_fix_off", "MRT81", dict(LD_UPSCALE_FIX92="0")),
++             ("rollback", "rollback", dict(LD_UPSCALE_FIX102="0", RSX_MV="1")),
++             ("native", "native", dict(RSX_MV="1")),
++             ("record_gpu_aa", "native", dict(RSX_MV="1", LD_GPU_AA="1", LD_REC_THREAD="1")),
++             ("superres", "sr", dict(RSX_MV="1")),
++             ("padded", "padded", dict(RSX_MV="1")),
++             ("no_mv", "padded", dict(RSX_MV="0")),
++             ("exact", "exact", {}),
++             ("small", "small", {}),
++             ("scale", "scale", {}),
++             ("stale", "stale", {}),
++             ("disabled", "disabled", dict(LD_ZDEPTH_WINDOW="0"))]
++    for label, mode, flags in cases:
++        raw = run(label, home / "upscale.exe", mode, **flags)
++        assert "WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" in raw and "DIFFS=0" in raw, raw
++        if mode == "MRT81":
++            assert raw.count("[upscale-hook]") == (3 if label == "legacy" else 0), raw
++        if mode == "stale":
++            assert raw.count("stale depth window") == 1, raw
++        if mode == "disabled":
++            assert raw.count("depth window unavailable") == 1, raw
++        if mode == "scale":
++            assert raw.count("display or depth scale mismatch") == 1, raw
++        print(label, next(s for s in raw.splitlines() if s.startswith(("ISSUE102 ", "PLUGIN81 "))), flush=True)
++    print("PASS", len(cases), "WARP DEBUG errors=0 warnings=0 COM_FINAL_REFS=0 DIFFS=0")
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/tests/test_upscale_0213.c b/tests/test_upscale_0213.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..0284b082ee91ab444d0e921506278723e77eba64
+--- /dev/null
++++ b/tests/test_upscale_0213.c
+@@ -0,0 +1,280 @@
++/* Issue 102. Real D3D12 WARP commands, renderer and present path, no
++ * window or game. Only the swap-chain index, Present and ABI are doubles. */
++#include "rsx_0151_warp.h"
++
++/* Reuse the exact-size MRT and hook-off controls from 0181. */
++static void prepare151(void) { rsx_dispatch_init(&g.rsx,NULL); }
++static ID3D12PipelineState* pipeline76(ID3D12RootSignature* root,const char* ps,int mrt)
++{
++    CHECK151(!mrt);
++    return pipeline151(root,"float4 main(uint i:SV_VertexID):SV_Position{"
++        "return float4(i==1?3:-1,i==2?3:-1,0,1);}",ps,D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++}
++#include "test_plugin_0181.h"
++
++enum { W213=1440, H213=1080 };
++static unsigned init_count,config_count,eval_count,notify_count,shutdown_count,flips;
++static ID3D12Resource *depth_read,*color_read;
++static ID3D12PipelineState* marker;
++static ID3D12RootSignature* marker_root;
++static int use_mv,superres;
++static UINT STDMETHODCALLTYPE index213(IDXGISwapChain3* swap)
++{
++    CHECK151(swap==g.swap);
++    return 0;
++}
++static HRESULT STDMETHODCALLTYPE present213(IDXGISwapChain3* swap,UINT sync,UINT flags)
++{
++    (void)sync;(void)flags;CHECK151(swap==g.swap);
++    ++flips;return S_OK;
++}
++static int mode213(void) {return superres ? RSX_UPSCALE_QUALITY : RSX_UPSCALE_DLAA;}
++static int init213(void* device,void* queue,void* wnd)
++{
++    CHECK151(device==g.dev && queue==g.queue && !wnd && !init_count);
++    ++init_count;return 0;
++}
++static int config213(const rsx_upscale_config_v1* cfg)
++{
++    CHECK151(init_count==1 && !config_count && cfg->mode==(unsigned)mode213() &&
++        cfg->render_w==W213 && cfg->render_h==H213 && cfg->display_w==(superres?g_bb_w:W213) &&
++        cfg->display_h==(superres?g_bb_h:H213));
++    ++config_count;return 0;
++}
++static void readback213(ID3D12Resource* tex,ID3D12Resource* buf,u32 w,u32 h,DXGI_FORMAT fmt,
++                        D3D12_RESOURCE_STATES state)
++{
++    D3D12_TEXTURE_COPY_LOCATION from={0},to={0};
++    from.pResource=tex;
++    to.pResource=buf;to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    to.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){fmt,w,h,1,(4*w+255u)&~255u};
++    barrier151(tex,state,D3D12_RESOURCE_STATE_COPY_SOURCE);
++    g.list->lpVtbl->CopyTextureRegion(g.list,&to,0,0,0,&from,NULL);
++    barrier151(tex,D3D12_RESOURCE_STATE_COPY_SOURCE,state);
++}
++static int evaluate213(void* list,const rsx_upscale_frame_params_v1* p)
++{
++    CHECK151(list==g.list && config_count==1 && p->frame_index==eval_count &&
++        p->render_w==W213 && p->render_h==H213 && p->display_w==(superres?g_bb_w:W213) &&
++        p->display_h==(superres?g_bb_h:H213) &&
++        !!p->motion_in==use_mv);
++    ID3D12Resource* src=p->color_in,*dst=p->output_out,*depth=p->depth_in;
++    D3D12_RESOURCE_DESC d;
++    depth->lpVtbl->GetDesc(depth,&d);
++    CHECK151(d.Width==W213 && d.Height==H213 && d.Format==DXGI_FORMAT_R32_FLOAT);
++    readback213(depth,depth_read,W213,H213,d.Format,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    src->lpVtbl->GetDesc(src,&d);
++    CHECK151(d.Width==W213 && d.Height==H213 && d.Format==DXGI_FORMAT_R8G8B8A8_UNORM);
++    readback213(src,color_read,W213,H213,d.Format,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    dst->lpVtbl->GetDesc(dst,&d);
++    CHECK151(d.Width==p->display_w && d.Height==p->display_h && d.Format==DXGI_FORMAT_R8G8B8A8_UNORM);
++    /* A copy would hide a presenter which evaluates but discards the result.
++     * Paint yellow then magenta, distinct from the green/blue input. */
++    const D3D12_VIEWPORT vp={0,0,(float)d.Width,(float)d.Height,eval_count?.5f:.25f,1};
++    const D3D12_RECT sc={0,0,(LONG)d.Width,(LONG)d.Height};
++    const D3D12_CPU_DESCRIPTOR_HANDLE rtv=rtv_handle(LD_SWAP_BUFFERS+2);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev,dst,NULL,rtv);
++    barrier151(dst,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,D3D12_RESOURCE_STATE_RENDER_TARGET);
++    g.list->lpVtbl->OMSetRenderTargets(g.list,1,&rtv,FALSE,NULL);
++    g.list->lpVtbl->RSSetViewports(g.list,1,&vp);
++    g.list->lpVtbl->RSSetScissorRects(g.list,1,&sc);
++    g.list->lpVtbl->SetGraphicsRootSignature(g.list,marker_root);
++    g.list->lpVtbl->SetPipelineState(g.list,marker);
++    g.list->lpVtbl->IASetPrimitiveTopology(g.list,D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    g.list->lpVtbl->DrawInstanced(g.list,3,1,0,0);
++    barrier151(dst,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    ++eval_count;return 0;
++}
++static void notify213(void* swap,uint64_t frame,uint32_t fg)
++{
++    CHECK151(swap==g.swap && !fg && frame==notify_count && eval_count==notify_count+1);
++    ++notify_count;
++}
++static void shutdown213(void) {++shutdown_count;}
++
++static ID3D12PipelineState* frame213(ID3D12RootSignature* root,int output)
++{
++    ID3DBlob* vs=shader151("float4 main(uint i:SV_VertexID):SV_Position{"
++        "return float4(i==1?3:-1,i==2?3:-1,0,1);}","vs_5_0");
++    ID3DBlob* ps=shader151(output?
++        "float4 main(float4 p:SV_Position):SV_Target{return p.z<.4?float4(1,1,0,1):float4(1,0,1,1);}":
++        "float4 main(float4 p:SV_Position):SV_Target{"
++        "if(p.x>=1440||p.y>=1080)return float4(1,0,0,1);"
++        "return p.z<.4?float4(0,1,0,1):float4(0,0,1,1);}","ps_5_0");
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC d={0};
++    d.pRootSignature=root;
++    d.VS=(D3D12_SHADER_BYTECODE){vs->lpVtbl->GetBufferPointer(vs),vs->lpVtbl->GetBufferSize(vs)};
++    d.PS=(D3D12_SHADER_BYTECODE){ps->lpVtbl->GetBufferPointer(ps),ps->lpVtbl->GetBufferSize(ps)};
++    d.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
++    d.RasterizerState.CullMode=D3D12_CULL_MODE_NONE;
++    d.RasterizerState.DepthClipEnable=TRUE;
++    d.DepthStencilState.DepthEnable=!output;
++    d.DepthStencilState.DepthWriteMask=output?D3D12_DEPTH_WRITE_MASK_ZERO:D3D12_DEPTH_WRITE_MASK_ALL;
++    d.DepthStencilState.DepthFunc=D3D12_COMPARISON_FUNC_LESS_EQUAL;
++    d.DSVFormat=output?DXGI_FORMAT_UNKNOWN:DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
++    d.BlendState.RenderTarget[0].RenderTargetWriteMask=15;
++    d.SampleMask=UINT_MAX;d.SampleDesc.Count=1;
++    d.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    d.NumRenderTargets=1;d.RTVFormats[0]=DXGI_FORMAT_R8G8B8A8_UNORM;
++    ID3D12PipelineState* pipe=NULL;
++    OK151(g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev,&d,&IID_ID3D12PipelineState,(void**)&pipe));
++    DROP151(vs);DROP151(ps);return pipe;
++}
++
++static void check_pixels213(ID3D12Resource* buf,u32 w,u32 h,u32 value)
++{
++    const u32* data=NULL;
++    OK151(buf->lpVtbl->Map(buf,0,NULL,(void**)&data));
++    const u32 stride=(w+63u)&~63u;
++    unsigned diff=0;
++    for(u32 y=0;y<h;++y)for(u32 x=0;x<w;++x)diff+=data[y*stride+x]!=value;
++    if (diff) fprintf(stderr,"readback: %u x %u expected %08x first %08x diff %u\n",w,h,value,data[0],diff);
++    buf->lpVtbl->Unmap(buf,0,NULL);
++    CHECK151(!diff);
++}
++
++int main(int argc,char** argv)
++{
++    if (argc!=2) return 2;
++    if (!strcmp(argv[1],"MRT81")) return plugin81();
++    const int padded=!strcmp(argv[1],"padded");
++    const int exact=!strcmp(argv[1],"exact");
++    const int rollback=!strcmp(argv[1],"rollback");
++    const int undersized=!strcmp(argv[1],"small");
++    const int mismatch=!strcmp(argv[1],"scale");
++    const int stale=!strcmp(argv[1],"stale");
++    superres=!strcmp(argv[1],"sr");
++    const int no_window=!strcmp(argv[1],"disabled");
++    const int active=!(rollback || undersized || mismatch || no_window || stale);
++    const int native=!exact && !undersized;
++    const u32 bw=native?3840:W213,bh=native?2160:H213;
++    use_mv=getenv("RSX_MV") && *getenv("RSX_MV")=='1';
++    init151(4,4);prepare151();
++    g.width=1920;g.height=1080;g_bb_w=bw;g_bb_h=bh;
++    static IDXGISwapChain3Vtbl vt={.GetCurrentBackBufferIndex=index213,.Present=present213};
++    static IDXGISwapChain3 swap={&vt};
++    g.swap=&swap;
++    g.dsv_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_DSV,12,0);
++    g.rtv_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,LD_SWAP_BUFFERS+3,0);
++    g.srv_cpu_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,SRV_CPU_HEAP_SLOTS,0);
++    g.srv_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,SRV_RING_TABLES*SRV_TABLE_SIZE,1);
++    g.smp_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER,SMP_RING_DESCRIPTORS,1);
++    g.dsv_step=g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
++    g.rtv_step=g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++    g.srv_step=g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    CHECK151(make_depth_snapshot_pipeline()==0);
++    const DXGI_FORMAT fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
++    g.backbuf[0]=ld_up_tex76(bw,bh,fmt,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
++    CHECK151(g.backbuf[0]);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev,g.backbuf[0],NULL,rtv_handle(0));
++    ID3D12Resource* read=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
++        ((4*bw+255u)&~255u)*bh,0,1,0);
++    depth_read=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
++        ((4*W213+255u)&~255u)*H213,0,1,0);
++    color_read=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
++        ((4*W213+255u)&~255u)*H213,0,1,0);
++    g.n_surfaces=2;
++    display_buffer_t* display=&g.display_buffers[0];
++    *display=(display_buffer_t){.valid=1,.width=W213,.height=H213,.pitch=6144,.offset=0x660000};
++    for(u32 i=0;i<2;i++) {
++        surface_t* s=&g.surfaces[i];
++        s->gw=s->w=(padded && i)?1536:W213;s->gh=s->h=(padded && i)?1408:H213;
++        s->offset=i?display->offset:0x1f00000;s->pitch=6144;s->fmt=fmt;
++        s->tex=ld_up_tex76(s->w,s->h,fmt,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
++        CHECK151(s->tex);
++        g.dev->lpVtbl->CreateRenderTargetView(g.dev,s->tex,NULL,rtv_handle(LD_SWAP_BUFFERS+i));
++        srv_write(SRV_SURFACE_BASE+i,s->tex);
++    }
++    srv_write(SRV_WHITE,g.surfaces[0].tex);
++    const rsx_upscale_plugin_v1 api={.abi_version=RSX_UPSCALE_ABI_VERSION,.struct_size=sizeof api,
++        .caps=3,.init=init213,.configure=config213,.evaluate=evaluate213,.on_present=notify213,.shutdown=shutdown213};
++    rsx_live_draw_set_upscale_host(&api,mode213,NULL,NULL);
++    for (g_ld_frames=1;g_ld_frames<=5;++g_ld_frames)
++        CHECK151(!ld_up_scan76(1,display,g.backbuf[0],bw,bh));
++    CHECK151(!init_count);
++    g_ld_frames=1457;
++    const u32 zw=exact?W213:undersized?1280:2048,zh=exact?H213:undersized?720:3174;
++    const u32 slot=zdepth_get(0,0x1500000,zw,zh,1,1,zw,zh,8192,2);
++    CHECK151(slot);
++    zdepth_t* z=&g.zdepths[slot-1];
++    if (!undersized) CHECK151(zdepth_get(0,0x1500000,W213,H213,1,1,W213,H213,8192,2)==slot);
++    g.rsx.regs[NV4097_SET_CONTEXT_DMA_COLOR_A>>2]=CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
++    g.rsx.regs[NV4097_SET_SURFACE_FORMAT>>2]=8u|(2u<<5);
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_HORIZONTAL>>2]=W213<<16;
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_VERTICAL>>2]=H213<<16;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET>>2]=1;
++    g.rsx.regs[NV4097_SET_SURFACE_PITCH_A>>2]=6144;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_AOFFSET>>2]=g.surfaces[0].offset;
++    CHECK151(current_surface()==0);
++    rsx_dsp_surface sf={0};rsx_dsp_get_surface(&g.rsx,&sf);
++    sf.zeta_offset=z->offset;
++    rsx_dispatch_method(&g.rsx,M_DEPTH_FUNC,0x203);
++    rsx_dispatch_method(&g.rsx,M_DEPTH_TEST_ENABLE,1);
++    rsx_dispatch_method(&g.rsx,M_DEPTH_WRITE,1);
++    ID3D12RootSignature* root=root151(NULL,0);
++    ID3D12PipelineState* pipe=frame213(root,0);
++    marker_root=root;
++    marker=frame213(root,1);
++    const D3D12_RECT view={0,0,(LONG)g.surfaces[1].w,(LONG)g.surfaces[1].h};
++    D3D12_VIEWPORT vp={0,0,(float)view.right,(float)view.bottom,0,1};
++    const D3D12_CPU_DESCRIPTOR_HANDLE dsv=dsv_handle(slot);
++    for(unsigned i=0;i<2;i++) {
++        const D3D12_CPU_DESCRIPTOR_HANDLE rtv=rtv_handle(LD_SWAP_BUFFERS+1);
++        g.list->lpVtbl->ClearDepthStencilView(g.list,dsv,D3D12_CLEAR_FLAG_DEPTH,1.f,0,0,NULL);
++        if (stale) {
++            ld_zdepth_note_draw(z,1,0);
++            CHECK151(zdepth_snapshot(slot));
++        }
++        float xf[8]={0};
++        sf.clip_x=1;ld_up_scene76(&sf,0,slot,xf);sf.clip_x=0;
++        CHECK151(!ld_up76.pending || ld_up76.scene_frame!=g_ld_frames);
++        ld_up_scene76(&sf,0,slot,xf);
++        CHECK151(init_count==(unsigned)!(rollback || undersized));
++        vp.MinDepth=i?.5f:.25f;
++        LDL_OMSetRenderTargets(1,&rtv,FALSE,&dsv);
++        LDL_RSSetViewports(1,&vp);LDL_RSSetScissorRects(1,&view);
++        LDL_SetGraphicsRootSignature(root);LDL_SetPipelineState(pipe);
++        LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        LDL_DrawInstanced(3,1,0,0);
++        ld_surface_note_write(1,LD_SURFACE_WRITE_DRAW);
++        if (!stale) ld_zdepth_note_draw(z,1,0);
++        if (mismatch) z->ux=2.f;
++        g.rsx.regs[NV4097_SET_SURFACE_COLOR_AOFFSET>>2]=display->offset;
++        CHECK151(current_surface()==1);
++        rsx_live_draw_present(0);
++        ld_rec_sync();
++        CHECK151(!!g_ld_rec_on==!!atoi(getenv("LD_REC_THREAD")?getenv("LD_REC_THREAD"):"1"));
++        if (ld_gpu_aa_on()) CHECK151(g.surfaces[1].fb_tex);
++        CHECK151(flips==i+1 && eval_count==(active?i+1:0) && notify_count==eval_count);
++        readback213(g.backbuf[0],read,bw,bh,fmt,D3D12_RESOURCE_STATE_PRESENT);
++        ld_flush(LD_FLUSH_READBACK);ld_rec_sync();
++        const u32 input=i?0xffff0000u:0xff00ff00u,output=i?0xffff00ffu:0xff00ffffu;
++        check_pixels213(read,bw,bh,active?output:input);
++        if (active) {
++            check_pixels213(color_read,W213,H213,input);
++            check_pixels213(depth_read,W213,H213,i?0x3f000000u:0x3e800000u);
++        }
++    }
++    ld_flush(LD_FLUSH_READBACK);ld_rec_sync();
++    ld_up_close76();
++    CHECK151(shutdown_count==init_count && config_count==(unsigned)active);
++    printf("ISSUE102 %s depth=%ux%u display=%ux%u init=%u configure=%u evaluate=%u notify=%u shutdown=%u flips=%u checked_pixels=%u DIFFS=0\n",
++           argv[1],zw,zh,bw,bh,init_count,config_count,eval_count,notify_count,shutdown_count,flips,
++           2*(bw*bh+(active?2u*W213*H213:0u)));
++    DROP151(marker);DROP151(pipe);DROP151(root);
++    for(u32 i=0;i<2;i++) {
++        surface_t* s=&g.surfaces[i];
++        for(u32 k=0;k<LD_SWIN_PER;k++)if(s->swin[k].tex)DROP151(s->swin[k].tex);
++        if (s->fb_tex) DROP151(s->fb_tex);
++        DROP151(s->tex);
++    }
++    for(u32 k=0;k<LD_ZETA_VIEW_CAP;k++)if(z->win[k].tex)DROP151(z->win[k].tex);
++    for(u32 k=0;k<4;k++)if(g_sblit_pso[k].pso)DROP151(g_sblit_pso[k].pso);
++    for(u32 k=0;k<4;k++)if(g_aa_blit_pso[k].pso)DROP151(g_aa_blit_pso[k].pso);
++    if(g_sblit_rs)DROP151(g_sblit_rs);
++    DROP151(z->tex);DROP151(z->snapshot);DROP151(g.depth_snapshot_pso);DROP151(g.depth_snapshot_rootsig);
++    DROP151(g.backbuf[0]);DROP151(read);DROP151(depth_read);DROP151(color_read);
++    DROP151(g.rtv_heap);DROP151(g.dsv_heap);DROP151(g.srv_cpu_heap);DROP151(g.srv_heap);DROP151(g.smp_heap);
++    g.swap=NULL;
++    finish151();return 0;
++}
