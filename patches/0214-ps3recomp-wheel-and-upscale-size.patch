@@ -1,0 +1,710 @@
+Patch 0214: prefer the working Fanatec input interface and size startup SR targets.
+Issue 101: PAD_FANATEC_0020_INTERFACE=0 restores scan order; torque remains opt-in.
+Issue 102: LD_UPSCALE_SIZE_0214=0 disables the size query. Existing targets are retained live.
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index f4cee0dcd3f97f380c5634848531b7bb719b308a..797ca4f02c1e6f581376db3705b13206d4923c92 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -872,6 +872,7 @@ typedef struct {
+     u8             native_interface;
+     uint64_t       native_axis_until;
+     Sint16         native_axis_min[4], native_axis_max[4];
++    Sint16         native_extra_min[12], native_extra_max[12];
+ #endif
+ } PadRig;
+ static PadRig     s_rig[PAD_RIG_MAX];
+@@ -1340,7 +1341,7 @@ static void rig_write_file(const PadRigMap* m, const char* name)
+ }
+ 
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-enum { RIG_NATIVE_LEGACY, RIG_NATIVE_SKIP, RIG_NATIVE_EXACT };
++enum { RIG_NATIVE_LEGACY, RIG_NATIVE_SKIP, RIG_NATIVE_EXACT, RIG_NATIVE_AUTO, RIG_NATIVE_IDLE };
+ 
+ /* Same name and VID/PID can identify two different PC-mode SDL interfaces.
+  * A user-selected axes/buttons/hats tuple leaves the mapping untouched. */
+@@ -1352,6 +1353,41 @@ static int rig_fanatec_interface212(int axes, int buttons, int hats)
+         (!strcmp(wanted, "8/108/1") && axes == 8 && buttons == 108 && hats == 1)) return RIG_NATIVE_EXACT;
+     return RIG_NATIVE_SKIP;
+ }
++
++/* Issue 101. Inspect the devices that actually opened, once after enumeration.
++ * Do not reopen SDL handles, move a live binding or redirect a motor request.
++ * Treat a saved nonstandard map, extra devices or explicit "0" as opt-outs. */
++static void rig_fanatec_pair214(void)
++{
++    if (s_native_g29 || s_native_detach_pending || !gt6_native_g27_enabled()) return;
++    const char* wanted = getenv("PAD_FANATEC_0020_INTERFACE");
++    if (wanted && *wanted) return;
++    PadRig* input = NULL;
++    PadRig* idle = NULL;
++    unsigned count = 0;
++    for (int i = 0; i < PAD_RIG_MAX; ++i) {
++        PadRig* r = &s_rig[i];
++        if (!r->joy || r->map.vendor != 0x0EB7 || r->map.product != 0x0020) continue;
++        if (r->native_interface == RIG_NATIVE_IDLE || r->native_interface == RIG_NATIVE_AUTO)
++            r->native_interface = RIG_NATIVE_LEGACY;
++        if (!SDL_JoystickGetAttached(r->joy)) continue;
++        ++count;
++        if (r->native_interface != RIG_NATIVE_LEGACY ||
++            r->map.steer.kind != RIG_AXIS || r->map.steer.index != 0 ||
++            r->map.throttle.kind != RIG_AXIS || r->map.throttle.index != 1 ||
++            r->map.brake.kind != RIG_AXIS || r->map.brake.index != 2) continue;
++        const int axes = SDL_JoystickNumAxes(r->joy);
++        const int buttons = SDL_JoystickNumButtons(r->joy);
++        const int hats = SDL_JoystickNumHats(r->joy);
++        if (axes == 8 && buttons == 108 && hats == 1) input = r;
++        if (axes == 12 && buttons == 63 && hats == 4) idle = r;
++    }
++    if (count != 2 || !input || !idle || gt6_native_g27_torque_requested()) return;
++    input->native_interface = RIG_NATIVE_AUTO;
++    idle->native_interface = RIG_NATIVE_IDLE;
++    fprintf(stderr, "[cellPad] Fanatec 0eb7:0020 automatic input 8/108/1 instance %d "
++            "(PAD_FANATEC_0020_INTERFACE=0 for scan order)\n", (int)input->id);
++}
+ #endif
+ 
+ /* A joystick SDL does not take for a game controller: use it as a wheel? */
+@@ -1624,11 +1660,12 @@ static int rig_is_native_owned_locked(const PadRig* r, SDL_JoystickID ev_id)
+ 
+ static int rig_native_discard_event212(const PadRig* r)
+ {
+-    return r->native_interface == RIG_NATIVE_SKIP ||
+-        (r->native_interface == RIG_NATIVE_EXACT && r->joy != s_native_g29);
++    return r->native_interface == RIG_NATIVE_SKIP || r->native_interface == RIG_NATIVE_IDLE ||
++        ((r->native_interface == RIG_NATIVE_EXACT || r->native_interface == RIG_NATIVE_AUTO) &&
++         r->joy != s_native_g29);
+ }
+ 
+-/* One raw min/max report for each mapped axis after ten seconds of samples.
++/* One raw min/max report for each axis after ten seconds of samples.
+  * These observations never feed calibration or the motor path. */
+ static void rig_native_axis_probe212(PadRig* r, uint64_t now)
+ {
+@@ -1650,6 +1687,19 @@ static void rig_native_axis_probe212(PadRig* r, uint64_t now)
+                     (int)r->id, names[i], (unsigned)src.index,
+                     (int)r->native_axis_min[i], (int)r->native_axis_max[i]);
+     }
++    const int extra_axes = axes < 12 ? axes : 12;
++    for (int i = 0; i < extra_axes; ++i) {
++        int known = 0;
++        for (unsigned j = 0; j < 4u; ++j)
++            if (mapped[j].kind == RIG_AXIS && mapped[j].index == i) known = 1;
++        if (known) continue;
++        const Sint16 raw = SDL_JoystickGetAxis(r->joy, i);
++        if (first || raw < r->native_extra_min[i]) r->native_extra_min[i] = raw;
++        if (first || raw > r->native_extra_max[i]) r->native_extra_max[i] = raw;
++        if (done)
++            fprintf(stderr, "[cellPad] Fanatec 0eb7:0020 instance %d extra axis %d raw range %d..%d (first 10 s)\n",
++                    (int)r->id, i, (int)r->native_extra_min[i], (int)r->native_extra_max[i]);
++    }
+     if (done) r->native_axis_until = UINT64_MAX;
+ }
+ 
+@@ -1662,7 +1712,7 @@ static void rig_native_axis_probe212(PadRig* r, uint64_t now)
+ static int rig_native_sample_locked(PadRig* r, PadNativePollPlan* plan)
+ {
+     if (!gt6_native_g27_enabled()) return 0;
+-    if (r->native_interface == RIG_NATIVE_SKIP) return 0;
++    if (r->native_interface == RIG_NATIVE_SKIP || r->native_interface == RIG_NATIVE_IDLE) return 0;
+     if (r->map.steer.kind == RIG_NONE) return 0; /* auxiliary pedal/shifter rig: merged by primary wheel */
+     const u16 vid = SDL_JoystickGetVendor(r->joy);
+     const u16 pid = SDL_JoystickGetProduct(r->joy);
+@@ -1675,7 +1725,8 @@ static int rig_native_sample_locked(PadRig* r, PadNativePollPlan* plan)
+             const char* nm = SDL_JoystickName(r->joy);
+             plan->need_attach = 1;
+             plan->need_torque = gt6_native_g27_torque_requested();
+-            plan->direct_haptic = r->native_interface == RIG_NATIVE_EXACT;
++            plan->direct_haptic = r->native_interface == RIG_NATIVE_EXACT ||
++                                  r->native_interface == RIG_NATIVE_AUTO;
+             plan->joy = r->joy;
+             plan->ffb_invert = r->map.ffb_invert ? 1 : 0;
+             if (nm && *nm) {
+@@ -1694,7 +1745,8 @@ static int rig_native_sample_locked(PadRig* r, PadNativePollPlan* plan)
+     const uint64_t sample_now = rig_native_clock_ms();
+     if (s_native_last_sample && sample_now - s_native_last_sample < 8u) return 1;
+     s_native_last_sample = sample_now;
+-    if (r->native_interface == RIG_NATIVE_EXACT) rig_native_axis_probe212(r, sample_now);
++    if (r->native_interface == RIG_NATIVE_EXACT || r->native_interface == RIG_NATIVE_AUTO)
++        rig_native_axis_probe212(r, sample_now);
+ 
+     const int wlog = pad_wheel_log_enabled();
+     if (wlog) rig_log_changes(r, (int)(r - s_rig));
+@@ -2256,6 +2308,9 @@ static void pad_sdl_scan(void)
+             fprintf(stderr, "[cellPad] Steam Controller: back buttons and Steam button per PAD_EXTRA_BUTTONS "
+                             "(default R4=R1 L4=L1 R5=R3 L5=L3, Steam=L3+R3 opens the menu)\n");
+     }
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    rig_fanatec_pair214();
++#endif
+ }
+ 
+ /* Device changes since the last poll; force = scan now (init). */
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+index f2a217134d1ce935a4fcf35103f859533625ba6b..0378f188cbc6ce354c07442ea58b3503174c398b 100644
+--- a/libs/input/tests/test_pad_ldd_gt6.c
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -101,7 +101,8 @@ static MockDevice *mock_from_joy(SDL_Joystick *joy)
+ }
+ 
+ int gt6_native_g27_enabled(void) { return s_native_enabled; }
+-int gt6_native_g27_torque_requested(void) { return 0; }
++static int s_motor_requested214;
++int gt6_native_g27_torque_requested(void) { return s_motor_requested214; }
+ void gt6_native_g27_attach_ex(void *motor_ctx, Gt6FfbPumpSend send,
+                               Gt6FfbPumpStop stop, const char *wheel_name,
+                               int force_invert)
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 4f0a4f5854476f3d2a98931a00b6a5ae791bf3ff..5e06b4ebf40782d0ab8fa7b90ba9c312683d9b26 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -29247,6 +29247,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     ld_dxc_start(g.dev);
+     g.ready = 1;
+     g.enabled = 1;
++    ld_up_boot214();
+     if (shader_disk_cache_prepare()) {
+         g_ld_scj_vs_cache_flags = ld_sp_cache_flags(ld_vs_compile_flags());
+         ld_pso_library_init();
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+index 06f9a4d1c8753940377a2045c39354b5227723ab..722a56270f7fa19b35ff7377510db429bea67298 100644
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -29,6 +29,8 @@ static struct {
+     u32 guest_w, guest_h, render_w, render_h, depth_location, depth_serial;
+     const char* skip_reasons[16];
+     ID3D12DescriptorHeap* native_srv;
++    int size214, closing214;
++    u32 rec_mode214, rec_dw214, rec_dh214;
+ } ld_up76;
+ static volatile LONG ld_cut76;
+ void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1); }
+@@ -59,13 +61,23 @@ static void ld_up_free76(void)
+ }
+ static void ld_up_close76(void)
+ {
+-    if (ld_up76.initialized && ld_up76.plugin->shutdown) ld_up76.plugin->shutdown();
++    if (ld_up76.closing214) return;
++    if (ld_up76.initialized && ld_up76.plugin && ld_up76.plugin->shutdown) {
++        void (*shutdown)(void)=ld_up76.plugin->shutdown;
++        ld_up76.closing214=1;
++        ld_up76.initialized=ld_up76.pending=ld_up76.evaluated=0;
++        ld_up76.plugin=NULL;
++        if (ld_up76.fix102) fprintf(stderr,"[upscale-hook] shutdown begin tid=%lu\n",GetCurrentThreadId());
++        shutdown();
++        if (ld_up76.fix102) fprintf(stderr,"[upscale-hook] shutdown returned tid=%lu\n",GetCurrentThreadId());
++    }
+     ld_up_free76();
+     memset(&ld_up76,0,sizeof ld_up76);
+ }
+ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+     int (*mode)(void), int (*fg)(void), void (*jitter)(uint64_t,float*,float*))
+ {
++    if (ld_up76.closing214) return;
+     if (ld_up76.initialized && g.ready) ld_flush(LD_FLUSH_READBACK);
+     ld_up_close76();
+     const rsx_upscale_plugin_v1* p=(const rsx_upscale_plugin_v1*)plugin_v1;
+@@ -84,6 +96,59 @@ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+     ld_up76.fix92=!fix || *fix!='0';
+     const char* window=getenv("LD_UPSCALE_FIX102");
+     ld_up76.fix102=ld_up76.fix92 && (!window || *window!='0');
++    const char* size=getenv("LD_UPSCALE_SIZE_0214");
++    ld_up76.size214=ld_up76.fix102 && (!size || *size!='0') &&
++        (p->caps&RSX_UPSCALE_CAP_SR) && p->recommend_render_size;
++}
++static int ld_up_init214(void)
++{
++    if (ld_up76.initialized) return 1;
++    if (ld_up76.failure || !ld_up76.plugin) return 0;
++    const int failed=ld_up76.plugin->init(g.dev,g.queue,s_ld_hwnd);
++    if (ld_up76.fix92) fprintf(stderr,"[upscale-hook] init %s\n",failed?"fail":"ok");
++    if (failed) { ld_up76.failure=1; return 0; }
++    ld_up76.initialized=1;
++    return 1;
++}
++/* Query only after init, on the renderer thread. The allocation scale is
++ * shared with depth, surface lookups, WPOS and prewarm keys. Never change it
++ * under live guest targets or report dimensions the resources do not have. */
++static void ld_up_size214(u32 mode,u32 dw,u32 dh,u32 actual_w,u32 actual_h,int boot)
++{
++    if (!ld_up76.size214 || !ld_up76.plugin || !ld_up76.initialized ||
++        mode<RSX_UPSCALE_QUALITY || mode>RSX_UPSCALE_ULTRA_PERF || !dw || !dh) return;
++    if (mode==ld_up76.rec_mode214 && dw==ld_up76.rec_dw214 && dh==ld_up76.rec_dh214) return;
++    ld_up76.rec_mode214=mode; ld_up76.rec_dw214=dw; ld_up76.rec_dh214=dh;
++    u32 rw=0,rh=0;
++    const int status=ld_up76.plugin->recommend_render_size(mode,dw,dh,&rw,&rh);
++    const char* result="invalid recommendation, keeping current targets";
++    if (!status && rw>=1440 && rh>=1080 && rw<=dw && rh<=dh &&
++        (u64)rw*dh<=(u64)rh*dw+16ull*dw && (u64)rh*dw<=(u64)rw*dh+16ull*dw) {
++        if (boot) {
++            rsx_live_draw_upscale((float)rw/1440.0f,(float)rh/1080.0f);
++            result="applied before allocation";
++        } else if (rw==actual_w && rh==actual_h) result="already allocated";
++        else result="live targets retained, save mode and restart for a new allocation";
++    } else if (!status && rw && rh && rw<=dw && rh<=dh && (rw<1440 || rh<1080)) {
++        result="below guest surface minimum, keeping current targets";
++    }
++    fprintf(stderr,"[upscale-hook] recommend mode=%u display=%ux%u render=%ux%u status=%d %s\n",
++            mode,dw,dh,rw,rh,status,result);
++}
++static void ld_up_boot214(void)
++{
++    if (!ld_up76.size214 || !ld_up76.plugin || !g.ready || g.n_surfaces || g.n_zdepths) return;
++    const char* override=getenv("GT6_UPSCALE");
++    if (override && *override) return;
++    float x,y;
++    ld_up_for(1440,1080,&x,&y);
++    if (x<=1.0f || y<=1.0f) return;
++    const int mode=ld_up76.mode();
++    if (mode<RSX_UPSCALE_QUALITY || mode>RSX_UPSCALE_ULTRA_PERF || !ld_up_init214()) return;
++    /* Use the saved real resolution. The initial window can still be 1080p
++     * until the first fullscreen resize, even for a 4K display. */
++    const u32 dw=(u32)(1440.0f*x+0.5f),dh=(u32)(1080.0f*y+0.5f);
++    ld_up_size214((u32)mode,dw,dh,dw,dh,1);
+ }
+ static ID3D12Resource* ld_up_tex76(u32 w,u32 h,DXGI_FORMAT fmt,D3D12_RESOURCE_FLAGS flags,
+                                   D3D12_RESOURCE_STATES state)
+@@ -270,15 +335,7 @@ static void ld_up_scene76(const rsx_dsp_surface* sf,u32 target,u32 zslot,float x
+     }
+     if (!ld_up_active76()) return;
+     if (!ld_up76.pending) {
+-        if (!ld_up76.initialized) {
+-            const int failed=ld_up76.plugin->init(g.dev,g.queue,s_ld_hwnd);
+-            if (ld_up76.fix92) fprintf(stderr,"[upscale-hook] init %s\n",failed?"fail":"ok");
+-            if (failed) {
+-                ld_up76.failure=1;
+-                return;
+-            }
+-            ld_up76.initialized=1;
+-        }
++        if (!ld_up_init214()) return;
+         ld_up76.jx=ld_up76.jy=0;
+         if (ld_up76.jitter) ld_up76.jitter(ld_up76.index,&ld_up76.jx,&ld_up76.jy);
+         if (!(fabsf(ld_up76.jx)<=0.5f && fabsf(ld_up76.jy)<=0.5f)) ld_up76.jx=ld_up76.jy=0;
+@@ -341,6 +398,8 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+     const int changed=!ld_up76.configured || memcmp(&cfg,&ld_up76.cfg,sizeof cfg) ||
+         ld_up76.color_format!=cd.Format;
+     if (changed) {
++        if (cfg.mode==RSX_UPSCALE_DLAA) ld_up76.rec_mode214=0;
++        else ld_up_size214(cfg.mode,width,height,cfg.render_w,cfg.render_h,0);
+         if (ld_up76.output) {
+             ld_flush(LD_FLUSH_READBACK);
+             if (!g.ready) return ld_up_skip76("device unavailable");
+diff --git a/tests/run_upscale_0213.py b/tests/run_upscale_0213.py
+index b55a3d36f15b15ec7befc86902ec4c309f0cb72b..5517b072a99cb43b5f4f4ab53a76cd6301869fd3 100644
+--- a/tests/run_upscale_0213.py
++++ b/tests/run_upscale_0213.py
+@@ -50,6 +50,11 @@ def main():
+              ("rollback", "rollback", dict(LD_UPSCALE_FIX102="0", RSX_MV="1")),
+              ("native", "native", dict(RSX_MV="1")),
+              ("record_gpu_aa", "native", dict(RSX_MV="1", LD_GPU_AA="1", LD_REC_THREAD="1")),
++             ("perf4k", "perf", dict(RSX_MV="1")),
++             ("perflive", "perflive", {}),
++             ("perfreject", "perfreject", {}),
++             ("perfrollback", "perfguard", dict(LD_UPSCALE_SIZE_0214="0")),
++             ("override", "perfguard", dict(GT6_UPSCALE="3840x2160")),
+              ("superres", "sr", dict(RSX_MV="1")),
+              ("padded", "padded", dict(RSX_MV="1")),
+              ("no_mv", "padded", dict(RSX_MV="0")),
+@@ -62,7 +67,15 @@ def main():
+         raw = run(label, home / "upscale.exe", mode, **flags)
+         assert "WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" in raw and "DIFFS=0" in raw, raw
+         if mode == "MRT81":
+-            assert raw.count("[upscale-hook]") == (3 if label == "legacy" else 0), raw
++            assert raw.count("[upscale-hook]") == (5 if label == "legacy" else 0), raw
++            if label == "legacy":
++                assert raw.count("shutdown begin") == raw.count("shutdown returned") == 1, raw
++        if mode == "perf":
++            assert "applied before allocation" in raw and "configure ok render 1920x1080 -> display 3840x2160" in raw, raw
++        if mode == "perflive":
++            assert "live targets retained" in raw and "configure ok render 1440x1080 -> display 3840x2160" in raw, raw
++        if mode in ("perf","perflive"):
++            assert raw.count("shutdown begin")==raw.count("shutdown returned")==1,raw
+         if mode == "stale":
+             assert raw.count("stale depth window") == 1, raw
+         if mode == "disabled":
+diff --git a/tests/test_upscale_0213.c b/tests/test_upscale_0213.c
+index 0284b082ee91ab444d0e921506278723e77eba64..e7e2cfe1c7a87eaa6034ea8747ca18bc8e235c58 100644
+--- a/tests/test_upscale_0213.c
++++ b/tests/test_upscale_0213.c
+@@ -17,7 +17,18 @@ static unsigned init_count,config_count,eval_count,notify_count,shutdown_count,f
+ static ID3D12Resource *depth_read,*color_read;
+ static ID3D12PipelineState* marker;
+ static ID3D12RootSignature* marker_root;
+-static int use_mv,superres;
++static int use_mv,superres,perf214;
++static u32 input_w214=W213, input_h214=H213, asked214;
++static int reject214;
++static int recommend214(u32 mode,u32 dw,u32 dh,u32* w,u32* h)
++{
++    CHECK151(init_count==1 && !shutdown_count && !config_count && mode==RSX_UPSCALE_PERF);
++    CHECK151(dw==3840 && dh==2160);
++    ++asked214;
++    *w=reject214==1 ? UINT32_MAX : reject214==2 ? 1280u : reject214==3 ? 2500u : 1920u;
++    *h=reject214==2 ? 720u : 1080u;
++    return reject214==4;
++}
+ static UINT STDMETHODCALLTYPE index213(IDXGISwapChain3* swap)
+ {
+     CHECK151(swap==g.swap);
+@@ -28,7 +39,7 @@ static HRESULT STDMETHODCALLTYPE present213(IDXGISwapChain3* swap,UINT sync,UINT
+     (void)sync;(void)flags;CHECK151(swap==g.swap);
+     ++flips;return S_OK;
+ }
+-static int mode213(void) {return superres ? RSX_UPSCALE_QUALITY : RSX_UPSCALE_DLAA;}
++static int mode213(void) {return perf214 ? RSX_UPSCALE_PERF : superres ? RSX_UPSCALE_QUALITY : RSX_UPSCALE_DLAA;}
+ static int init213(void* device,void* queue,void* wnd)
+ {
+     CHECK151(device==g.dev && queue==g.queue && !wnd && !init_count);
+@@ -37,8 +48,8 @@ static int init213(void* device,void* queue,void* wnd)
+ static int config213(const rsx_upscale_config_v1* cfg)
+ {
+     CHECK151(init_count==1 && !config_count && cfg->mode==(unsigned)mode213() &&
+-        cfg->render_w==W213 && cfg->render_h==H213 && cfg->display_w==(superres?g_bb_w:W213) &&
+-        cfg->display_h==(superres?g_bb_h:H213));
++        cfg->render_w==input_w214 && cfg->render_h==input_h214 && cfg->display_w==(superres?g_bb_w:input_w214) &&
++        cfg->display_h==(superres?g_bb_h:input_h214));
+     ++config_count;return 0;
+ }
+ static void readback213(ID3D12Resource* tex,ID3D12Resource* buf,u32 w,u32 h,DXGI_FORMAT fmt,
+@@ -55,17 +66,17 @@ static void readback213(ID3D12Resource* tex,ID3D12Resource* buf,u32 w,u32 h,DXGI
+ static int evaluate213(void* list,const rsx_upscale_frame_params_v1* p)
+ {
+     CHECK151(list==g.list && config_count==1 && p->frame_index==eval_count &&
+-        p->render_w==W213 && p->render_h==H213 && p->display_w==(superres?g_bb_w:W213) &&
+-        p->display_h==(superres?g_bb_h:H213) &&
++        p->render_w==input_w214 && p->render_h==input_h214 && p->display_w==(superres?g_bb_w:input_w214) &&
++        p->display_h==(superres?g_bb_h:input_h214) &&
+         !!p->motion_in==use_mv);
+     ID3D12Resource* src=p->color_in,*dst=p->output_out,*depth=p->depth_in;
+     D3D12_RESOURCE_DESC d;
+     depth->lpVtbl->GetDesc(depth,&d);
+-    CHECK151(d.Width==W213 && d.Height==H213 && d.Format==DXGI_FORMAT_R32_FLOAT);
+-    readback213(depth,depth_read,W213,H213,d.Format,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    CHECK151(d.Width==input_w214 && d.Height==input_h214 && d.Format==DXGI_FORMAT_R32_FLOAT);
++    readback213(depth,depth_read,input_w214,input_h214,d.Format,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+     src->lpVtbl->GetDesc(src,&d);
+-    CHECK151(d.Width==W213 && d.Height==H213 && d.Format==DXGI_FORMAT_R8G8B8A8_UNORM);
+-    readback213(src,color_read,W213,H213,d.Format,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
++    CHECK151(d.Width==input_w214 && d.Height==input_h214 && d.Format==DXGI_FORMAT_R8G8B8A8_UNORM);
++    readback213(src,color_read,input_w214,input_h214,d.Format,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+     dst->lpVtbl->GetDesc(dst,&d);
+     CHECK151(d.Width==p->display_w && d.Height==p->display_h && d.Format==DXGI_FORMAT_R8G8B8A8_UNORM);
+     /* A copy would hide a presenter which evaluates but discards the result.
+@@ -90,13 +101,22 @@ static void notify213(void* swap,uint64_t frame,uint32_t fg)
+     CHECK151(swap==g.swap && !fg && frame==notify_count && eval_count==notify_count+1);
+     ++notify_count;
+ }
+-static void shutdown213(void) {++shutdown_count;}
++static void shutdown213(void)
++{
++    ++shutdown_count;
++    if (perf214) {
++        CHECK151(shutdown_count==1 && !ld_up76.plugin && !ld_up76.initialized);
++        rsx_live_draw_set_upscale_host(NULL,NULL,NULL,NULL);
++    }
++}
+ 
+ static ID3D12PipelineState* frame213(ID3D12RootSignature* root,int output)
+ {
+     ID3DBlob* vs=shader151("float4 main(uint i:SV_VertexID):SV_Position{"
+         "return float4(i==1?3:-1,i==2?3:-1,0,1);}","vs_5_0");
+-    ID3DBlob* ps=shader151(output?
++    ID3DBlob* ps=shader151(!output && perf214?
++        "float4 main(float4 p:SV_Position):SV_Target{return p.z<.4?float4(0,1,0,1):float4(0,0,1,1);}":
++        output?
+         "float4 main(float4 p:SV_Position):SV_Target{return p.z<.4?float4(1,1,0,1):float4(1,0,1,1);}":
+         "float4 main(float4 p:SV_Position):SV_Target{"
+         "if(p.x>=1440||p.y>=1080)return float4(1,0,0,1);"
+@@ -143,7 +163,10 @@ int main(int argc,char** argv)
+     const int undersized=!strcmp(argv[1],"small");
+     const int mismatch=!strcmp(argv[1],"scale");
+     const int stale=!strcmp(argv[1],"stale");
+-    superres=!strcmp(argv[1],"sr");
++    perf214=!strncmp(argv[1],"perf",4);
++    const int live214=!strcmp(argv[1],"perflive");
++    superres=perf214 || !strcmp(argv[1],"sr");
++    if (perf214 && !live214) {input_w214=1920; input_h214=1080;}
+     const int no_window=!strcmp(argv[1],"disabled");
+     const int active=!(rollback || undersized || mismatch || no_window || stale);
+     const int native=!exact && !undersized;
+@@ -170,14 +193,52 @@ int main(int argc,char** argv)
+     ID3D12Resource* read=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
+         ((4*bw+255u)&~255u)*bh,0,1,0);
+     depth_read=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
+-        ((4*W213+255u)&~255u)*H213,0,1,0);
++        ((4*input_w214+255u)&~255u)*input_h214,0,1,0);
+     color_read=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
+-        ((4*W213+255u)&~255u)*H213,0,1,0);
+-    g.n_surfaces=2;
++        ((4*input_w214+255u)&~255u)*input_h214,0,1,0);
++    const rsx_upscale_plugin_v1 api={.abi_version=RSX_UPSCALE_ABI_VERSION,.struct_size=sizeof api,
++        .caps=3,.recommend_render_size=perf214?recommend214:NULL,.init=init213,.configure=config213,.evaluate=evaluate213,.on_present=notify213,.shutdown=shutdown213};
++    rsx_live_draw_set_upscale_host(&api,mode213,NULL,NULL);
++    if (perf214 && !live214) {
++        rsx_live_draw_upscale_size(W213,H213);
++        rsx_live_draw_upscale_size(1536,1408);
++        rsx_live_draw_upscale(3840.0f/W213,2160.0f/H213);
++        const float original_x=g_up_x,original_y=g_up_y;
++        if (!strcmp(argv[1],"perfguard")) {
++            ld_up_boot214();
++            CHECK151(!asked214 && !init_count && g_up_x==original_x && g_up_y==original_y);
++        } else if (!strcmp(argv[1],"perfreject")) {
++            for (reject214=1;reject214<=4;++reject214) {
++                ld_up76.rec_mode214=0;
++                ld_up_boot214();
++                CHECK151(asked214==(u32)reject214 && g_up_x==original_x && g_up_y==original_y);
++            }
++        }
++        if (!strcmp(argv[1],"perfguard") || !strcmp(argv[1],"perfreject")) {
++            rsx_live_draw_set_upscale_host(NULL,NULL,NULL,NULL);
++            CHECK151(shutdown_count==init_count);
++            DROP151(g.backbuf[0]);DROP151(read);DROP151(depth_read);DROP151(color_read);
++            DROP151(g.rtv_heap);DROP151(g.dsv_heap);DROP151(g.srv_cpu_heap);DROP151(g.srv_heap);DROP151(g.smp_heap);
++            DROP151(g.depth_snapshot_pso);DROP151(g.depth_snapshot_rootsig);
++            g.swap=NULL;
++            printf("ISSUE102 %s recommend=%u unchanged=1 DIFFS=0\n",argv[1],asked214);
++            finish151();return 0;
++        }
++        ld_up_boot214();
++        CHECK151(init_count==1 && asked214==1);
++        float x,y;ld_up_for(512,512,&x,&y);CHECK151(x==1 && y==1);
++    }
++    if (!perf214) g.n_surfaces=2;
+     display_buffer_t* display=&g.display_buffers[0];
+     *display=(display_buffer_t){.valid=1,.width=W213,.height=H213,.pitch=6144,.offset=0x660000};
+     for(u32 i=0;i<2;i++) {
+         surface_t* s=&g.surfaces[i];
++        if (perf214) {
++            CHECK151(surface_get(0,i?display->offset:0x1f00000,W213,H213,fmt)==i);
++            CHECK151(s->w==input_w214 && s->h==input_h214);
++            s->pitch=6144;
++            continue;
++        }
+         s->gw=s->w=(padded && i)?1536:W213;s->gh=s->h=(padded && i)?1408:H213;
+         s->offset=i?display->offset:0x1f00000;s->pitch=6144;s->fmt=fmt;
+         s->tex=ld_up_tex76(s->w,s->h,fmt,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_RENDER_TARGET);
+@@ -186,18 +247,16 @@ int main(int argc,char** argv)
+         srv_write(SRV_SURFACE_BASE+i,s->tex);
+     }
+     srv_write(SRV_WHITE,g.surfaces[0].tex);
+-    const rsx_upscale_plugin_v1 api={.abi_version=RSX_UPSCALE_ABI_VERSION,.struct_size=sizeof api,
+-        .caps=3,.init=init213,.configure=config213,.evaluate=evaluate213,.on_present=notify213,.shutdown=shutdown213};
+-    rsx_live_draw_set_upscale_host(&api,mode213,NULL,NULL);
+     for (g_ld_frames=1;g_ld_frames<=5;++g_ld_frames)
+         CHECK151(!ld_up_scan76(1,display,g.backbuf[0],bw,bh));
+-    CHECK151(!init_count);
++    CHECK151(init_count==(unsigned)(perf214 && !live214));
+     g_ld_frames=1457;
+-    const u32 zw=exact?W213:undersized?1280:2048,zh=exact?H213:undersized?720:3174;
+-    const u32 slot=zdepth_get(0,0x1500000,zw,zh,1,1,zw,zh,8192,2);
++    const u32 zw=perf214?input_w214:exact?W213:undersized?1280:2048,zh=perf214?input_h214:exact?H213:undersized?720:3174;
++    const u32 slot=zdepth_get(0,0x1500000,zw,zh,perf214?g_up_x:1,perf214?g_up_y:1,
++        perf214?W213:zw,perf214?H213:zh,8192,2);
+     CHECK151(slot);
+     zdepth_t* z=&g.zdepths[slot-1];
+-    if (!undersized) CHECK151(zdepth_get(0,0x1500000,W213,H213,1,1,W213,H213,8192,2)==slot);
++    if (!undersized && !perf214) CHECK151(zdepth_get(0,0x1500000,W213,H213,1,1,W213,H213,8192,2)==slot);
+     g.rsx.regs[NV4097_SET_CONTEXT_DMA_COLOR_A>>2]=CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
+     g.rsx.regs[NV4097_SET_SURFACE_FORMAT>>2]=8u|(2u<<5);
+     g.rsx.regs[NV4097_SET_SURFACE_CLIP_HORIZONTAL>>2]=W213<<16;
+@@ -251,16 +310,20 @@ int main(int argc,char** argv)
+         const u32 input=i?0xffff0000u:0xff00ff00u,output=i?0xffff00ffu:0xff00ffffu;
+         check_pixels213(read,bw,bh,active?output:input);
+         if (active) {
+-            check_pixels213(color_read,W213,H213,input);
+-            check_pixels213(depth_read,W213,H213,i?0x3f000000u:0x3e800000u);
++            check_pixels213(color_read,input_w214,input_h214,input);
++            check_pixels213(depth_read,input_w214,input_h214,i?0x3f000000u:0x3e800000u);
+         }
+     }
+     ld_flush(LD_FLUSH_READBACK);ld_rec_sync();
++    if (perf214) {
++        CHECK151(asked214==1);
++        rsx_live_draw_set_upscale_host(NULL,NULL,NULL,NULL);
++    }
+     ld_up_close76();
+     CHECK151(shutdown_count==init_count && config_count==(unsigned)active);
+     printf("ISSUE102 %s depth=%ux%u display=%ux%u init=%u configure=%u evaluate=%u notify=%u shutdown=%u flips=%u checked_pixels=%u DIFFS=0\n",
+            argv[1],zw,zh,bw,bh,init_count,config_count,eval_count,notify_count,shutdown_count,flips,
+-           2*(bw*bh+(active?2u*W213*H213:0u)));
++           2*(bw*bh+(active?2u*input_w214*input_h214:0u)));
+     DROP151(marker);DROP151(pipe);DROP151(root);
+     for(u32 i=0;i<2;i++) {
+         surface_t* s=&g.surfaces[i];
+diff --git a/tests/test_wheel_0214.c b/tests/test_wheel_0214.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..aaf6d0f18e9aac0560b502ec8eacc86896751e23
+--- /dev/null
++++ b/tests/test_wheel_0214.c
+@@ -0,0 +1,170 @@
++/* Synthetic SDL endpoints. The FFB calls below resolve to mocks. */
++#define GT6_PAD_TEST_DIRECT_HAPTIC 1
++#define main compatibility_pad_main212
++#include "../libs/input/tests/test_pad_ldd_gt6.c"
++#undef main
++
++static unsigned direct_opens212;
++static SDL_Joystick* direct_joy212;
++
++int gt6_sdl_ffb_open(Gt6SdlFfbBackend* out, SDL_Joystick* joy)
++{
++    (void)out;
++    ++direct_opens212;
++    direct_joy212 = joy;
++    return -1;
++}
++
++static void setup212(const char* setting, int reversed)
++{
++    reset_pad_and_sdl();
++    CHECK(!_putenv_s("PAD_FANATEC_0020_INTERFACE",
++                     (!strcmp(setting, "unset") || !strcmp(setting, "single")) ? "" : setting));
++    if (!strcmp(setting, "single")) {
++        configure_device_at(0, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                            8, 108, 1, "FANATEC Wheel");
++    } else {
++        configure_device_at(reversed, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                            12, 63, 4, "FANATEC Wheel");
++        configure_device_at(!reversed, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE,
++                            8, 108, 1, "FANATEC Wheel");
++    }
++    const int user_map = strcmp(setting, "unset") && strcmp(setting, "single");
++    if (user_map) {
++        s_rig_file[0] = (PadRigMap){0};
++        s_rig_file[0].vendor = 0x0EB7;
++        s_rig_file[0].product = 0x0020;
++        s_rig_file[0].steer = (PadRigSrc){RIG_AXIS, 7, 0, 0};
++        s_rig_file[0].throttle = (PadRigSrc){RIG_AXIS, 6, 0, 1};
++        s_rig_file[0].brake = (PadRigSrc){RIG_AXIS, 5, 0, 2};
++        s_rig_file[0].btn[14] = (PadRigSrc){RIG_BUTTON, 42, 0, 0};
++        s_rig_file[0].deadzone = 3;
++        s_rig_file[0].range = 85;
++        s_rig_file[0].ffb_invert = 1;
++        s_rig_file[0].clutch_off = 1;
++        s_rig_file_n = s_rig_file_exists = 1;
++    }
++    s_pad_initialized = 1;
++    pad_sdl_scan();
++    const unsigned expected = !strcmp(setting, "single") ? 1u : 2u;
++    CHECK(s_wheel_opens == expected && s_pad_opens == 0u);
++    for (unsigned i = 0; user_map && i < expected; ++i) {
++        const PadRigMap* m = &s_rig[i].map;
++        CHECK(m->from_file && m->steer.kind == RIG_AXIS && m->steer.index == 7);
++        CHECK(m->throttle.index == 6 && m->throttle.invert == 1);
++        CHECK(m->brake.index == 5 && m->brake.invert == 2);
++        CHECK(m->btn[14].index == 42 && m->brake.kind == RIG_AXIS && m->throttle.kind == RIG_AXIS);
++        CHECK(m->deadzone == 3 && m->range == 85 && m->ffb_invert && m->clutch_off);
++    }
++}
++
++static PadNativePollPlan choose212(void)
++{
++    PadNativePollPlan plan = {0};
++    for (int i = 0; i < s_num_joysticks; ++i)
++        if (s_rig[i].joy) (void)rig_native_sample_locked(&s_rig[i], &plan);
++    return plan;
++}
++
++static void event212(int slot, int hat)
++{
++    SDL_Event event = {0};
++    if (hat) {
++        event.type = SDL_JOYHATMOTION;
++        event.jhat.which = s_rig[slot].id;
++        event.jhat.value = SDL_HAT_UP;
++    } else {
++        event.type = SDL_JOYBUTTONDOWN;
++        event.jbutton.which = s_rig[slot].id;
++        event.jbutton.button = 42;
++    }
++    pad_latch_sdl_event(&event);
++}
++
++int main(void)
++{
++    PadNativePollPlan plan = {0};
++    CHECK(!_putenv_s("PAD_WHEEL_LOG", "0"));
++    setup212("unset", 0);
++    s_devs[1].axes[4] = -10000;
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[1] && plan.direct_haptic && !plan.need_torque);
++    s_devs[1].axes[4] = 17000;
++    rig_native_axis_probe212(&s_rig[1], s_rig[1].native_axis_until);
++    CHECK(s_rig[1].native_extra_min[4] == -10000 && s_rig[1].native_extra_max[4] == 17000);
++    rig_native_finish_unlocked(&plan, 0);
++
++    setup212("unset", 1);
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[0] && plan.direct_haptic && !plan.need_torque);
++    rig_native_finish_unlocked(&plan, 0);
++
++    setup212("single", 0);
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[0] && !plan.direct_haptic && !plan.need_torque);
++    rig_native_finish_unlocked(&plan, 0);
++
++    s_motor_requested214 = 1;
++    setup212("unset", 0);
++    CHECK(s_rig[0].native_interface == RIG_NATIVE_LEGACY && s_rig[1].native_interface == RIG_NATIVE_LEGACY);
++    s_motor_requested214 = 0;
++    setup212("unset", 0);
++    CHECK(!_putenv_s("PAD_FANATEC_0020_INTERFACE", "0"));
++    reset_pad_and_sdl();
++    configure_device_at(0, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE, 12, 63, 4, "FANATEC Wheel");
++    configure_device_at(1, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE, 8, 108, 1, "FANATEC Wheel");
++    s_pad_initialized = 1;
++    pad_sdl_scan();
++    CHECK(s_rig[0].native_interface == RIG_NATIVE_LEGACY && s_rig[1].native_interface == RIG_NATIVE_LEGACY);
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[0] && !plan.direct_haptic && !plan.need_torque);
++    rig_native_finish_unlocked(&plan, 0);
++
++    setup212("12/63/4", 1);
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[1] && plan.direct_haptic && !plan.need_torque && plan.ffb_invert);
++    rig_native_finish_unlocked(&plan, 0);
++    CHECK(!direct_opens212);
++
++    setup212("invalid", 0);
++    plan = choose212();
++    CHECK(!plan.joy && !s_native_g29);
++
++    setup212("8/108/1", 0);
++    s_devs[1].axes[5] = -32768;
++    s_devs[1].axes[7] = 12345;
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[1] && plan.direct_haptic && !plan.need_torque && plan.have_sample);
++    CHECK(s_rig[1].native_axis_min[0] == 12345 && s_rig[1].native_axis_max[2] == -32768);
++    s_devs[1].axes[5] = 32767;
++    rig_native_axis_probe212(&s_rig[1], s_rig[1].native_axis_until);
++    CHECK(s_rig[1].native_axis_until == UINT64_MAX && s_rig[1].native_axis_max[2] == 32767);
++    event212(0, 0);
++    event212(0, 1);
++    CHECK(!s_native_btn_latch && !s_native_hat_latch);
++    event212(1, 0);
++    event212(1, 1);
++    CHECK(s_native_btn_latch == GT6_G27_CROSS && s_native_hat_latch == SDL_HAT_UP);
++
++    /* Exercise the user's separate motor opt-in with a failing direct-only
++     * mock, then disconnect the selected input while the other remains. */
++    plan.need_torque = 1;
++    rig_native_finish_unlocked(&plan, 0);
++    CHECK(direct_opens212 == 1u && direct_joy212 == s_fake_wheels[1]);
++    s_num_joysticks = 1;
++    s_mock_clock_ms += 200u;
++    gt6_native_g27_host_tick();
++    CHECK(!s_native_g29 && !s_native_joy_refs && !s_native_detach_pending && !s_native_closing_joy);
++    CHECK(!s_native_btn_latch && !s_native_hat_latch);
++    configure_device_at(1, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE, 8, 108, 1, "FANATEC Wheel");
++    s_sdl_scan_ms = 0;
++    s_mock_clock_ms += 200u;
++    gt6_native_g27_host_tick();
++    CHECK(s_native_g29 == s_fake_wheels[1] && direct_opens212 == 1u);
++    gt6_native_g27_host_shutdown();
++    CHECK(!s_native_g29);
++
++    if (g_failed) return 1;
++    printf("WHEEL_0214 CHECKS=%d AUTO=PASS ORDER=PASS SINGLE=PASS EXTRA_AXIS=PASS MAPPING=PASS LATCH=PASS HOTPLUG=PASS TORQUE_MOCK=PASS\n", g_passed);
++    return 0;
++}
