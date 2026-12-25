@@ -1,0 +1,384 @@
+Patch 0218: Fanatec 0EB7:0020 paired FFB haptic fallback (#101) and DLSS depth-read jitter alignment (#102)
+
+- #101 (cellPad.c): keep automatic 8/108/1 pairing and axis-4 brake active when
+  GT6_NATIVE_WHEEL_TORQUE=EXPERIMENTAL is requested, and fall back to opening SDL
+  haptic on the paired companion 12/63/4 endpoint of the same 0EB7:0020 wheelbase
+  if the primary input endpoint does not expose haptic (PAD_FANATEC_FFB_0218=0
+  restores 0215 behavior).
+- #102 (rsx_upscale_0176.h): apply the frame's projection jitter to depth-tested
+  M_DEPTH_WRITE=0 3D draws targeting the already-latched main 3D scene
+  (LD_UPSCALE_JITTER_DREAD_0218=0 rolls back), and add opt-in sign/diagnostic
+  controls (LD_UPSCALE_JITTER_SIGN_0218=-1, LD_UPSCALE_DIAG_0218=1).
+- Extend wheel 0212/0214 and WARP upscale 0213 regression suites.
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -901,6 +901,7 @@
+     int use_generic;
+     int ffb_invert;
+     SDL_Joystick* joy;
++    SDL_Joystick* companion_joy;
+     char name[96];
+     Gt6G29RawInput raw;
+     Gt6GenericWheelInput generic;
+@@ -1355,6 +1356,14 @@
+     return RIG_NATIVE_SKIP;
+ }
+ 
++/* Issue 101: allow Fanatec 0eb7:0020 paired input (8/108/1) + companion
++ * haptic fallback (12/63/4) when GT6_NATIVE_WHEEL_TORQUE=EXPERIMENTAL is on. */
++static int rig_fanatec_ffb_0218_on(void)
++{
++    const char* setting = getenv("PAD_FANATEC_FFB_0218");
++    return !setting || strcmp(setting, "0") != 0;
++}
++
+ /* Issue 101. Inspect the devices that actually opened, once after enumeration.
+  * Do not reopen SDL handles, move a live binding or redirect a motor request.
+  * Treat a saved nonstandard map, extra devices or explicit "0" as opt-outs. */
+@@ -1383,7 +1392,7 @@
+         if (axes == 8 && buttons == 108 && hats == 1) input = r;
+         if (axes == 12 && buttons == 63 && hats == 4) idle = r;
+     }
+-    if (count != 2 || !input || !idle || gt6_native_g27_torque_requested()) return;
++    if (count != 2 || !input || !idle || (!rig_fanatec_ffb_0218_on() && gt6_native_g27_torque_requested())) return;
+     input->native_interface = RIG_NATIVE_AUTO;
+     idle->native_interface = RIG_NATIVE_IDLE;
+     fprintf(stderr, "[cellPad] Fanatec 0eb7:0020 automatic input 8/108/1 instance %d "
+@@ -1757,6 +1766,26 @@
+             plan->direct_haptic = r->native_interface == RIG_NATIVE_EXACT ||
+                                   r->native_interface == RIG_NATIVE_AUTO;
+             plan->joy = r->joy;
++            plan->companion_joy = NULL;
++            if (r->map.vendor == 0x0EB7 && r->map.product == 0x0020 &&
++                rig_fanatec_ffb_0218_on() &&
++                (r->native_interface == RIG_NATIVE_AUTO || r->native_interface == RIG_NATIVE_EXACT) &&
++                SDL_JoystickNumAxes(r->joy) == 8 &&
++                SDL_JoystickNumButtons(r->joy) == 108 &&
++                SDL_JoystickNumHats(r->joy) == 1) {
++                for (int k = 0; k < PAD_RIG_MAX; ++k) {
++                    const PadRig* other = &s_rig[k];
++                    if (!other->joy || other->joy == r->joy) continue;
++                    if (!SDL_JoystickGetAttached(other->joy)) continue;
++                    if (other->map.vendor != 0x0EB7 || other->map.product != 0x0020) continue;
++                    if (SDL_JoystickNumAxes(other->joy) == 12 &&
++                        SDL_JoystickNumButtons(other->joy) == 63 &&
++                        SDL_JoystickNumHats(other->joy) == 4) {
++                        plan->companion_joy = other->joy;
++                        break;
++                    }
++                }
++            }
+             plan->ffb_invert = r->map.ffb_invert ? 1 : 0;
+             if (nm && *nm) {
+                 size_t len = strlen(nm);
+@@ -1921,8 +1950,19 @@
+         if (plan->need_torque) {
+             int opened = 0;
+             if (s_native_haptic_ready || SDL_WasInit(SDL_INIT_HAPTIC)) {
+-                opened = (plan->direct_haptic ? gt6_sdl_ffb_open(&s_native_haptic, plan->joy)
+-                    : gt6_sdl_ffb_open_name_fallback(&s_native_haptic, plan->joy, plan->name)) == 0;
++                if (gt6_sdl_ffb_open(&s_native_haptic, plan->joy) == 0) {
++                    opened = 1;
++                    if (SDL_JoystickGetVendor(plan->joy) == 0x0EB7 &&
++                        SDL_JoystickGetProduct(plan->joy) == 0x0020) {
++                        fprintf(stderr, "[gt6-native-usb] Fanatec 0eb7:0020 haptic opened on primary input interface\n");
++                    }
++                } else if (plan->companion_joy && rig_fanatec_ffb_0218_on() &&
++                           gt6_sdl_ffb_open(&s_native_haptic, plan->companion_joy) == 0) {
++                    opened = 1;
++                    fprintf(stderr, "[gt6-native-usb] Fanatec 0eb7:0020 haptic opened on companion 12/63/4 interface (PAD_FANATEC_FFB_0218=0 disables)\n");
++                } else if (!plan->direct_haptic) {
++                    opened = gt6_sdl_ffb_open_name_fallback(&s_native_haptic, plan->joy, plan->name) == 0;
++                }
+             }
+             if (opened) {
+                 send = gt6_sdl_ffb_send;
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -32,6 +32,9 @@
+     ID3D12DescriptorHeap* native_srv;
+     int size214, closing214;
+     u32 rec_mode214, rec_dw214, rec_dh214;
++    int dread218, diag218;
++    float jsign218;
++    u32 diag_dw1, diag_dw0;
+ } ld_up76;
+ static volatile LONG ld_cut76;
+ void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1); }
+@@ -113,6 +116,12 @@
+     const char* size=getenv("LD_UPSCALE_SIZE_0214");
+     ld_up76.size214=ld_up76.fix102 && (!size || *size!='0') &&
+         (p->caps&RSX_UPSCALE_CAP_SR) && p->recommend_render_size;
++    const char* dread=getenv("LD_UPSCALE_JITTER_DREAD_0218");
++    ld_up76.dread218=!dread || strcmp(dread,"0")!=0;
++    const char* jsign=getenv("LD_UPSCALE_JITTER_SIGN_0218");
++    ld_up76.jsign218=(jsign && !strcmp(jsign,"-1")) ? -1.0f : 1.0f;
++    const char* diag=getenv("LD_UPSCALE_DIAG_0218");
++    ld_up76.diag218=diag && !strcmp(diag,"1");
+ }
+ static int ld_up_init214(void)
+ {
+@@ -337,6 +346,21 @@
+     if (!ld_up76.plugin) return;
+     /* Only the first eligible scene may latch mode for this frame. */
+     if (!ld_up_main76(sf,target,zslot)) {
++        if (ld_up76.dread218 && ld_up76.pending && ld_up76.scene_frame==g_ld_frames &&
++            target==ld_up76.target && zslot==ld_up76.zslot && (sf->color_target&1u) &&
++            !sf->clip_x && !sf->clip_y && sf->clip_w==ld_up76.guest_w &&
++            sf->clip_h==ld_up76.guest_h && (rsx_dsp_reg(&g.rsx,M_DEPTH_TEST_ENABLE)&1) &&
++            (rsx_dsp_reg(&g.rsx,M_DEPTH_FUNC)&7u)!=7u) {
++            const float rw=(float)(ld_up76.fix102 ? ld_up76.render_w : g.surfaces[target].w);
++            const float rh=(float)(ld_up76.fix102 ? ld_up76.render_h : g.surfaces[target].h);
++            const float s=ld_up76.jsign218;
++            if (rw>0.0f && rh>0.0f) {
++                xf[4]+=s*2.0f*ld_up76.jx/rw;
++                xf[5]-=s*2.0f*ld_up76.jy/rh;
++            }
++            ++ld_up76.diag_dw0;
++            return;
++        }
+         if (ld_up76.fix102 && !ld_up76.initialized && !ld_up76.logged_rejection &&
+             zslot && zslot<=g.n_zdepths && target<g.n_surfaces &&
+             !sf->clip_x && !sf->clip_y && sf->clip_w>=640 && sf->clip_h>=360 &&
+@@ -381,8 +405,12 @@
+     }
+     if (ld_up76.target!=target || ld_up76.zslot!=zslot) return;
+     if (ld_up76.fix102 && (sf->clip_w!=ld_up76.guest_w || sf->clip_h!=ld_up76.guest_h)) return;
+-    xf[4]+=2.0f*ld_up76.jx/(float)(ld_up76.fix102 ? ld_up76.render_w : g.surfaces[target].w);
+-    xf[5]-=2.0f*ld_up76.jy/(float)(ld_up76.fix102 ? ld_up76.render_h : g.surfaces[target].h);
++    const float rw=(float)(ld_up76.fix102 ? ld_up76.render_w : g.surfaces[target].w);
++    const float rh=(float)(ld_up76.fix102 ? ld_up76.render_h : g.surfaces[target].h);
++    const float s=ld_up76.jsign218;
++    xf[4]+=s*2.0f*ld_up76.jx/rw;
++    xf[5]-=s*2.0f*ld_up76.jy/rh;
++    if (ld_up76.diag218) ++ld_up76.diag_dw1;
+ }
+ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+     ID3D12Resource* depth,D3D12_RESOURCE_STATES ds,ID3D12Resource* bb,u32 width,u32 height)
+@@ -494,6 +522,11 @@
+         LDL_CopyResource(bb,ld_up76.output);
+         ld_up_transition76(ld_up76.output,D3D12_RESOURCE_STATE_COPY_SOURCE,write);
+         ld_up_transition76(bb,D3D12_RESOURCE_STATE_COPY_DEST,rt);
++    }
++    if (ld_up76.diag218 && (ld_up76.index%120u)==0u) {
++        fprintf(stderr,"[upscale-hook] diag218 frame=%u index=%llu dw1=%u dw0=%u j=(%.4f,%.4f) sign=%.0f\n",
++            g_ld_frames,(unsigned long long)ld_up76.index,ld_up76.diag_dw1,ld_up76.diag_dw0,
++            ld_up76.jx,ld_up76.jy,(double)ld_up76.jsign218);
+     }
+     ld_up76.evaluated=1;
+     ld_up76.last_time=now;
+diff --git a/tests/test_wheel_0214.c b/tests/test_wheel_0214.c
+--- a/tests/test_wheel_0214.c
++++ b/tests/test_wheel_0214.c
+@@ -6,13 +6,14 @@
+ 
+ static unsigned direct_opens212;
+ static SDL_Joystick* direct_joy212;
++static SDL_Joystick* direct_allow_joy218;
+ 
+ int gt6_sdl_ffb_open(Gt6SdlFfbBackend* out, SDL_Joystick* joy)
+ {
+     (void)out;
+     ++direct_opens212;
+     direct_joy212 = joy;
+-    return -1;
++    return (direct_allow_joy218 && joy == direct_allow_joy218) ? 0 : -1;
+ }
+ 
+ static void setup212(const char* setting, int reversed)
+@@ -173,8 +174,46 @@
+     rig_native_finish_unlocked(&plan, 0);
+ 
+     s_motor_requested214 = 1;
++    CHECK(!_putenv_s("PAD_FANATEC_FFB_0218", ""));
++    setup212("unset", 0);
++    CHECK(s_rig[0].native_interface == RIG_NATIVE_IDLE && s_rig[1].native_interface == RIG_NATIVE_AUTO);
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[1] && plan.companion_joy == s_fake_wheels[0]);
++    CHECK(plan.need_torque && plan.direct_haptic && s_rig[1].native_brake4);
++    CHECK(rig_fanatec_brake_axis4_215(&s_rig[1]));
++    direct_opens212 = 0;
++    direct_allow_joy218 = s_fake_wheels[0];
++    rig_native_finish_unlocked(&plan, 0);
++    CHECK(direct_opens212 == 2u && direct_joy212 == s_fake_wheels[0]);
++    setup212("unset", 0);
++    plan = choose212();
++    direct_opens212 = 0;
++    direct_allow_joy218 = s_fake_wheels[1];
++    rig_native_finish_unlocked(&plan, 0);
++    CHECK(direct_opens212 == 1u && direct_joy212 == s_fake_wheels[1]);
++    direct_allow_joy218 = NULL;
++    direct_opens212 = 0;
++
++    CHECK(!_putenv_s("PAD_FANATEC_FFB_0218", "0"));
+     setup212("unset", 0);
+     CHECK(s_rig[0].native_interface == RIG_NATIVE_LEGACY && s_rig[1].native_interface == RIG_NATIVE_LEGACY);
++    plan = choose212();
++    CHECK(!plan.companion_joy);
++    rig_native_finish_unlocked(&plan, 0);
++    CHECK(!_putenv_s("PAD_FANATEC_FFB_0218", ""));
++
++    /* Companion scan must never pick a different vendor/product device. */
++    reset_pad_and_sdl();
++    CHECK(!_putenv_s("PAD_FANATEC_0020_INTERFACE", "8/108/1"));
++    configure_device_at(0, 0x0EB7, 0x0020, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE, 8, 108, 1, "FANATEC Wheel");
++    configure_device_at(1, 0x046D, 0xC24F, SDL_JOYSTICK_TYPE_WHEEL, SDL_TRUE, 12, 63, 4, "Other Wheel");
++    s_pad_initialized = 1;
++    pad_sdl_scan();
++    plan = choose212();
++    CHECK(plan.joy == s_fake_wheels[0] && !plan.companion_joy);
++    rig_native_finish_unlocked(&plan, 0);
++    direct_opens212 = 0;
++
+     s_motor_requested214 = 0;
+     setup212("unset", 0);
+     CHECK(!_putenv_s("PAD_FANATEC_0020_INTERFACE", "0"));
+@@ -216,9 +255,19 @@
+ 
+     /* Exercise the user's separate motor opt-in with a failing direct-only
+      * mock, then disconnect the selected input while the other remains. */
++    direct_opens212 = 0;
+     plan.need_torque = 1;
+     rig_native_finish_unlocked(&plan, 0);
++    CHECK(direct_opens212 == 2u && direct_joy212 == s_fake_wheels[0]);
++    CHECK(!_putenv_s("PAD_FANATEC_FFB_0218", "0"));
++    setup212("8/108/1", 0);
++    plan = choose212();
++    CHECK(!plan.companion_joy);
++    plan.need_torque = 1;
++    direct_opens212 = 0;
++    rig_native_finish_unlocked(&plan, 0);
+     CHECK(direct_opens212 == 1u && direct_joy212 == s_fake_wheels[1]);
++    CHECK(!_putenv_s("PAD_FANATEC_FFB_0218", ""));
+     s_num_joysticks = 1;
+     s_mock_clock_ms += 200u;
+     gt6_native_g27_host_tick();
+@@ -233,6 +282,6 @@
+     CHECK(!s_native_g29);
+ 
+     if (g_failed) return 1;
+-    printf("WHEEL_0215 CHECKS=%d BRAKE_SIGNED=PASS AUTO=PASS ORDER=PASS SINGLE=PASS EXTRA_AXIS=PASS MAPPING=PASS LATCH=PASS HOTPLUG=PASS TORQUE_MOCK=PASS\n", g_passed);
++    printf("WHEEL_0215 CHECKS=%d BRAKE_SIGNED=PASS AUTO=PASS ORDER=PASS SINGLE=PASS EXTRA_AXIS=PASS MAPPING=PASS LATCH=PASS HOTPLUG=PASS TORQUE_MOCK=PASS FFB_0218=PASS\n", g_passed);
+     return 0;
+ }
+diff --git a/tests/test_wheel_0212.c b/tests/test_wheel_0212.c
+--- a/tests/test_wheel_0212.c
++++ b/tests/test_wheel_0212.c
+@@ -108,7 +108,7 @@
+      * mock, then disconnect the selected input while the other remains. */
+     plan.need_torque = 1;
+     rig_native_finish_unlocked(&plan, 0);
+-    CHECK(direct_opens212 == 1u && direct_joy212 == s_fake_wheels[1]);
++    CHECK(direct_opens212 == 2u && direct_joy212 == s_fake_wheels[0]);
+     s_num_joysticks = 1;
+     s_mock_clock_ms += 200u;
+     gt6_native_g27_host_tick();
+@@ -118,7 +118,7 @@
+     s_sdl_scan_ms = 0;
+     s_mock_clock_ms += 200u;
+     gt6_native_g27_host_tick();
+-    CHECK(s_native_g29 == s_fake_wheels[1] && direct_opens212 == 1u);
++    CHECK(s_native_g29 == s_fake_wheels[1] && direct_opens212 == 2u);
+     gt6_native_g27_host_shutdown();
+     CHECK(!s_native_g29);
+ 
+diff --git a/tests/test_upscale_0213.c b/tests/test_upscale_0213.c
+--- a/tests/test_upscale_0213.c
++++ b/tests/test_upscale_0213.c
+@@ -18,7 +18,7 @@
+ static ID3D12PipelineState* marker;
+ static ID3D12RootSignature* marker_root;
+ static int use_mv,superres,perf214;
+-static int controlled215,no_jitter215,no_mv215;
++static int controlled215,no_jitter215,no_mv215,test218;
+ static unsigned samples215;
+ static ID3D12Resource* mv_read215;
+ static void jitter215(uint64_t frame,float* x,float* y)
+@@ -186,9 +186,10 @@
+     const int mismatch=!strcmp(argv[1],"scale");
+     const int stale=!strcmp(argv[1],"stale");
+     perf214=!strncmp(argv[1],"perf",4);
+-    controlled215=!strncmp(argv[1],"perf215",7);
+-    no_jitter215=controlled215 && argv[1][7]=='0';
+-    no_mv215=controlled215 && strlen(argv[1])==9 && argv[1][8]=='0';
++    test218=!strncmp(argv[1],"perf218",7);
++    controlled215=!strncmp(argv[1],"perf215",7) || test218;
++    no_jitter215=!strncmp(argv[1],"perf215",7) && argv[1][7]=='0';
++    no_mv215=!strncmp(argv[1],"perf215",7) && strlen(argv[1])==9 && argv[1][8]=='0';
+     const int live214=!strcmp(argv[1],"perflive");
+     superres=perf214 || !strcmp(argv[1],"sr");
+     if (perf214 && !live214) {input_w214=1920; input_h214=1080;}
+@@ -315,7 +316,33 @@
+         sf.clip_x=1;ld_up_scene76(&sf,0,slot,xf);sf.clip_x=0;
+         CHECK151(!ld_up76.pending || ld_up76.scene_frame!=g_ld_frames);
+         ld_up_scene76(&sf,0,slot,xf);
+-        if (controlled215) sample215(i,xf[4]*input_w214*.5f,-xf[5]*input_h214*.5f);
++        if (test218) {
++            const float s=ld_up76.jsign218;
++            const float direction=i ? -1.f : 1.f;
++            CHECK151(fabsf(xf[4]*input_w214*.5f-s*.25f*direction)<1e-6f &&
++                     fabsf(-xf[5]*input_h214*.5f+s*.375f*direction)<1e-6f);
++            float xf_dw0[8]={0};
++            rsx_dispatch_method(&g.rsx,M_DEPTH_WRITE,0);
++            ld_up_scene76(&sf,0,slot,xf_dw0);
++            if (!strcmp(argv[1],"perf218_off")) {
++                CHECK151(xf_dw0[4]==0.f && xf_dw0[5]==0.f && ld_up76.diag_dw0==0u);
++            } else {
++                CHECK151(fabsf(xf_dw0[4]-xf[4])<1e-7f && fabsf(xf_dw0[5]-xf[5])<1e-7f);
++                CHECK151(ld_up76.diag_dw0==i+1);
++            }
++            float xf_guard[8]={0};
++            rsx_dispatch_method(&g.rsx,M_DEPTH_TEST_ENABLE,0);
++            ld_up_scene76(&sf,0,slot,xf_guard);
++            CHECK151(xf_guard[4]==0.f && xf_guard[5]==0.f);
++            rsx_dispatch_method(&g.rsx,M_DEPTH_TEST_ENABLE,1);
++            rsx_dispatch_method(&g.rsx,M_DEPTH_FUNC,0x207);
++            ld_up_scene76(&sf,0,slot,xf_guard);
++            CHECK151(xf_guard[4]==0.f && xf_guard[5]==0.f);
++            rsx_dispatch_method(&g.rsx,M_DEPTH_FUNC,0x203);
++            rsx_dispatch_method(&g.rsx,M_DEPTH_WRITE,1);
++        } else if (controlled215) {
++            sample215(i,xf[4]*input_w214*.5f,-xf[5]*input_h214*.5f);
++        }
+         CHECK151(init_count==(unsigned)!(rollback || undersized));
+         vp.MinDepth=i?.5f:.25f;
+         LDL_OMSetRenderTargets(1,&rtv,FALSE,&dsv);
+@@ -333,6 +360,10 @@
+         CHECK151(!!g_ld_rec_on==!!atoi(getenv("LD_REC_THREAD")?getenv("LD_REC_THREAD"):"1"));
+         if (ld_gpu_aa_on()) CHECK151(g.surfaces[1].fb_tex);
+         CHECK151(flips==i+1 && eval_count==(active?i+1:0) && notify_count==eval_count);
++        if (test218 && !strcmp(argv[1],"perf218_diag"))
++            CHECK151(ld_up76.diag_dw1==i+1 && ld_up76.diag_dw0==i+1);
++        else if (test218)
++            CHECK151(ld_up76.diag_dw1==0u);
+         readback213(g.backbuf[0],read,bw,bh,fmt,D3D12_RESOURCE_STATE_PRESENT);
+         ld_flush(LD_FLUSH_READBACK);ld_rec_sync();
+         const u32 input=i?0xffff0000u:0xff00ff00u,output=i?0xffff00ffu:0xff00ffffu;
+diff --git a/tests/run_upscale_0213.py b/tests/run_upscale_0213.py
+--- a/tests/run_upscale_0213.py
++++ b/tests/run_upscale_0213.py
+@@ -57,6 +57,10 @@
+              ("j0m1", "perf21501", dict(RSX_MV="1", LD_UPSCALE_JITTER_0215="0")),
+              ("j1m0", "perf21510", dict(RSX_MV="1", LD_UPSCALE_MV_0215="0")),
+              ("j0m0", "perf21500", dict(RSX_MV="1", LD_UPSCALE_JITTER_0215="0", LD_UPSCALE_MV_0215="0")),
++             ("dread218", "perf218", dict(RSX_MV="1")),
++             ("dread218_off", "perf218_off", dict(RSX_MV="1", LD_UPSCALE_JITTER_DREAD_0218="0")),
++             ("jsign218", "perf218_sign", dict(RSX_MV="1", LD_UPSCALE_JITTER_SIGN_0218="-1")),
++             ("diag218", "perf218_diag", dict(RSX_MV="1", LD_UPSCALE_DIAG_0218="1")),
+              ("perflive", "perflive", {}),
+              ("perfreject", "perfreject", {}),
+              ("perfrollback", "perfguard", dict(LD_UPSCALE_SIZE_0214="0")),
+@@ -88,6 +92,10 @@
+             assert raw.count("depth window unavailable") == 1, raw
+         if mode == "scale":
+             assert raw.count("display or depth scale mismatch") == 1, raw
++        if mode == "perf218_diag":
++            assert raw.count("[upscale-hook] diag218") == 1 and "dw1=1 dw0=1" in raw, raw
++        elif mode.startswith("perf218"):
++            assert "[upscale-hook] diag218" not in raw, raw
+         print(label, next(s for s in raw.splitlines() if s.startswith(("ISSUE102 ", "PLUGIN81 "))), flush=True)
+     print("PASS", len(cases), "WARP DEBUG errors=0 warnings=0 COM_FINAL_REFS=0 DIFFS=0")
+ 

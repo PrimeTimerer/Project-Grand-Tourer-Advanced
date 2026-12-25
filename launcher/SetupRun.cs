@@ -429,64 +429,74 @@ namespace GT6Launcher
                 owner == (uint)pid ? box : IntPtr.Zero;
         }
 
-        static int Firmware(string tool, string pup)
+        static int FirmwareAttempt(string tool, string args, bool allowDialog, out int exitCode, out bool sawDialog, out bool hasFiles)
         {
+            exitCode = 0;
+            sawDialog = false;
+            hasFiles = false;
             string before = Log(tool);
-            Process process = Start(tool, "--installfw \"" + pup + "\"");
+            Process process = Start(tool, args);
             try
             {
                 var watch = Stopwatch.StartNew();
                 int answers = 0;
-                bool dialog = false;
                 double nextAnswer = 0;
                 while (watch.Elapsed.TotalSeconds < 600)
                 {
                     bool exited = process.HasExited;
-                    bool files = FirmwareFilesPresent(tool);
-                    int evidence = FirmwareEvidence(before, Log(tool), files);
+                    hasFiles = FirmwareFilesPresent(tool);
+                    int evidence = FirmwareEvidence(before, Log(tool), hasFiles);
                     if (evidence == Failed)
                     {
+                        if (exited)
+                            exitCode = process.ExitCode;
                         Note("firmware: RPCS3 reports a failure");
                         return Failed;
                     }
                     if (evidence == Ok && (!exited || process.ExitCode == 0))
                     {
-                        Note("firmware: validated install, dialog=" + dialog + " answers=" + answers +
+                        if (exited)
+                            exitCode = process.ExitCode;
+                        Note("firmware: validated install, dialog=" + sawDialog + " answers=" + answers +
                              " elapsed_s=" + watch.Elapsed.TotalSeconds.ToString("0.0"));
                         return Ok;
                     }
                     if (exited)
                     {
-                        Note("firmware: exited before validated install, exit=" + process.ExitCode +
-                            " dialog=" + dialog + " files=" + files);
-                        return dialog ? Failed : NoDialog;
+                        exitCode = process.ExitCode;
+                        Note("firmware: exited before validated install, exit=" + exitCode +
+                            " dialog=" + sawDialog + " files=" + hasFiles);
+                        return sawDialog ? Failed : NoDialog;
                     }
-                    IntPtr window = FirmwareWindow(process.Id);
-                    if (!dialog && window != IntPtr.Zero)
+                    if (allowDialog)
                     {
-                        dialog = true;
-                        nextAnswer = watch.Elapsed.TotalSeconds + 0.30;
-                    }
-                    if (!dialog && watch.Elapsed.TotalSeconds >= 60)
-                    {
-                        Note("firmware: no question box or validated completion in 60 s, files=" + files);
-                        return NoDialog;
-                    }
-                    if (answers < 6 && watch.Elapsed.TotalSeconds >= nextAnswer && window != IntPtr.Zero)
-                    {
-                        bool pressed = false;
-                        if (answers % 2 == 1)
+                        IntPtr window = FirmwareWindow(process.Id);
+                        if (!sawDialog && window != IntPtr.Zero)
                         {
-                            try { pressed = Press(AutomationElement.FromHandle(window), "Yes"); }
-                            catch (Exception) { }
+                            sawDialog = true;
+                            nextAnswer = watch.Elapsed.TotalSeconds + 0.30;
                         }
-                        if (!pressed && FirmwareWindow(process.Id) == window)
+                        if (!sawDialog && watch.Elapsed.TotalSeconds >= 60)
                         {
-                            PostMessageW(window, 0x100, (IntPtr)0x59, IntPtr.Zero);
-                            PostMessageW(window, 0x101, (IntPtr)0x59, (IntPtr)unchecked((int)0xC0000001));
+                            Note("firmware: no question box or validated completion in 60 s, files=" + hasFiles);
+                            return NoDialog;
                         }
-                        answers++;
-                        nextAnswer = watch.Elapsed.TotalSeconds + 4;
+                        if (answers < 6 && watch.Elapsed.TotalSeconds >= nextAnswer && window != IntPtr.Zero)
+                        {
+                            bool pressed = false;
+                            if (answers % 2 == 1)
+                            {
+                                try { pressed = Press(AutomationElement.FromHandle(window), "Yes"); }
+                                catch (Exception) { }
+                            }
+                            if (!pressed && FirmwareWindow(process.Id) == window)
+                            {
+                                PostMessageW(window, 0x100, (IntPtr)0x59, IntPtr.Zero);
+                                PostMessageW(window, 0x101, (IntPtr)0x59, (IntPtr)unchecked((int)0xC0000001));
+                            }
+                            answers++;
+                            nextAnswer = watch.Elapsed.TotalSeconds + 4;
+                        }
                     }
                     Thread.Sleep(250);
                 }
@@ -497,6 +507,32 @@ namespace GT6Launcher
             {
                 End(process);
                 process.Dispose();
+            }
+        }
+
+        static int Firmware(string tool, string pup)
+        {
+            try
+            {
+                int exitCode;
+                bool sawDialog, hasFiles;
+                int rc = FirmwareAttempt(tool, "--installfw \"" + pup + "\"", true, out exitCode, out sawDialog, out hasFiles);
+                if (rc == NoDialog)
+                {
+                    Note("firmware: retrying headless");
+                    rc = FirmwareAttempt(tool, "--headless --installfw \"" + pup + "\"", false, out exitCode, out sawDialog, out hasFiles);
+                }
+                if (rc != Ok)
+                {
+                    string tail = Tail(Log(tool));
+                    if (tail.Length > 0)
+                        Note("firmware RPCS3.log:\r\n" + tail);
+                }
+                return rc;
+            }
+            finally
+            {
+                RemoveToolLogs(tool);
             }
         }
 
@@ -565,10 +601,35 @@ namespace GT6Launcher
         [DllImport("kernel32.dll")]
         static extern bool WriteConsoleInputW(IntPtr input, KeyRecord[] records, int count, out int written);
         [DllImport("kernel32.dll")]
+        static extern bool GetConsoleScreenBufferInfo(IntPtr output, out ConsoleBufferInfo info);
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+        static extern bool ReadConsoleOutputCharacterW(IntPtr output, [Out] char[] buffer, uint length, ConsoleCoord origin, out uint read);
+        [DllImport("kernel32.dll")]
         static extern bool CloseHandle(IntPtr handle);
 
-        [StructLayout(LayoutKind.Explicit)]
-        struct KeyRecord   // INPUT_RECORD holding a KEY_EVENT_RECORD
+        [StructLayout(LayoutKind.Sequential)]
+        struct ConsoleCoord
+        {
+            public short x, y;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct ConsoleRect
+        {
+            public short left, top, right, bottom;
+        }
+
+        [StructLayout(LayoutKind.Sequential)]
+        struct ConsoleBufferInfo
+        {
+            public ConsoleCoord size, cursor;
+            public ushort attributes;
+            public ConsoleRect window;
+            public ConsoleCoord maxWindow;
+        }
+
+        [StructLayout(LayoutKind.Explicit, CharSet = CharSet.Unicode)]
+        internal struct KeyRecord   // INPUT_RECORD holding a KEY_EVENT_RECORD
         {
             [FieldOffset(0)] public ushort eventType;
             [FieldOffset(4)] public int keyDown;
@@ -579,9 +640,22 @@ namespace GT6Launcher
             [FieldOffset(16)] public uint controlKeys;
         }
 
+        internal static ushort KeyVirtualCode(char c)
+        {
+            if (c == '\r')
+                return 0x0D;
+            if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'F'))
+                return (ushort)c;
+            if (c >= 'a' && c <= 'f')
+                return (ushort)(c - 'a' + 'A');
+            return 0;
+        }
+
         // Types a line into this process's console (the one RPCS3 attaches to and reads from).
         static bool TypeIntoConsole(string line)
         {
+            if (line == null)
+                return false;
             IntPtr input = CreateFileW("CONIN$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
             if (input == new IntPtr(-1))
                 return false;
@@ -593,13 +667,53 @@ namespace GT6Launcher
                 var records = new List<KeyRecord>();
                 foreach (char c in line + "\r")
                     for (int down = 1; down >= 0; down--)
-                        records.Add(new KeyRecord { eventType = 1, keyDown = down, repeat = 1, virtualKey = (ushort)(c == '\r' ? 0x0D : 0), character = c });
+                        records.Add(new KeyRecord { eventType = 1, keyDown = down, repeat = 1, virtualKey = KeyVirtualCode(c), character = c });
                 int written;
                 return WriteConsoleInputW(input, records.ToArray(), records.Count, out written) && written == records.Count;
             }
             finally
             {
                 CloseHandle(input);
+            }
+        }
+
+        static string ReadConsoleTail(string key)
+        {
+            try
+            {
+                IntPtr output = CreateFileW("CONOUT$", 0x80000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+                if (output == new IntPtr(-1))
+                    return "";
+                try
+                {
+                    ConsoleBufferInfo info;
+                    if (!GetConsoleScreenBufferInfo(output, out info) || info.size.x <= 0 || info.size.y <= 0)
+                        return "";
+                    var kept = new List<string>();
+                    var buf = new char[info.size.x];
+                    int startRow = Math.Min(info.size.y - 1, Math.Max(0, Math.Max((int)info.cursor.y, (int)info.window.bottom)));
+                    for (int row = startRow; row >= 0 && kept.Count < 10; row--)
+                    {
+                        uint read;
+                        if (!ReadConsoleOutputCharacterW(output, buf, (uint)buf.Length, new ConsoleCoord { x = 0, y = (short)row }, out read) || read == 0)
+                            continue;
+                        string line = new string(buf, 0, (int)Math.Min(read, (uint)buf.Length)).TrimEnd();
+                        if (line.Length == 0)
+                            continue;
+                        string safe = SafeLine(line, key);
+                        if (safe.Length > 0)
+                            kept.Insert(0, "    " + safe);
+                    }
+                    return string.Join("\r\n", kept.ToArray());
+                }
+                finally
+                {
+                    CloseHandle(output);
+                }
+            }
+            catch (Exception)
+            {
+                return "";
             }
         }
 
@@ -693,6 +807,7 @@ namespace GT6Launcher
                     return false;
                 }
                 ownConsole = key != null && AllocConsole();
+                queued = ownConsole && TypeIntoConsole(key);
                 var info = new ProcessStartInfo(Path.Combine(tool, "rpcs3.exe"), "--decrypt \"" + file + "\"")
                 {
                     WorkingDirectory = tool, UseShellExecute = false, CreateNoWindow = true,
@@ -706,7 +821,6 @@ namespace GT6Launcher
                         process.ErrorDataReceived += delegate(object sender, DataReceivedEventArgs e) { error.Receive(e.Data, key); };
                         process.BeginOutputReadLine();
                         process.BeginErrorReadLine();
-                        queued = ownConsole && TypeIntoConsole(key);
                         try
                         {
                             using (StreamWriter writer = process.StandardInput)
@@ -764,6 +878,11 @@ namespace GT6Launcher
                             ", timeout=" + timeout + ", source=" + source + ", bytes=" + bytes + ", console=" + ownConsole + ", queued=" + queued + ", pipeClosed=" + pipe);
                         if (stdout.Length > 0) Note("decrypt stdout:\r\n" + stdout);
                         if (stderr.Length > 0) Note("decrypt stderr:\r\n" + stderr);
+                        if (ownConsole)
+                        {
+                            string conOut = ReadConsoleTail(key);
+                            if (conOut.Length > 0) Note("decrypt console:\r\n" + conOut);
+                        }
                         string tail = Tail(Log(tool), key);
                         if (tail.Length > 0) Note("decrypt RPCS3.log:\r\n" + tail);
                     }
@@ -2115,7 +2234,7 @@ namespace GT6Launcher
             if (!File.Exists(self) || !File.Exists(loader) || Hashes.Sha256(self) != SetupFacts.SelfSha256)
                 throw new SetupFailed(L.T("1.22의 게임 실행 파일(EMAIN.SELF)을 찾지 못했거나 기대한 파일이 아닙니다."));
             // The loader runs on a tiny hard disc of its own, so that nothing can reach the game data from it.
-            string small = Path.Combine(WorkDir, "key"), title = Path.Combine(small, "dev_hdd0", "game", GameFiles.TitleId);
+            string small = Path.Combine(WorkDir, "stage"), title = Path.Combine(small, "dev_hdd0", "game", GameFiles.TitleId);
             if (Directory.Exists(small))
                 Directory.Delete(small, true);
             Directory.CreateDirectory(Path.Combine(title, "USRDIR"));

@@ -3,6 +3,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Text;
 
 namespace GT6Launcher
@@ -108,6 +109,16 @@ namespace GT6Launcher
             string[] kept = stream.Finish().Split('\n');
             Check(kept.Length == 10 && kept[0].Trim().Length == 260 && !kept[9].Contains(other),
                 "redirected output must retain at most ten clipped, safe lines");
+            Check(Marshal.SizeOf(typeof(SetupAgent.KeyRecord)) == 20, "KeyRecord must match 20-byte INPUT_RECORD");
+            Check(SetupAgent.KeyVirtualCode('0') == (ushort)'0' && SetupAgent.KeyVirtualCode('9') == (ushort)'9' &&
+                  SetupAgent.KeyVirtualCode('a') == (ushort)'A' && SetupAgent.KeyVirtualCode('F') == (ushort)'F' &&
+                  SetupAgent.KeyVirtualCode('\r') == 0x0D && SetupAgent.KeyVirtualCode('z') == 0,
+                  "KeyVirtualCode must map hex digits and carriage return");
+            string preserved = SetupAgent.SafeLine("DECRYPT: Failed to create C:\\GT6\\_setup\\stage\\work\\EMAIN.elf", sample);
+            Check(preserved.Length > 0 && preserved.IndexOf("EMAIN.elf", StringComparison.Ordinal) >= 0,
+                "staged decrypt error line without key word must be preserved");
+            Check(SetupAgent.SafeLine("DECRYPT: Failed to create C:\\GT6\\_setup\\key\\work\\EMAIN.elf", sample) == "",
+                "line containing key word must be stripped");
         }
 
         static void TestBatSetParsing(string root)

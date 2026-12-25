@@ -75,7 +75,18 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-18 – 2026-12-23, Patches 0178–0211)
+## Recent Updates (2026-12-23 – 2026-12-25, Patches 0212–0218)
+
+- **Launcher Decrypt & Firmware Diagnostics (`#103`, `#104`, Patch `0218`):**
+  - Renamed the EMAIN decrypt staging directory from `_setup/key` to `_setup/stage` so redaction never strips the decrypt failure path, switched console key injection to Unicode `KEY_EVENT_RECORD` pre-buffered before process start, and added sanitized `CONOUT$` tail logging on failure.
+  - Added an automatic `--headless --installfw` fallback retry and `RPCS3.log` tail reporting when GUI firmware installation exits without opening a window, building on `0217`'s firmware detection improvements.
+- **Fanatec FFB Pairing & External Upscaler Jitter Alignment (`#101`, `#102`, Patch `0218`):**
+  - Fixed Fanatec multi-interface pairing (`PAD_FANATEC_FFB_0218=1`, default ON) so enabling `GT6_NATIVE_WHEEL_TORQUE=EXPERIMENTAL` preserves the `8/108/1` steering/pedal interface (including axis-4 brake) while routing haptic FFB to the companion `12/63/4` endpoint when the primary interface lacks haptic support.
+  - Extended external upscaler / DLSS sub-pixel jitter (`LD_UPSCALE_JITTER_DREAD_0218=1`, default ON) to depth-tested `M_DEPTH_WRITE=0` 3D passes targeting the active scene buffer (with optional `LD_UPSCALE_JITTER_SIGN_0218=-1` sign override, `LD_UPSCALE_DIAG_0218=1` telemetry, and `0217`'s one-switch `LD_UPSCALE_STABLE_0217=1` spatial fallback).
+- **Recurring Shader Prioritization, Idle DXC Prepare & Fresh `0218` PGO (Patches `0212`–`0218`):**
+  - Added idle-gated DXC shader preparation (`0212`), recurring shader prioritization (`0217`), wheel/pedal bridge hardening (`0212`–`0215`), and a fresh `0218` Clang PGO profile measured across shader preparation and live 16-car replay driving.
+
+## Earlier Updates (2026-12-18 – 2026-12-23, Patches 0178–0211)
 
 - **RSX Vertex-Pull, Index, SmoothMesh & SPU Acceleration (Patches `0178`–`0210` + Fresh `0210` PGO):**
   - **16-Bit Compact Index & Pull Packing (`LD_INDEX16_0195`, `LD_PULL_PACK_0201..0204`, `LD_PULL_GAP_0205`, `LD_PULL_RING_0207`, `LD_PULL_WIDE_0207/0208`, `LD_INDEX_RESIDENT_0209`):** cuts live index-buffer ring bandwidth by **~52%** and CPU witness copies by **~85%** (`bypass_rate ~93%`, zero ring waits), while keeping all experimental `0210` multi-worker/producer switches opt-in OFF by default.
@@ -226,7 +237,18 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-18 ~ 2026-12-23, 패치 0178~0211)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-25, 패치 0212~0218)
+
+- **런처 복호화 · 펌웨어 설치 진단 및 폴백 (`#103`, `#104`, 패치 `0218`):**
+  - EMAIN 복호화 임시 경로를 `_setup/key`에서 `_setup/stage`로 변경해 민감어 마스킹이 오류 경로를 가리지 않도록 수정하고, 콘솔 키 입력을 유니코드 `KEY_EVENT_RECORD` 선행 버퍼링 방식으로 교체했으며 실패 시 정제된 `CONOUT$` 출력 진단 로그를 남깁니다.
+  - GUI 펌웨어 설치가 창 없이 종료될 때 `--headless --installfw` 자동 재시도와 `RPCS3.log` 진단 출력을 추가했습니다(`0217` 펌웨어 감지 개선 포함).
+- **Fanatec FFB 페어링 및 외부 업스케일러 지터 정합 (`#101`, `#102`, 패치 `0218`):**
+  - `GT6_NATIVE_WHEEL_TORQUE=EXPERIMENTAL`을 켰을 때도 Fanatec `8/108/1` 입력·페달(4번 축 브레이크 포함) 페어링을 유지하고, 기본 인터페이스에 햅틱이 없으면 동반 `12/63/4` 인터페이스로 FFB를 연결하도록 수정했습니다(`PAD_FANATEC_FFB_0218=1` 기본 켜짐).
+  - 외부 업스케일러(DLSS 등) 프레임 지터를 활성 3D 씬 타깃의 깊이 테스트 통과 `M_DEPTH_WRITE=0` 패스까지 확대 적용했습니다(`LD_UPSCALE_JITTER_DREAD_0218=1` 기본 켜짐, `LD_UPSCALE_JITTER_SIGN_0218=-1` 부호 전환, `LD_UPSCALE_DIAG_0218=1` 진단 및 `0217`의 `LD_UPSCALE_STABLE_0217=1` 안정화 폴백 지원).
+- **반복 셰이더 우선 컴파일 · 유휴 DXC 준비 · 최신 `0218` PGO (패치 `0212`~`0218`):**
+  - 유휴 구간 DXC 셰이더 사전 준비(`0212`), 반복 셰이더 우선 큐잉(`0217`), 휠·페달 브리지 보강(`0212`–`0215`), 그리고 최종 `0218` 소스 기준으로 새로 수집한 Clang PGO 프로필을 반영했습니다.
+
+### 이전 업데이트 (2026-12-18 ~ 2026-12-23, 패치 0178~0211)
 
 - **RSX 정점 풀 · 인덱스 · SmoothMesh · SPU 대규모 최적화 (패치 `0178`~`0210` + 최신 `0210` PGO):**
   - **16비트 인덱스 및 정점 풀 패킹 (`LD_INDEX16_0195`, `LD_PULL_PACK_0201..0204`, `LD_PULL_GAP_0205`, `LD_PULL_RING_0207`, `LD_PULL_WIDE_0207/0208`, `LD_INDEX_RESIDENT_0209`):** 실주행 인덱스 버퍼 링 대역폭을 약 **52%**, CPU 정점 증인 복사를 약 **85%** 절감했습니다(우회율 약 `93%`, 링 대기 0건). 신규 `0210` 실험 스위치는 모두 기본 꺼짐(옵트인)을 유지합니다.
