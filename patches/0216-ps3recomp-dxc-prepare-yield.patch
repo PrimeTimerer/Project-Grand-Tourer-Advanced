@@ -1,0 +1,198 @@
+Patch 0216: Give demand DXC jobs priority over speculative vertex shader preparation.
+Only active for aggressive DXC preparation. LD_DXC_YIELD_0216=0 restores 0215 scheduling.
+
+diff --git a/libs/video/rsx_dxc_0176.h b/libs/video/rsx_dxc_0176.h
+index 6b1d0bb16312547fa4073afc51166a51e61b40f3..d536bc1e67a42a507ff3677372c80f9ffbcda2f6 100644
+--- a/libs/video/rsx_dxc_0176.h
++++ b/libs/video/rsx_dxc_0176.h
+@@ -28,6 +28,19 @@ static struct {
+     volatile LONG pairs, live;
+ } ld_dxc;
+ 
++/* Only renderer / compile-queue misses extend the demand window. The two
++ * speculative prepare workers must never keep one another throttled. */
++static _Thread_local int ld_dxc_preparing216;
++static volatile ULONGLONG ld_dxc_last_demand216;
++static void ld_dxc_note_demand216(void)
++{
++    if (ld_dxc_preparing216) return;
++    const ULONGLONG now = GetTickCount64();
++    ULONGLONG old = __atomic_load_n(&ld_dxc_last_demand216, __ATOMIC_RELAXED);
++    while (old < now && !__atomic_compare_exchange_n(&ld_dxc_last_demand216,
++               &old, now, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
++}
++
+ static void WINAPI ld_dxc_release(void* value)
+ {
+     ld_dxc_pair* p = (ld_dxc_pair*)value;
+@@ -113,6 +126,7 @@ static HRESULT ld_compile76(const void* src, SIZE_T len, const char* name,
+ #endif
+     if (!ld_dxc.active)
+         return D3DCompile(src,len,name,defs,inc,entry,profile,flags,flags2,out,err);
++    ld_dxc_note_demand216();
+     return ld_dxc_compile76(src, len, profile, out, err);
+ }
+ static int ld_dxc_tag(char* source, size_t capacity)
+diff --git a/libs/video/rsx_shader_prepare.h b/libs/video/rsx_shader_prepare.h
+index 797e3a7f03943e2040b15fcd97c2a142a687971f..ea612af22b7aa391d13ae823ef63c481b1c702cb 100644
+--- a/libs/video/rsx_shader_prepare.h
++++ b/libs/video/rsx_shader_prepare.h
+@@ -46,7 +46,8 @@ typedef struct ld_sp_manifest {
+     ld_sp_entry entries[LD_SP_LIMIT];
+ } ld_sp_manifest;
+ static struct {
+-    int active, idle212;
++    int active, idle212, yield216;
++    volatile LONG yields216;
+     volatile LONG stop, next;
+     /* Discovery owns its manifest exclusively until one release publication.
+      * After publication count/source/index are immutable; only entry states
+@@ -277,6 +278,31 @@ static void ld_sp_disk_store(ld_sp_entry* e, ID3DBlob* blob)
+     if (ok) InterlockedIncrement(&g_ld_sp.written);
+     else DeleteFileA(temporary); /* this worker's exact temporary file only */
+ }
++#ifdef RSX_DXC_0176_H
++/* Aggressive DXC preparation only. Wait before entering prepare control or
++ * claiming an entry, so a real draw can always take an unstarted job and
++ * movie pause / shutdown never has to drain a sleeping owner. Discovery
++ * stays live and cache hits do not extend this window. */
++static int ld_sp_wait216(void)
++{
++    const LONG running = 0;
++    while (!InterlockedCompareExchange(&g_ld_sp.stop, 0, 0)) {
++        const ULONGLONG last = __atomic_load_n(&ld_dxc_last_demand216, __ATOMIC_RELAXED);
++        const ULONGLONG now = GetTickCount64();
++        if (!last || now >= last + LD_SP_IDLE_MS_0212) return 1;
++        if (InterlockedIncrement(&g_ld_sp.yields216) == 1)
++            fprintf(stderr, "[shader-216] deferring speculative DXC after demand, window_ms=%u\n",
++                    LD_SP_IDLE_MS_0212);
++#ifdef LD_SP_YIELD_TEST_HOOK
++        LD_SP_YIELD_TEST_HOOK();
++#endif
++        WaitOnAddress(&g_ld_sp.stop, (PVOID)&running, sizeof(running),
++                      (DWORD)(last + LD_SP_IDLE_MS_0212 - now));
++    }
++    return 0;
++}
++#endif
++
+ static DWORD WINAPI ld_sp_worker(LPVOID unused)
+ {
+     (void)unused;
+@@ -284,9 +310,15 @@ static DWORD WINAPI ld_sp_worker(LPVOID unused)
+     SetThreadPriority(GetCurrentThread(), (idle || ld_sp_throttle()) ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL);
+     ld_sp_manifest* m = ld_sp_published();
+     if (!m) return 0;
++#ifdef RSX_DXC_0176_H
++    ld_dxc_preparing216 = 1;
++#endif
+     ULONGLONG next_at = 0;
+     while (!InterlockedCompareExchange(&g_ld_sp.stop, 0, 0)) {
+         if (idle && (unsigned)g_ld_sp.next >= m->count) break; /* idle mode has one worker */
++#ifdef RSX_DXC_0176_H
++        if (g_ld_sp.yield216 && !ld_sp_wait216()) break;
++#endif
+         if (!(idle ? ld_sp_enter212(next_at) : ld_sp_enter())) break;
+         const LONG index = InterlockedIncrement(&g_ld_sp.next) - 1;
+         if ((unsigned)index >= m->count) { ld_prepare_leave(); break; }
+@@ -343,6 +375,9 @@ static DWORD WINAPI ld_sp_worker(LPVOID unused)
+         ld_prepare_leave();
+         if (idle) next_at = GetTickCount64() + LD_SP_IDLE_MS_0212;
+     }
++#ifdef RSX_DXC_0176_H
++    ld_dxc_preparing216 = 0;
++#endif
+     return 0;
+ }
+ 
+@@ -588,6 +623,12 @@ static void ld_sp_start(const char* directory, const char* pull_helper,
+     strcpy(g_ld_sp.dir, directory); g_ld_sp.pull_helper = owned_helper;
+     g_ld_sp.magic = magic; g_ld_sp.version = version; g_ld_sp.flags = flags;
+     g_ld_sp.start_tick = GetTickCount64(); g_ld_sp.active = 1; g_ld_sp.idle212 = idle212;
++#ifdef RSX_DXC_0176_H
++    if (ld_dxc.active && !idle212 && ld_sp_throttle()) {
++        const char* yield = getenv("LD_DXC_YIELD_0216");
++        g_ld_sp.yield216 = !(yield && !strcmp(yield, "0"));
++    }
++#endif
+     if (idle212) {
+         __atomic_store_n(&g_ld_sp_last_activity212, g_ld_sp.start_tick, __ATOMIC_RELAXED);
+         __atomic_store_n(&g_ld_sp_activity_enabled212, 1, __ATOMIC_RELAXED);
+diff --git a/tests/test_prepare_0198.c b/tests/test_prepare_0198.c
+index 37c0f42099f58f42330ec14d28977631191abde6..9d231f653a88934c31fba3c7f9fcb5bac42b9e60 100644
+--- a/tests/test_prepare_0198.c
++++ b/tests/test_prepare_0198.c
+@@ -3,6 +3,7 @@
+ static void idle_wait212(void);
+ static void idle_compile212(void);
+ #define LD_SP_IDLE_WAIT_TEST_HOOK() idle_wait212()
++#define LD_SP_YIELD_TEST_HOOK() idle_wait212()
+ #define LD_SP_COMPILE_TEST_HOOK() idle_compile212()
+ #include "rsx_0151_warp.h"
+ 
+@@ -253,18 +254,38 @@ static int stop212(void)
+     return 1;
+ }
+ 
++static int claim216(void)
++{
++    CHECK151(WaitForSingleObject(g_ld_sp.discovery, 10000) == WAIT_OBJECT_0);
++    CHECK151(WaitForSingleObject(waiting212, 10000) == WAIT_OBJECT_0);
++    ld_sp_manifest* m = ld_sp_published();
++    CHECK151(m && m->count == 1 && g_ld_sp.threads_count == 2);
++    ld_sp_entry* e = &m->entries[0];
++    CHECK151(!g_ld_sp.next && !g_ld_prepare_in_flight && !e->state);
++    CHECK151(!ld_sp_take_ex(e->source, e->length, e->hash, 0) && !e->state);
++    CHECK151(!ld_sp_take(e->source, e->length, e->hash) && e->state == 4);
++    CHECK151(!g_ld_sp.waits && g_ld_sp.foreground == 1 && !g_ld_sp.compiled);
++    ld_sp_request_stop();
++    CHECK151(WaitForMultipleObjects(2, g_ld_sp.threads, TRUE, 1000) == WAIT_OBJECT_0);
++    puts("YIELD_0216 UNCLAIMED=1 FOREGROUND=1 WAITS=0 STOP=1");
++    return 1;
++}
++
+ int main(int argc, char** argv)
+ {
+     if (argc != 3 || (strcmp(argv[2], "fxc") && strcmp(argv[2], "dxc") && strcmp(argv[2], "rollback") &&
+                      strcmp(argv[2], "default") && strcmp(argv[2], "idle_rollback") &&
++                     strcmp(argv[2], "yield_claim") && strcmp(argv[2], "yield_off") &&
+                      strcmp(argv[2], "idle_foreground") && strcmp(argv[2], "idle_stop"))) {
+-        fputs("usage: test_prepare_0198 new-cache-dir fxc|dxc|rollback|default|idle_rollback|idle_foreground|idle_stop\n", stderr);
++        fputs("usage: test_prepare_0198 new-cache-dir fxc|dxc|rollback|default|idle_rollback|idle_foreground|idle_stop|yield_claim|yield_off\n", stderr);
+         return 2;
+     }
+     const int dxc = strcmp(argv[2], "fxc") != 0;
+     const int no_opt_in = !strcmp(argv[2], "default");
+     const int rollback = no_opt_in || !strcmp(argv[2], "rollback");
+-    const int idle = dxc && strcmp(argv[2], "idle_rollback") != 0;
++    const int claim = !strcmp(argv[2], "yield_claim");
++    const int off = !strcmp(argv[2], "yield_off");
++    const int idle = dxc && !claim && !off && strcmp(argv[2], "idle_rollback") != 0;
+     const int foreground = !strcmp(argv[2], "idle_foreground");
+     const int stop = !strcmp(argv[2], "idle_stop");
+     CHECK151(strlen(argv[1]) < sizeof(g_ld_shader_disk_dir) - 64u);
+@@ -275,6 +296,8 @@ int main(int argc, char** argv)
+     CHECK151(_putenv_s("RSX_DXC_FAST", dxc ? "1" : "0") == 0);
+     CHECK151(_putenv_s("LD_DXC_PREPARE_0198", no_opt_in ? "" : rollback ? "0" : "1") == 0);
+     CHECK151(_putenv_s("LD_DXC_PREPARE_IDLE_0212", idle ? "" : "0") == 0);
++    CHECK151(_putenv_s("LD_DXC_YIELD_0216", off ? "0" : "") == 0);
++    CHECK151(_putenv_s("LD_SHADER_PREPARE_THROTTLE", "") == 0);
+ 
+     (void)pipeline151;
+     init151(8, 8);
+@@ -318,9 +341,14 @@ int main(int argc, char** argv)
+         CHECK151(waiting212 && ld_prepare_set_paused(1));
+         __atomic_store_n(&g_ld_sp_pressure, 1, __ATOMIC_RELAXED);
+     }
++    if (claim) {
++        waiting212 = CreateEventW(NULL, TRUE, FALSE, NULL);
++        CHECK151(waiting212 && __atomic_load_n(&ld_dxc_last_demand216, __ATOMIC_RELAXED));
++    }
+     ld_sp_start(g_ld_shader_disk_dir, rsx_vertex_pull_hlsl, SHADER_DISK_CACHE_MAGIC,
+                 SHADER_DISK_CACHE_VERSION, flags);
+-    const int ok = (foreground ? foreground212() : stop ? stop212() :
++    CHECK151(g_ld_sp.yield216 == (dxc && !idle && !off));
++    const int ok = (claim ? claim216() : foreground ? foreground212() : stop ? stop212() :
+                     prepared198(pull, reference, rollback, idle)) && direct_ok;
+     ld_sp_stop();
+     if (compiling212) CloseHandle(compiling212);

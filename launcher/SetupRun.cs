@@ -292,6 +292,8 @@ namespace GT6Launcher
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr FindWindowW(string className, string title);
         [DllImport("user32.dll")]
+        static extern uint GetWindowThreadProcessId(IntPtr window, out uint processId);
+        [DllImport("user32.dll")]
         static extern bool PostMessageW(IntPtr window, uint message, IntPtr w, IntPtr l);
 
         static string logFile;
@@ -394,51 +396,91 @@ namespace GT6Launcher
             return IntPtr.Zero;
         }
 
-        // "RPCS3 Firmware Installer": "Install firmware: <file>?" - Yes. Done when the log says so (a few seconds).
+        // Some Wine desktops do not expose the installer dialog. Poll the
+        // process log even if no window appears, including after a quick exit.
+        internal static int FirmwareEvidence(string before, string current, bool installed)
+        {
+            if (String.IsNullOrEmpty(current)) return BadCall;
+            if (!String.IsNullOrEmpty(before) && current.StartsWith(before, StringComparison.Ordinal))
+                current = current.Substring(before.Length);
+            const string success = "Successfully installed PS3 firmware";
+            const string failure = "Firmware installation failed|Failed to install firmware";
+            if (Regex.IsMatch(current, failure, RegexOptions.IgnoreCase)) return Failed;
+            if (!installed || !current.Contains(success)) return BadCall;
+            // A pre-existing success record on its own is never a new install.
+            if (!String.IsNullOrEmpty(before))
+                foreach (string line in current.Split('\n'))
+                    if (line.Contains(success) && !before.Contains(line.TrimEnd('\r'))) return Ok;
+            return String.IsNullOrEmpty(before) ? Ok : BadCall;
+        }
+
+        internal static bool FirmwareFilesPresent(string tool)
+        {
+            var a = new FileInfo(Path.Combine(tool, "dev_flash", "sys", "external", "libsre.sprx"));
+            var b = new FileInfo(Path.Combine(tool, "dev_flash", "vsh", "etc", "version.txt"));
+            return a.Exists && a.Length > 0 && b.Exists && b.Length > 0;
+        }
+
+        static IntPtr FirmwareWindow(int pid)
+        {
+            IntPtr box = FindWindowW(null, "RPCS3 Firmware Installer");
+            uint owner;
+            return box != IntPtr.Zero && GetWindowThreadProcessId(box, out owner) != 0 &&
+                owner == (uint)pid ? box : IntPtr.Zero;
+        }
+
         static int Firmware(string tool, string pup)
         {
+            string before = Log(tool);
             Process process = Start(tool, "--installfw \"" + pup + "\"");
             try
             {
-                IntPtr window = WaitWindow("RPCS3 Firmware Installer", process, 60000);
-                if (window == IntPtr.Zero)
-                {
-                    Note("firmware: no question box");
-                    return NoDialog;
-                }
-                Thread.Sleep(300);
                 var watch = Stopwatch.StartNew();
                 int answers = 0;
+                bool dialog = false;
                 double nextAnswer = 0;
-                while (watch.Elapsed.TotalSeconds < 600 && !process.HasExited)
+                while (watch.Elapsed.TotalSeconds < 600)
                 {
-                    string log = Log(tool);
-                    if (log.Contains("Successfully installed PS3 firmware"))
-                    {
-                        Note("firmware: installed in " + watch.Elapsed.TotalSeconds.ToString("0.0") + " s (" + answers + " answer(s))");
-                        return Ok;
-                    }
-                    if (Regex.IsMatch(log, "Firmware installation failed|Failed to install firmware", RegexOptions.IgnoreCase))
+                    bool exited = process.HasExited;
+                    bool files = FirmwareFilesPresent(tool);
+                    int evidence = FirmwareEvidence(before, Log(tool), files);
+                    if (evidence == Failed)
                     {
                         Note("firmware: RPCS3 reports a failure");
                         return Failed;
                     }
-                    // The answer: the box's own key for Yes first (the way that was tried), the button by name next,
-                    // again every few seconds while the box is still there.
-                    if (answers < 6 && watch.Elapsed.TotalSeconds >= nextAnswer && (window = FindWindowW(null, "RPCS3 Firmware Installer")) != IntPtr.Zero)
+                    if (evidence == Ok && (!exited || process.ExitCode == 0))
+                    {
+                        Note("firmware: validated install, dialog=" + dialog + " answers=" + answers +
+                             " elapsed_s=" + watch.Elapsed.TotalSeconds.ToString("0.0"));
+                        return Ok;
+                    }
+                    if (exited)
+                    {
+                        Note("firmware: exited before validated install, exit=" + process.ExitCode +
+                            " dialog=" + dialog + " files=" + files);
+                        return dialog ? Failed : NoDialog;
+                    }
+                    IntPtr window = FirmwareWindow(process.Id);
+                    if (!dialog && window != IntPtr.Zero)
+                    {
+                        dialog = true;
+                        nextAnswer = watch.Elapsed.TotalSeconds + 0.30;
+                    }
+                    if (!dialog && watch.Elapsed.TotalSeconds >= 60)
+                    {
+                        Note("firmware: no question box or validated completion in 60 s, files=" + files);
+                        return NoDialog;
+                    }
+                    if (answers < 6 && watch.Elapsed.TotalSeconds >= nextAnswer && window != IntPtr.Zero)
                     {
                         bool pressed = false;
                         if (answers % 2 == 1)
                         {
-                            try
-                            {
-                                pressed = Press(AutomationElement.FromHandle(window), "Yes");
-                            }
-                            catch (Exception)
-                            {
-                            }
+                            try { pressed = Press(AutomationElement.FromHandle(window), "Yes"); }
+                            catch (Exception) { }
                         }
-                        if (!pressed)
+                        if (!pressed && FirmwareWindow(process.Id) == window)
                         {
                             PostMessageW(window, 0x100, (IntPtr)0x59, IntPtr.Zero);
                             PostMessageW(window, 0x101, (IntPtr)0x59, (IntPtr)unchecked((int)0xC0000001));
@@ -454,6 +496,7 @@ namespace GT6Launcher
             finally
             {
                 End(process);
+                process.Dispose();
             }
         }
 
@@ -1906,8 +1949,7 @@ namespace GT6Launcher
         // 3. The firmware into the tool (it needs it to run the game's loader, and libsre comes out of it).
         void Firmware(HiddenDesktop desktop)
         {
-            string module = Path.Combine(ToolDir, "dev_flash", "sys", "external", "libsre.sprx");
-            if (File.Exists(module) && File.Exists(Path.Combine(ToolDir, "dev_flash", "vsh", "etc", "version.txt")))
+            if (SetupAgent.FirmwareFilesPresent(ToolDir))
             {
                 At(1, null);
                 return;
@@ -1949,7 +1991,7 @@ namespace GT6Launcher
             }
             At(0.85, L.T("설치하는 중"));
             int code = Agent(desktop, "fw " + Quote(ToolDir) + " " + Quote(pup), 900000);
-            if (code != SetupAgent.Ok || !File.Exists(module))
+            if (code != SetupAgent.Ok || !SetupAgent.FirmwareFilesPresent(ToolDir))
                 throw new SetupFailed(L.T("PS3 시스템 소프트웨어를 설치하지 못했습니다 (코드 ") + code + L.T("). logs\\launcher\\setup.log를 봐 주세요."));
             QuietTool();
             At(1, null);

@@ -1,0 +1,382 @@
+Patch 0217: Prioritize four recurrent DXC shader inputs and offer a Performance SR workaround.
+LD_SHADER_PRIORITY_0217=0 restores the parent schedule. LD_UPSCALE_STABLE_0217=1 is opt-in.
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index fb92e5295e0ac527e9417ba9067b9fe8b608f984..3a17118f44c607708f23859a44ba1ef737454f3a 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -13666,6 +13666,7 @@ static u64 ld_mc_migrate_max_ms(void)
+     }
+     return 10000ull;
+ }
++static void ld_signal217(LONG flag);
+ static DWORD WINAPI ld_mc_thread(LPVOID unused)
+ {
+     (void)unused;
+@@ -13678,6 +13679,7 @@ static DWORD WINAPI ld_mc_thread(LPVOID unused)
+     const ULONGLONG t0 = GetTickCount64();
+     const u32 from_pack = rsx_spk_load_pack(&g_ld_mc_pack, &g_ld_mc_stop);
+     const ULONGLONG t_pack = GetTickCount64() - t0;
++    ld_signal217(1);
+     u32 skipped = 0u;
+     int stopped = InterlockedCompareExchange(&g_ld_mc_stop, 0, 0) != 0;
+     int timed_out = 0;
+@@ -15438,6 +15440,13 @@ static int ld_ap_on(void)
+     if (on < 0) { const char* e = getenv("LD_ASYNC_PSO"); on = e && *e == '1'; }
+     return on;
+ }
++#include "rsx_priority_0217.h"
++static void ld_hint_capture217(const char* vs,const char* ps,const render_state_t* state,
++    const rsx_vertex_layout_plan* layout,int packed,u64 key,int point,int pull)
++{
++    if (ld_scan217) ld_predict217(key,vs,ps);
++    else ld_la_capture(vs,ps,state,layout,packed,key,point,pull);
++}
+ static u32 current_surface(void);
+ static int ld_ap_target_can_defer(u32 cs)
+ {
+@@ -15618,7 +15627,7 @@ static ID3D12PipelineState* build_pso(
+     int point_draw, int vertex_pull)
+ {
+     if (g_ld_la_mode==1) {
+-        ld_la_capture(vs_hlsl,ps_hlsl,rs,masked_layout,packed_offsets,pso_key,point_draw,vertex_pull);
++        ld_hint_capture217(vs_hlsl,ps_hlsl,rs,masked_layout,packed_offsets,pso_key,point_draw,vertex_pull);
+         return NULL;
+     }
+     ld_miss_times timing = {0};
+@@ -18321,9 +18330,9 @@ static ID3D12PipelineState* get_pso_ex(
+         /* The buffered polygon mask is bound by the draw, after PSO lookup. */
+         if (!g_ld_la_mode && !g_ld_la_busy && !point_draw && !line_draw && (!rs.polygon_stipple || ld_fp_constants_buffered()) && ld_ap_eligible(&rs))
+             pso = ld_ap_begin(vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload, key, gs_mode, vertex_pull, &ap_pending);
+-        /* (with asynchronous pipelines on, nothing is scanned ahead: a scan decompiles up to 256 programs on
+-         * this thread - 109 scans took 4.5 s on a first visit to a track - for draws that would not wait) */
+-        else if (!g_ld_la_mode && !g_ld_la_busy && !line_draw && (!rs.polygon_stipple || ld_fp_constants_buffered()) && ld_la_enabled() && !ld_ap_on())
++        /* Async mode uses only the bounded hints for synchronous misses, never
++         * the general 256-draw lookahead. Actual draws still require a PSO. */
++        else if (!g_ld_la_mode && !g_ld_la_busy && !line_draw && (!rs.polygon_stipple || ld_fp_constants_buffered()) && ld_route217(key,vs_hlsl,ps_hlsl))
+             pso=ld_la_build(vs_hlsl,ps_hlsl,&rs,masked_layout,packed_payload,key,gs_mode,vertex_pull);
+         else pso = build_pso(
+             vs_hlsl, ps_hlsl, &rs, masked_layout, packed_payload, key, gs_mode, vertex_pull);
+@@ -18369,8 +18378,14 @@ static void ld_la_end(void* user, const rsx_dispatch* rsx)
+ static int ld_la_packet(void* user, u32 method, int incrementing, const u32* words, u32 count)
+ {
+     (void)user;
++    if (ld_scan217 && count>ld_words217) return 0;
+     for (u32 i=0;i<count;++i) {
+-        rsx_dispatch_method(&g.rsx,method+(incrementing ? i*4u : 0u),words[i]);
++        const u32 m=method+(incrementing ? i*4u : 0u);
++        rsx_dispatch_method(&g.rsx,m,words[i]);
++        if (ld_scan217) {
++            --ld_words217;
++            if (m==0x1808u && !words[i] && !--ld_scan217) return 0;
++        }
+         if (g_ld_la_count>=LD_LA_JOBS) return 0;
+     }
+     return 1;
+@@ -18409,7 +18424,13 @@ static ID3D12PipelineState* ld_la_build(const char* vs, const char* ps, const re
+     memset(&g.rsx.sink,0,sizeof(g.rsx.sink));
+     g.rsx.sink.end=ld_la_end;
+     rsx_prepare_scan_result result={0};
++    if (ld_ap_on()) {
++        ld_scan217=key==ld_hints217[1].key ? 2u : 1u;
++        ld_words217=4096u;
++        ld_seen217=0;
++    }
+     const int scanned=gcm_rsx_prepare_scan(NULL,ld_la_packet,&result);
++    ld_scan217=0;
+     memcpy(&g.rsx,saved,sizeof(*saved)); free(saved);
+     g.fp_constants=saved_constants; g.fp_alpha_ref=saved_alpha;
+     g_ld_current_pso=saved_metadata; g_ld_draw_bias_on=saved_bias;
+@@ -29284,6 +29305,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+         if (ld_vertex_pull_on() && ld_sp_should_run(ld_pw_low_io_on()))
+             ld_sp_start(g_ld_shader_disk_dir, rsx_vertex_pull_hlsl,
+                         SHADER_DISK_CACHE_MAGIC, SHADER_DISK_CACHE_VERSION, ld_vs_compile_flags());
++        ld_begin217();
+     }
+     ld_shds_start();
+     if (ld_line_quads_on())
+diff --git a/libs/video/rsx_priority_0217.h b/libs/video/rsx_priority_0217.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..9cdd9b9eb3faa29e4e29dcc3c86d236c5b693cf3
+--- /dev/null
++++ b/libs/video/rsx_priority_0217.h
+@@ -0,0 +1,102 @@
++/* Four recurring synchronous misses. Keys select work only, never a blob.
++ * Reuse the ordinary compiler, its exact-source validation and its lifetime.
++ * No guest bytes or programs are shipped in this table. */
++typedef struct {
++    u64 key, source, tagged;
++    u32 length;
++    char stage;
++} ld_hint217;
++static const ld_hint217 ld_hints217[] = {
++    {0x5E08F38EEFBCA1A6ull,0x4B3455B451CEEF5Bull,0x51027CFD749E4B4Eull,7020,'V'},
++    {0x523EEBA44AFAA2E7ull,0x0A7F0044B83D93FDull,0xBB5A36E5D82FE788ull,15599,'P'},
++    {0x2AA3E58E138D7424ull,0x6C92DE3823AA1EBEull,0x8A93792857894B2Full,10641,'P'},
++    {0x70E84EA97F9BB9E4ull,0x1FFFAC61F6F51523ull,0xF65DD57DEACF2386ull,5371,'V'}
++};
++static int ld_enabled217; /* renderer owner */
++static unsigned ld_scan217, ld_words217, ld_seen217, ld_report217;
++static const ld_hint217* ld_match217(u64 key, const char* vs, const char* ps)
++{
++    for (unsigned i=0; i<sizeof ld_hints217 / sizeof *ld_hints217; ++i) {
++        const ld_hint217* h=ld_hints217+i;
++        if (h->key!=key) continue;
++        const char* s=h->stage=='V' ? vs : ps;
++        if (strlen(s)==h->length && fnv1a(s,h->length,1469598103934665603ull)==h->tagged) return h;
++    }
++    return NULL;
++}
++static int ld_request217(const ld_hint217* h, const char* s)
++{
++    if (InterlockedCompareExchange(&g_ld_mc_stop,0,0) ||
++        InterlockedCompareExchange(&g_ld_prepare_paused,0,0)) return 0;
++    if (rsx_spk_find(&g_ld_mc_pack,h->stage,s,h->length,h->tagged,
++                     h->stage=='V' ? g_ld_scj_vs_cache_flags : 0u)) return 2;
++    return ld_scj_request(&g_ld_compile_jobs,h->stage,s,h->length,h->tagged)!=NULL;
++}
++static __declspec(noinline) void ld_from_pack217(void)
++{
++    char text[16384];
++    for (unsigned i=0; i<sizeof ld_hints217 / sizeof *ld_hints217; ++i) {
++        const ld_hint217* h=ld_hints217+i;
++        const u32 b=rsx_spk_bucket_index(h->stage,h->source);
++        if (InterlockedCompareExchange(&g_ld_mc_stop,0,0)) return;
++        for (const rsx_spk_entry* e=rsx_spk_bucket_head(&g_ld_mc_pack,b);e;e=e->next) {
++            if (e->hash!=h->source || e->stage!=h->stage || e->length>=h->length ||
++                h->length>=sizeof text || memchr(e->source,0,e->length)) continue;
++            /* Never adopt an untagged blob. Retag a bounded copy of the source
++             * for the active DXC backend and require the exact target identity. */
++            memcpy(text,e->source,e->length);
++            text[e->length]=0;
++            if (!ld_dxc_tag(text,sizeof text) || !ld_match217(h->key,text,text)) continue;
++            const int rc=ld_request217(h,text);
++            fprintf(stderr,"[shader-217] pack key=%016llX stage=%c request=%d\n",
++                (unsigned long long)h->key,h->stage,rc);
++            break;
++        }
++    }
++}
++/* Either side can finish first. Publish the active workers before allowing
++ * a request, do not wait for disk discovery on the renderer. */
++static void ld_signal217(LONG flag)
++{
++    static volatile LONG state;
++    if (InterlockedOr(&state,flag)==(3^flag)) ld_from_pack217();
++}
++static void ld_begin217(void)
++{
++    const char* e=getenv("LD_SHADER_PRIORITY_0217");
++    ld_enabled217=!(e && !strcmp(e,"0")) && ld_dxc.active && ld_dxc.opt==1 &&
++        g_ld_sp.active && !g_ld_sp.idle212 && g_ld_pw.active && ld_ap_on() &&
++        g_ld_compile_jobs.state==LD_SCJ_RUNNING && ld_ap_disk_on();
++    if (ld_enabled217) ld_signal217(2);
++}
++/* Only enter the existing snapshot/restore path for the adjacent group.
++ * A second chance on the middle draw covers truncated command streams. */
++static __declspec(noinline) int ld_route217(u64 key,const char* vs,const char* ps)
++{
++    if (!ld_ap_on()) return ld_la_enabled();
++    if (!ld_enabled217 || g_ld_movie_mode || !g_ld_pw.active ||
++        InterlockedCompareExchange(&g_ld_prepare_paused,0,0)) return 0;
++    const ld_hint217* h=ld_match217(key,vs,ps);
++    if (!h) return 0;
++    const unsigned bit=1u<<(unsigned)(h-ld_hints217);
++    const char* s=h->stage=='V' ? vs : ps;
++    const int status=ld_scj_status(&g_ld_compile_jobs,h->stage,s,h->length,h->tagged);
++    if (!(ld_report217&bit)) {
++        ld_report217|=bit;
++        fprintf(stderr,"[shader-217] draw key=%016llX stage=%c hash=%016llX frame=%u queue=%d\n",
++                (unsigned long long)key,h->stage,(unsigned long long)h->tagged,g_ld_frames,status);
++    }
++    if (h!=ld_hints217+1 && h!=ld_hints217+2) return 0;
++    return status<1 && !rsx_spk_find(&g_ld_mc_pack,h->stage,s,h->length,h->tagged,0);
++}
++static void ld_predict217(u64 key,const char* vs,const char* ps)
++{
++    const ld_hint217* h=ld_match217(key,vs,ps);
++    if (!h || (h!=ld_hints217+2 && h!=ld_hints217+3)) return;
++    const unsigned bit=1u<<(unsigned)(h-ld_hints217);
++    if (ld_seen217&bit) return;
++    ld_seen217|=bit;
++    const int rc=ld_request217(h,h->stage=='V' ? vs : ps);
++    fprintf(stderr,"[shader-217] ahead key=%016llX stage=%c request=%d\n",
++            (unsigned long long)key,h->stage,rc);
++}
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+index c989bde64e206dcbde7fb233f1aa30f00b1d19fd..cf02176cc49af4a8830080fa3b4b035d9f4bf484 100644
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -11,7 +11,7 @@ static struct {
+     int (*fg)(void);
+     void (*jitter)(uint64_t,float*,float*);
+     int initialized, enabled, configured, pending, evaluated, use_mv, failure;
+-    int zero_mv215;
++    int zero_mv215, request217, stable217, fg217;
+     u32 poll, scene_frame, last_frame, target, zslot, depth_offset;
+     float jx, jy;
+     u64 index;
+@@ -99,6 +99,10 @@ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+     const char* mv=getenv("RSX_MV");
+     ld_up76.use_mv=mv && *mv=='1';
+     ld_up76.zero_mv215=ld_up76.use_mv && motion && !strcmp(motion,"0");
++    /* Issue 102: opt-in workaround for Performance SR without frame generation.
++     * Keep the motion texture present and leave all other modes untouched. */
++    const char* stable=getenv("LD_UPSCALE_STABLE_0217");
++    ld_up76.request217=ld_up76.use_mv && stable && !strcmp(stable,"1");
+     if ((jitter && !ld_up76.jitter) || ld_up76.zero_mv215)
+         fprintf(stderr,"[upscale-hook] 0215 jitter=%d mv=%d zero_mv=%d\n",
+             !!ld_up76.jitter,ld_up76.use_mv,ld_up76.zero_mv215);
+@@ -247,7 +251,7 @@ static void ld_mv_dispatch76(ID3D12Resource* color,D3D12_RESOURCE_STATES before,
+     g.list->lpVtbl->SetDescriptorHeaps(g.list,1,&ld_up76.heap);
+     g.list->lpVtbl->SetComputeRootSignature(g.list,ld_up76.root);
+     g.list->lpVtbl->SetComputeRootDescriptorTable(g.list,0,gpu);
+-    g.list->lpVtbl->SetComputeRoot32BitConstant(g.list,1,reset || ld_up76.zero_mv215,0);
++    g.list->lpVtbl->SetComputeRoot32BitConstant(g.list,1,reset || (ld_up76.zero_mv215 | ld_up76.stable217),0);
+     g.list->lpVtbl->SetPipelineState(g.list,ld_up76.pipeline);
+     g.list->lpVtbl->Dispatch(g.list,(ld_up76.cfg.render_w+63)/64,(ld_up76.cfg.render_h+63)/64,1);
+     ld_up_transition76(ld_up76.mv,D3D12_RESOURCE_STATE_UNORDERED_ACCESS,read);
+@@ -307,6 +311,11 @@ static int ld_up_active76(void)
+         ld_up76.poll=g_ld_frames;
+         ld_up76.pending=ld_up76.evaluated=0;
+         ld_up76.enabled=ld_up76.mode();
++        if (ld_up76.request217) {
++            const int perf=ld_up76.enabled==RSX_UPSCALE_PERF;
++            ld_up76.fg217=perf && ld_up76.fg && (ld_up76.plugin->caps&RSX_UPSCALE_CAP_FG) && ld_up76.fg()>0;
++            ld_up76.stable217=perf && !ld_up76.fg217;
++        }
+     }
+     return ld_up76.enabled>0 && ld_up76.enabled<=RSX_UPSCALE_ULTRA_PERF && !ld_up76.failure;
+ }
+@@ -347,7 +356,7 @@ static void ld_up_scene76(const rsx_dsp_surface* sf,u32 target,u32 zslot,float x
+     if (!ld_up76.pending) {
+         if (!ld_up_init214()) return;
+         ld_up76.jx=ld_up76.jy=0;
+-        if (ld_up76.jitter) ld_up76.jitter(ld_up76.index,&ld_up76.jx,&ld_up76.jy);
++        if (ld_up76.jitter && !ld_up76.stable217) ld_up76.jitter(ld_up76.index,&ld_up76.jx,&ld_up76.jy);
+         if (!(fabsf(ld_up76.jx)<=0.5f && fabsf(ld_up76.jy)<=0.5f)) ld_up76.jx=ld_up76.jy=0;
+     }
+     /* A low resolution effect may precede the main scene. Keep a single
+@@ -395,7 +404,8 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+     rsx_upscale_config_v1 cfg={0};
+     cfg.struct_size=sizeof cfg;
+     cfg.mode=(u32)ld_up76.enabled;
+-    cfg.fg_enable=ld_up76.fg && (ld_up76.plugin->caps&RSX_UPSCALE_CAP_FG) && ld_up76.fg()>0;
++    cfg.fg_enable=(ld_up76.request217 && ld_up76.enabled==RSX_UPSCALE_PERF) ? ld_up76.fg217 :
++        (ld_up76.fg && (ld_up76.plugin->caps&RSX_UPSCALE_CAP_FG) && ld_up76.fg()>0);
+     cfg.render_w=(u32)cd.Width;cfg.render_h=cd.Height;
+     /* DLAA is native AA. Scaling from its output to a different window size
+      * belongs to presentation, not to the bridge's DLAA configuration. */
+@@ -455,7 +465,7 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+     p.color_in=color;p.depth_in=depth;p.output_out=ld_up76.output;p.motion_in=ld_up76.mv;
+     p.render_w=cfg.render_w;p.render_h=cfg.render_h;p.display_w=cfg.display_w;p.display_h=cfg.display_h;
+     p.frame_index=ld_up76.index;p.jitter_x=ld_up76.jx;p.jitter_y=ld_up76.jy;
+-    p.mv_scale_x=p.mv_scale_y=ld_up76.zero_mv215 ? 0.0f : 1.0f;
++    p.mv_scale_x=p.mv_scale_y=(ld_up76.zero_mv215 | ld_up76.stable217) ? 0.0f : 1.0f;
+     const D3D12_RESOURCE_STATES read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     const D3D12_RESOURCE_STATES rt=D3D12_RESOURCE_STATE_RENDER_TARGET;
+     const D3D12_RESOURCE_STATES write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+diff --git a/tests/run_upscale_0213.py b/tests/run_upscale_0213.py
+index 8a19c42dedbafbf48edc78a4e0d102085589b1af..9447261d04aca7bcbbe92d1c2a0d30767a8ad207 100644
+--- a/tests/run_upscale_0213.py
++++ b/tests/run_upscale_0213.py
+@@ -52,6 +52,8 @@ def main():
+              ("record_gpu_aa", "native", dict(RSX_MV="1", LD_GPU_AA="1", LD_REC_THREAD="1")),
+              ("perf4k", "perf", dict(RSX_MV="1")),
+              ("j1m1", "perf21511", dict(RSX_MV="1")),
++             ("stable217", "perf21500", dict(RSX_MV="1", LD_UPSCALE_STABLE_0217="1")),
++             ("stable217_off", "perf21511", dict(RSX_MV="1", LD_UPSCALE_STABLE_0217="0")),
+              ("j0m1", "perf21501", dict(RSX_MV="1", LD_UPSCALE_JITTER_0215="0")),
+              ("j1m0", "perf21510", dict(RSX_MV="1", LD_UPSCALE_MV_0215="0")),
+              ("j0m0", "perf21500", dict(RSX_MV="1", LD_UPSCALE_JITTER_0215="0", LD_UPSCALE_MV_0215="0")),
+diff --git a/tests/test_priority_0217.c b/tests/test_priority_0217.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..71204b70c5b6514991d0ce0fe81426be2d0e2ffa
+--- /dev/null
++++ b/tests/test_priority_0217.c
+@@ -0,0 +1,85 @@
++/* Optional local DXC witness. Read-only tagged compiler inputs from an owned
++ * trace, named by shader hash. The cache path must not already exist. */
++#include "rsx_0151_warp.h"
++static char src217[4][16384];
++static int fg217(void) { return 1; }
++static int mode217(void) { return RSX_UPSCALE_PERF; }
++int main(int argc,char** argv)
++{
++    CHECK151(argc==4 && strlen(argv[1])<sizeof g_ld_shader_disk_dir-64u && CreateDirectoryA(argv[1],NULL));
++    const int enabled=!strcmp(argv[3],"on");
++    const int idle=!strcmp(argv[3],"idle");
++    const int corrupt=!strcmp(argv[3],"corrupt");
++    CHECK151(enabled || idle || corrupt || !strcmp(argv[3],"off"));
++    CHECK151(!_putenv_s("LD_SHADER_PRIORITY_0217",enabled || idle || corrupt ? "1" : "0"));
++    CHECK151(!_putenv_s("RSX_DXC_FAST","1") && !_putenv_s("RSX_DXC_OPT","1"));
++    CHECK151(!_putenv_s("LD_ASYNC_PSO","1") && !_putenv_s("LD_ASYNC_PSO_DISK","1"));
++    (void)root151; (void)pipeline151; (void)pixels151;
++    init151(8,8);
++    ld_dxc_start(g.dev);
++    CHECK151(ld_dxc.active && ld_dxc.opt==1);
++    strcpy(g_ld_shader_disk_dir,argv[1]);
++    g_ld_shader_disk_ready=g_ld_mc_enabled=1;
++    rsx_spk_init(&g_ld_mc_pack,argv[1],SHADER_DISK_CACHE_MAGIC,SHADER_DISK_CACHE_VERSION,8388608);
++    g_ld_scj_vs_cache_flags=ld_sp_cache_flags(ld_vs_compile_flags());
++    g_ld_scj_load=ld_scj_disk_load;
++    g_ld_scj_store=ld_scj_disk_store;
++    g_ld_scj_threads=3;
++    CHECK151(ld_scj_begin(&g_ld_compile_jobs,1,1,ld_vs_compile_flags()));
++    g_ld_sp.active=g_ld_pw.active=1;
++    g_ld_sp.idle212=idle;
++    for (unsigned i=0;i<4u;++i) {
++        const ld_hint217* h=ld_hints217+i;
++        char path[MAX_PATH];
++        int n=snprintf(path,sizeof path,"%s\\%016llX.hlsl",argv[2],(unsigned long long)h->tagged);
++        CHECK151(n>0 && n<MAX_PATH);
++        FILE* f=fopen(path,"rb");
++        CHECK151(f && fread(src217[i],1,sizeof src217[i],f)==h->length && !fclose(f));
++        const char* s=src217[i];
++        CHECK151(ld_match217(h->key,s,s)==h && !ld_match217(h->key^1u,s,s));
++        CHECK151(!ld_match217(h->key,h->stage=='V' ? "" : s,h->stage=='P' ? "" : s));
++        src217[i][0]^=1;
++        CHECK151(!ld_match217(h->key,s,s));
++        if (!corrupt) src217[i][0]^=1;
++        if (!i) {
++            const u8 dummy=0;
++            CHECK151(rsx_spk_store(&g_ld_mc_pack,h->stage,s,h->length-20u,h->source,0,&dummy,1));
++        }
++    }
++    ld_signal217(1);
++    ld_begin217();
++    CHECK151(ld_enabled217==(enabled || corrupt));
++    CHECK151(ld_route217(ld_hints217[1].key,"",src217[1])==enabled);
++    if (enabled) {
++        ld_la_request_shader('P',src217[1]);
++        ld_predict217(ld_hints217[2].key,"",src217[2]);
++        ld_predict217(ld_hints217[3].key,src217[3],"");
++        ld_predict217(ld_hints217[3].key,src217[3],"");
++        CHECK151(ld_seen217==12);
++    }
++    for (unsigned i=0;i<4u;++i) {
++        const ld_hint217* h=ld_hints217+i;
++        ID3DBlob* blob=ld_scj_acquire(&g_ld_compile_jobs,h->stage,src217[i],h->length,h->tagged,1);
++        CHECK151((blob!=NULL)==enabled);
++        if (blob) {
++            CHECK151(ld_sp_backend198(blob));
++            CHECK151(ld_request217(h,src217[i])==2);
++            DROP151(blob);
++        }
++    }
++    InterlockedExchange(&g_ld_mc_stop,1);
++    CHECK151(!ld_request217(ld_hints217,src217[0]));
++    ld_scj_shutdown(&g_ld_compile_jobs);
++    CHECK151(g_ld_scj_stored==(enabled ? 4 : 0));
++    rsx_spk_destroy_for_test(&g_ld_mc_pack);
++    g_ld_sp.active=g_ld_pw.active=0;
++    rsx_upscale_plugin_v1 plugin={0};
++    plugin.caps=RSX_UPSCALE_CAP_FG;
++    ld_up76.request217=1;ld_up76.mode=mode217;ld_up76.fg=fg217;ld_up76.plugin=&plugin;
++    ld_up76.poll=UINT32_MAX;
++    CHECK151(ld_up_active76() && ld_up76.fg217 && !ld_up76.stable217);
++    memset(&ld_up76,0,sizeof ld_up76);
++    ld_dxc_stop();
++    printf("PRIORITY_0217 case=%s DXIL=%ld STOP=1 FG_BYPASS=1 EXACT=1\n",argv[3],g_ld_scj_stored);
++    finish151();return 0;
++}

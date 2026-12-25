@@ -27,6 +27,7 @@ namespace GT6Launcher
                 TestBakedPdipfsDetection(root);
                 TestDiagnosis0xC0000409();
                 TestSetupLogRotationOnRetry(root);
+                TestFirmwareEvidence217(root);
                 TestDecryptDiagnostics();
                 TestMergeErrorFormattingAndRecovery(root);
                 TestMergeRunEnvironment();
@@ -48,6 +49,32 @@ namespace GT6Launcher
                 {
                 }
             }
+        }
+
+        static void TestFirmwareEvidence217(string root)
+        {
+            string tool = Path.Combine(root, "firmware217");
+            string module = Path.Combine(tool, "dev_flash", "sys", "external", "libsre.sprx");
+            string version = Path.Combine(tool, "dev_flash", "vsh", "etc", "version.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(module));
+            Directory.CreateDirectory(Path.GetDirectoryName(version));
+            File.WriteAllText(module, "fixture");
+            Check(!SetupAgent.FirmwareFilesPresent(tool), "missing firmware version");
+            File.WriteAllText(version, "");
+            Check(!SetupAgent.FirmwareFilesPresent(tool), "empty firmware version");
+            File.WriteAllText(version, "fixture");
+            Check(SetupAgent.FirmwareFilesPresent(tool), "both firmware files present");
+            const string good = "00:01 Successfully installed PS3 firmware";
+            const string retry = "00:02 Successfully installed PS3 firmware";
+            const string fail = "Firmware installation failed";
+            Check(SetupAgent.FirmwareEvidence("", good, true) == SetupAgent.Ok, "headless firmware install");
+            Check(SetupAgent.FirmwareEvidence("", good, false) != SetupAgent.Ok, "firmware files missing");
+            Check(SetupAgent.FirmwareEvidence(good, good + "\ninitializing", true) != SetupAgent.Ok, "stale install marker");
+            Check(SetupAgent.FirmwareEvidence(good, "init\n" + good, true) != SetupAgent.Ok, "old success in rewritten log");
+            Check(SetupAgent.FirmwareEvidence(good, retry, true) == SetupAgent.Ok, "fresh marker after restart");
+            Check(SetupAgent.FirmwareEvidence(fail, fail + "\n" + retry, true) == SetupAgent.Ok, "old failure before append");
+            Check(SetupAgent.FirmwareEvidence("", good + "\n" + fail, true) == SetupAgent.Failed, "explicit failure wins");
+            Check(SetupAgent.FirmwareEvidence("", "", true) != SetupAgent.Ok, "no evidence");
         }
 
         static void TestDecryptDiagnostics()
