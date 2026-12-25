@@ -10,6 +10,7 @@
 extern "C" int gt6_scene_interval_game(void);
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "gt6_upscale_cam_0220.h"
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -990,7 +991,11 @@ extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
     if (site == 0x00A0BDAC || site == 0x00A0BF50 || site == 0x0081715C || site == 0x00B69768) { lan_site(c, site); return; }   /* [GT6 0114] */
     if (site == 0x00F79CA4) { thumb_save_site(c); return; }   /* [GT6 0195] the garage photos */
     if (site == 0x003CB6EC || site == 0x003CBCB8) { gt6_ai_lights_site(site, c->gpr, vm_base, c->lr); return; }   /* [GT6 0208] the AI cars' night lights (the pool is created with four; GT6_AI_LIGHTS=0 off) */
-    if (site == 0x008D1278) { addlight_pick(c); return; }   /* [GT6 0230] looking back, the light cubes go to the cars behind me (issue #24) */
+    if (site == 0x008D1278) {
+        gt6_upscale_capture_camera_0220(vm_base, ppu_vm_size);
+        addlight_pick(c);
+        return;
+    }   /* [GT6 0230] looking back, the light cubes go to the cars behind me (issue #24); [GT6 0220] live camera snapshot (#102) */
     if (site == 0x002D0630) cam0_capture(c);                 /* [GT6 0230] the first camera's data (no return: later steps on this site follow) */
     if (site == 0x0039AD90) { headlight_l3_site(c); return; }          /* [GT6 0273] L3 beam cycle (Auto -> Low -> High -> Off) */
     if (site == 0x003EF738) { headlight_dusk_tunnel_site(c); return; } /* [GT6 0273] ~17:00 dusk CPU auto-headlights & unlit tunnels (#34) */

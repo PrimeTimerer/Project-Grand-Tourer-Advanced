@@ -22,6 +22,7 @@
 #include "recompiled/ppu_recomp.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include "gt6_upscale_cam_0220.h"
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
@@ -149,6 +150,7 @@ void init_locked() {
  *      fmr f0,f11 ; addi r8,r8,2 ; rlwinm r8,r8,0,0,29 ; addi r10,r10,2 ; rlwinm r10,r10,0,0,29
  *      = the width and the height of the level (r8, r10): +2, then down to a multiple of 4 (the 32-bit result, upper half 0). */
 void glare_site(ppu_context* c) {
+    gt6_upscale_capture_camera_0220(vm_base, ppu_vm_size);
     if (!g_gt6p_glare_scale_fix) return;
     c->gpr[8]  = (uint32_t)(c->gpr[8]  + 2) & 0xFFFFFFFCu;
     c->gpr[10] = (uint32_t)(c->gpr[10] + 2) & 0xFFFFFFFCu;

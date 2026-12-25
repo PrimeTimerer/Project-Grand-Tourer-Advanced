@@ -1,0 +1,928 @@
+Patch 0220: Depth + Camera-Reprojection Motion Vectors for DLSS (#102)
+
+- cellGcmSys.c: export monotonic frame sequence counters (cellGcm_fifo_frames_queued220 /
+  cellGcm_fifo_frames_reached220) aligned across GCM_FLIP_MARKER, GCM_QUEUE_MARKER, and
+  no-io-mapping resync.
+- rsx_live_draw.h & rsx_upscale_0176.h: add rsx_live_draw_upscale_wants_camera_0220 and
+  rsx_live_draw_upscale_set_camera_0220 (validation + 16-slot seqlock ring + direct fallback),
+  unjittered xf220 capture, 64-bit M_reproj = M_prev * inv(M_curr), 4-slot descriptor ring
+  depth-reprojection compute pass (LD_UPSCALE_MV_MODE_0220=reproj|zero|block), and zero-MV
+  cut/missing-camera fallback.
+- Extend WARP Debug suite (test_upscale_0213.c, run_upscale_0213.py) with 5 new 0220 tests.
+
+diff --git a/libs/video/cellGcmSys.c b/libs/video/cellGcmSys.c
+index d2218ae..7689a83 100644
+--- a/libs/video/cellGcmSys.c
++++ b/libs/video/cellGcmSys.c
+@@ -131,6 +131,17 @@ static volatile int s_flip_pending = 0;
+  * however many vblanks go by. */
+ static volatile u32 s_fifo_flips_queued = 0, s_fifo_flips_reached = 0;
+ static u32 s_fifo_flips_completed = 0;   /* reached count at the last completion */
++/* [GT6 0220] Monotonic frame sequence counters across flip and prepare-flip markers. */
++static volatile u32 s_fifo_frames_queued220 = 0, s_fifo_frames_reached220 = 0;
++static inline void gcm_frames_reached_step220(void)
++{
++    const u32 q = __atomic_load_n(&s_fifo_frames_queued220, __ATOMIC_ACQUIRE);
++    const u32 r = __atomic_load_n(&s_fifo_frames_reached220, __ATOMIC_RELAXED);
++    if (r != q && (u32)(q - r) < 0x80000000u)
++        __atomic_add_fetch(&s_fifo_frames_reached220, 1u, __ATOMIC_RELEASE);
++}
++u32 cellGcm_fifo_frames_queued220(void)  { return __atomic_load_n(&s_fifo_frames_queued220, __ATOMIC_ACQUIRE); }
++u32 cellGcm_fifo_frames_reached220(void) { return __atomic_load_n(&s_fifo_frames_reached220, __ATOMIC_ACQUIRE); }
+ /* A flip requested outside the command stream (cellGcmSetFlipCommand, or a
+  * 0xFEAD word the drain met), not completed yet. */
+ static volatile int s_flip_direct_pending = 0;
+@@ -2478,6 +2489,7 @@ static void gcm_resync_scan_syncs(u32 start_io, u32 end_io, int allow_skip_corru
+         const u32 w = vm_read32(ea);
+         if (w == 0u) { io += 4u; continue; }                          /* NOP */
+         if ((w & 0xFFFFFF00u) == GCM_QUEUE_MARKER) {
++            gcm_frames_reached_step220();
+             if (s_queue_handler_opd) GCM_PENDING_SET(4);
+             io += 4u;
+             continue;
+@@ -2488,6 +2500,7 @@ static void gcm_resync_scan_syncs(u32 start_io, u32 end_io, int allow_skip_corru
+                 s_flip_pending = 1;
+                 s_flip_request_count++;
+                 if (s_fifo_flips_reached != s_fifo_flips_queued) s_fifo_flips_reached++;
++                gcm_frames_reached_step220();
+             } else {
+                 gcm_set_current_display_buffer(w & 7u);
+                 s_flip_pending = 1;
+@@ -4424,6 +4437,9 @@ static void gcm_rsx_process_fifo_unlocked(void)
+              * queued in it: none of them will ever be executed, so do not let a
+              * flip wait on them. */
+             s_fifo_flips_reached = s_fifo_flips_queued;
++            __atomic_store_n(&s_fifo_frames_reached220,
++                             __atomic_load_n(&s_fifo_frames_queued220, __ATOMIC_ACQUIRE),
++                             __ATOMIC_RELEASE);
+             why = "no-io-mapping";
+             break;
+         }
+@@ -4538,6 +4554,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+             /* cellGcmSetPrepareFlip: every command of that frame has been
+              * executed, and the buffer is now queued. Nothing is shown yet. */
+             s_fifo_getoff += 4;
++            gcm_frames_reached_step220();
+             if (s_queue_handler_opd) GCM_PENDING_SET(4);
+             continue;
+         }
+@@ -4573,6 +4590,7 @@ static void gcm_rsx_process_fifo_unlocked(void)
+                 /* Not past `queued`: a resync may already have written off
+                  * this flip. */
+                 if (s_fifo_flips_reached != s_fifo_flips_queued) s_fifo_flips_reached++;
++                gcm_frames_reached_step220();
+             } else {
+                 cellGcmSetFlipCommand(w & 0xFFu);
+             }
+@@ -5587,6 +5605,7 @@ static int gcm_flip_into_fifo(u32 ctx, u32 bufferId)
+     if (cur + 8 + GCM_RECYCLE_SLACK > end || gcm_ea2io(cur) == 0xFFFFFFFFu) return 0;
+     vm_write32(cur, GCM_FLIP_MARKER | bufferId);
+     s_fifo_flips_queued++;
++    __atomic_add_fetch(&s_fifo_frames_queued220, 1u, __ATOMIC_RELEASE);
+     /* Wrap here, on the guest thread, once the ring is nearly used -- what the
+      * SDK's buffer-full callback does. Otherwise the drain thread recycles it
+      * (see "recycled the title's own ring"), rewriting ctx->current and put
+@@ -5667,6 +5686,7 @@ s32 cellGcmSetPrepareFlip(void* ctx, u32 bufferId)
+         const u32 end = vm_read32(c + 4), cur = vm_read32(c + 8);
+         if (cur + 4 <= end && gcm_ea2io(cur) != 0xFFFFFFFFu) {
+             vm_write32(cur, GCM_QUEUE_MARKER | bufferId);
++            __atomic_add_fetch(&s_fifo_frames_queued220, 1u, __ATOMIC_RELEASE);
+             vm_write32(c + 8, cur + 4);
+         }
+     }
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+index 9cb7e8b..029d297 100644
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -55,6 +55,8 @@ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+     int (*get_effective_mode)(void), int (*get_effective_fg)(void),
+     void (*get_halton_jitter)(uint64_t frame_index, float* out_jx, float* out_jy));
+ void rsx_live_draw_upscale_camera_cut(void);
++int  rsx_live_draw_upscale_wants_camera_0220(void);
++void rsx_live_draw_upscale_set_camera_0220(const float view_col[16], const float proj_col[16]);
+ 
+ /* Guest-memory resolver: given an RSX location (0 = RSX local VRAM,
+  * 1 = main/IO memory) and a byte offset, return a host pointer to at least
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+index df8e2e8..3f34f7c 100644
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -3,6 +3,24 @@
+ #define RSX_UPSCALE_0176_H
+ #include "rsx_upscale_abi.h"
+ 
++extern u32 cellGcm_fifo_frames_queued220(void);
++extern u32 cellGcm_fifo_frames_reached220(void);
++
++typedef struct ld_cam_slot220_t {
++    volatile u32 ver;
++    u32 frame_seq;
++    int valid;
++    double vp[16];
++} ld_cam_slot220_t;
++
++static struct {
++    ld_cam_slot220_t slots[16];
++    ld_cam_slot220_t direct;
++    ld_cam_slot220_t latest;
++    volatile u32 direct_seq;
++    u32 last_direct_read_seq;
++} ld_cam220;
++
+ /* Optional renderer-owner endpoint. No allocation or descriptor changes on
+  * the ordinary present path. Never retain a borrowed guest RT across a flip. */
+ static struct {
+@@ -35,9 +53,83 @@ static struct {
+     int dread218, diag218;
+     float jsign218;
+     u32 diag_dw1, diag_dw0;
++    int mv_mode220, have_xf220, have_prev220, logged_mv220;
++    u32 cam_seq220;
++    float xf220[7];
++    double prev_m220[4][4];
++    u64 cam_hits220, cam_misses220;
+ } ld_up76;
+ static volatile LONG ld_cut76;
+ void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1); }
++int rsx_live_draw_upscale_wants_camera_0220(void)
++{
++    return ld_up76.plugin && ld_up76.use_mv && ld_up76.mv_mode220 == 2 &&
++           !ld_up76.zero_mv215 && !ld_up76.stable217 && !ld_up76.failure;
++}
++void rsx_live_draw_upscale_set_camera_0220(const float view_col[16], const float proj_col[16])
++{
++    if (!view_col || !proj_col) return;
++    for (int i = 0; i < 16; ++i) {
++        if (!isfinite(view_col[i]) || !isfinite(proj_col[i])) return;
++    }
++    if (!(fabsf(proj_col[11] + 1.0f) < 0.02f && fabsf(proj_col[15]) < 0.02f &&
++          proj_col[0] > 0.1f && proj_col[5] > 0.1f)) return;
++    const float aspect = proj_col[5] / proj_col[0];
++    if (!(aspect >= 1.15f && aspect <= 3.65f)) return;
++    if (!(fabsf(view_col[3]) < 1e-2f && fabsf(view_col[7]) < 1e-2f &&
++          fabsf(view_col[11]) < 1e-2f && fabsf(view_col[15] - 1.0f) < 1e-2f)) return;
++    const double a00 = view_col[0], a10 = view_col[1], a20 = view_col[2];
++    const double a01 = view_col[4], a11 = view_col[5], a21 = view_col[6];
++    const double a02 = view_col[8], a12 = view_col[9], a22 = view_col[10];
++    const double det3 = a00 * (a11 * a22 - a12 * a21)
++                      - a01 * (a10 * a22 - a12 * a20)
++                      + a02 * (a10 * a21 - a11 * a20);
++    if (!(fabs(det3 - 1.0) < 0.15)) return;
++    double vp[16];
++    for (int c = 0; c < 4; ++c) {
++        for (int r = 0; r < 4; ++r) {
++            double s = 0.0;
++            for (int k = 0; k < 4; ++k)
++                s += (double)proj_col[k * 4 + r] * (double)view_col[c * 4 + k];
++            if (!isfinite(s)) return;
++            vp[c * 4 + r] = s;
++        }
++    }
++    const u32 seq = cellGcm_fifo_frames_queued220();
++    const u32 reached = cellGcm_fifo_frames_reached220();
++    if (seq == 0u && reached == 0u) {
++        ld_cam_slot220_t* d = &ld_cam220.direct;
++        __atomic_fetch_add(&d->ver, 1u, __ATOMIC_ACQ_REL);
++        const u32 gen = __atomic_add_fetch(&ld_cam220.direct_seq, 1u, __ATOMIC_RELAXED);
++        d->frame_seq = gen;
++        d->valid = 1;
++        memcpy(d->vp, vp, sizeof vp);
++        __atomic_fetch_add(&d->ver, 1u, __ATOMIC_RELEASE);
++        return;
++    }
++    ld_cam_slot220_t* slot = &ld_cam220.slots[seq & 15u];
++    {
++        const u32 v0 = __atomic_load_n(&slot->ver, __ATOMIC_ACQUIRE);
++        if ((v0 & 1u) == 0u && slot->valid && slot->frame_seq == seq) {
++            __atomic_thread_fence(__ATOMIC_ACQUIRE);
++            const u32 v1 = __atomic_load_n(&slot->ver, __ATOMIC_RELAXED);
++            if (v0 == v1) return;
++        }
++    }
++    __atomic_fetch_add(&slot->ver, 1u, __ATOMIC_ACQ_REL);
++    slot->frame_seq = seq;
++    slot->valid = 1;
++    memcpy(slot->vp, vp, sizeof vp);
++    __atomic_fetch_add(&slot->ver, 1u, __ATOMIC_RELEASE);
++    {
++        ld_cam_slot220_t* lat = &ld_cam220.latest;
++        __atomic_fetch_add(&lat->ver, 1u, __ATOMIC_ACQ_REL);
++        lat->frame_seq = seq;
++        lat->valid = 1;
++        memcpy(lat->vp, vp, sizeof vp);
++        __atomic_fetch_add(&lat->ver, 1u, __ATOMIC_RELEASE);
++    }
++}
+ 
+ static void ld_up_transition76(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+ {
+@@ -77,6 +169,7 @@ static void ld_up_close76(void)
+     }
+     ld_up_free76();
+     memset(&ld_up76,0,sizeof ld_up76);
++    memset(&ld_cam220,0,sizeof ld_cam220);
+ }
+ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+     int (*mode)(void), int (*fg)(void), void (*jitter)(uint64_t,float*,float*))
+@@ -122,6 +215,15 @@ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+     ld_up76.jsign218=(jsign && !strcmp(jsign,"-1")) ? -1.0f : 1.0f;
+     const char* diag=getenv("LD_UPSCALE_DIAG_0218");
+     ld_up76.diag218=diag && !strcmp(diag,"1");
++    const char* mv_mode=getenv("LD_UPSCALE_MV_MODE_0220");
++    if (!mv_mode || !*mv_mode || !strcmp(mv_mode,"reproj") || !strcmp(mv_mode,"auto") || !strcmp(mv_mode,"2"))
++        ld_up76.mv_mode220=2;
++    else if (!strcmp(mv_mode,"zero") || !strcmp(mv_mode,"off") || !strcmp(mv_mode,"0"))
++        ld_up76.mv_mode220=0;
++    else if (!strcmp(mv_mode,"block") || !strcmp(mv_mode,"1"))
++        ld_up76.mv_mode220=1;
++    else
++        ld_up76.mv_mode220=2;
+ }
+ static int ld_up_init214(void)
+ {
+@@ -187,11 +289,260 @@ static ID3D12Resource* ld_up_tex76(u32 w,u32 h,DXGI_FORMAT fmt,D3D12_RESOURCE_FL
+             &d,state,NULL,&IID_ID3D12Resource,(void**)&tex))) return NULL;
+     return tex;
+ }
++typedef struct ld_mv_params220_t {
++    float r0[4];
++    float r1[4];
++    float r2[4];
++    float r3[4];
++    float jit_ndc[2];
++    u32 reset;
++    u32 pad;
++} ld_mv_params220_t;
++
++static int ld_cam_read_slot220(const ld_cam_slot220_t* s, u32* out_seq, double out_vp[16])
++{
++    for (int tries = 0; tries < 8; ++tries) {
++        const u32 v0 = __atomic_load_n(&s->ver, __ATOMIC_ACQUIRE);
++        if (v0 & 1u) continue;
++        const int valid = s->valid;
++        const u32 seq = s->frame_seq;
++        double tmp[16];
++        memcpy(tmp, s->vp, sizeof tmp);
++        __atomic_thread_fence(__ATOMIC_ACQUIRE);
++        const u32 v1 = __atomic_load_n(&s->ver, __ATOMIC_RELAXED);
++        if (v0 == v1) {
++            if (!valid) return 0;
++            if (out_seq) *out_seq = seq;
++            memcpy(out_vp, tmp, sizeof tmp);
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static int ld_cam_fetch220(u32 cam_seq, double out_vp[16])
++{
++    const u32 q = cellGcm_fifo_frames_queued220();
++    const u32 r = cellGcm_fifo_frames_reached220();
++    if (q == 0u && r == 0u) {
++        u32 dseq = 0;
++        if (!ld_cam_read_slot220(&ld_cam220.direct, &dseq, out_vp)) return 0;
++        if (dseq == ld_cam220.last_direct_read_seq) return 0;
++        ld_cam220.last_direct_read_seq = dseq;
++        return 1;
++    }
++    u32 sseq = 0;
++    if (ld_cam_read_slot220(&ld_cam220.slots[cam_seq & 15u], &sseq, out_vp) && sseq == cam_seq)
++        return 1;
++    u32 lseq = 0;
++    if (ld_cam_read_slot220(&ld_cam220.latest, &lseq, out_vp)) {
++        const u32 fwd = lseq - cam_seq;
++        const u32 bwd = cam_seq - lseq;
++        if (fwd <= 2u || bwd <= 2u) return 1;
++    }
++    return 0;
++}
++
++static int ld_mat4_inv220(const double m[4][4], double inv[4][4])
++{
++    double aug[4][8];
++    for (int r = 0; r < 4; ++r) {
++        for (int c = 0; c < 4; ++c) {
++            aug[r][c] = m[r][c];
++            aug[r][c + 4] = (r == c) ? 1.0 : 0.0;
++        }
++    }
++    for (int col = 0; col < 4; ++col) {
++        int piv = col;
++        double best = fabs(aug[col][col]);
++        for (int r = col + 1; r < 4; ++r) {
++            const double v = fabs(aug[r][col]);
++            if (v > best) { best = v; piv = r; }
++        }
++        if (!(best >= 1e-12) || !isfinite(best)) return 0;
++        if (piv != col) {
++            for (int c = 0; c < 8; ++c) {
++                const double t = aug[col][c];
++                aug[col][c] = aug[piv][c];
++                aug[piv][c] = t;
++            }
++        }
++        const double inv_piv = 1.0 / aug[col][col];
++        for (int c = 0; c < 8; ++c) aug[col][c] *= inv_piv;
++        for (int r = 0; r < 4; ++r) {
++            if (r == col) continue;
++            const double f = aug[r][col];
++            if (f == 0.0) continue;
++            for (int c = 0; c < 8; ++c) aug[r][c] -= f * aug[col][c];
++        }
++    }
++    for (int r = 0; r < 4; ++r) {
++        for (int c = 0; c < 4; ++c) {
++            if (!isfinite(aug[r][c + 4])) return 0;
++            inv[r][c] = aug[r][c + 4];
++        }
++    }
++    return 1;
++}
++
++static void ld_mv_reproj_build220(int reset_req, ld_mv_params220_t* out_params,
++                                  double out_curr[4][4], int* out_have_curr)
++{
++    memset(out_params, 0, sizeof *out_params);
++    out_params->reset = 1u;
++    *out_have_curr = 0;
++    const int use_jit = ld_up76.jitter && !ld_up76.stable217 &&
++                        ld_up76.cfg.render_w && ld_up76.cfg.render_h;
++    out_params->jit_ndc[0] = use_jit ? (ld_up76.jsign218 * 2.0f * ld_up76.jx / (float)ld_up76.cfg.render_w) : 0.0f;
++    out_params->jit_ndc[1] = use_jit ? (-ld_up76.jsign218 * 2.0f * ld_up76.jy / (float)ld_up76.cfg.render_h) : 0.0f;
++    const int have_xf = ld_up76.have_xf220;
++    ld_up76.have_xf220 = 0;
++    if (ld_up76.mv_mode220 != 2 || ld_up76.zero_mv215 || ld_up76.stable217 || !have_xf)
++        return;
++    double vp[16];
++    if (!ld_cam_fetch220(ld_up76.cam_seq220, vp)) {
++        ++ld_up76.cam_misses220;
++        return;
++    }
++    ++ld_up76.cam_hits220;
++    for (int c = 0; c < 4; ++c) {
++        const double vx = vp[c * 4 + 0];
++        const double vy = vp[c * 4 + 1];
++        const double vz = vp[c * 4 + 2];
++        const double vw = vp[c * 4 + 3];
++        out_curr[0][c] = (double)ld_up76.xf220[0] * vx + (double)ld_up76.xf220[4] * vw;
++        out_curr[1][c] = (double)ld_up76.xf220[1] * vy + (double)ld_up76.xf220[5] * vw;
++        out_curr[2][c] = (double)ld_up76.xf220[2] * vz + (double)ld_up76.xf220[6] * vw;
++        out_curr[3][c] = vw;
++    }
++    double inv_curr[4][4];
++    if (!ld_mat4_inv220(out_curr, inv_curr))
++        return;
++    *out_have_curr = 1;
++    if (reset_req || !ld_up76.have_prev220)
++        return;
++    double reproj[4][4];
++    for (int r = 0; r < 4; ++r) {
++        for (int c = 0; c < 4; ++c) {
++            double s = 0.0;
++            for (int k = 0; k < 4; ++k) s += ld_up76.prev_m220[r][k] * inv_curr[k][c];
++            if (!isfinite(s)) return;
++            reproj[r][c] = s;
++        }
++    }
++    for (int c = 0; c < 4; ++c) {
++        out_params->r0[c] = (float)reproj[0][c];
++        out_params->r1[c] = (float)reproj[1][c];
++        out_params->r2[c] = (float)reproj[2][c];
++        out_params->r3[c] = (float)reproj[3][c];
++        if (!isfinite(out_params->r0[c]) || !isfinite(out_params->r1[c]) ||
++            !isfinite(out_params->r2[c]) || !isfinite(out_params->r3[c]))
++            return;
++    }
++    out_params->reset = 0u;
++}
++
++static int ld_mv_init220(u32 w, u32 h)
++{
++    static const char cs[] =
++        "Texture2D<float> depth:register(t0);"
++        "RWTexture2D<float2> mv:register(u0);"
++        "cbuffer Params:register(b0){float4 r0;float4 r1;float4 r2;float4 r3;float2 jit_ndc;uint reset;uint pad;};"
++        "[numthreads(8,8,1)]void main(uint3 id:SV_DispatchThreadID){"
++        "uint w,h; mv.GetDimensions(w,h);"
++        "if(id.x>=w||id.y>=h)return;"
++        "if(reset){mv[id.xy]=float2(0.0,0.0);return;}"
++        "float z=depth.Load(int3(id.xy,0));"
++        "if(!(z>=0.0&&z<=1.0)){mv[id.xy]=float2(0.0,0.0);return;}"
++        "float2 uv=(float2(id.xy)+0.5)/float2(w,h);"
++        "float2 ndc=float2(uv.x*2.0-1.0,1.0-uv.y*2.0)-jit_ndc;"
++        "float4 p=float4(ndc.x,ndc.y,z,1.0);"
++        "float cx=dot(r0,p),cy=dot(r1,p),cw=dot(r3,p);"
++        "if(abs(cw)<1e-6){mv[id.xy]=float2(0.0,0.0);return;}"
++        "float2 ndc_prev=float2(cx,cy)/cw;"
++        "float2 uv_prev=float2(ndc_prev.x*0.5+0.5,0.5-ndc_prev.y*0.5);"
++        "float2 uv_unjit=float2(ndc.x*0.5+0.5,0.5-ndc.y*0.5);"
++        "float2 v=(uv_prev-uv_unjit)*float2(w,h);"
++        "if(!all(isfinite(v))||abs(v.x)>float(w)||abs(v.y)>float(h))v=float2(0.0,0.0);"
++        "mv[id.xy]=v;"
++        "}";
++    D3D12_DESCRIPTOR_RANGE ranges[2] = {
++        {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
++        {D3D12_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 1}
++    };
++    D3D12_ROOT_PARAMETER rp[2] = {0};
++    rp[0].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE){2, ranges};
++    rp[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    rp[1].Constants.Num32BitValues = 20;
++    D3D12_ROOT_SIGNATURE_DESC desc = {0};
++    desc.NumParameters = 2;
++    desc.pParameters = rp;
++    ID3DBlob* blob = NULL;
++    if (FAILED(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &blob, NULL))) return 0;
++    HRESULT hr = g.dev->lpVtbl->CreateRootSignature(g.dev, 0, blob->lpVtbl->GetBufferPointer(blob),
++        blob->lpVtbl->GetBufferSize(blob), &IID_ID3D12RootSignature, (void**)&ld_up76.root);
++    blob->lpVtbl->Release(blob);
++    if (FAILED(hr) || FAILED(D3DCompile(cs, sizeof cs - 1, NULL, NULL, NULL, "main", "cs_5_0",
++        D3DCOMPILE_WARNINGS_ARE_ERRORS, 0, &blob, NULL))) return 0;
++    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {0};
++    pd.pRootSignature = ld_up76.root;
++    pd.CS.pShaderBytecode = blob->lpVtbl->GetBufferPointer(blob);
++    pd.CS.BytecodeLength = blob->lpVtbl->GetBufferSize(blob);
++    hr = g.dev->lpVtbl->CreateComputePipelineState(g.dev, &pd, &IID_ID3D12PipelineState, (void**)&ld_up76.pipeline);
++    blob->lpVtbl->Release(blob);
++    if (FAILED(hr)) return 0;
++    D3D12_DESCRIPTOR_HEAP_DESC hd = {D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 8,
++        D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE, 0};
++    if (FAILED(g.dev->lpVtbl->CreateDescriptorHeap(g.dev, &hd, &IID_ID3D12DescriptorHeap,
++            (void**)&ld_up76.heap))) return 0;
++    ld_up76.mv = ld_up_tex76(w, h, DXGI_FORMAT_R16G16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
++        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
++    if (!ld_up76.mv) return 0;
++    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
++    ld_up76.heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(ld_up76.heap, &cpu);
++    const UINT step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, hd.Type);
++    for (u32 k = 0; k < 4u; ++k) {
++        D3D12_CPU_DESCRIPTOR_HANDLE uav_cpu = cpu;
++        uav_cpu.ptr += (SIZE_T)(k * 2u + 1u) * step;
++        g.dev->lpVtbl->CreateUnorderedAccessView(g.dev, ld_up76.mv, NULL, NULL, uav_cpu);
++    }
++    return 1;
++}
++
++static void ld_mv_dispatch220(ID3D12Resource* depth, const ld_mv_params220_t* params)
++{
++    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    const D3D12_RESOURCE_STATES write = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++    ld_rec_sync();
++    const u32 slot = (u32)(ld_up76.index & 3u);
++    const UINT step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    D3D12_CPU_DESCRIPTOR_HANDLE cpu;
++    ld_up76.heap->lpVtbl->GetCPUDescriptorHandleForHeapStart(ld_up76.heap, &cpu);
++    cpu.ptr += (SIZE_T)(slot * 2u) * step;
++    D3D12_SHADER_RESOURCE_VIEW_DESC sd = {0};
++    sd.Format = DXGI_FORMAT_R32_FLOAT;
++    sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
++    sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
++    sd.Texture2D.MipLevels = 1;
++    g.dev->lpVtbl->CreateShaderResourceView(g.dev, depth, &sd, cpu);
++    D3D12_GPU_DESCRIPTOR_HANDLE gpu;
++    ld_up76.heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(ld_up76.heap, &gpu);
++    gpu.ptr += (UINT64)(slot * 2u) * step;
++    g.list->lpVtbl->SetDescriptorHeaps(g.list, 1, &ld_up76.heap);
++    g.list->lpVtbl->SetComputeRootSignature(g.list, ld_up76.root);
++    g.list->lpVtbl->SetComputeRootDescriptorTable(g.list, 0, gpu);
++    g.list->lpVtbl->SetComputeRoot32BitConstants(g.list, 1, 20u, params, 0);
++    g.list->lpVtbl->SetPipelineState(g.list, ld_up76.pipeline);
++    g.list->lpVtbl->Dispatch(g.list, (ld_up76.cfg.render_w + 7u) / 8u, (ld_up76.cfg.render_h + 7u) / 8u, 1u);
++    ld_up_transition76(ld_up76.mv, write, read);
++}
++
+ /* Optional, conservative screen-space block matching, not object velocities.
+  * Estimate current-to-previous pixel offsets. Flat regions keep zero. The
+  * three descriptors are immutable for the lifetime of this configuration. */
+ static int ld_mv_init76(u32 w,u32 h,DXGI_FORMAT fmt)
+ {
++    if (ld_up76.mv_mode220 != 1) return ld_mv_init220(w, h);
+     static const char cs[] =
+         "Texture2D<float4> cur:register(t0); Texture2D<float4> prev:register(t1);"
+         "RWTexture2D<float2> mv:register(u0); cbuffer Params:register(b0){uint reset;};"
+@@ -318,7 +669,7 @@ static int ld_up_active76(void)
+ {
+     if (ld_up76.poll!=g_ld_frames) {
+         ld_up76.poll=g_ld_frames;
+-        ld_up76.pending=ld_up76.evaluated=0;
++        ld_up76.pending=ld_up76.evaluated=ld_up76.have_xf220=0;
+         ld_up76.enabled=ld_up76.mode();
+         if (ld_up76.request217) {
+             const int perf=ld_up76.enabled==RSX_UPSCALE_PERF;
+@@ -401,6 +752,9 @@ static void ld_up_scene76(const rsx_dsp_surface* sf,u32 target,u32 zslot,float x
+         ld_up76.guest_w=sf->clip_w; ld_up76.guest_h=sf->clip_h;
+         ld_up76.render_w=ld_hx(&g.surfaces[target],sf->clip_w);
+         ld_up76.render_h=ld_hy(&g.surfaces[target],sf->clip_h);
++        memcpy(ld_up76.xf220,xf,sizeof ld_up76.xf220);
++        ld_up76.cam_seq220=cellGcm_fifo_frames_reached220();
++        ld_up76.have_xf220=1;
+         ld_up76.pending=1;
+     }
+     if (ld_up76.target!=target || ld_up76.zslot!=zslot) return;
+@@ -469,6 +823,7 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+         ld_up76.cfg=cfg;
+         ld_up76.configured=1;
+         ld_up76.color_format=cd.Format;
++        ld_up76.have_prev220=0;
+         if (ld_up76.use_mv) (void)ld_mv_init76(cfg.render_w,cfg.render_h,cd.Format);
+     }
+     if (native && !ld_up76.native_srv) {
+@@ -493,14 +848,28 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+     p.color_in=color;p.depth_in=depth;p.output_out=ld_up76.output;p.motion_in=ld_up76.mv;
+     p.render_w=cfg.render_w;p.render_h=cfg.render_h;p.display_w=cfg.display_w;p.display_h=cfg.display_h;
+     p.frame_index=ld_up76.index;p.jitter_x=ld_up76.jx;p.jitter_y=ld_up76.jy;
+-    p.mv_scale_x=p.mv_scale_y=(ld_up76.zero_mv215 | ld_up76.stable217) ? 0.0f : 1.0f;
++    p.mv_scale_x=p.mv_scale_y=(ld_up76.zero_mv215 || ld_up76.stable217 || ld_up76.mv_mode220==0) ? 0.0f : 1.0f;
+     const D3D12_RESOURCE_STATES read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     const D3D12_RESOURCE_STATES rt=D3D12_RESOURCE_STATE_RENDER_TARGET;
+     const D3D12_RESOURCE_STATES write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+     ld_ls_invalidate();
+     ld_up_transition76(depth,ds,read);
+-    if (ld_up76.mv) ld_mv_dispatch76(color,cs,p.flags&1u);
+-    else ld_up_transition76(color,cs,read);
++    double curr_m220[4][4];
++    int have_curr220=0;
++    if (ld_up76.mv && ld_up76.mv_mode220!=1) {
++        ld_mv_params220_t mv_params;
++        ld_mv_reproj_build220((p.flags&1u)!=0u,&mv_params,curr_m220,&have_curr220);
++        if (ld_up76.mv_mode220==2 && !mv_params.reset && !ld_up76.logged_mv220) {
++            ld_up76.logged_mv220=1;
++            fprintf(stderr,"[upscale-hook] mv220 active mode=reproj\n");
++        }
++        ld_up_transition76(color,cs,read);
++        ld_mv_dispatch220(depth,&mv_params);
++    } else if (ld_up76.mv) {
++        ld_mv_dispatch76(color,cs,p.flags&1u);
++    } else {
++        ld_up_transition76(color,cs,read);
++    }
+     /* Drain the record stream before handing the native list to the ABI. */
+     ld_rec_sync();
+     const int ok=!ld_up76.plugin->evaluate(g.list,&p);
+@@ -515,6 +884,14 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+         ld_up76.failure=1;
+         return 0;
+     }
++    if (ld_up76.mv_mode220==2) {
++        if (have_curr220) {
++            memcpy(ld_up76.prev_m220,curr_m220,sizeof curr_m220);
++            ld_up76.have_prev220=1;
++        } else {
++            ld_up76.have_prev220=0;
++        }
++    }
+     ld_up76.native_blit=native;
+     if (!native) {
+         ld_up_transition76(ld_up76.output,write,D3D12_RESOURCE_STATE_COPY_SOURCE);
+@@ -524,9 +901,10 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+         ld_up_transition76(bb,D3D12_RESOURCE_STATE_COPY_DEST,rt);
+     }
+     if (ld_up76.diag218 && (ld_up76.index%120u)==0u) {
+-        fprintf(stderr,"[upscale-hook] diag218 frame=%u index=%llu dw1=%u dw0=%u j=(%.4f,%.4f) sign=%.0f\n",
++        fprintf(stderr,"[upscale-hook] diag218 frame=%u index=%llu dw1=%u dw0=%u j=(%.4f,%.4f) sign=%.0f cam_hits=%llu cam_misses=%llu\n",
+             g_ld_frames,(unsigned long long)ld_up76.index,ld_up76.diag_dw1,ld_up76.diag_dw0,
+-            ld_up76.jx,ld_up76.jy,(double)ld_up76.jsign218);
++            ld_up76.jx,ld_up76.jy,(double)ld_up76.jsign218,
++            (unsigned long long)ld_up76.cam_hits220,(unsigned long long)ld_up76.cam_misses220);
+     }
+     ld_up76.evaluated=1;
+     ld_up76.last_time=now;
+diff --git a/tests/run_upscale_0213.py b/tests/run_upscale_0213.py
+index 1620825..180ea51 100644
+--- a/tests/run_upscale_0213.py
++++ b/tests/run_upscale_0213.py
+@@ -72,7 +72,12 @@ def main():
+              ("small", "small", {}),
+              ("scale", "scale", {}),
+              ("stale", "stale", {}),
+-             ("disabled", "disabled", dict(LD_ZDEPTH_WINDOW="0"))]
++             ("disabled", "disabled", dict(LD_ZDEPTH_WINDOW="0")),
++             ("reproj_static_jitter", "reproj_static", dict(RSX_MV="1")),
++             ("reproj_pan_right", "reproj_pan", dict(RSX_MV="1")),
++             ("reproj_camera_cut", "reproj_cut", dict(RSX_MV="1")),
++             ("reproj_missing_cam", "reproj_missing", dict(RSX_MV="1")),
++             ("reproj_block_rollback", "reproj_block", dict(RSX_MV="1", LD_UPSCALE_MV_MODE_0220="block"))]
+     for label, mode, flags in cases:
+         raw = run(label, home / "upscale.exe", mode, **flags)
+         assert "WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" in raw and "DIFFS=0" in raw, raw
+@@ -96,6 +101,8 @@ def main():
+             assert raw.count("[upscale-hook] diag218") == 1 and "dw1=1 dw0=1" in raw, raw
+         elif mode.startswith("perf218"):
+             assert "[upscale-hook] diag218" not in raw, raw
++        if mode in ("reproj_static", "reproj_pan"):
++            assert "[upscale-hook] mv220 active mode=reproj" in raw, raw
+         print(label, next(s for s in raw.splitlines() if s.startswith(("ISSUE102 ", "PLUGIN81 "))), flush=True)
+     print("PASS", len(cases), "WARP DEBUG errors=0 warnings=0 COM_FINAL_REFS=0 DIFFS=0")
+ 
+diff --git a/tests/test_upscale_0213.c b/tests/test_upscale_0213.c
+index e56597b..319d04b 100644
+--- a/tests/test_upscale_0213.c
++++ b/tests/test_upscale_0213.c
+@@ -19,8 +19,13 @@ static ID3D12PipelineState* marker;
+ static ID3D12RootSignature* marker_root;
+ static int use_mv,superres,perf214;
+ static int controlled215,no_jitter215,no_mv215,test218;
++static int test220,reproj_static220,reproj_pan220,reproj_cut220,reproj_missing220,reproj_block220;
++static u32 mock_frames_queued220,mock_frames_reached220;
++u32 cellGcm_fifo_frames_queued220(void) { return mock_frames_queued220; }
++u32 cellGcm_fifo_frames_reached220(void) { return mock_frames_reached220; }
+ static unsigned samples215;
+ static ID3D12Resource* mv_read215;
++static double mv_max_err220, mv_max_mag220;
+ static void jitter215(uint64_t frame,float* x,float* y)
+ {
+     CHECK151(frame==samples215 && !no_jitter215);
+@@ -86,10 +91,10 @@ static int evaluate213(void* list,const rsx_upscale_frame_params_v1* p)
+         p->display_h==(superres?g_bb_h:input_h214) &&
+         !!p->motion_in==use_mv);
+     ID3D12Resource* src=p->color_in,*dst=p->output_out,*depth=p->depth_in;
+-    if (controlled215) {
+-        sample215(eval_count,p->jitter_x,p->jitter_y);
++    if (controlled215 || test220) {
++        if (controlled215) sample215(eval_count,p->jitter_x,p->jitter_y);
+         CHECK151(p->motion_in && p->mv_scale_x==(no_mv215 ? 0.f : 1.f) && p->mv_scale_x==p->mv_scale_y);
+-        if (no_mv215) readback213(p->motion_in,mv_read215,input_w214,input_h214,
++        if (no_mv215 || test220) readback213(p->motion_in,mv_read215,input_w214,input_h214,
+             DXGI_FORMAT_R16G16_FLOAT,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+     }
+     D3D12_RESOURCE_DESC d;
+@@ -136,7 +141,11 @@ static ID3D12PipelineState* frame213(ID3D12RootSignature* root,int output)
+ {
+     ID3DBlob* vs=shader151("float4 main(uint i:SV_VertexID):SV_Position{"
+         "return float4(i==1?3:-1,i==2?3:-1,0,1);}","vs_5_0");
+-    ID3DBlob* ps=shader151(!output && perf214?
++    ID3DBlob* ps=shader151(reproj_block220 && !output?
++        "float4 main(float4 p:SV_Position):SV_Target{"
++        "float x0=(p.z<.4)?199.0:201.0;"
++        "return (p.x>=x0&&p.x<x0+2.0)?float4(0,1,0,1):float4(0,0,0,1);}":
++        !output && perf214?
+         "float4 main(float4 p:SV_Position):SV_Target{return p.z<.4?float4(0,1,0,1):float4(0,0,1,1);}":
+         output?
+         "float4 main(float4 p:SV_Position):SV_Target{return p.z<.4?float4(1,1,0,1):float4(1,0,1,1);}":
+@@ -163,6 +172,148 @@ static ID3D12PipelineState* frame213(ID3D12RootSignature* root,int output)
+     DROP151(vs);DROP151(ps);return pipe;
+ }
+ 
++static float fp16_to_f32_220(uint16_t h)
++{
++    const uint32_t s=(uint32_t)(h&0x8000u)<<16;
++    const uint32_t e=(h>>10)&0x1Fu;
++    const uint32_t m=h&0x03FFu;
++    uint32_t bits;
++    if (e==0u) {
++        if (m==0u) bits=s;
++        else {
++            uint32_t mm=m, ee=127u-14u;
++            while ((mm&0x0400u)==0u) { mm<<=1; --ee; }
++            bits=s|(ee<<23)|((mm&0x03FFu)<<13);
++        }
++    } else if (e==31u) {
++        bits=s|0x7F800000u|(m<<13);
++    } else {
++        bits=s|((e+(127u-15u))<<23)|(m<<13);
++    }
++    float f;
++    memcpy(&f,&bits,sizeof f);
++    return f;
++}
++
++static void make_cam220(float tx,float yaw,float aspect,float view_col[16],float proj_col[16])
++{
++    memset(view_col,0,16*sizeof(float));
++    memset(proj_col,0,16*sizeof(float));
++    const float c=cosf(yaw), s=sinf(yaw);
++    view_col[0]=c;    view_col[2]=-s;
++    view_col[5]=1.0f;
++    view_col[8]=s;    view_col[10]=c;
++    view_col[12]=c*tx; view_col[14]=-s*tx;
++    view_col[15]=1.0f;
++    const float fy=2.0f, fx=fy/aspect, n=1.0f, f=101.0f;
++    proj_col[0]=fx;
++    proj_col[5]=fy;
++    proj_col[10]=-(f+n)/(f-n);
++    proj_col[11]=-1.0f;
++    proj_col[14]=-2.0f*f*n/(f-n);
++}
++
++static void verify_mv220(unsigned frame,const float view0[16],const float proj0[16],
++                         const float view1[16],const float proj1[16],const float xf[8])
++{
++    const u32 w=input_w214, h=input_h214, stride=(w+63u)&~63u;
++    const u32* raw=NULL;
++    OK151(mv_read215->lpVtbl->Map(mv_read215,0,NULL,(void**)&raw));
++    if (reproj_block220) {
++        if (frame==1u) {
++            const u32 px=raw[496u*stride+200u];
++            const float vx=fp16_to_f32_220((uint16_t)(px&0xFFFFu));
++            const float vy=fp16_to_f32_220((uint16_t)(px>>16));
++            CHECK151(fabsf(vx+2.0f)<1e-3f && fabsf(vy)<1e-3f);
++        }
++        mv_read215->lpVtbl->Unmap(mv_read215,0,NULL);
++        return;
++    }
++    if (frame==0u || reproj_cut220 || reproj_missing220) {
++        double max_abs=0.0;
++        for (u32 y=0;y<h;++y) for (u32 x=0;x<w;++x) {
++            const u32 px=raw[y*stride+x];
++            const float vx=fp16_to_f32_220((uint16_t)(px&0xFFFFu));
++            const float vy=fp16_to_f32_220((uint16_t)(px>>16));
++            const double ax=fabs((double)vx), ay=fabs((double)vy);
++            if (ax>max_abs) max_abs=ax;
++            if (ay>max_abs) max_abs=ay;
++        }
++        mv_read215->lpVtbl->Unmap(mv_read215,0,NULL);
++        CHECK151(max_abs==0.0);
++        return;
++    }
++    if (reproj_static220) {
++        double max_abs=0.0;
++        for (u32 y=0;y<h;++y) for (u32 x=0;x<w;++x) {
++            const u32 px=raw[y*stride+x];
++            const float vx=fp16_to_f32_220((uint16_t)(px&0xFFFFu));
++            const float vy=fp16_to_f32_220((uint16_t)(px>>16));
++            const double ax=fabs((double)vx), ay=fabs((double)vy);
++            if (ax>max_abs) max_abs=ax;
++            if (ay>max_abs) max_abs=ay;
++        }
++        mv_read215->lpVtbl->Unmap(mv_read215,0,NULL);
++        if (max_abs>mv_max_err220) mv_max_err220=max_abs;
++        CHECK151(max_abs<1e-4);
++        return;
++    }
++    /* reproj_pan220: compare against analytical M_prev * inv(M_curr) on z_d3d = 0.5 */
++    double vp0[16], vp1[16], m0[4][4], m1[4][4], inv1[4][4], reproj[4][4];
++    for (int c=0;c<4;++c) for (int r=0;r<4;++r) {
++        double s0=0.0, s1=0.0;
++        for (int k=0;k<4;++k) {
++            s0+=(double)proj0[k*4+r]*(double)view0[c*4+k];
++            s1+=(double)proj1[k*4+r]*(double)view1[c*4+k];
++        }
++        vp0[c*4+r]=s0; vp1[c*4+r]=s1;
++    }
++    for (int c=0;c<4;++c) {
++        m0[0][c]=(double)xf[0]*vp0[c*4+0]+(double)xf[4]*vp0[c*4+3];
++        m0[1][c]=(double)xf[1]*vp0[c*4+1]+(double)xf[5]*vp0[c*4+3];
++        m0[2][c]=(double)xf[2]*vp0[c*4+2]+(double)xf[6]*vp0[c*4+3];
++        m0[3][c]=vp0[c*4+3];
++        m1[0][c]=(double)xf[0]*vp1[c*4+0]+(double)xf[4]*vp1[c*4+3];
++        m1[1][c]=(double)xf[1]*vp1[c*4+1]+(double)xf[5]*vp1[c*4+3];
++        m1[2][c]=(double)xf[2]*vp1[c*4+2]+(double)xf[6]*vp1[c*4+3];
++        m1[3][c]=vp1[c*4+3];
++    }
++    CHECK151(ld_mat4_inv220(m1,inv1));
++    for (int r=0;r<4;++r) for (int c=0;c<4;++c) {
++        double s=0.0;
++        for (int k=0;k<4;++k) s+=m0[r][k]*inv1[k][c];
++        reproj[r][c]=s;
++    }
++    const double z_d3d=0.5;
++    double max_err=0.0, max_mag=0.0;
++    for (u32 y=0;y<h;++y) {
++        const double uv_y=((double)y+0.5)/(double)h;
++        const double ndc_y=1.0-uv_y*2.0;
++        for (u32 x=0;x<w;++x) {
++            const double uv_x=((double)x+0.5)/(double)w;
++            const double ndc_x=uv_x*2.0-1.0;
++            const double cx=reproj[0][0]*ndc_x+reproj[0][1]*ndc_y+reproj[0][2]*z_d3d+reproj[0][3];
++            const double cy=reproj[1][0]*ndc_x+reproj[1][1]*ndc_y+reproj[1][2]*z_d3d+reproj[1][3];
++            const double cw=reproj[3][0]*ndc_x+reproj[3][1]*ndc_y+reproj[3][2]*z_d3d+reproj[3][3];
++            const double ndc_px=cx/cw, ndc_py=cy/cw;
++            const double uv_px=ndc_px*0.5+0.5, uv_py=0.5-ndc_py*0.5;
++            const double exp_vx=(uv_px-uv_x)*(double)w;
++            const double exp_vy=(uv_py-uv_y)*(double)h;
++            const u32 px=raw[y*stride+x];
++            const float vx=fp16_to_f32_220((uint16_t)(px&0xFFFFu));
++            const float vy=fp16_to_f32_220((uint16_t)(px>>16));
++            const double err=fmax(fabs((double)vx-exp_vx),fabs((double)vy-exp_vy));
++            const double mag=fmax(fabs(exp_vx),fabs(exp_vy));
++            if (err>max_err) max_err=err;
++            if (mag>max_mag) max_mag=mag;
++        }
++    }
++    mv_read215->lpVtbl->Unmap(mv_read215,0,NULL);
++    mv_max_err220=max_err;
++    mv_max_mag220=max_mag;
++    CHECK151(max_mag>5.0 && max_err<0.05);
++}
++
+ static void check_pixels213(ID3D12Resource* buf,u32 w,u32 h,u32 value)
+ {
+     const u32* data=NULL;
+@@ -187,6 +338,12 @@ int main(int argc,char** argv)
+     const int stale=!strcmp(argv[1],"stale");
+     perf214=!strncmp(argv[1],"perf",4);
+     test218=!strncmp(argv[1],"perf218",7);
++    reproj_static220=!strcmp(argv[1],"reproj_static");
++    reproj_pan220=!strcmp(argv[1],"reproj_pan");
++    reproj_cut220=!strcmp(argv[1],"reproj_cut");
++    reproj_missing220=!strcmp(argv[1],"reproj_missing");
++    reproj_block220=!strcmp(argv[1],"reproj_block");
++    test220=reproj_static220||reproj_pan220||reproj_cut220||reproj_missing220||reproj_block220;
+     controlled215=!strncmp(argv[1],"perf215",7) || test218;
+     no_jitter215=!strncmp(argv[1],"perf215",7) && argv[1][7]=='0';
+     no_mv215=!strncmp(argv[1],"perf215",7) && strlen(argv[1])==9 && argv[1][8]=='0';
+@@ -224,8 +381,13 @@ int main(int argc,char** argv)
+         ((4*input_w214+255u)&~255u)*input_h214,0,1,0);
+     const rsx_upscale_plugin_v1 api={.abi_version=RSX_UPSCALE_ABI_VERSION,.struct_size=sizeof api,
+         .caps=3,.recommend_render_size=perf214?recommend214:NULL,.init=init213,.configure=config213,.evaluate=evaluate213,.on_present=notify213,.shutdown=shutdown213};
+-    rsx_live_draw_set_upscale_host(&api,mode213,NULL,controlled215?jitter215:NULL);
+-    if (no_mv215) mv_read215=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
++    rsx_live_draw_set_upscale_host(&api,mode213,NULL,(controlled215||reproj_static220)?jitter215:NULL);
++    if (test220) {
++        CHECK151(rsx_live_draw_upscale_wants_camera_0220()==(reproj_block220?0:1));
++        if (reproj_block220) CHECK151(ld_up76.mv_mode220==1);
++        else CHECK151(ld_up76.mv_mode220==2);
++    }
++    if (no_mv215 || test220) mv_read215=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
+         ((4*input_w214+255u)&~255u)*input_h214,0,1,0);
+     if (perf214 && !live214) {
+         rsx_live_draw_upscale_size(W213,H213);
+@@ -305,6 +467,13 @@ int main(int argc,char** argv)
+     const D3D12_RECT view={0,0,(LONG)g.surfaces[1].w,(LONG)g.surfaces[1].h};
+     D3D12_VIEWPORT vp={0,0,(float)view.right,(float)view.bottom,0,1};
+     const D3D12_CPU_DESCRIPTOR_HANDLE dsv=dsv_handle(slot);
++    float view0_220[16]={0},proj0_220[16]={0},view1_220[16]={0},proj1_220[16]={0};
++    if (test220) {
++        make_cam220(0.0f,0.0f,(float)W213/(float)H213,view0_220,proj0_220);
++        make_cam220(reproj_pan220||reproj_cut220?-0.05f:0.0f,
++                    reproj_pan220||reproj_cut220?0.015f:0.0f,
++                    (float)W213/(float)H213,view1_220,proj1_220);
++    }
+     for(unsigned i=0;i<2;i++) {
+         const D3D12_CPU_DESCRIPTOR_HANDLE rtv=rtv_handle(LD_SWAP_BUFFERS+1);
+         g.list->lpVtbl->ClearDepthStencilView(g.list,dsv,D3D12_CLEAR_FLAG_DEPTH,1.f,0,0,NULL);
+@@ -313,8 +482,35 @@ int main(int argc,char** argv)
+             CHECK151(zdepth_snapshot(slot));
+         }
+         float xf[8]={0};
++        if (test220) { xf[0]=1.0f; xf[1]=1.0f; xf[2]=0.5f; xf[6]=0.5f; }
++        if (reproj_pan220) {
++            mock_frames_queued220=i+1u;
++            mock_frames_reached220=i+1u;
++        }
++        if (test220 && !reproj_missing220 && !reproj_block220) {
++            /* Reject non-finite, square (cube-map) and reflection matrices before valid submit. */
++            float bad_proj[16], bad_view[16];
++            memcpy(bad_proj,proj0_220,sizeof bad_proj);
++            memcpy(bad_view,view0_220,sizeof bad_view);
++            bad_proj[0]=bad_proj[5]; /* aspect = 1.0 */
++            rsx_live_draw_upscale_set_camera_0220(view0_220,bad_proj);
++            bad_view[0]=-bad_view[0]; /* det3 = -1.0 */
++            rsx_live_draw_upscale_set_camera_0220(bad_view,proj0_220);
++            if (i==0) {
++                rsx_live_draw_upscale_set_camera_0220(view0_220,proj0_220);
++                if (reproj_pan220) {
++                    float secondary_view[16];
++                    make_cam220(5.0f,0.2f,(float)W213/(float)H213,secondary_view,proj0_220);
++                    rsx_live_draw_upscale_set_camera_0220(secondary_view,proj0_220);
++                }
++            } else {
++                if (reproj_cut220) rsx_live_draw_upscale_camera_cut();
++                rsx_live_draw_upscale_set_camera_0220(view1_220,proj1_220);
++            }
++        }
+         sf.clip_x=1;ld_up_scene76(&sf,0,slot,xf);sf.clip_x=0;
+         CHECK151(!ld_up76.pending || ld_up76.scene_frame!=g_ld_frames);
++        const float xf_unjit220[8]={xf[0],xf[1],xf[2],xf[3],xf[4],xf[5],xf[6],xf[7]};
+         ld_up_scene76(&sf,0,slot,xf);
+         if (test218) {
+             const float s=ld_up76.jsign218;
+@@ -369,11 +565,18 @@ int main(int argc,char** argv)
+         const u32 input=i?0xffff0000u:0xff00ff00u,output=i?0xffff00ffu:0xff00ffffu;
+         check_pixels213(read,bw,bh,active?output:input);
+         if (active) {
+-            check_pixels213(color_read,input_w214,input_h214,input);
++            if (!reproj_block220) check_pixels213(color_read,input_w214,input_h214,input);
+             if (no_mv215) check_pixels213(mv_read215,input_w214,input_h214,0);
++            if (test220) verify_mv220(i,view0_220,proj0_220,view1_220,proj1_220,xf_unjit220);
+             check_pixels213(depth_read,input_w214,input_h214,i?0x3f000000u:0x3e800000u);
+         }
+     }
++    if (test220) {
++        if (reproj_block220) CHECK151(ld_up76.current && ld_up76.history && ld_up76.mv);
++        else CHECK151(!ld_up76.current && !ld_up76.history && ld_up76.mv);
++        if (reproj_missing220) CHECK151(ld_up76.cam_misses220>=2u);
++        if (reproj_pan220) CHECK151(ld_up76.cam_hits220>=2u);
++    }
+     ld_flush(LD_FLUSH_READBACK);ld_rec_sync();
+     if (perf214) {
+         CHECK151(asked214==1);
+@@ -381,9 +584,14 @@ int main(int argc,char** argv)
+     }
+     ld_up_close76();
+     CHECK151(shutdown_count==init_count && config_count==(unsigned)active);
+-    printf("ISSUE102 %s depth=%ux%u display=%ux%u init=%u configure=%u evaluate=%u notify=%u shutdown=%u flips=%u checked_pixels=%u DIFFS=0\n",
+-           argv[1],zw,zh,bw,bh,init_count,config_count,eval_count,notify_count,shutdown_count,flips,
+-           2*(bw*bh+(active?2u*input_w214*input_h214:0u)));
++    if (test220) {
++        printf("ISSUE102 %s mv_max_mag=%.6f mv_max_err=%.6f init=%u configure=%u evaluate=%u notify=%u shutdown=%u flips=%u DIFFS=0\n",
++               argv[1],mv_max_mag220,mv_max_err220,init_count,config_count,eval_count,notify_count,shutdown_count,flips);
++    } else {
++        printf("ISSUE102 %s depth=%ux%u display=%ux%u init=%u configure=%u evaluate=%u notify=%u shutdown=%u flips=%u checked_pixels=%u DIFFS=0\n",
++               argv[1],zw,zh,bw,bh,init_count,config_count,eval_count,notify_count,shutdown_count,flips,
++               2*(bw*bh+(active?2u*input_w214*input_h214:0u)));
++    }
+     DROP151(marker);DROP151(pipe);DROP151(root);
+     for(u32 i=0;i<2;i++) {
+         surface_t* s=&g.surfaces[i];

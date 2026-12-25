@@ -75,7 +75,10 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-25, Patches 0212–0219)
+## Recent Updates (2026-12-23 – 2026-12-25, Patches 0212–0220)
+
+- **Patch `0220` — True Depth + Camera-Reprojection Sub-Pixel Motion Vectors for External Upscalers / DLSS (`#102`):**
+  - Captures GT6's live 3D `View` (`0x1706`) and `Proj` (`0x1701`) matrices from guest memory (`gt6_upscale_cam_0220.h`) and feeds true camera-reprojection sub-pixel motion vectors to external upscalers (`LD_UPSCALE_MV_MODE_0220=reproj|zero|block`, default `reproj` when valid camera matrices + depth are present), eliminating the distant-building "heat haze" wobble caused by 8×8 color block matching.
 
 - **Patch `0219` — Window-Resize Crash, UTF-8 BOM Decrypt, Mouse Canvas, DualSense, Simagic & Shader Fixes (`#103`, `#106`, `#94`, `#107`, `#105`, `#30`, `#96`, `#71`):**
   - **Setup Decrypt on UTF-8 Windows (`#103`):** fixed `.NET 4.8` `StandardInput` prepending a 3-byte UTF-8 BOM (`CP=65001`) onto the 32-hex KLIC line (which caused RPCS3 to reject it with `Hexadecimal only, 32 characters:` / `code 4`) by writing raw BOM-free ASCII bytes directly to the stdin pipe stream and enforcing `ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT`.
@@ -243,7 +246,10 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-23 ~ 2026-12-25, 패치 0212~0219)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-25, 패치 0212~0220)
+
+- **패치 `0220` — 외부 업스케일러 / DLSS용 실제 깊이 + 카메라 역투영 서브픽셀 모션 벡터 (`#102`):**
+  - GT6의 실시간 3D `View`(`0x1706`) 및 `Proj`(`0x1701`) 행렬을 게스트 메모리에서 캡처해(`gt6_upscale_cam_0220.h`) 실제 카메라 역투영 서브픽셀 모션 벡터를 외부 업스케일러에 전달합니다(`LD_UPSCALE_MV_MODE_0220=reproj|zero|block`, 카메라·깊이 가용 시 기본 `reproj`). 이를 통해 8×8 컬러 블록 매칭으로 발생하던 원거리 건물 "아지랑이(heat haze)" 흔들림을 제거했습니다.
 
 - **패치 `0219` — 창 리사이즈 크래시 · UTF-8 BOM 복호화 · 마우스 좌표 · DualSense · Simagic · 셰이더 수정 (`#103`, `#106`, `#94`, `#107`, `#105`, `#30`, `#96`, `#71`):**
   - **Windows UTF-8 환경 복호화(`#103`):** `CP=65001` 환경에서 `.NET 4.8` `StandardInput`이 32자리 KLIC 앞에 3바이트 UTF-8 BOM을 붙여 RPCS3가 거부하던(`code 4`) 문제를 원시 ASCII 무-BOM 파이프 전송으로 해결했습니다.
