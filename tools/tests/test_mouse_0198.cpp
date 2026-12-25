@@ -12,11 +12,12 @@
 
 static ULONGLONG tick198 = 10000;
 static POINT pt198 = {960, 540};
+static RECT cr198 = {0, 0, 1920, 1080};
 static HWND WINAPI foreground198() { return (HWND)(uintptr_t)1; }
 static ULONGLONG WINAPI time198() { return tick198; }
 static BOOL WINAPI cursor198(LPPOINT p) { *p=pt198; return TRUE; }
 static BOOL WINAPI client198(HWND, LPPOINT) { return TRUE; }
-static BOOL WINAPI rect198(HWND, LPRECT r) { *r={0,0,1920,1080}; return TRUE; }
+static BOOL WINAPI rect198(HWND, LPRECT r) { *r=cr198; return TRUE; }
 static SHORT WINAPI keys198(int) { return 0; }
 static int WINAPI swap198(int) { return 0; }
 #define GetForegroundWindow foreground198
@@ -30,6 +31,7 @@ static int WINAPI swap198(int) { return 0; }
 
 extern "C" {
 uint8_t* vm_base = nullptr;
+int rsx_live_draw_present_aspect_milli = 0;
 }
 static constexpr uint32_t pad_ea = 0x10000u, rc_ea = 0x10100u;
 static uint8_t guest[rc_ea + 0x304u];
@@ -143,7 +145,7 @@ static int test_reports(bool enabled) {
     vm_base = guest;
     uint8_t* const pad = guest + pad_ea;
     constexpr uint16_t headers[] = {0x74u, 0x7Au, 0x7Cu, 0x7Eu};
-    constexpr uint32_t lengths[] = {8u, 24u, 28u, 0u};
+    constexpr uint32_t lengths[] = {8u, 20u, 24u, 0u};
     for (unsigned i = 0; i < 4; ++i) {
         for (bool release : {false, true}) {
             const bool preserve = enabled && lengths[i] != 0u;
@@ -180,6 +182,235 @@ static int test_reports(bool enabled) {
     return 0;
 }
 
+static bool approx(float a, float b, float eps = 0.05f) {
+    return fabsf(a - b) <= eps;
+}
+
+static int test_coord_mapping() {
+    using gt6_mouse_focus::ClientToUiResult;
+    using gt6_mouse_focus::gt6_mouse_map_client_to_ui;
+    using gt6_mouse_focus::pad_report_length;
+
+    // 1. pad_report_length matches cellPad.c:3171-3177
+    if (pad_report_length(0u, 0x74u) != 8u ||
+        pad_report_length(0u, 0x7Au) != 20u ||
+        pad_report_length(0u, 0x7Cu) != 24u ||
+        pad_report_length(0u, 0x7Eu) != 0u ||
+        pad_report_length(1u, 0x7Au) != 0u) {
+        fputs("pad_report_length mismatch\n", stderr);
+        return 20;
+    }
+
+    // 2. 1440x1080 anamorphic UI canvas on 1920x1080 client: x=26.5% -> ux=381.6 (inside [86..410])
+    {
+        const ClientToUiResult r = gt6_mouse_map_client_to_ui(
+            0.265f * 1920.f, 540.f, 1920, 1080, 1440.f, 1080.f, 0);
+        if (!r.inside_picture || !approx(r.ux, 381.6f) || !approx(r.uy, 540.f) ||
+            !(r.ux >= 86.f && r.ux <= 410.f)) {
+            fprintf(stderr, "1440x1080 mapping failed: ux=%.2f uy=%.2f\n", r.ux, r.uy);
+            return 21;
+        }
+    }
+
+    // 3. 1280x720 UI canvas on 1920x1080 client
+    {
+        const ClientToUiResult r = gt6_mouse_map_client_to_ui(
+            960.f, 540.f, 1920, 1080, 1280.f, 720.f, 0);
+        const ClientToUiResult r2 = gt6_mouse_map_client_to_ui(
+            480.f, 270.f, 1920, 1080, 1280.f, 720.f, 0);
+        if (!r.inside_picture || !approx(r.ux, 640.f) || !approx(r.uy, 360.f) ||
+            !r2.inside_picture || !approx(r2.ux, 320.f) || !approx(r2.uy, 180.f)) {
+            fputs("1280x720 mapping failed\n", stderr);
+            return 22;
+        }
+    }
+
+    // 4. Pillarbox 2560x1080 (21:9) with default 16:9 aspect (bars [0..320) and [2240..2560))
+    {
+        const ClientToUiResult left_bar = gt6_mouse_map_client_to_ui(
+            100.f, 540.f, 2560, 1080, 1920.f, 1080.f, 0);
+        const ClientToUiResult center = gt6_mouse_map_client_to_ui(
+            1280.f, 540.f, 2560, 1080, 1920.f, 1080.f, 0);
+        const ClientToUiResult right_bar = gt6_mouse_map_client_to_ui(
+            2400.f, 540.f, 2560, 1080, 1920.f, 1080.f, 0);
+        const ClientToUiResult ultrawide_patch = gt6_mouse_map_client_to_ui(
+            100.f, 540.f, 2560, 1080, 1920.f, 1080.f, 2333);
+        if (left_bar.inside_picture || !approx(left_bar.ux, 0.f) ||
+            !center.inside_picture || !approx(center.pic_x, 320.f) || !approx(center.pic_w, 1920.f) ||
+            !approx(center.ux, 960.f) || !approx(center.uy, 540.f) ||
+            right_bar.inside_picture || !approx(right_bar.ux, 1920.f) ||
+            !ultrawide_patch.inside_picture || !approx(ultrawide_patch.pic_w, 2560.f)) {
+            fputs("2560x1080 pillarbox mapping failed\n", stderr);
+            return 23;
+        }
+    }
+
+    // 5. Letterbox 1920x1200 (16:10) with default 16:9 aspect (bars [0..60) and [1140..1200))
+    {
+        const ClientToUiResult top_bar = gt6_mouse_map_client_to_ui(
+            960.f, 30.f, 1920, 1200, 1920.f, 1080.f, 0);
+        const ClientToUiResult center = gt6_mouse_map_client_to_ui(
+            960.f, 600.f, 1920, 1200, 1920.f, 1080.f, 0);
+        const ClientToUiResult bot_bar = gt6_mouse_map_client_to_ui(
+            960.f, 1170.f, 1920, 1200, 1920.f, 1080.f, 0);
+        if (top_bar.inside_picture || !approx(top_bar.uy, 0.f) ||
+            !center.inside_picture || !approx(center.pic_y, 60.f) || !approx(center.pic_h, 1080.f) ||
+            !approx(center.ux, 960.f) || !approx(center.uy, 540.f) ||
+            bot_bar.inside_picture || !approx(bot_bar.uy, 1080.f)) {
+            fputs("1920x1200 letterbox mapping failed\n", stderr);
+            return 24;
+        }
+    }
+
+    // 6. Live guest UI canvas read at 0x0166D380/84 through gt6_mouse_on_rc
+    {
+        uint8_t* const big_vm = static_cast<uint8_t*>(
+            VirtualAlloc(nullptr, 0x01700000u, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        if (!big_vm) return 25;
+        uint8_t* const saved_vm = vm_base;
+        const MouseState saved_sp = s_p;
+        const RECT saved_cr = cr198;
+        const POINT saved_pt = pt198;
+        const int saved_aspect = rsx_live_draw_present_aspect_milli;
+
+        vm_base = big_vm;
+        s_p = MouseState{};
+        g_inject.store(0);
+        g_release_pulses.store(0);
+        g_phys_btns.store(0);
+        cr198 = {0, 0, 1920, 1080};
+        rsx_live_draw_present_aspect_milli = 0;
+
+        wbef(big_vm + 0x0166D380u, 1080.f);
+        wbef(big_vm + 0x0166D384u, 1440.f);
+        uint8_t* p = big_vm + rc_ea;
+        wbe32(p, kRcVtablePs3);
+        p[kOffShown0] = p[kOffShown1] = 1;
+        wbef(p + kOffRectX0, 86.f);  wbef(p + kOffRectY0, 200.f);
+        wbef(p + kOffRectX1, 410.f); wbef(p + kOffRectY1, 320.f);
+
+        pt198 = {200, 260};
+        tick198 += 500;
+        gt6_mouse_on_rc(rc_ea);
+        pt198 = {509, 260}; // ~26.51% of 1920 -> 381.75 in 1440 canvas (inside [86..410])
+        tick198 += 16;
+        gt6_mouse_on_rc(rc_ea);
+
+        const float got_x = bef(p + kOffTgtX);
+        const bool ok = s_p.mouse && approx(got_x, 509.f * (1440.f / 1920.f), 0.1f) &&
+                        got_x >= 86.f && got_x <= 410.f && g_inject.load() == 0u;
+
+        vm_base = saved_vm;
+        s_p = saved_sp;
+        cr198 = saved_cr;
+        pt198 = saved_pt;
+        rsx_live_draw_present_aspect_milli = saved_aspect;
+        VirtualFree(big_vm, 0, MEM_RELEASE);
+        if (!ok) {
+            fprintf(stderr, "live 1440x1080 guest read failed: got_x=%.2f\n", got_x);
+            return 26;
+        }
+    }
+
+    puts("COORD_MAPPING 1440x1080=ok 1280x720=ok 2560x1080=ok 1920x1200=ok pad_len=ok");
+    return 0;
+}
+
+static void show_rect198(float x0, float y0, float x1, float y1) {
+    uint8_t* p = guest + rc_ea;
+    wbe32(p, kRcVtablePs3);
+    p[kOffShown0] = p[kOffShown1] = 1;
+    wbef(p + kOffRectX0, x0); wbef(p + kOffRectY0, y0);
+    wbef(p + kOffRectX1, x1); wbef(p + kOffRectY1, y1);
+    gt6_mouse_on_rc(rc_ea);
+}
+
+static int test_gap_no_ping_pong() {
+    if (_putenv_s("GT6_MOUSE_PAD_ARBITRATION", "0") != 0 ||
+        _putenv_s("GT6_MOUSE_POINTER", "1") != 0)
+        return 30;
+    uint8_t* const saved_vm = vm_base;
+    const MouseState saved_sp = s_p;
+    const RECT saved_cr = cr198;
+    const POINT saved_pt = pt198;
+    const int saved_aspect = rsx_live_draw_present_aspect_milli;
+
+    vm_base = guest;
+    cr198 = {0, 0, 1920, 1080};
+    rsx_live_draw_present_aspect_milli = 0;
+    s_p = MouseState{};
+    g_inject.store(0);
+    g_release_pulses.store(0);
+    g_phys_btns.store(0);
+
+    // Left column [86..380, 200..300], Right column [460..800, 200..300], cursor in gap x=418
+    pt198 = {415, 250};
+    tick198 += 500;
+    show_rect198(86.f, 200.f, 380.f, 300.f);
+    pt198 = {418, 250};
+    tick198 += 16;
+    show_rect198(86.f, 200.f, 380.f, 300.f);
+    if (report198(0) != kRight) {
+        fputs("gap test expected initial kRight\n", stderr);
+        return 31;
+    }
+
+    // Overshoots onto Right column and steps back to Left column
+    tick198 += 130;
+    show_rect198(460.f, 200.f, 800.f, 300.f);
+    if (report198(0) != kLeft || !s_p.returning) {
+        fputs("gap test expected step-back kLeft\n", stderr);
+        return 32;
+    }
+    tick198 += 130;
+    show_rect198(86.f, 200.f, 380.f, 300.f);
+    if (report198(0) != 0 || (s_p.blocked & 0x3u) == 0u) {
+        fputs("gap test expected horizontal axis blocked after return\n", stderr);
+        return 33;
+    }
+
+    // Move vertically >24px along the same horizontal gap: horizontal axis MUST stay blocked (no ping-pong!)
+    pt198 = {418, 290};
+    tick198 += 16;
+    show_rect198(86.f, 200.f, 380.f, 300.f);
+    if (report198(0) != 0 || (s_p.blocked & 0x3u) == 0u) {
+        fputs("vertical movement in horizontal gap cleared horizontal block (ping-pong!)\n", stderr);
+        return 34;
+    }
+
+    // Moving further down onto next row triggers kDown, never kRight
+    pt198 = {418, 330};
+    tick198 += 16;
+    show_rect198(86.f, 200.f, 380.f, 300.f);
+    if (report198(0) != kDown) {
+        fputs("expected vertical kDown fallback along blocked horizontal gap\n", stderr);
+        return 35;
+    }
+    tick198 += 130;
+    show_rect198(86.f, 320.f, 380.f, 420.f);
+    if (report198(0) != 0 || (s_p.blocked & 0x3u) == 0u) {
+        fputs("landing on next row in gap should retain horizontal block\n", stderr);
+        return 36;
+    }
+
+    // Moving back inside the widget clears blocked
+    pt198 = {350, 350};
+    tick198 += 16;
+    show_rect198(86.f, 320.f, 380.f, 420.f);
+    if (s_p.blocked != 0u) {
+        fputs("moving back inside widget did not clear blocked\n", stderr);
+        return 37;
+    }
+
+    vm_base = saved_vm;
+    s_p = saved_sp;
+    cr198 = saved_cr;
+    pt198 = saved_pt;
+    rsx_live_draw_present_aspect_milli = saved_aspect;
+    puts("GAP_NO_PING_PONG vertical_preserve=ok down_fallback=ok widget_reenter_clear=ok");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "report") == 0) return test_reports(argc == 2);
     vm_base=guest;
@@ -188,6 +419,8 @@ int main(int argc, char** argv) {
     if(argc == 2 && !strcmp(argv[1],"centre"))
         return centre198(!getenv("GT6_MOUSE_FOCUS_0198") || strcmp(getenv("GT6_MOUSE_FOCUS_0198"),"0"));
     if (argc == 2 && strcmp(argv[1], "invalid") == 0) return invalid_settle198();
+    if (argc == 2 && strcmp(argv[1], "coord") == 0) return test_coord_mapping();
+    if (argc == 2 && strcmp(argv[1], "gap") == 0) return test_gap_no_ping_pong();
 
     const bool enabled = argc == 1;
     if (_putenv_s("GT6_MOUSE_PAD_ARBITRATION", enabled ? "1" : "0") != 0 ||
@@ -248,6 +481,13 @@ int main(int argc, char** argv) {
     if (s_p.mouse || s_p.freed != 0u || g_inject.load(std::memory_order_relaxed) != 0u) {
         fputs("hidden owner did not relinquish mouse control\n", stderr);
         return 7;
+    }
+
+    if (enabled) {
+        int rc = test_coord_mapping();
+        if (rc != 0) return rc;
+        rc = test_gap_no_ping_pong();
+        if (rc != 0) return rc;
     }
     return 0;
 }

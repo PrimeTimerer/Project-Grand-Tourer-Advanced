@@ -1063,7 +1063,7 @@ void pageInput(Settings& s)
     auto evalTrig = [](float x, double dzPct, double gamma, double maxPct, double ceilPct) -> float {
         const float dz = std::clamp((float)dzPct / 100.0f, 0.0f, 0.40f);
         const float sat = std::clamp((float)maxPct / 100.0f, dz + 0.05f, 1.0f);
-        const float g = std::clamp((float)gamma, 0.40f, 3.50f);
+        const float g = std::clamp((float)gamma, 0.20f, 3.50f);
         const float c = std::clamp((float)ceilPct / 100.0f, 0.40f, 1.0f);
         if (x <= dz) return 0.0f;
         const float t = std::clamp((x - dz) / (sat - dz), 0.0f, 1.0f);
@@ -1071,7 +1071,7 @@ void pageInput(Settings& s)
     };
     auto evalSteer = [](float x, double dzPct, double gamma) -> float {
         const float dz = std::clamp((float)dzPct / 100.0f, 0.0f, 0.40f);
-        const float g = std::clamp((float)gamma, 0.50f, 3.00f);
+        const float g = std::clamp((float)gamma, 0.20f, 3.00f);
         if (x <= dz) return 0.0f;
         const float t = std::clamp((x - dz) / (1.0f - dz), 0.0f, 1.0f);
         return std::pow(t, g);
@@ -1178,11 +1178,11 @@ void pageInput(Settings& s)
     beginCard("padtrig", T_("트리거 (L2 브레이크 / R2 가속)"));
     if (beginRows("pt")) {
         U.dirty |= rowSlider(T_("L2 브레이크 데드존"), T_("트리거를 놓았을 때의 미세 노이즈를 무시합니다."), nullptr, &s.brakeDeadzone, 0.0, 15.0, 0.0, 25.0, "%.1f %%");
-        U.dirty |= rowSlider(T_("L2 브레이크 감마"), T_("1.0보다 높일수록 5~40% 트레일 브레이킹 구간이 세밀해집니다."), nullptr, &s.brakeGamma, 0.5, 3.2, 0.4, 3.5, "%.2f");
+        U.dirty |= rowSlider(T_("L2 브레이크 감마"), T_("1.0보다 높일수록 5~40% 트레일 브레이킹 구간이 세밀해집니다."), nullptr, &s.brakeGamma, 0.25, 3.2, 0.20, 3.5, "%.2f");
         U.dirty |= rowSlider(T_("L2 브레이크 최대 지점"), T_("브레이크 상한에 도달하는 트리거 깊이(%)입니다."), nullptr, &s.brakeMax, 80.0, 100.0, 75.0, 100.0, "%.0f %%");
         U.dirty |= rowSlider(T_("L2 브레이크 상한"), T_("게임에 전달하는 최대 제동 압력 상한입니다 (낮출수록 과도한 락업 완화)."), nullptr, &s.brakeCeiling, 50.0, 100.0, 40.0, 100.0, "%.0f %%");
         U.dirty |= rowSlider(T_("R2 가속 데드존"), T_("가속 트리거의 초기 데드존입니다."), nullptr, &s.throttleDeadzone, 0.0, 15.0, 0.0, 25.0, "%.1f %%");
-        U.dirty |= rowSlider(T_("R2 가속 감마"), T_("1.0보다 높일수록 코너 탈출 시 TCS 없이도 미세 스로틀 조절이 쉬워집니다."), nullptr, &s.throttleGamma, 0.5, 3.2, 0.4, 3.5, "%.2f");
+        U.dirty |= rowSlider(T_("R2 가속 감마"), T_("1.0보다 높일수록 코너 탈출 시 TCS 없이도 미세 스로틀 조절이 쉬워집니다."), nullptr, &s.throttleGamma, 0.25, 3.2, 0.20, 3.5, "%.2f");
         U.dirty |= rowSlider(T_("R2 가속 최대 지점"), T_("100% 풀스로틀(255)에 도달하는 트리거 깊이(%)입니다."), nullptr, &s.throttleMax, 80.0, 100.0, 75.0, 100.0, "%.0f %%");
         endRows();
     }
@@ -1191,7 +1191,7 @@ void pageInput(Settings& s)
     beginCard("padsteer", T_("좌스틱 조향 (LX)"));
     if (beginRows("ps")) {
         U.dirty |= rowSlider(T_("LX 조향 데드존"), T_("중앙(128) 부근 스틱 쏠림을 제거하고 부드럽게 0에서 시작합니다."), nullptr, &s.steerDeadzone, 0.0, 15.0, 0.0, 25.0, "%.1f %%");
-        U.dirty |= rowSlider(T_("LX 조향 선형도 (감마)"), T_("1.0보다 높일수록 중앙 부근 미세 수정이 정교해지고 끝점 최대 조향은 유지됩니다."), nullptr, &s.steerGamma, 0.7, 2.2, 0.5, 3.0, "%.2f");
+        U.dirty |= rowSlider(T_("LX 조향 선형도 (감마)"), T_("1.0보다 높일수록 중앙 부근 미세 수정이 정교해지고 끝점 최대 조향은 유지됩니다."), nullptr, &s.steerGamma, 0.25, 2.2, 0.20, 3.0, "%.2f");
         U.dirty |= rowSlider(T_("LX 조향 감쇠 (스무딩)"), T_("선택적 조향 스무딩 시간 상수입니다 (0 ms = 입력 지연 없음; GT6 자체 필터 별도)."), nullptr, &s.steerDampMs, 0.0, 80.0, 0.0, 120.0, "%.0f ms");
         endRows();
     }
@@ -1563,6 +1563,7 @@ void drawNotice(unsigned w)
 // ---- ImGui on the live renderer ----------------------------------------------------------------------------
 bool g_inited = false, g_failed = false;
 ID3D12DescriptorHeap* g_srvHeap = nullptr;
+ID3D12CommandQueue* g_texQueue = nullptr;
 UINT g_srvStep = 0;
 std::vector<int> g_srvFree;
 
@@ -1619,17 +1620,31 @@ bool init(ID3D12Device* dev, ID3D12CommandQueue* queue)
     if (!U.bold)
         U.bold = U.reg;
 
+    // Dedicated queue for ImGui 1.92 font-atlas uploads so resize/glyph updates never race g.queue
+    // on the render thread when gt6-draw-rec (LD_REC_THREAD=1 / LD_REC_OVERLAY_ASYNC=1) is active.
+    D3D12_COMMAND_QUEUE_DESC qd = {};
+    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    qd.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+    qd.Flags = D3D12_COMMAND_QUEUE_FLAG_NONE;
+    if (FAILED(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&g_texQueue))))
+        g_texQueue = nullptr;
+
     ImGui_ImplDX12_InitInfo info;
     info.Device = dev;
-    info.CommandQueue = queue;
+    info.CommandQueue = g_texQueue ? g_texQueue : queue;
     info.NumFramesInFlight = 4;
     info.RTVFormat = DXGI_FORMAT_R8G8B8A8_UNORM;   // the swap chain's format (rsx_live_draw.c)
     info.DSVFormat = DXGI_FORMAT_UNKNOWN;
     info.SrvDescriptorHeap = g_srvHeap;
     info.SrvDescriptorAllocFn = srvAlloc;
     info.SrvDescriptorFreeFn = srvFree;
-    if (!ImGui_ImplDX12_Init(&info))
+    if (!ImGui_ImplDX12_Init(&info)) {
+        if (g_texQueue) {
+            g_texQueue->Release();
+            g_texQueue = nullptr;
+        }
         return false;
+    }
     std::fprintf(stderr, "[menu] ImGui %s on the live renderer\n", IMGUI_VERSION);
     return true;
 }

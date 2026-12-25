@@ -119,6 +119,15 @@ namespace GT6Launcher
                 "staged decrypt error line without key word must be preserved");
             Check(SetupAgent.SafeLine("DECRYPT: Failed to create C:\\GT6\\_setup\\key\\work\\EMAIN.elf", sample) == "",
                 "line containing key word must be stripped");
+            using (var ms = new MemoryStream())
+            {
+                SetupAgent.WritePipeInput(ms, sample);
+                byte[] raw = ms.ToArray();
+                Check(raw.Length == sample.Length + 1 && raw[0] == (byte)sample[0] && raw[raw.Length - 1] == (byte)'\n',
+                    "WritePipeInput must emit raw ASCII key + LF with zero UTF-8 BOM");
+                Check(!(raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF),
+                    "WritePipeInput must never emit a UTF-8 BOM");
+            }
         }
 
         static void TestBatSetParsing(string root)

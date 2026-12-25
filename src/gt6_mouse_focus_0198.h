@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 #include <stdint.h>
 
 namespace gt6_mouse_focus {
@@ -7,10 +8,79 @@ inline uint32_t pad_report_length(uint16_t reserved, uint16_t header) {
     if (reserved != 0u) return 0u;
     switch (header) {
     case 0x74u: return 8u;
-    case 0x7Au: return 24u;
-    case 0x7Cu: return 28u;
+    case 0x7Au: return 20u;
+    case 0x7Cu: return 24u;
     default: return 0u;
     }
+}
+
+struct ClientToUiResult {
+    float ux;
+    float uy;
+    float pic_x;
+    float pic_y;
+    float pic_w;
+    float pic_h;
+    bool inside_picture;
+};
+
+// Map client window coordinates (client_x, client_y) in a client_w x client_h
+// window into GT6's active UI canvas space (ui_w x ui_h), matching
+// rsx_present_plan_fit letterboxing/pillarboxing for aspect_milli
+// (-1 = fill client edge-to-edge, 0 = 16:9, >0 = aspect_milli / 1000.0).
+inline ClientToUiResult gt6_mouse_map_client_to_ui(
+    float client_x, float client_y,
+    int client_w, int client_h,
+    float ui_w, float ui_h,
+    int aspect_milli)
+{
+    if (!std::isfinite(ui_w) || !std::isfinite(ui_h) ||
+        ui_w < 640.f || ui_w > 3840.f || ui_h < 360.f || ui_h > 2160.f) {
+        ui_w = 1920.f;
+        ui_h = 1080.f;
+    }
+    if (client_w <= 0 || client_h <= 0) {
+        return {ui_w * 0.5f, ui_h * 0.5f, 0.f, 0.f, 0.f, 0.f, false};
+    }
+
+    const double cw = static_cast<double>(client_w);
+    const double ch = static_cast<double>(client_h);
+    const double ca = cw / ch;
+    double pa = 16.0 / 9.0;
+    if (aspect_milli < 0) {
+        pa = ca;
+    } else if (aspect_milli > 0) {
+        pa = static_cast<double>(aspect_milli) / 1000.0;
+        if (aspect_milli == 2333 && ca >= 2.32 && ca <= 2.42)
+            pa = ca;
+        else if (aspect_milli == 3556 && ca >= 3.50 && ca <= 3.60)
+            pa = ca;
+    }
+
+    double pic_x = 0.0, pic_y = 0.0, pic_w = cw, pic_h = ch;
+    if (cw >= 16.0 && ch >= 16.0 && std::fabs(ca / pa - 1.0) > 0.005) {
+        if (ca > pa) pic_w = ch * pa;
+        else         pic_h = cw / pa;
+        pic_x = (cw - pic_w) * 0.5;
+        pic_y = (ch - pic_h) * 0.5;
+    }
+
+    const float fx = static_cast<float>(pic_x);
+    const float fy = static_cast<float>(pic_y);
+    const float fw = static_cast<float>(pic_w);
+    const float fh = static_cast<float>(pic_h);
+    const bool inside_picture =
+        client_x >= fx && client_x < fx + fw &&
+        client_y >= fy && client_y < fy + fh;
+
+    float ux = static_cast<float>((static_cast<double>(client_x) - pic_x) * (static_cast<double>(ui_w) / pic_w));
+    float uy = static_cast<float>((static_cast<double>(client_y) - pic_y) * (static_cast<double>(ui_h) / pic_h));
+    if (ux < 0.f) ux = 0.f;
+    else if (ux > ui_w) ux = ui_w;
+    if (uy < 0.f) uy = 0.f;
+    else if (uy > ui_h) uy = ui_h;
+
+    return {ux, uy, fx, fy, fw, fh, inside_picture};
 }
 
 inline uint32_t physical_buttons(bool enabled, int32_t report_len, uint32_t raw,

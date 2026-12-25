@@ -6,6 +6,7 @@
 #define GT6_G29_INPUT_H
 
 #include "vusb_g27.h"
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -196,6 +197,16 @@ static inline int gt6_is_known_aux_device(uint16_t vendor, uint16_t product)
         default:
             return 0;
         }
+    case 0x3670u: /* Simagic standalone pedals (never match wheelbases 0x0500..0x0502) */
+        switch (product) {
+        case 0x0a03u: /* P1000 / P-HPR pedals */
+        case 0x0a04u:
+        case 0x1001u: /* P2000 pedals */
+        case 0x1002u:
+            return 1;
+        default:
+            return 0;
+        }
     case 0x4785u: /* ODDOR-GEAR USB H-Shifter */
         return product == 0x7353u;
     case 0x1a86u: /* Velbootix standalone USB handbrake */
@@ -203,6 +214,46 @@ static inline int gt6_is_known_aux_device(uint16_t vendor, uint16_t product)
     default:
         return 0;
     }
+}
+
+static inline int gt6_ascii_icontains(const char *hay, const char *needle)
+{
+    if (!hay || !needle || !*needle) return 0;
+    for (const char *h = hay; *h; ++h) {
+        const char *a = h;
+        const char *b = needle;
+        while (*a && *b) {
+            char ca = *a;
+            char cb = *b;
+            if (ca >= 'A' && ca <= 'Z') ca = (char)(ca - 'A' + 'a');
+            if (cb >= 'A' && cb <= 'Z') cb = (char)(cb - 'A' + 'a');
+            if (ca != cb) break;
+            ++a;
+            ++b;
+        }
+        if (*b == '\0') return 1;
+    }
+    return 0;
+}
+
+/* Extended aux check that also matches Simagic standalone pedals by USB product
+ * name ("P1000", "P2000", "Pedal") on VID 0x3670 / 0x0483 while strictly
+ * excluding known wheelbases and gamepads. */
+static inline int gt6_is_known_aux_name(uint16_t vendor, uint16_t product,
+                                        const char *name)
+{
+    if (gt6_is_known_aux_device(vendor, product)) return 1;
+    if (gt6_is_known_universal_wheel(vendor, product) ||
+        gt6_g29_is_supported_wheel(vendor, product) ||
+        gt6_is_excluded_gamepad(vendor, product))
+        return 0;
+    if ((vendor == 0x3670u || vendor == 0x0483u) && name != NULL) {
+        if (gt6_ascii_icontains(name, "P1000") ||
+            gt6_ascii_icontains(name, "P2000") ||
+            gt6_ascii_icontains(name, "Pedal"))
+            return 1;
+    }
+    return 0;
 }
 
 void gt6_g29_decode_buttons(Gt6G29RawInput *raw, uint32_t pressed);

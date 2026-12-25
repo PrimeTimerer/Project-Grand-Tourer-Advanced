@@ -662,7 +662,7 @@ namespace GT6Launcher
             try
             {
                 uint mode;
-                if (!GetConsoleMode(input, out mode) || !SetConsoleMode(input, mode & ~4u)) // ENABLE_ECHO_INPUT
+                if (!GetConsoleMode(input, out mode) || !SetConsoleMode(input, (mode & ~4u) | 3u)) // -ENABLE_ECHO_INPUT +PROCESSED/LINE
                     return false;
                 var records = new List<KeyRecord>();
                 foreach (char c in line + "\r")
@@ -675,6 +675,19 @@ namespace GT6Launcher
             {
                 CloseHandle(input);
             }
+        }
+
+        // Write raw ASCII to the redirected stdin pipe without StreamWriter's
+        // Console.InputEncoding preamble (on Windows UTF-8 CP=65001, .NET 4.8's
+        // StandardInput prepends a 3-byte UTF-8 BOM, turning a 32-char hex KLIC
+        // into 35 bytes that RPCS3 rejects with "Hexadecimal only, 32 characters:").
+        internal static void WritePipeInput(Stream stream, string key)
+        {
+            if (stream == null || key == null)
+                return;
+            byte[] bytes = Encoding.ASCII.GetBytes(key + "\n");
+            stream.Write(bytes, 0, bytes.Length);
+            stream.Flush();
         }
 
         static string ReadConsoleTail(string key)
@@ -825,8 +838,7 @@ namespace GT6Launcher
                         {
                             using (StreamWriter writer = process.StandardInput)
                             {
-                                if (key != null)
-                                    writer.WriteLine(key);
+                                WritePipeInput(writer.BaseStream, key);
                             }
                             pipe = true;
                         }

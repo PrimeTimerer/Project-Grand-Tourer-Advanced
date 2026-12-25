@@ -1,0 +1,1333 @@
+Patch 0219: Synchronous backbuffer RTV recreate on resize (#106), DualSense/Edge VCM rumble & rear paddles (#107),
+Simagic standalone pedal aux & axis-0 guard (#105), HDR/X8R8G8B8 masked clear & target-B color_mask (#96/#108), and 0.20 min gamma (#71).
+
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -164,6 +164,7 @@ static int pad_latch_enabled(void)
+ /* PS3 port i's controller, by SDL instance id (-1 = none); the port keeps the
+  * GUID of the last one it had so that pad gets the same port back. */
+ static SDL_GameController* s_sdl_controllers[PAD_MAX_HOST_PORTS];
++static u8 s_sdl_ps5[PAD_MAX_HOST_PORTS];
+ #ifdef _WIN32
+ static u8 s_sdl_ds3[PAD_MAX_HOST_PORTS];
+ #endif
+@@ -317,6 +318,22 @@ static PadRumble s_rumble[PAD_MAX_HOST_PORTS];
+ 
+ static unsigned long long pad_now_ms(void);
+ 
++static int pad_ps5_rumble_on(void)
++{
++    const char* e = getenv("PAD_PS5_RUMBLE_0219");
++    return !(e && !strcmp(e, "0"));
++}
++
++static u16 pad_ps5_small_level(void)
++{
++    const char* e = getenv("PAD_PS5_SMALL_LEVEL");
++    if (!e || !*e) return 0x3000u;
++    char* end = NULL;
++    const long v = strtol(e, &end, 0);
++    if (end == e || v < 0) return 0x3000u;
++    return v > 65535L ? 0xFFFFu : (u16)v;
++}
++
+ /* The two host motor levels (0-65535) for a PS3 actuator request. */
+ static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
+ {
+@@ -324,6 +341,19 @@ static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
+     *hi = small_on ? 0xFFFFu : 0u;
+ }
+ 
++/* DualSense VCM motors buzz noticeably on PS3's 1-bit small actuator and
++ * sub-threshold large requests; scale hi and gate the VCM noise floor. */
++static void pad_rumble_levels_for(u8 small_on, u8 large, int ps5, u16* lo, u16* hi)
++{
++    if (ps5 && pad_ps5_rumble_on()) {
++        const u32 scaled = large < 8u ? 0u : (u32)(large - 7u) * 264u;
++        *lo = (u16)(scaled > 0xFFFFu ? 0xFFFFu : scaled);
++        *hi = small_on ? pad_ps5_small_level() : 0u;
++        return;
++    }
++    pad_rumble_levels(small_on, large, lo, hi);
++}
++
+ /* Shared DualShock 3 analog stick mapping (used by both SDL2 and XInput).
+  *
+  * Modern PC gamepads (Xbox, DualSense) have a circular stick gate where natural
+@@ -784,11 +814,28 @@ static int pad_sdl_is_steam_controller(SDL_GameController* gc)
+     return v == 0x28DE && (p == 0x1102 || p == 0x1142 || (p >= 0x1302 && p <= 0x1305));
+ }
+ 
++static int pad_sdl_is_dualsense_edge(SDL_GameController* gc)
++{
++    if (!gc) return 0;
++    return SDL_GameControllerGetVendor(gc) == 0x054Cu &&
++           SDL_GameControllerGetProduct(gc) == 0x0DF2u;
++}
++
++static int pad_sdl_is_ps5(SDL_GameController* gc)
++{
++    if (!gc) return 0;
++#if SDL_VERSION_ATLEAST(2, 0, 14)
++    if (SDL_GameControllerGetType(gc) == SDL_CONTROLLER_TYPE_PS5) return 1;
++#endif
++    const u16 v = SDL_GameControllerGetVendor(gc), p = SDL_GameControllerGetProduct(gc);
++    return v == 0x054Cu && (p == 0x0CE6u || p == 0x0DF2u);
++}
++
+ /* Whether the extra-button table applies to this controller: a Steam Controller,
+- * or any controller once PAD_EXTRA_BUTTONS is set. */
++ * a DualSense Edge (PADDLE1..4), or any controller once PAD_EXTRA_BUTTONS is set. */
+ static int pad_sdl_extra_applies(SDL_GameController* gc)
+ {
+-    return s_extra_user || pad_sdl_is_steam_controller(gc);
++    return s_extra_user || pad_sdl_is_steam_controller(gc) || pad_sdl_is_dualsense_edge(gc);
+ }
+ 
+ static u16 pad_sdl_extra_buttons(SDL_GameController* gc)
+@@ -1047,13 +1094,45 @@ static void rig_recover_clutch(PadRigMap* m, int axes)
+     m->clutch = (PadRigSrc){RIG_AXIS,3,0,1};
+ }
+ 
++static int pad_strcasestr_ascii(const char* hay, const char* needle)
++{
++    if (!hay || !needle || !*needle) return 0;
++    const size_t nlen = strlen(needle);
++    for (const char* p = hay; *p; ++p) {
++        size_t i = 0;
++        while (i < nlen && p[i]) {
++            char a = p[i], b = needle[i];
++            if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
++            if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
++            if (a != b) break;
++            ++i;
++        }
++        if (i == nlen) return 1;
++    }
++    return 0;
++}
++
++static int pad_is_simagic_pedals(u16 vendor, u16 product, const char* name)
++{
++    if (vendor != 0x3670u && vendor != 0x0483u) return 0;
++#if defined(GT6_NATIVE_G27_INTEGRATION)
++    if (gt6_is_known_universal_wheel(vendor, product)) return 0;
++#else
++    (void)product;
++#endif
++    return pad_strcasestr_ascii(name, "P1000") ||
++           pad_strcasestr_ascii(name, "P2000") ||
++           pad_strcasestr_ascii(name, "Pedal");
++}
++
+ /* The built-in table of a device. Logitech's wheels send the wheel on the
+  * first axis and the pedals on the next two, each resting at its maximum; the
+  * buttons are numbered as on a G29 (cross, square, circle, triangle, the two
+  * paddles, R2, L2, share, options, R3, L3) or, on the Xbox models, as on a
+  * G920 (A, B, X, Y, the paddles, menu, view, the two stick buttons). The
+  * paddles are R2 / L2: Gran Turismo's own pad layout shifts with those. */
+-static void rig_builtin(PadRigMap* m, u16 vendor, u16 product)
++static void rig_builtin_ex(PadRigMap* m, u16 vendor, u16 product,
++                           const char* name, int axes, int buttons, int is_aux)
+ {
+     static const u8 ps[][2]   = { {14, 0}, {15, 1}, {13, 2}, {12, 3}, {9, 4}, {8, 5}, {11, 6}, {10, 7}, {0, 8}, {3, 9}, {2, 10}, {1, 11} };
+     static const u8 xbox[][2] = { {14, 0}, {13, 1}, {15, 2}, {12, 3}, {9, 4}, {8, 5}, {3, 6}, {0, 7}, {2, 8}, {1, 9} };
+@@ -1082,6 +1161,15 @@ static void rig_builtin(PadRigMap* m, u16 vendor, u16 product)
+         m->clutch   = (PadRigSrc){ RIG_AXIS, 2, 0, 0 };
+         return;
+     }
++    if (pad_is_simagic_pedals(vendor, product, name) ||
++        (is_aux && buttons == 0 && axes >= 2 && axes <= 4)) {
++        /* Simagic P1000/P2000 or generic standalone USB pedals: steer = none, direct = 2 auto-rest. */
++        m->throttle = (PadRigSrc){ RIG_AXIS, 0, 0, 2 };
++        m->brake    = (PadRigSrc){ RIG_AXIS, 1, 0, 2 };
++        if (axes < 0 || axes >= 3)
++            m->clutch = (PadRigSrc){ RIG_AXIS, 2, 0, 2 };
++        return;
++    }
+ 
+     /* PXN VD4 Direct Drive wheelbase (36e6:400d). */
+     if (vendor == 0x36E6 && product == 0x400D) {
+@@ -1150,6 +1238,11 @@ static void rig_builtin(PadRigMap* m, u16 vendor, u16 product)
+     m->btn[7] = (PadRigSrc){ RIG_HAT, 0, SDL_HAT_LEFT, 0 };
+ }
+ 
++static void rig_builtin(PadRigMap* m, u16 vendor, u16 product)
++{
++    rig_builtin_ex(m, vendor, product, NULL, -1, -1, 0);
++}
++
+ static int rig_parse_src(char* v, PadRigSrc* out)
+ {
+     char kind[16] = "", extra[16] = ""; int n = 0;
+@@ -1188,6 +1281,13 @@ static void rig_finalize_file_section(PadRigMap* m, u32 explicit_mask)
+                 m->gear[i] = (PadRigSrc){0};
+         }
+     }
++    if (!(explicit_mask & (1u << 26)) &&
++        m->steer.kind == RIG_AXIS && m->steer.index == 0u &&
++        (((explicit_mask & (1u << 16)) && m->throttle.kind == RIG_AXIS && m->throttle.index == 0u) ||
++         ((explicit_mask & (1u << 17)) && m->brake.kind == RIG_AXIS && m->brake.index == 0u) ||
++         ((explicit_mask & (1u << 18)) && m->clutch.kind == RIG_AXIS && m->clutch.index == 0u))) {
++        memset(&m->steer, 0, sizeof m->steer);
++    }
+     if (m->steer.kind != RIG_NONE) return;
+     if (!(explicit_mask & (1u << 16))) memset(&m->throttle, 0, sizeof m->throttle);
+     if (!(explicit_mask & (1u << 17))) memset(&m->brake, 0, sizeof m->brake);
+@@ -1235,7 +1335,7 @@ static void rig_read_file(void)
+         char* k = s; size_t kn = strlen(k); while (kn && (k[kn - 1] == ' ' || k[kn - 1] == '\t')) k[--kn] = 0;
+         char* v = eq + 1; while (*v == ' ' || *v == '\t') v++;
+         int ok = 1;
+-        if (!strcmp(k, "steer")) ok = rig_parse_src(v, &m->steer);
++        if (!strcmp(k, "steer")) { ok = rig_parse_src(v, &m->steer); if (ok) explicit_mask |= 1u << 26; }
+         else if (!strcmp(k, "throttle")) { ok = rig_parse_src(v, &m->throttle); if (ok) explicit_mask |= 1u << 16; }
+         else if (!strcmp(k, "brake"))    { ok = rig_parse_src(v, &m->brake);    if (ok) explicit_mask |= 1u << 17; }
+         else if (!strcmp(k, "clutch")) {
+@@ -1433,17 +1533,20 @@ static void pad_rig_consider(int idx)
+     for (int i = 0; i < PAD_RIG_MAX; i++) if (s_rig[i].joy && s_rig[i].id == id) return;
+     const u16 vendor = SDL_JoystickGetDeviceVendor(idx), product = SDL_JoystickGetDeviceProduct(idx);
+     const SDL_JoystickType type = SDL_JoystickGetDeviceType(idx);
++    const char* idx_name = SDL_JoystickNameForIndex(idx);
+     const PadRigMap* own = rig_file_section(vendor, product, 0);
++    const int simagic_pedals = pad_is_simagic_pedals(vendor, product, idx_name);
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+-    const int known_aux = !gt6_is_excluded_gamepad(vendor, product) &&
+-                          gt6_is_known_aux_device(vendor, product);
++    const int known_aux = (!gt6_is_excluded_gamepad(vendor, product) &&
++                           gt6_is_known_aux_device(vendor, product)) ||
++                          simagic_pedals;
+     const int known_universal = !gt6_is_excluded_gamepad(vendor, product) &&
+                                 (gt6_g29_is_supported_wheel(vendor, product) ||
+                                  gt6_is_known_universal_wheel(vendor, product) ||
+                                  known_aux);
+ #else
+-    const int known_aux = 0;
+-    const int known_universal = 0;
++    const int known_aux = simagic_pedals;
++    const int known_universal = simagic_pedals;
+ #endif
+     const int wheel = type == SDL_JOYSTICK_TYPE_WHEEL ||
+                       (vendor == 0x046D && rig_logitech_wheel(product)) ||
+@@ -1451,7 +1554,7 @@ static void pad_rig_consider(int idx)
+     if (!own && !wheel) {
+         for (int i = 0; i < s_rig_passed_n; i++) if (s_rig_passed[i] == id) return;
+         if (s_rig_passed_n < 16) s_rig_passed[s_rig_passed_n++] = id;
+-        const char* nm = SDL_JoystickNameForIndex(idx);
++        const char* nm = idx_name;
+         fprintf(stderr, "[cellPad] joystick \"%s\" (%04x:%04x) is neither a game controller nor a known wheel: not used "
+                         "(a [%04x:%04x] section in the wheel table makes it one)\n", nm ? nm : "?", vendor, product, vendor, product);
+         return;
+@@ -1464,12 +1567,13 @@ static void pad_rig_consider(int idx)
+     PadRig* r = &s_rig[slot];
+     memset(r, 0, sizeof *r);
+     r->joy = joy; r->id = id;
++    const char* nm = SDL_JoystickName(joy);
+     const PadRigMap* any = (own || known_aux) ? NULL : rig_file_section(0, 0, 1);
+     if (own) { r->map = *own; r->map.from_file = 1; }
+     else if (any) { r->map = *any; r->map.vendor = vendor; r->map.product = product; r->map.from_file = 0; }
+-    else rig_builtin(&r->map, vendor, product);
++    else rig_builtin_ex(&r->map, vendor, product, nm ? nm : idx_name,
++                        SDL_JoystickNumAxes(joy), SDL_JoystickNumButtons(joy), known_aux);
+     rig_recover_clutch(&r->map, SDL_JoystickNumAxes(joy));
+-    const char* nm = SDL_JoystickName(joy);
+     const char* route = "plays as controller 1 (no force feedback)";
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+     const int native_mode = gt6_native_g27_enabled() &&
+@@ -2302,6 +2406,7 @@ static void pad_sdl_close(int p, int gone)
+     else      SDL_GameControllerRumble(gc, 0, 0, 0);
+     SDL_GameControllerClose(gc);
+     s_sdl_controllers[p] = NULL;
++    s_sdl_ps5[p] = 0;
+ #ifdef _WIN32
+     s_sdl_ds3[p] = 0;
+ #endif
+@@ -2329,7 +2434,9 @@ static void pad_sdl_scan(void)
+             const int is_gc = SDL_IsGameController(idx) ? 1 : 0;
+             const int in_table = pad_rig_has_file_section(vid, pid);
+             if (pad_is_native_wheel_device(vid, pid, jtype, is_gc, in_table) ||
+-                (!gt6_is_excluded_gamepad(vid, pid) && gt6_is_known_aux_device(vid, pid))) {
++                (!gt6_is_excluded_gamepad(vid, pid) &&
++                 (gt6_is_known_aux_device(vid, pid) ||
++                  pad_is_simagic_pedals(vid, pid, SDL_JoystickNameForIndex(idx))))) {
+                 pad_rig_consider(idx);
+                 continue;
+             }
+@@ -2359,6 +2466,7 @@ static void pad_sdl_scan(void)
+             continue;
+         }
+         s_sdl_controllers[port] = gc;
++        s_sdl_ps5[port] = (u8)pad_sdl_is_ps5(gc);
+ #ifdef _WIN32
+         s_sdl_ds3[port] = SDL_GameControllerGetVendor(gc) == 0x054c &&
+                           SDL_GameControllerGetProduct(gc) == 0x0268;
+@@ -2601,6 +2709,7 @@ static void pad_init_backend(void)
+ #endif
+     pad_extra_init();
+     memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
++    memset(s_sdl_ps5, 0, sizeof(s_sdl_ps5));
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
+     rig_selftest_start();
+ 
+@@ -2758,7 +2867,7 @@ static u8 pad_shape_trigger(u8 raw, float dz, float gamma, float sat, float ceil
+ {
+     dz      = pad_clampf(dz, 0.0f, 0.40f);
+     sat     = pad_clampf(sat, dz + 0.05f, 1.0f);
+-    gamma   = pad_clampf(gamma, 0.40f, 3.50f);
++    gamma   = pad_clampf(gamma, 0.20f, 3.50f);
+     ceiling = pad_clampf(ceiling, 0.40f, 1.00f);
+ 
+     const float x = (float)raw / 255.0f;
+@@ -2787,7 +2896,7 @@ static void pad_reset_steer_filter(u32 port, u8 raw)
+ static u8 pad_shape_stick_x(u32 port, u8 raw, float dz, float gamma, float damp_ms, int advance_dt)
+ {
+     dz      = pad_clampf(dz, 0.0f, 0.40f);
+-    gamma   = pad_clampf(gamma, 0.40f, 3.00f);
++    gamma   = pad_clampf(gamma, 0.20f, 3.00f);
+     damp_ms = pad_clampf(damp_ms, 0.0f, 200.0f);
+ 
+     const float nx = (raw <= 128) ? ((float)((int)raw - 128) / 128.0f)
+@@ -3856,10 +3965,15 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+         return CELL_OK;
+ #endif
+ 
+-    u16 lo, hi;
+-    pad_rumble_levels(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+-                      param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], &lo, &hi);
+     pad_lock();
++    int ps5 = 0;
++#if PAD_BACKEND_SDL2
++    ps5 = s_sdl_ps5[port_no] != 0;
++#endif
++    u16 lo, hi;
++    pad_rumble_levels_for(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
++                          param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE],
++                          ps5, &lo, &hi);
+     s_rumble[port_no].lo = lo;
+     s_rumble[port_no].hi = hi;
+ 
+diff --git a/libs/input/tests/test_pad_extra_buttons.c b/libs/input/tests/test_pad_extra_buttons.c
+--- a/libs/input/tests/test_pad_extra_buttons.c
++++ b/libs/input/tests/test_pad_extra_buttons.c
+@@ -33,6 +33,7 @@ Uint8 SDL_GameControllerGetButton(SDL_GameController* gc, SDL_GameControllerButt
+ }
+ Uint16 SDL_GameControllerGetVendor(SDL_GameController* gc)  { (void)gc; return s_vendor; }
+ Uint16 SDL_GameControllerGetProduct(SDL_GameController* gc) { (void)gc; return s_product; }
++SDL_GameControllerType SDL_GameControllerGetType(SDL_GameController* gc) { (void)gc; return SDL_CONTROLLER_TYPE_UNKNOWN; }
+ 
+ static void set_env(const char* v)
+ {
+@@ -103,6 +104,16 @@ int main(void)
+     assert(press(B(PADDLE3)) == CELL_PAD_CTRL_R3);
+     assert(press(B(PADDLE4)) == CELL_PAD_CTRL_CROSS);
+ 
++    /* DualSense Edge (054c:0df2) enables PADDLE1..4 by default in
++     * pad_sdl_extra_applies() without requiring PAD_EXTRA_BUTTONS. */
++    set_env(NULL);
++    s_vendor = 0x054C; s_product = 0x0DF2;
++    assert(pad_sdl_extra_applies((SDL_GameController*)1) == 1);
++    assert(press(B(PADDLE1)) == CELL_PAD_CTRL_R1);
++    assert(press(B(PADDLE2)) == CELL_PAD_CTRL_L1);
++    assert(press(B(PADDLE3)) == CELL_PAD_CTRL_R3);
++    assert(press(B(PADDLE4)) == CELL_PAD_CTRL_L3);
++
+     /* Which devices are named Steam Controllers in the log. */
+     const struct { Uint16 v, p; int yes; } ids[] = {
+         { 0x28DE, 0x1102, 1 }, { 0x28DE, 0x1142, 1 }, { 0x28DE, 0x1302, 1 }, { 0x28DE, 0x1303, 1 },
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+--- a/libs/input/tests/test_pad_ldd_gt6.c
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -65,6 +65,7 @@ typedef struct {
+     Uint16 vendor;
+     Uint16 product;
+     SDL_JoystickType type;
++    SDL_GameControllerType gc_type;
+     SDL_bool is_gc;
+     int num_axes;
+     int num_buttons;
+@@ -76,6 +77,10 @@ typedef struct {
+     Uint8 hat;
+ } MockDevice;
+ 
++static Uint16 s_rumble_last_lo = 0, s_rumble_last_hi = 0;
++static Uint32 s_rumble_last_ms = 0;
++static unsigned s_rumble_call_count = 0;
++
+ static int s_native_enabled = 1;
+ static int s_num_joysticks = 0;
+ static MockDevice s_devs[4];
+@@ -314,6 +319,11 @@ Uint16 SDLCALL SDL_GameControllerGetProduct(SDL_GameController *pad)
+     (void)pad;
+     return s_devs[0].product;
+ }
++SDL_GameControllerType SDLCALL SDL_GameControllerGetType(SDL_GameController *pad)
++{
++    (void)pad;
++    return s_devs[0].gc_type;
++}
+ SDL_bool SDLCALL SDL_GameControllerGetAttached(SDL_GameController *pad)
+ {
+     return pad == s_fake_pad ? SDL_TRUE : SDL_FALSE;
+@@ -321,15 +331,16 @@ SDL_bool SDLCALL SDL_GameControllerGetAttached(SDL_GameController *pad)
+ SDL_bool SDLCALL SDL_GameControllerHasRumble(SDL_GameController *pad)
+ {
+     (void)pad;
+-    return SDL_FALSE;
++    return SDL_TRUE;
+ }
+ int SDLCALL SDL_GameControllerRumble(SDL_GameController *pad,
+                                      Uint16 lo, Uint16 hi, Uint32 ms)
+ {
+     (void)pad;
+-    (void)lo;
+-    (void)hi;
+-    (void)ms;
++    s_rumble_last_lo = lo;
++    s_rumble_last_hi = hi;
++    s_rumble_last_ms = ms;
++    ++s_rumble_call_count;
+     return 0;
+ }
+ Uint8 SDLCALL SDL_GameControllerGetButton(SDL_GameController *pad,
+@@ -883,6 +894,141 @@ static void test_perf_sdl_skip_and_lock_independence(void)
+     CHECK(cellPadLddUnregisterController(ldd_port) == CELL_OK);
+ }
+ 
++/* ---- Test 8 (0219): PS5 DualSense rumble, Edge paddles, Simagic pedals & axis-0 fix ---- */
++static void test_0219_dualsense_and_simagic(void)
++{
++    s_native_enabled = 1;
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++
++    /* 1. PS5 DualSense (054c:0ce6) via pad_sdl_scan() -> scaled small + VCM floor */
++    configure_device_at(0, 0x054cu, 0x0ce6u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 16, 1, "DualSense Wireless Controller");
++    s_devs[0].gc_type = SDL_CONTROLLER_TYPE_PS5;
++    (void)_putenv("PAD_PS5_RUMBLE_0219=");
++    (void)_putenv("PAD_PS5_SMALL_LEVEL=");
++    pad_sdl_scan();
++    CHECK(s_sdl_controllers[0] == s_fake_pad && s_sdl_ps5[0] == 1);
++
++    const u32 act_ea = 0x1400u;
++    memset(s_vm_mem + act_ea, 0, sizeof(CellPadActParam));
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 7u; /* < 8 -> VCM floor 0 */
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == 0u && s_rumble_last_hi == 0x3000u);
++
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 8u; /* (8-7)*264 = 264 */
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == 264u && s_rumble_last_hi == 0x3000u);
++
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 255u; /* (255-7)*264 = 65472 */
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == 65472u && s_rumble_last_hi == 0u);
++
++    /* Custom PAD_PS5_SMALL_LEVEL */
++    (void)_putenv("PAD_PS5_SMALL_LEVEL=0x4500");
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_hi == 0x4500u);
++    (void)_putenv("PAD_PS5_SMALL_LEVEL=");
++
++    /* Opt-out PAD_PS5_RUMBLE_0219=0 restores legacy 0xFFFF / large*257 */
++    (void)_putenv("PAD_PS5_RUMBLE_0219=0");
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 5u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == 5u * 257u && s_rumble_last_hi == 0xFFFFu);
++    (void)_putenv("PAD_PS5_RUMBLE_0219=");
++
++    /* DualSense Edge (054c:0df2) also detected as PS5 & enables PADDLE1..4 */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Edge Wireless Controller");
++    s_devs[0].gc_type = SDL_CONTROLLER_TYPE_UNKNOWN; /* test VID:PID fallback too */
++    pad_sdl_scan();
++    CHECK(s_sdl_ps5[0] == 1 && pad_sdl_extra_applies(s_fake_pad) == 1);
++
++    /* Non-PS5 pad (Xbox One) keeps legacy levels even with PAD_PS5_RUMBLE_0219=1 */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    configure_device_at(0, 0x045eu, 0x02eau, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 16, 1, "Xbox One Controller");
++    s_devs[0].gc_type = SDL_CONTROLLER_TYPE_XBOXONE;
++    pad_sdl_scan();
++    CHECK(s_sdl_ps5[0] == 0);
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 5u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == 5u * 257u && s_rumble_last_hi == 0xFFFFu);
++
++    /* 2. Simagic P1000 standalone pedals (3670:0503) + Simagic wheelbase (3670:0500) */
++    reset_pad_and_sdl();
++    s_mock_clock_ms = 30000u;
++    configure_device_at(0, 0x3670u, 0x0503u, SDL_JOYSTICK_TYPE_UNKNOWN, SDL_FALSE,
++                        3, 0, 0, "Simagic P1000 Pedals");
++    configure_device_at(1, 0x3670u, 0x0500u, SDL_JOYSTICK_TYPE_WHEEL, SDL_FALSE,
++                        4, 24, 1, "Simagic Alpha");
++    pad_sdl_scan();
++    CHECK(s_wheel_opens == 2u && s_pad_opens == 0u);
++    CHECK(s_rig[0].map.steer.kind == RIG_NONE);
++    CHECK(s_rig[0].map.throttle.kind == RIG_AXIS && s_rig[0].map.throttle.index == 0u && s_rig[0].map.throttle.invert == 2u);
++    CHECK(s_rig[0].map.brake.kind == RIG_AXIS && s_rig[0].map.brake.index == 1u && s_rig[0].map.brake.invert == 2u);
++    CHECK(s_rig[0].map.clutch.kind == RIG_AXIS && s_rig[0].map.clutch.index == 2u && s_rig[0].map.clutch.invert == 2u);
++    CHECK(s_rig[1].map.steer.kind == RIG_AXIS && s_rig[1].map.steer.index == 0u);
++
++    /* Verify direct=2 auto-rest on Simagic pedals merges cleanly without hijacking s_native_g29 */
++    s_devs[0].axes[0] = -32768;
++    s_devs[0].axes[1] = -32768;
++    s_devs[0].axes[2] = -32768;
++    s_pad_initialized = 1;
++    gt6_native_g27_host_tick();
++    CHECK(s_native_g29 == s_fake_wheels[1]);
++    s_mock_clock_ms += 16u;
++    s_devs[0].axes[0] = 32767; /* full throttle */
++    gt6_native_g27_host_tick();
++    CHECK(s_last_generic_poll.throttle > 0.99f);
++
++    /* 2-axis Simagic P2000 (0483) has no clutch mapped */
++    {
++        PadRigMap m2;
++        rig_builtin_ex(&m2, 0x0483u, 0x0525u, "Simagic P2000", 2, 0, 1);
++        CHECK(m2.steer.kind == RIG_NONE);
++        CHECK(m2.throttle.kind == RIG_AXIS && m2.throttle.index == 0u && m2.throttle.invert == 2u);
++        CHECK(m2.brake.kind == RIG_AXIS && m2.brake.index == 1u && m2.brake.invert == 2u);
++        CHECK(m2.clutch.kind == RIG_NONE);
++
++        PadRigMap m_aux;
++        rig_builtin_ex(&m_aux, 0x1234u, 0x5678u, "Generic Pedals", 3, 0, 1);
++        CHECK(m_aux.steer.kind == RIG_NONE && m_aux.clutch.kind == RIG_AXIS && m_aux.clutch.index == 2u);
++    }
++
++    /* 3. rig_finalize_file_section() clears inherited steer=axis 0 when throttle/brake/clutch uses axis 0 */
++    {
++        PadRigMap mf;
++        rig_builtin(&mf, 0x1234u, 0x5678u);
++        CHECK(mf.steer.kind == RIG_AXIS && mf.steer.index == 0u);
++        mf.throttle = (PadRigSrc){ RIG_AXIS, 0, 0, 2 };
++        mf.brake = (PadRigSrc){ RIG_AXIS, 1, 0, 2 };
++        rig_finalize_file_section(&mf, (1u << 16) | (1u << 17));
++        CHECK(mf.steer.kind == RIG_NONE);
++        CHECK(mf.throttle.kind == RIG_AXIS && mf.throttle.index == 0u);
++        CHECK(mf.brake.kind == RIG_AXIS && mf.brake.index == 1u);
++        CHECK(mf.btn[14].kind == RIG_NONE);
++
++        /* Explicit steer=axis 0 must be preserved */
++        PadRigMap me;
++        rig_builtin(&me, 0x1234u, 0x5678u);
++        me.steer = (PadRigSrc){ RIG_AXIS, 0, 0, 0 };
++        me.throttle = (PadRigSrc){ RIG_AXIS, 0, 0, 2 };
++        rig_finalize_file_section(&me, (1u << 26) | (1u << 16));
++        CHECK(me.steer.kind == RIG_AXIS && me.steer.index == 0u);
++    }
++}
++
+ int main(void)
+ {
+ #ifdef _WIN32
+@@ -897,6 +1043,7 @@ int main(void)
+     test_pxn_vd4_and_oddor_shifter();
+     test_fanatec_pedals_do_not_hijack_wheelbase();
+     test_perf_sdl_skip_and_lock_independence();
++    test_0219_dualsense_and_simagic();
+ 
+     if (g_failed != 0) {
+         fprintf(stderr, "FAIL: test_pad_ldd_gt6 (%d passed, %d failed)\n",
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -3120,8 +3120,19 @@ static void decode_render_state(render_state_t* rs)
+      * legitimate game-written "write no color channels" (the character
+      * shadow-mask depth-prime pass). rsx_dispatch_init seeds the nv40
+      * reset default (0x01010101), so never-written reads as all-on. */
+-    rs->color_mask  = alpha_surface.color_target == CELL_GCM_SURFACE_TARGET_NONE
+-        ? 0u : rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
++    /* When target B alone is bound (CELL_GCM_SURFACE_TARGET_1), read its
++     * mask from M_COLOR_MASK_MRT bits [4:7] instead of M_COLOR_MASK (A). */
++    if (alpha_surface.color_target == CELL_GCM_SURFACE_TARGET_NONE) {
++        rs->color_mask = 0u;
++    } else if (alpha_surface.color_target == CELL_GCM_SURFACE_TARGET_1) {
++        const u32 nib = (rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT) >> 4u) & 0xFu;
++        rs->color_mask = ((nib & 1u) ? 0x01000000u : 0u) |
++                         ((nib & 2u) ? 0x00010000u : 0u) |
++                         ((nib & 4u) ? 0x00000100u : 0u) |
++                         ((nib & 8u) ? 0x00000001u : 0u);
++    } else {
++        rs->color_mask = rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
++    }
+     rs->stencil_enable    = rsx_dsp_reg(&g.rsx, M_STENCIL_TEST_ENABLE) & 1;
+     rs->stencil_two_sided = rsx_dsp_reg(&g.rsx, M_TWO_SIDED_STENCIL) & 1;
+     rs->s_func       = rsx_dsp_reg(&g.rsx, M_STENCIL_FUNC);
+@@ -23236,13 +23247,28 @@ typedef struct {
+     u32 blend, eq, src, dst, bf, bf2, depth, write, func, alpha, compare, ref, color, mrt;
+     ld_flag_image tex[16];
+ } ld_flag_row;
++#define LD_FLAG_DUMP_LIMIT_DEFAULT 512u
++#define LD_FLAG_DUMP_LIMIT_MAX     2048u
+ typedef struct {
+     char dir[MAX_PATH];
+-    u32 n, buckets, armed, shots, auto_done, low_streak, seen_menu;
++    u32 n, buckets, armed, shots, auto_done, low_streak, seen_menu, limit;
+     int srgb, hotkey;
+-    ld_flag_row rows[256];
++    ld_flag_row rows[];
+ } ld_flag_capture;
+ static ld_flag_capture* g_flag_capture;
++static u32 ld_flag_dump_limit(void)
++{
++    u32 limit = LD_FLAG_DUMP_LIMIT_DEFAULT;
++    const char* e = getenv("LD_FLAG_DUMP_LIMIT");
++    if (e && *e) {
++        char* end = NULL;
++        const unsigned long v = strtoul(e, &end, 10);
++        if (end != e && v > 0ul)
++            limit = v > (unsigned long)LD_FLAG_DUMP_LIMIT_MAX
++                ? LD_FLAG_DUMP_LIMIT_MAX : (u32)v;
++    }
++    return limit;
++}
+ static u32 ld_flag_ea(u32 loc, u32 offset)
+ {
+     const u8* p = guest_ptr(loc, offset, 1);
+@@ -23254,7 +23280,7 @@ static __declspec(noinline) void ld_flag_record(u32 prim, u32 count, u32 fmt, u3
+ {
+     ld_flag_capture* c = g_flag_capture;
+     if (c->hotkey && !c->armed) { ++c->n; return; }
+-    const u32 lim = c->hotkey ? 256u : 80u;
++    const u32 lim = c->limit ? c->limit : (c->hotkey ? LD_FLAG_DUMP_LIMIT_DEFAULT : 80u);
+     if (c->n > lim) return;
+     if (c->n == lim) { ++c->n; return; }
+     ld_flag_row* d = c->rows + c->n++;
+@@ -23314,16 +23340,19 @@ static void ld_flag_end(u32 frame)
+         checked = 1;
+         const char* dir = getenv("LD_FLAG_DUMP");
+         if (!dir || !*dir || strlen(dir) >= MAX_PATH - 32) return;
+-        ld_flag_capture* c = calloc(1,sizeof(*c));
++        const char* hk = getenv("LD_FLAG_DUMP_HOTKEY");
++        const int hotkey = (hk && *hk == '1') ? 1 : 0;
++        const u32 limit = hotkey ? ld_flag_dump_limit() : 80u;
++        ld_flag_capture* c = calloc(1, sizeof(*c) + (size_t)limit * sizeof(c->rows[0]));
+         if (!c) return;
+         memcpy(c->dir,dir,strlen(dir)+1);
+         const char* env = getenv("LD_FRAMEBUFFER_SRGB");
+         c->srgb = !(env && *env == '0');
+-        const char* hk = getenv("LD_FLAG_DUMP_HOTKEY");
+-        c->hotkey = (hk && *hk == '1') ? 1 : 0;
++        c->hotkey = hotkey;
++        c->limit = limit;
+         g_flag_capture = c;
+         if (c->hotkey)
+-            fprintf(stderr,"[flag] LD_FLAG_DUMP_HOTKEY=1 active (F11 or post-menu low-draw auto -> %s)\n",c->dir);
++            fprintf(stderr,"[flag] LD_FLAG_DUMP_HOTKEY=1 active (limit=%u, F11 or post-menu low-draw auto -> %s)\n",c->limit,c->dir);
+         return;
+     }
+     ld_flag_capture* c = g_flag_capture;
+@@ -23331,7 +23360,8 @@ static void ld_flag_end(u32 frame)
+     if (c->hotkey) {
+         if (c->armed && c->n > 0u) {
+             const u32 orig_n = c->n;
+-            if (c->n > 256u) c->n = 256u;
++            const u32 lim = c->limit ? c->limit : LD_FLAG_DUMP_LIMIT_DEFAULT;
++            if (c->n > lim) c->n = lim;
+             char path[MAX_PATH];
+             snprintf(path,sizeof path,"%s\\flag_frame_%u.txt",c->dir,frame);
+             FILE* f = fopen(path,"wx");
+@@ -27946,10 +27976,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     /* [GT6 0119] a draw that cannot write the colour target leaves that target's surface as it was (see
+      * ld_surface_has_colour) */
+     const u32 color_mask = rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
+-    const u32 color_mask_mrt = n_mrt > 1u ? rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT) : 0u;
++    const u32 color_mask_mrt = (n_mrt > 1u || sf.color_target == CELL_GCM_SURFACE_TARGET_1)
++        ? rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT) : 0u;
+     const int visible_scissor = sc.right > sc.left && sc.bottom > sc.top;
++    const u32 primary_out = sf.color_target == CELL_GCM_SURFACE_TARGET_1 ? 1u : 0u;
+     const int writes_colour = sf.color_target != CELL_GCM_SURFACE_TARGET_NONE &&
+-        rsx_color_output_mask(color_mask, color_mask_mrt, 0) && visible_scissor;
++        rsx_color_output_mask(color_mask, color_mask_mrt, primary_out) && visible_scissor;
+     if (writes_colour || ld_masked_draw_stamp_all())
+         ld_surface_note_write(target, LD_SURFACE_WRITE_DRAW);
+     else g_ld_masked_draws++;
+@@ -28321,9 +28353,12 @@ static void sink_clear_impl(void* user, const rsx_dispatch* r, u32 mask)
+             /* A full rectangle with a partial channel mask still needs the old
+              * pixels. Keep the fast clear for whole colors and other formats. */
+             ID3D12PipelineState* masked = NULL;
+-            if ((mask & 0xf0u) != 0xf0u && sf.color_format == 0x08u &&
+-                color_surface->fmt == DXGI_FORMAT_R8G8B8A8_UNORM)
+-                masked = ld_mask_pso198((mask >> 4) & 15u);
++            if ((mask & 0xf0u) != 0xf0u &&
++                (((sf.color_format == 0x05u || sf.color_format == 0x08u) &&
++                  color_surface->fmt == DXGI_FORMAT_R8G8B8A8_UNORM) ||
++                 (sf.color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16 &&
++                  color_surface->fmt == DXGI_FORMAT_R16G16B16A16_FLOAT)))
++                masked = ld_mask_pso198((mask >> 4) & 15u, color_surface->fmt);
+             if (!color_partial && !masked) color_surface->mirror_stale = 0;
+             ld_surface_mirror_step(slot);
+             if (masked)
+@@ -28759,8 +28794,10 @@ static void ld_backbuffer_follow(void)
+     const UINT sc_flags = g_ld_allow_tearing ? DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING : 0u;
+     const HRESULT hr = g.swap->lpVtbl->ResizeBuffers(g.swap, LD_SWAP_BUFFERS, (UINT)cw, (UINT)ch, DXGI_FORMAT_R8G8B8A8_UNORM, sc_flags);
+     for (u32 i = 0; i < LD_SWAP_BUFFERS; i++) {
+-        g.swap->lpVtbl->GetBuffer(g.swap, i, &IID_ID3D12Resource, (void**)&g.backbuf[i]);
+-        if (g.backbuf[i]) LDD_CreateRenderTargetView(g.backbuf[i], NULL, rtv_handle(i));
++        if (FAILED(g.swap->lpVtbl->GetBuffer(g.swap, i, &IID_ID3D12Resource, (void**)&g.backbuf[i])))
++            g.backbuf[i] = NULL;
++        if (g.backbuf[i])
++            g.dev->lpVtbl->CreateRenderTargetView(g.dev, g.backbuf[i], NULL, rtv_handle(i));
+     }
+     if (g_ld_rec_on) g_ldr_bbi = g.swap->lpVtbl->GetCurrentBackBufferIndex(g.swap);
+     if (FAILED(hr)) {
+@@ -30432,7 +30469,8 @@ void rsx_live_draw_present(u32 buffer_id)
+     ld_backbuffer_follow();             /* [GT6 0104] the back buffer = the window's client area */
+     const u32 bb_w = g_bb_w, bb_h = g_bb_h;
+     const u32 bbi = ld_bbi();           /* [GT6 0183] kept by the drawing thread while the records are on */
+-    ID3D12Resource* bb = g.backbuf[bbi];
++    ID3D12Resource* bb = bbi < LD_SWAP_BUFFERS ? g.backbuf[bbi] : NULL;
++    if (!bb) return;
+     const display_buffer_t* scanout = buffer_id < 8 && g.display_buffers[buffer_id].valid
+         ? &g.display_buffers[buffer_id] : NULL;
+     /* [GT6 0102] the scanout in the presented surface's host pixels (an upscaled display buffer is larger there) */
+diff --git a/libs/video/rsx_masked_clear_0198.h b/libs/video/rsx_masked_clear_0198.h
+--- a/libs/video/rsx_masked_clear_0198.h
++++ b/libs/video/rsx_masked_clear_0198.h
+@@ -8,15 +8,16 @@ static struct {
+     ID3D12RootSignature* root;
+     ID3DBlob* vs;
+     ID3DBlob* ps;
+-    ID3D12PipelineState* pso[16];
+-    u32 failed;
++    ID3D12PipelineState* pso[2][16]; /* [0=UNORM8, 1=FP16][write_mask] */
++    u32 failed[2];
+ } g_ld_mask198;
+ 
+ static void ld_mask_release198(void)
+ {
+-    for (u32 i = 1; i < 15; ++i)
+-        if (g_ld_mask198.pso[i])
+-            g_ld_mask198.pso[i]->lpVtbl->Release(g_ld_mask198.pso[i]);
++    for (u32 f = 0; f < 2; ++f)
++        for (u32 i = 1; i < 15; ++i)
++            if (g_ld_mask198.pso[f][i])
++                g_ld_mask198.pso[f][i]->lpVtbl->Release(g_ld_mask198.pso[f][i]);
+     if (g_ld_mask198.ps) g_ld_mask198.ps->lpVtbl->Release(g_ld_mask198.ps);
+     if (g_ld_mask198.vs) g_ld_mask198.vs->lpVtbl->Release(g_ld_mask198.vs);
+     if (g_ld_mask198.root) g_ld_mask198.root->lpVtbl->Release(g_ld_mask198.root);
+@@ -51,20 +52,25 @@ static HRESULT ld_mask_init198(void)
+     return hr;
+ }
+ 
+-static ID3D12PipelineState* ld_mask_pso198(u32 channels)
++static ID3D12PipelineState* ld_mask_pso198(u32 channels, DXGI_FORMAT fmt)
+ {
+     static int enabled = -1;
+     if (enabled < 0) {
+         const char* e = getenv("LD_MASKED_CLEAR_0198");
+         enabled = !(e && *e == '0');
+     }
+-    if (!enabled || !channels || channels >= 15 || (g_ld_mask198.failed & (1u << channels))) return NULL;
+-    if (g_ld_mask198.pso[channels]) return g_ld_mask198.pso[channels];
++    const u32 fmt_idx = (fmt == DXGI_FORMAT_R8G8B8A8_UNORM) ? 0u
++                      : (fmt == DXGI_FORMAT_R16G16B16A16_FLOAT) ? 1u : 2u;
++    if (!enabled || fmt_idx >= 2u || !channels || channels >= 15u ||
++        (g_ld_mask198.failed[fmt_idx] & (1u << channels)))
++        return NULL;
++    if (g_ld_mask198.pso[fmt_idx][channels]) return g_ld_mask198.pso[fmt_idx][channels];
+     if (!g_ld_mask198.root) {
+         const HRESULT init = ld_mask_init198();
+         if (FAILED(init)) {
+             ld_mask_release198();
+-            g_ld_mask198.failed = 0xffffu;
++            g_ld_mask198.failed[0] = 0xffffu;
++            g_ld_mask198.failed[1] = 0xffffu;
+             fprintf(stderr, "[clear-mask] init failed 0x%08lX, using legacy clear\n", (unsigned long)init);
+             return NULL;
+         }
+@@ -82,17 +88,17 @@ static ID3D12PipelineState* ld_mask_pso198(u32 channels)
+     d.RasterizerState.DepthClipEnable = TRUE;
+     d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+     d.NumRenderTargets = 1;
+-    d.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++    d.RTVFormats[0] = fmt;
+     d.SampleDesc.Count = 1;
+     const HRESULT hr = g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &d,
+-        &IID_ID3D12PipelineState, (void**)&g_ld_mask198.pso[channels]);
++        &IID_ID3D12PipelineState, (void**)&g_ld_mask198.pso[fmt_idx][channels]);
+     if (FAILED(hr)) {
+-        g_ld_mask198.failed |= 1u << channels;
+-        fprintf(stderr, "[clear-mask] channels=%X failed 0x%08lX, using legacy clear\n",
+-                channels, (unsigned long)hr);
++        g_ld_mask198.failed[fmt_idx] |= 1u << channels;
++        fprintf(stderr, "[clear-mask] fmt=%u channels=%X failed 0x%08lX, using legacy clear\n",
++                (unsigned)fmt, channels, (unsigned long)hr);
+         return NULL;
+     }
+-    return g_ld_mask198.pso[channels];
++    return g_ld_mask198.pso[fmt_idx][channels];
+ }
+ 
+ static void ld_mask_draw198(u32 slot, ID3D12PipelineState* pso, D3D12_RECT rect, const float* rgba)
+diff --git a/tests/test_cellpad_input_curves.c b/tests/test_cellpad_input_curves.c
+--- a/tests/test_cellpad_input_curves.c
++++ b/tests/test_cellpad_input_curves.c
+@@ -96,6 +96,22 @@ int main(void)
+     }
+     CHECK(pad_shape_stick_x(0, 128, 0.04f, 1.55f, 24.0f, 1) == 128);
+ 
++    /* 6. Issue #71 (0219): minimum gamma clamp lowered from 0.40f to 0.20f (never 0.0f) */
++    {
++        u8 trig_g020 = pad_shape_trigger(32, 0.0f, 0.20f, 1.0f, 1.0f);
++        u8 trig_g040 = pad_shape_trigger(32, 0.0f, 0.40f, 1.0f, 1.0f);
++        u8 trig_g000 = pad_shape_trigger(32, 0.0f, 0.0f,  1.0f, 1.0f);
++        CHECK(trig_g020 > trig_g040 && trig_g020 < 255);
++        CHECK(trig_g000 == trig_g020);
++
++        pad_reset_steer_filter(0, 128);
++        u8 stk_g020 = pad_shape_stick_x(0, 160, 0.0f, 0.20f, 0.0f, 1);
++        u8 stk_g040 = pad_shape_stick_x(0, 160, 0.0f, 0.40f, 0.0f, 1);
++        u8 stk_g000 = pad_shape_stick_x(0, 160, 0.0f, 0.0f,  0.0f, 1);
++        CHECK(stk_g020 > stk_g040 && stk_g020 < 255);
++        CHECK(stk_g000 == stk_g020);
++    }
++
+     printf("test_cellpad_input_curves: checks=%d errors=%d\n", g_checks, g_errors);
+     return g_errors ? 1 : 0;
+ }
+diff --git a/tests/test_rsx_0219_resize_overlay_sync.c b/tests/test_rsx_0219_resize_overlay_sync.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_0219_resize_overlay_sync.c
+@@ -0,0 +1,529 @@
++/* Patch 0219 D3D12 WARP + Debug Layer regression suite:
++ *   1. Issue #106: ld_backbuffer_follow() + LD_REC_OVERLAY_ASYNC=1 creates RTVs
++ *      directly on g.dev before same-frame ld_overlay_draw(), and NULL bb guard
++ *      returns cleanly if ResizeBuffers/GetBuffer fails.
++ *   2. Issue #96: ld_mask_pso198() partial-channel masked clears on HDR FP16
++ *      (0x0Bu / DXGI_FORMAT_R16G16B16A16_FLOAT) and X8R8G8B8 (0x05u / UNORM8)
++ *      preserve unmasked RGB channels on alpha-only clears.
++ *   3. Issue #96/#108: CELL_GCM_SURFACE_TARGET_1 (target B alone, rt_count==1)
++ *      reads M_COLOR_MASK_MRT bits [4:7] for RenderTargetWriteMask and writes_colour.
++ *   4. Issue #108: LD_FLAG_DUMP_LIMIT env override (default 512, cap 2048).
++ */
++#include "rsx_0151_warp.h"
++
++static volatile LONG s_stop_rec219;
++static DWORD WINAPI consume219(void* arg)
++{
++    (void)arg;
++    u64 r = 0;
++    for (;;) {
++        const u64 end = __atomic_load_n(&g_ldr_wpos, __ATOMIC_ACQUIRE);
++        if (r == end) {
++            if (InterlockedCompareExchange(&s_stop_rec219, 0, 0)) return 0;
++            SwitchToThread();
++            continue;
++        }
++        while (r != end) {
++            const ldr_hdr* h = (const ldr_hdr*)(g_ldr_ring + (r % LDR_RING_BYTES));
++            if (h->op) ldr_exec_call(h->op, h + 1);
++            r += h->size;
++        }
++        __atomic_store_n(&g_ldr_rpos, r, __ATOMIC_RELEASE);
++    }
++}
++
++/* ---- Mock IDXGISwapChain3 for ResizeBuffers / GetBuffer testing ----------- */
++static ID3D12Resource* s_swap_bb[LD_SWAP_BUFFERS];
++static u32 s_swap_w = 16, s_swap_h = 16, s_swap_bbi = 0;
++static int s_swap_fail_getbuf = 0;
++static unsigned s_swap_resizes = 0, s_swap_presents = 0;
++
++static ID3D12Resource* make_rt219(u32 w, u32 h, DXGI_FORMAT fmt, D3D12_RESOURCE_STATES state,
++                                  const float* opt_clear)
++{
++    D3D12_RESOURCE_DESC d = {0};
++    d.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    d.Width = w;
++    d.Height = h;
++    d.DepthOrArraySize = 1;
++    d.MipLevels = 1;
++    d.Format = fmt;
++    d.SampleDesc.Count = 1;
++    d.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    D3D12_HEAP_PROPERTIES hp = {0};
++    hp.Type = D3D12_HEAP_TYPE_DEFAULT;
++    D3D12_CLEAR_VALUE opt = {0};
++    opt.Format = fmt;
++    if (opt_clear) memcpy(opt.Color, opt_clear, sizeof opt.Color);
++    ID3D12Resource* r = NULL;
++    OK151(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &d,
++          state, opt_clear ? &opt : NULL, &IID_ID3D12Resource, (void**)&r));
++    return r;
++}
++
++static UINT STDMETHODCALLTYPE mock_sc_get_bbi(IDXGISwapChain3* sc)
++{
++    (void)sc;
++    return s_swap_bbi;
++}
++
++static HRESULT STDMETHODCALLTYPE mock_sc_present(IDXGISwapChain3* sc, UINT sync, UINT flags)
++{
++    (void)sc; (void)sync; (void)flags;
++    ++s_swap_presents;
++    s_swap_bbi = (s_swap_bbi + 1u) % LD_SWAP_BUFFERS;
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE mock_sc_get_buffer(IDXGISwapChain3* sc, UINT idx, REFIID riid, void** pp)
++{
++    (void)sc; (void)riid;
++    if (pp) *pp = NULL;
++    if (s_swap_fail_getbuf || idx >= LD_SWAP_BUFFERS || !s_swap_bb[idx])
++        return E_FAIL;
++    s_swap_bb[idx]->lpVtbl->AddRef(s_swap_bb[idx]);
++    *pp = s_swap_bb[idx];
++    return S_OK;
++}
++
++static HRESULT STDMETHODCALLTYPE mock_sc_resize(IDXGISwapChain3* sc, UINT count, UINT w, UINT h,
++                                                DXGI_FORMAT fmt, UINT flags)
++{
++    (void)sc; (void)count; (void)fmt; (void)flags;
++    ++s_swap_resizes;
++    for (u32 i = 0; i < LD_SWAP_BUFFERS; ++i) {
++        if (s_swap_bb[i]) { DROP151(s_swap_bb[i]); }
++    }
++    if (s_swap_fail_getbuf) return E_OUTOFMEMORY;
++    s_swap_w = w;
++    s_swap_h = h;
++    const float bb_clr[4] = { 0.f, 0.f, 0.f, 1.f };
++    for (u32 i = 0; i < LD_SWAP_BUFFERS; ++i)
++        s_swap_bb[i] = make_rt219(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_PRESENT, bb_clr);
++    return S_OK;
++}
++
++/* ---- Overlay callback for Issue #106 -------------------------------------- */
++static ID3D12RootSignature* s_ov_root;
++static ID3D12PipelineState* s_ov_quad;
++static unsigned s_ov_calls, s_ov_secondary;
++static u32 s_ov_last_w, s_ov_last_h;
++
++static int overlay_on219(void) { return 1; }
++static void overlay_draw219(void* dev, void* queue, void* list, void* bb, size_t handle,
++                            unsigned w, unsigned h)
++{
++    (void)dev; (void)queue; (void)bb;
++    ID3D12GraphicsCommandList* cl = (ID3D12GraphicsCommandList*)list;
++    ++s_ov_calls;
++    if (cl != g.list) ++s_ov_secondary;
++    s_ov_last_w = w;
++    s_ov_last_h = h;
++    const D3D12_CPU_DESCRIPTOR_HANDLE dst = { handle };
++    const D3D12_VIEWPORT vp = { 0.f, 0.f, (float)w, (float)h, 0.f, 1.f };
++    const D3D12_RECT sc = { (LONG)(w / 4u), (LONG)(h / 4u), (LONG)(3u * w / 4u), (LONG)(3u * h / 4u) };
++    cl->lpVtbl->OMSetRenderTargets(cl, 1, &dst, FALSE, NULL);
++    cl->lpVtbl->RSSetViewports(cl, 1, &vp);
++    cl->lpVtbl->RSSetScissorRects(cl, 1, &sc);
++    cl->lpVtbl->SetGraphicsRootSignature(cl, s_ov_root);
++    cl->lpVtbl->SetPipelineState(cl, s_ov_quad);
++    cl->lpVtbl->IASetPrimitiveTopology(cl, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    cl->lpVtbl->DrawInstanced(cl, 3, 1, 0, 0);
++}
++
++static u16 float_to_half219(float f)
++{
++    u32 x;
++    memcpy(&x, &f, 4);
++    const u32 sign = (x >> 16) & 0x8000u;
++    const int exp = (int)((x >> 23) & 0xFFu) - 127 + 15;
++    const u32 man = (x >> 13) & 0x3FFu;
++    if (exp <= 0) return (u16)sign;
++    if (exp >= 31) return (u16)(sign | 0x7C00u);
++    return (u16)(sign | ((u32)exp << 10) | man);
++}
++
++static void readback_tex219(ID3D12Resource* tex, DXGI_FORMAT fmt, u32 w, u32 h,
++                            u32 bpp, D3D12_RESOURCE_STATES state, void* out_bytes)
++{
++    const u32 pitch = (w * bpp + 255u) & ~255u;
++    ID3D12Resource* rb = res151(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST,
++                                pitch * h, 0, 1, 0);
++    D3D12_TEXTURE_COPY_LOCATION from = {0}, to = {0};
++    from.pResource = tex;
++    from.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    to.pResource = rb;
++    to.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    to.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){ fmt, w, h, 1, pitch };
++    barrier151(tex, state, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    g.list->lpVtbl->CopyTextureRegion(g.list, &to, 0, 0, 0, &from, NULL);
++    barrier151(tex, D3D12_RESOURCE_STATE_COPY_SOURCE, state);
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    u8* mapped = NULL;
++    OK151(rb->lpVtbl->Map(rb, 0, NULL, (void**)&mapped));
++    for (u32 y = 0; y < h; ++y)
++        memcpy((u8*)out_bytes + (size_t)y * w * bpp, mapped + (size_t)y * pitch, (size_t)w * bpp);
++    rb->lpVtbl->Unmap(rb, 0, NULL);
++    DROP151(rb);
++}
++
++static void test_issue106_resize_and_null_guard(ID3D12RootSignature* root)
++{
++    const char* vs = "float4 main(uint i:SV_VertexID):SV_Position{"
++                     "return float4(i==1?3:-1,i==2?3:-1,0,1);}";
++    ID3DBlob* vsb = shader151(vs, "vs_5_0");
++    ID3DBlob* psb = shader151("float4 main():SV_Target{return float4(1,0,0,1);}", "ps_5_0");
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
++    pd.pRootSignature = root;
++    pd.VS = (D3D12_SHADER_BYTECODE){ vsb->lpVtbl->GetBufferPointer(vsb), vsb->lpVtbl->GetBufferSize(vsb) };
++    pd.PS = (D3D12_SHADER_BYTECODE){ psb->lpVtbl->GetBufferPointer(psb), psb->lpVtbl->GetBufferSize(psb) };
++    pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++    pd.RasterizerState.DepthClipEnable = TRUE;
++    pd.BlendState.RenderTarget[0].RenderTargetWriteMask = 15;
++    pd.SampleMask = UINT_MAX;
++    pd.SampleDesc.Count = 1;
++    pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    pd.NumRenderTargets = 1;
++    pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++    OK151(g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &pd, &IID_ID3D12PipelineState, (void**)&s_ov_quad));
++    DROP151(vsb);
++    DROP151(psb);
++    s_ov_root = root;
++
++    HWND hwnd = CreateWindowExA(0, "STATIC", "test219", WS_POPUP, 0, 0, 16, 16,
++                                NULL, NULL, NULL, NULL);
++    CHECK151(hwnd != NULL);
++    s_ld_hwnd = hwnd;
++
++    static IDXGISwapChain3Vtbl vt = {
++        .GetCurrentBackBufferIndex = mock_sc_get_bbi,
++        .Present = mock_sc_present,
++        .GetBuffer = mock_sc_get_buffer,
++        .ResizeBuffers = mock_sc_resize
++    };
++    static IDXGISwapChain3 swap = { &vt };
++    g.swap = &swap;
++
++    const float bb_clr[4] = { 0.f, 0.f, 0.f, 1.f };
++    for (u32 i = 0; i < LD_SWAP_BUFFERS; ++i) {
++        s_swap_bb[i] = make_rt219(16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_PRESENT, bb_clr);
++        g.backbuf[i] = s_swap_bb[i];
++        g.backbuf[i]->lpVtbl->AddRef(g.backbuf[i]);
++        g.dev->lpVtbl->CreateRenderTargetView(g.dev, g.backbuf[i], NULL, rtv_handle(i));
++    }
++    g.width = 16; g.height = 16;
++    g_bb_w = 16; g_bb_h = 16;
++
++    /* Create surface 0 (16x16 UNORM8) painted green as the presented scanout. */
++    const float green[4] = { 0.f, 1.f, 0.f, 1.f };
++    g.n_surfaces = 1;
++    g.surfaces[0] = (surface_t){
++        .tex = make_rt219(16, 16, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET, green),
++        .gw = 16, .gh = 16, .w = 16, .h = 16, .pitch = 64, .guest_bpp = 4,
++        .offset = 0x00100000u, .location = RSX_LOCATION_LOCAL,
++        .fmt = DXGI_FORMAT_R8G8B8A8_UNORM,
++        .last_draw_generation = 1
++    };
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev, g.surfaces[0].tex, NULL, rtv_handle(LD_SWAP_BUFFERS));
++    srv_write(SRV_WHITE, g.surfaces[0].tex);
++    srv_write(SRV_SURFACE_BASE + 0, g.surfaces[0].tex);
++    g.list->lpVtbl->ClearRenderTargetView(g.list, rtv_handle(LD_SWAP_BUFFERS), green, 0, NULL);
++    g.display_buffers[0] = (display_buffer_t){
++        .valid = 1, .width = 16, .height = 16, .pitch = 64,
++        .offset = 0x00100000u, .location = RSX_LOCATION_LOCAL
++    };
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_AOFFSET >> 2] = 0x00100000u;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = CELL_GCM_SURFACE_TARGET_0;
++
++    rsx_live_draw_overlay_on = overlay_on219;
++    rsx_live_draw_overlay_draw = overlay_draw219;
++
++    /* Start recording thread (LD_REC_OVERLAY_ASYNC=1 default). */
++    g_ldr_ring = malloc(LDR_RING_BYTES);
++    CHECK151(g_ldr_ring != NULL);
++    HANDLE rec = CreateThread(NULL, 0, consume219, NULL, 0, NULL);
++    CHECK151(rec != NULL);
++    g_ld_rec_on = 1;
++    g_ldr_bbi = 0;
++    g_ld_frames = 100u; /* past initial 60-frame movie-end cooldown so ld_rec_update keeps g_ld_rec_on=1 */
++
++    /* Resize window from 16x16 -> 64x64 (within 64..16384 bounds of ld_backbuffer_follow!). */
++    CHECK151(SetWindowPos(hwnd, NULL, 0, 0, 64, 64, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
++    const u32 present_bbi = ld_bbi();
++    rsx_live_draw_present(0);
++    ld_rec_sync();
++    CHECK151(g.ready && !g_ldr_failures);
++    CHECK151(s_swap_resizes == 1u && g_bb_w == 64u && g_bb_h == 64u);
++    CHECK151(s_ov_calls == 1u && s_ov_secondary == 1u && s_ov_last_w == 64u && s_ov_last_h == 64u);
++
++    /* Verify new 64x64 backbuffer received both stretched green frame and centered red overlay! */
++    u32 pixels[64 * 64];
++    readback_tex219(g.backbuf[present_bbi], DXGI_FORMAT_R8G8B8A8_UNORM, 64, 64, 4,
++                    D3D12_RESOURCE_STATE_PRESENT, pixels);
++    CHECK151(pixels[0] == 0xFF00FF00u);
++    CHECK151(pixels[32 * 64 + 32] == 0xFF0000FFu);
++
++    /* Now force ResizeBuffers/GetBuffer failure -> NULL g.backbuf[bbi] must return cleanly! */
++    s_swap_fail_getbuf = 1;
++    CHECK151(SetWindowPos(hwnd, NULL, 0, 0, 80, 80, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE));
++    rsx_live_draw_present(0);
++    ld_rec_sync();
++    CHECK151(g.backbuf[ld_bbi()] == NULL);
++    CHECK151(s_ov_calls == 1u); /* overlay not invoked on NULL backbuffer */
++    s_swap_fail_getbuf = 0;
++
++    /* Shut down recording thread cleanly. */
++    InterlockedExchange(&s_stop_rec219, 1);
++    CHECK151(WaitForSingleObject(rec, 10000) == WAIT_OBJECT_0);
++    CloseHandle(rec);
++    g_ld_rec_on = 0;
++    g_ld_frames = 0u;
++    free(g_ldr_ring);
++    g_ldr_ring = NULL;
++    rsx_live_draw_overlay_on = NULL;
++    rsx_live_draw_overlay_draw = NULL;
++    ld_overlay_release();
++
++    for (u32 i = 0; i < LD_SWAP_BUFFERS; ++i) {
++        if (g.backbuf[i]) DROP151(g.backbuf[i]);
++        if (s_swap_bb[i]) DROP151(s_swap_bb[i]);
++    }
++    DROP151(g.surfaces[0].tex);
++    g.n_surfaces = 0;
++    memset(&g.display_buffers, 0, sizeof g.display_buffers);
++    g.swap = NULL;
++    s_ld_hwnd = NULL;
++    DestroyWindow(hwnd);
++    DROP151(s_ov_quad);
++    printf("ISSUE106 resize=PASS sync_rtv=PASS async_overlay=PASS null_bb_guard=PASS\n");
++}
++
++static void test_issue96_masked_clear_and_target_b(ID3D12RootSignature* root)
++{
++    /* 1. HDR FP16 (0x0Bu) alpha-only clear must preserve RGB! */
++    const u32 w = 4, h = 4;
++    const float hdr_init[4] = { 1.0f, 0.5f, 0.25f, 1.0f };
++    const float xrgb_init[4] = { 200.f / 255.f, 150.f / 255.f, 100.f / 255.f, 1.0f };
++    ID3D12Resource* hdr = make_rt219(w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_RENDER_TARGET, hdr_init);
++    ID3D12Resource* xrgb = make_rt219(w, h, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_RENDER_TARGET, xrgb_init);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev, hdr, NULL, rtv_handle(LD_SWAP_BUFFERS));
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev, xrgb, NULL, rtv_handle(LD_SWAP_BUFFERS + 1));
++
++    g.n_surfaces = 2;
++    g.surfaces[0] = (surface_t){
++        .tex = hdr, .gw = w, .gh = h, .w = w, .h = h, .pitch = w * 8, .guest_bpp = 8,
++        .offset = 0x00400000u, .location = RSX_LOCATION_LOCAL,
++        .fmt = DXGI_FORMAT_R16G16B16A16_FLOAT
++    };
++    g.surfaces[1] = (surface_t){
++        .tex = xrgb, .gw = w, .gh = h, .w = w, .h = h, .pitch = w * 4, .guest_bpp = 4,
++        .offset = 0x00500000u, .location = RSX_LOCATION_LOCAL,
++        .fmt = DXGI_FORMAT_R8G8B8A8_UNORM
++    };
++
++    g.list->lpVtbl->ClearRenderTargetView(g.list, rtv_handle(LD_SWAP_BUFFERS), hdr_init, 0, NULL);
++    g.list->lpVtbl->ClearRenderTargetView(g.list, rtv_handle(LD_SWAP_BUFFERS + 1), xrgb_init, 0, NULL);
++
++    g.rsx.regs[NV4097_SET_CONTEXT_DMA_COLOR_A >> 2] = CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
++    g.rsx.regs[NV4097_SET_SURFACE_FORMAT >> 2] = RSX_SURFACE_FMT_F_W16Z16Y16X16; /* 0x0B */
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_HORIZONTAL >> 2] = w << 16;
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_VERTICAL >> 2] = h << 16;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = CELL_GCM_SURFACE_TARGET_0;
++    g.rsx.regs[NV4097_SET_SURFACE_PITCH_A >> 2] = w * 8;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_AOFFSET >> 2] = 0x00400000u;
++    g.rsx.regs[NV4097_SET_COLOR_CLEAR_VALUE >> 2] = 0x00000000u; /* alpha=0 */
++    g.rsx.seen[M_SCISSOR_HORIZONTAL >> 2] = 0;
++    g.rsx.seen[M_SCISSOR_VERTICAL >> 2] = 0;
++    CHECK151(current_surface() == 0);
++    sink_clear(NULL, &g.rsx, RSX_CLEAR_COLOR_A);
++
++    u16 hdr_px[16 * 4];
++    readback_tex219(hdr, DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, 8,
++                    D3D12_RESOURCE_STATE_RENDER_TARGET, hdr_px);
++    const u16 exp_r = float_to_half219(1.0f), exp_g = float_to_half219(0.5f), exp_b = float_to_half219(0.25f);
++    for (u32 i = 0; i < 16; ++i) {
++        CHECK151(hdr_px[4 * i + 0] == exp_r);
++        CHECK151(hdr_px[4 * i + 1] == exp_g);
++        CHECK151(hdr_px[4 * i + 2] == exp_b);
++        CHECK151(hdr_px[4 * i + 3] == 0u);
++    }
++
++    /* 2. X8R8G8B8 (0x05u) alpha-only clear also uses masked PSO and preserves RGB! */
++    g.rsx.regs[NV4097_SET_SURFACE_FORMAT >> 2] = 0x05u;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = CELL_GCM_SURFACE_TARGET_1;
++    g.rsx.regs[NV4097_SET_CONTEXT_DMA_COLOR_B >> 2] = CELL_GCM_CONTEXT_DMA_MEMORY_FRAME_BUFFER;
++    g.rsx.regs[NV4097_SET_SURFACE_PITCH_B >> 2] = w * 4;
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_BOFFSET >> 2] = 0x00500000u;
++    CHECK151(current_surface() == 1);
++    sink_clear(NULL, &g.rsx, RSX_CLEAR_COLOR_A);
++
++    u8 xrgb_px[16 * 4];
++    readback_tex219(xrgb, DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 4,
++                    D3D12_RESOURCE_STATE_RENDER_TARGET, xrgb_px);
++    for (u32 i = 0; i < 16; ++i) {
++        CHECK151(xrgb_px[4 * i + 0] == 200u);
++        CHECK151(xrgb_px[4 * i + 1] == 150u);
++        CHECK151(xrgb_px[4 * i + 2] == 100u);
++        CHECK151(xrgb_px[4 * i + 3] == 0u);
++    }
++    CHECK151(g_ld_mask198.pso[0][8] != NULL && g_ld_mask198.pso[1][8] != NULL);
++
++    /* 3. Target B alone (CELL_GCM_SURFACE_TARGET_1, rt_count==1) reads
++     *    M_COLOR_MASK_MRT bits [4:7] instead of M_COLOR_MASK for A! */
++    rsx_dispatch_method(&g.rsx, NV4097_SET_SURFACE_FORMAT, 0x08u);
++    rsx_dispatch_method(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_1);
++    rsx_dispatch_method(&g.rsx, M_COLOR_MASK, 0u);           /* target A disabled */
++    rsx_dispatch_method(&g.rsx, M_COLOR_MASK_MRT, 0x30u);   /* target B nibble = 0x3 (A+R -> D3D12 mask 0x9) */
++    render_state_t rs;
++    decode_render_state(&rs);
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
++    apply_render_state(&pd, &rs);
++    CHECK151(rs.rt_count == 1u);
++    CHECK151(pd.BlendState.RenderTarget[0].RenderTargetWriteMask == 0x9u);
++
++    /* Also check M_COLOR_MASK=all-on with M_COLOR_MASK_MRT[4:7]=0 -> mask 0! */
++    rsx_dispatch_method(&g.rsx, M_COLOR_MASK, 0x01010101u);
++    rsx_dispatch_method(&g.rsx, M_COLOR_MASK_MRT, 0x00u);
++    decode_render_state(&rs);
++    memset(&pd, 0, sizeof pd);
++    apply_render_state(&pd, &rs);
++    CHECK151(pd.BlendState.RenderTarget[0].RenderTargetWriteMask == 0u);
++
++    /* Verify writes_colour parity in draw path on TARGET_1 via WARP draw */
++    const char* vs = "float4 main(uint i:SV_VertexID):SV_Position{return float4(i==1?3:-1,i==2?3:-1,0,1);}";
++    ID3DBlob* vsb = shader151(vs, "vs_5_0");
++    ID3DBlob* psb = shader151("float4 main():SV_Target{return float4(0.2,0.4,0.6,0.8);}", "ps_5_0");
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC draw_pd = {0};
++    draw_pd.pRootSignature = root;
++    draw_pd.VS = (D3D12_SHADER_BYTECODE){ vsb->lpVtbl->GetBufferPointer(vsb), vsb->lpVtbl->GetBufferSize(vsb) };
++    draw_pd.PS = (D3D12_SHADER_BYTECODE){ psb->lpVtbl->GetBufferPointer(psb), psb->lpVtbl->GetBufferSize(psb) };
++    draw_pd.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    draw_pd.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++    draw_pd.RasterizerState.DepthClipEnable = TRUE;
++    rsx_dispatch_method(&g.rsx, M_COLOR_MASK, 0u);
++    rsx_dispatch_method(&g.rsx, M_COLOR_MASK_MRT, 0x30u); /* A+R on target B */
++    decode_render_state(&rs);
++    apply_render_state(&draw_pd, &rs);
++    draw_pd.SampleMask = UINT_MAX;
++    draw_pd.SampleDesc.Count = 1;
++    draw_pd.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    draw_pd.NumRenderTargets = 1;
++    draw_pd.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
++    ID3D12PipelineState* pso_b = NULL;
++    OK151(g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &draw_pd, &IID_ID3D12PipelineState, (void**)&pso_b));
++    DROP151(vsb);
++    DROP151(psb);
++
++    const D3D12_CPU_DESCRIPTOR_HANDLE rtv_b = rtv_handle(LD_SWAP_BUFFERS + 1);
++    const D3D12_VIEWPORT vp = { 0.f, 0.f, (float)w, (float)h, 0.f, 1.f };
++    const D3D12_RECT sc = { 0, 0, (LONG)w, (LONG)h };
++    LDL_OMSetRenderTargets(1, &rtv_b, FALSE, NULL);
++    LDL_RSSetViewports(1, &vp);
++    LDL_RSSetScissorRects(1, &sc);
++    LDL_SetGraphicsRootSignature(root);
++    LDL_SetPipelineState(pso_b);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_DrawInstanced(3, 1, 0, 0);
++    /* Verify the same writes_colour logic used in rsx_live_draw.c:27948-27955 */
++    {
++        rsx_dsp_surface sf;
++        rsx_dsp_get_surface(&g.rsx, &sf);
++        const u32 n_mrt = ld_rt_count(sf.color_target);
++        const u32 cm = rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
++        const u32 cm_mrt = (n_mrt > 1u || sf.color_target == CELL_GCM_SURFACE_TARGET_1)
++            ? rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT) : 0u;
++        const u32 pout = sf.color_target == CELL_GCM_SURFACE_TARGET_1 ? 1u : 0u;
++        CHECK151(rsx_color_output_mask(cm, cm_mrt, pout) == 0x9u);
++    }
++    readback_tex219(xrgb, DXGI_FORMAT_R8G8B8A8_UNORM, w, h, 4,
++                    D3D12_RESOURCE_STATE_RENDER_TARGET, xrgb_px);
++    for (u32 i = 0; i < 16; ++i) {
++        CHECK151(xrgb_px[4 * i + 0] == 51u);  /* R overwritten (0.2*255) */
++        CHECK151(xrgb_px[4 * i + 1] == 150u); /* G preserved */
++        CHECK151(xrgb_px[4 * i + 2] == 100u); /* B preserved */
++        CHECK151(xrgb_px[4 * i + 3] == 204u); /* A overwritten (0.8*255) */
++    }
++
++    DROP151(pso_b);
++    DROP151(hdr);
++    DROP151(xrgb);
++    g.n_surfaces = 0;
++    ld_mask_release198();
++    printf("ISSUE96 hdr_fp16_mask=PASS x8rgb8_mask=PASS target_b_mrt_mask=PASS\n");
++}
++
++static void test_issue108_flag_dump_limit(void)
++{
++    CHECK151(_putenv_s("LD_FLAG_DUMP_LIMIT", "") == 0);
++    CHECK151(ld_flag_dump_limit() == 512u);
++    CHECK151(_putenv_s("LD_FLAG_DUMP_LIMIT", "1024") == 0);
++    CHECK151(ld_flag_dump_limit() == 1024u);
++    CHECK151(_putenv_s("LD_FLAG_DUMP_LIMIT", "9999") == 0);
++    CHECK151(ld_flag_dump_limit() == 2048u);
++    CHECK151(_putenv_s("LD_FLAG_DUMP_LIMIT", "0") == 0);
++    CHECK151(ld_flag_dump_limit() == 512u);
++
++    char tmpdir[MAX_PATH];
++    snprintf(tmpdir, sizeof tmpdir, "flag_0219_%lu", (unsigned long)GetCurrentProcessId());
++    CHECK151(CreateDirectoryA(tmpdir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
++    CHECK151(_putenv_s("LD_FLAG_DUMP", tmpdir) == 0);
++    CHECK151(_putenv_s("LD_FLAG_DUMP_HOTKEY", "1") == 0);
++    CHECK151(_putenv_s("LD_FLAG_DUMP_LIMIT", "700") == 0);
++    ld_flag_end(1u);
++    CHECK151(g_flag_capture != NULL && g_flag_capture->limit == 700u);
++    g_flag_capture->armed = 1u;
++    const u32 slots[16] = {0};
++    for (u32 i = 0; i < 600u; ++i)
++        ld_flag_record(5u, 3u, 8u, 0u, slots, 0u);
++    CHECK151(g_flag_capture->n == 600u);
++    ld_flag_end(2u);
++    char fpath[MAX_PATH + 32];
++    snprintf(fpath, sizeof fpath, "%s\\flag_frame_2.txt", tmpdir);
++    FILE* f = fopen(fpath, "rb");
++    CHECK151(f != NULL);
++    if (f) fclose(f);
++    DeleteFileA(fpath);
++    RemoveDirectoryA(tmpdir);
++    free(g_flag_capture);
++    g_flag_capture = NULL;
++    CHECK151(_putenv_s("LD_FLAG_DUMP", "") == 0);
++    CHECK151(_putenv_s("LD_FLAG_DUMP_HOTKEY", "") == 0);
++    CHECK151(_putenv_s("LD_FLAG_DUMP_LIMIT", "") == 0);
++    printf("ISSUE108 flag_limit_default=512 flag_limit_cap=2048 recorded_600=PASS\n");
++}
++
++int main(void)
++{
++    (void)pipeline151; (void)pixels151;
++    CHECK151(_putenv_s("LD_BACKBUFFER_FOLLOW", "1") == 0);
++    CHECK151(_putenv_s("LD_REC_OVERLAY_ASYNC", "1") == 0);
++    CHECK151(_putenv_s("LD_PRESENT_STRETCH", "1") == 0);
++    init151(4, 4);
++    rsx_dispatch_init(&g.rsx, NULL);
++
++    g.rtv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, LD_SWAP_BUFFERS + 4, 0);
++    g.rtv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++    g.srv_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_CPU_HEAP_SLOTS, 0);
++    g.srv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_RING_TABLES * SRV_TABLE_SIZE, 1);
++    g.smp_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SMP_RING_DESCRIPTORS, 1);
++    g.srv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++
++    ID3D12RootSignature* root = root151(NULL, 0);
++
++    test_issue106_resize_and_null_guard(root);
++    test_issue96_masked_clear_and_target_b(root);
++    test_issue108_flag_dump_limit();
++
++    for (u32 k = 0; k < 4; ++k)
++        if (g_sblit_pso[k].pso) DROP151(g_sblit_pso[k].pso);
++    if (g_sblit_rs) DROP151(g_sblit_rs);
++    DROP151(root);
++    DROP151(g.rtv_heap);
++    DROP151(g.srv_cpu_heap);
++    DROP151(g.srv_heap);
++    DROP151(g.smp_heap);
++    finish151();
++    return 0;
++}

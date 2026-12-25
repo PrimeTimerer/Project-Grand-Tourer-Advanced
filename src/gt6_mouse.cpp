@@ -44,6 +44,7 @@
 #include <atomic>
 
 extern "C" uint8_t* vm_base;
+extern "C" int rsx_live_draw_present_aspect_milli;
 
 namespace {
 
@@ -121,15 +122,32 @@ bool mouse_pad_arbitration_on() {
     return enabled;
 }
 
+constexpr uint32_t kGuestUiHeightAddr = 0x0166D380u;
+constexpr uint32_t kGuestUiWidthAddr  = 0x0166D384u;
+
+void read_ui_canvas(float& ui_w, float& ui_h) {
+    ui_w = 1920.f;
+    ui_h = 1080.f;
+    if (probe_rw(kGuestUiHeightAddr, 8u)) {
+        const float gh = bef(vm_base + kGuestUiHeightAddr);
+        const float gw = bef(vm_base + kGuestUiWidthAddr);
+        if (isfinite(gw) && isfinite(gh) &&
+            gw >= 640.f && gw <= 3840.f && gh >= 360.f && gh <= 2160.f) {
+            ui_w = gw;
+            ui_h = gh;
+        }
+    }
+}
+
 struct Rect { float x0, y0, x1, y1; };
 
 Rect read_rect(const uint8_t* p) {
     return { bef(p + kOffRectX0), bef(p + kOffRectY0), bef(p + kOffRectX1), bef(p + kOffRectY1) };
 }
-bool rect_valid(const Rect& r) {
+bool rect_valid(const Rect& r, float ui_w = 3840.f, float ui_h = 2160.f) {
     return isfinite(r.x0) && isfinite(r.y0) && isfinite(r.x1) && isfinite(r.y1) &&
            r.x1 > r.x0 + 2.f && r.y1 > r.y0 + 2.f &&
-           r.x0 >= -200.f && r.x1 <= 2120.f && r.y0 >= -200.f && r.y1 <= 1280.f;
+           r.x0 >= -200.f && r.x1 <= ui_w + 200.f && r.y0 >= -200.f && r.y1 <= ui_h + 200.f;
 }
 bool rect_same(const Rect& a, const Rect& b) {
     return fabsf(a.x0 - b.x0) < 1.f && fabsf(a.y0 - b.y0) < 1.f &&
@@ -325,10 +343,14 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
     const int W = cr.right - cr.left, H = cr.bottom - cr.top;
     if (W <= 0 || H <= 0) return;
 
-    const bool inside = cp.x >= 0 && cp.y >= 0 && cp.x < W && cp.y < H;
-    const float scale = 1080.f / (float)H;
-    const float ux = 960.f + ((float)cp.x - W * 0.5f) * scale;
-    const float uy = (float)cp.y * scale;
+    float ui_w = 1920.f, ui_h = 1080.f;
+    read_ui_canvas(ui_w, ui_h);
+    const gt6_mouse_focus::ClientToUiResult mapped = gt6_mouse_focus::gt6_mouse_map_client_to_ui(
+        static_cast<float>(cp.x), static_cast<float>(cp.y),
+        W, H, ui_w, ui_h, rsx_live_draw_present_aspect_milli);
+    const bool inside = cp.x >= 0 && cp.y >= 0 && cp.x < W && cp.y < H && mapped.inside_picture;
+    const float ux = mapped.ux;
+    const float uy = mapped.uy;
     const bool swap = GetSystemMetrics(SM_SWAPBUTTON) != 0;
     const bool lb = inside && ((GetAsyncKeyState(swap ? VK_RBUTTON : VK_LBUTTON) & 0x8000) != 0);
     const bool rb = inside && ((GetAsyncKeyState(swap ? VK_LBUTTON : VK_RBUTTON) & 0x8000) != 0);
@@ -356,8 +378,17 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         if (moved) {
             s_p.last_move = now;
             s_p.taps = 0;
-            if (s_p.blocked && fabsf(ux - s_p.settle_x) + fabsf(uy - s_p.settle_y) > 24.f)
-                s_p.blocked = 0;
+            if (s_p.blocked && !s_p.tap) {
+                const Rect cur = read_rect(p);
+                if (rect_valid(cur, ui_w, ui_h) && want_dir(cur, ux, uy, 0.f) == 0) {
+                    s_p.blocked = 0;
+                } else {
+                    if ((s_p.blocked & 0x3u) && fabsf(ux - s_p.settle_x) > 24.f)
+                        s_p.blocked &= ~0x3u;
+                    if ((s_p.blocked & 0xCu) && fabsf(uy - s_p.settle_y) > 24.f)
+                        s_p.blocked &= ~0xCu;
+                }
+            }
         }
     }
     cursor_hidden(game, s_p.mouse);
@@ -398,7 +429,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
              * settle window, click buttons and explicit step-back intact. */
             static const bool stop_at_focus = env_int("GT6_MOUSE_FOCUS_0198", 1) != 0;
             if (stop_at_focus && !s_p.returning && (s_p.tap & (kLeft | kRight | kUp | kDown)) &&
-                rect_valid(r) && !rect_same(r, s_p.tap_from) && want_dir(r, ux, uy, 0.f) == 0 &&
+                rect_valid(r, ui_w, ui_h) && !rect_same(r, s_p.tap_from) && want_dir(r, ux, uy, 0.f) == 0 &&
                 g_inject.load(std::memory_order_acquire) == s_p.tap) {
                 set_inject_bits(0u);
                 if (dbg) fprintf(stderr, "[gt6-mouse] %llu arrived dir %d -> release\n", now, s_p.last_dir);
@@ -419,13 +450,14 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         // A transient empty widget has no direction or distance. An invalid
         // box must not turn a completed tap into an opposite pad injection.
         static const bool valid_settle = env_int("GT6_MOUSE_SETTLE_0198", 1) != 0;
-        if (valid_settle && !rect_valid(r2)) {
+        if (valid_settle && !rect_valid(r2, ui_w, ui_h)) {
             s_p.returning = false;
             s_p.blocked = 0;
             return;
         }
+        const unsigned axis_bits = abs(s_p.last_dir) == 1 ? 0x3u : 0xCu;
         if (rect_same(r2, s_p.tap_from)) {
-            s_p.blocked |= s_p.returning ? 0xFu : dir_bit(s_p.last_dir);
+            s_p.blocked |= s_p.returning ? axis_bits : dir_bit(s_p.last_dir);
             s_p.returning = false;
             s_p.settle_x = ux;
             s_p.settle_y = uy;
@@ -434,13 +466,13 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         }
         if (s_p.returning) {
             s_p.returning = false;
-            s_p.blocked = 0xFu;
+            s_p.blocked |= axis_bits;
             s_p.settle_x = ux;
             s_p.settle_y = uy;
             return;
         }
         if (want_dir_axis(r2, ux, uy, 0.f, abs(s_p.last_dir)) == -s_p.last_dir) {
-            s_p.blocked = 0xFu;
+            s_p.blocked |= axis_bits;
             s_p.settle_x = ux;
             s_p.settle_y = uy;
             if (rect_dist(s_p.tap_from, ux, uy) < rect_dist(r2, ux, uy)) {
@@ -456,7 +488,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         return;
     }
 
-    if (!rect_valid(r)) {
+    if (!rect_valid(r, ui_w, ui_h)) {
         if (s_p.click_until) {
             s_p.click_until = 0;
             s_p.tap = kCross;

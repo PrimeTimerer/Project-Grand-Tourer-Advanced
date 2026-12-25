@@ -1139,14 +1139,14 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         };
         B("PadCurves", s.padCurves);
         D("PadBrakeDeadzone", s.brakeDeadzone);       s.brakeDeadzone = clampFin(s.brakeDeadzone, 0.0, 25.0, 1.1);
-        D("PadBrakeGamma", s.brakeGamma);             s.brakeGamma = clampFin(s.brakeGamma, 0.4, 3.5, 1.70);
+        D("PadBrakeGamma", s.brakeGamma);             s.brakeGamma = clampFin(s.brakeGamma, 0.20, 3.5, 1.70);
         D("PadBrakeMax", s.brakeMax);                 s.brakeMax = clampFin(s.brakeMax, 75.0, 100.0, 100.0);
         D("PadBrakeCeiling", s.brakeCeiling);         s.brakeCeiling = clampFin(s.brakeCeiling, 40.0, 100.0, 90.0);
         D("PadThrottleDeadzone", s.throttleDeadzone); s.throttleDeadzone = clampFin(s.throttleDeadzone, 0.0, 25.0, 2.0);
-        D("PadThrottleGamma", s.throttleGamma);       s.throttleGamma = clampFin(s.throttleGamma, 0.4, 3.5, 1.60);
+        D("PadThrottleGamma", s.throttleGamma);       s.throttleGamma = clampFin(s.throttleGamma, 0.20, 3.5, 1.60);
         D("PadThrottleMax", s.throttleMax);           s.throttleMax = clampFin(s.throttleMax, 75.0, 100.0, 100.0);
         D("PadSteerDeadzone", s.steerDeadzone);       s.steerDeadzone = clampFin(s.steerDeadzone, 0.0, 25.0, 4.0);
-        D("PadSteerGamma", s.steerGamma);             s.steerGamma = clampFin(s.steerGamma, 0.5, 3.0, 1.55);
+        D("PadSteerGamma", s.steerGamma);             s.steerGamma = clampFin(s.steerGamma, 0.20, 3.0, 1.55);
         D("PadSteerDampMs", s.steerDampMs);           s.steerDampMs = clampFin(s.steerDampMs, 0.0, 120.0, 24.0);
         B("PhysEnabled", s.physEnabled);
         D("PhysSpring", s.physSpring);                s.physSpring = clampFin(s.physSpring, 35.0, 150.0, 81.0);
@@ -2296,14 +2296,14 @@ void applyPadInput(const Settings& s)
         return (float)std::clamp(std::isfinite(v) ? v : def, lo, hi);
     };
     cellPad_input_config.brake_deadzone    = clampFin(s.brakeDeadzone, 0.0, 25.0, 1.1) / 100.0f;
-    cellPad_input_config.brake_gamma       = clampFin(s.brakeGamma, 0.4, 3.5, 1.70);
+    cellPad_input_config.brake_gamma       = clampFin(s.brakeGamma, 0.20, 3.5, 1.70);
     cellPad_input_config.brake_max         = clampFin(s.brakeMax, 75.0, 100.0, 100.0) / 100.0f;
     cellPad_input_config.brake_ceiling     = clampFin(s.brakeCeiling, 40.0, 100.0, 90.0) / 100.0f;
     cellPad_input_config.throttle_deadzone = clampFin(s.throttleDeadzone, 0.0, 25.0, 2.0) / 100.0f;
-    cellPad_input_config.throttle_gamma    = clampFin(s.throttleGamma, 0.4, 3.5, 1.60);
+    cellPad_input_config.throttle_gamma    = clampFin(s.throttleGamma, 0.20, 3.5, 1.60);
     cellPad_input_config.throttle_max      = clampFin(s.throttleMax, 75.0, 100.0, 100.0) / 100.0f;
     cellPad_input_config.steer_deadzone    = clampFin(s.steerDeadzone, 0.0, 25.0, 4.0) / 100.0f;
-    cellPad_input_config.steer_gamma       = clampFin(s.steerGamma, 0.5, 3.0, 1.55);
+    cellPad_input_config.steer_gamma       = clampFin(s.steerGamma, 0.20, 3.0, 1.55);
     cellPad_input_config.steer_damp_ms     = clampFin(s.steerDampMs, 0.0, 120.0, 24.0);
     std::atomic_thread_fence(std::memory_order_release);
 #if defined(__clang__) || defined(__GNUC__)

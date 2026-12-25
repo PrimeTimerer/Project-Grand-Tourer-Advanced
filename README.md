@@ -75,8 +75,14 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-25, Patches 0212–0218)
+## Recent Updates (2026-12-23 – 2026-12-25, Patches 0212–0219)
 
+- **Patch `0219` — Window-Resize Crash, UTF-8 BOM Decrypt, Mouse Canvas, DualSense, Simagic & Shader Fixes (`#103`, `#106`, `#94`, `#107`, `#105`, `#30`, `#96`, `#71`):**
+  - **Setup Decrypt on UTF-8 Windows (`#103`):** fixed `.NET 4.8` `StandardInput` prepending a 3-byte UTF-8 BOM (`CP=65001`) onto the 32-hex KLIC line (which caused RPCS3 to reject it with `Hexadecimal only, 32 characters:` / `code 4`) by writing raw BOM-free ASCII bytes directly to the stdin pipe stream and enforcing `ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT`.
+  - **Window Resize Crash (`#106`):** recreated backbuffer RTVs synchronously after `ld_rec_sync()` in `ld_backbuffer_follow()` (plus null-backbuffer guard) and isolated ImGui 1.92 font-atlas uploads onto a dedicated Direct command queue (`g_texQueue`), eliminating the `0xC0000005` `nvwgf2umx.dll` crash on resize/maximize with `LD_REC_THREAD=1` and `LD_REC_OVERLAY_ASYNC=1`.
+  - **PC Mouse Menu Navigation (`#94`):** replaced the hardcoded `1920x1080` coordinate space in `gt6_mouse.cpp` with GT6's live guest UI canvas (`0x0166D384`/`0x0166D380`, e.g., `1440x1080` anamorphic / `1280x720`) mapped through the active letterbox/pillarbox picture rect, fixed horizontal column-gap focus ping-pong, and aligned `pad_report_length` (`0x7A -> 20`, `0x7C -> 24`).
+  - **DualSense / Edge Rumble & Paddles (`#107`), Simagic P1000 Aux Pedals (`#105`), & Pad Gamma (`#71`):** added PS5 VCM rumble scaling (`PAD_PS5_RUMBLE_0219=1`, default ON) to stop constant high-frequency buzzing on throttle, enabled DualSense Edge (`0x054C:0x0DF2`) rear paddles (`PADDLE1..4`) via `PAD_EXTRA_BUTTONS`, added Simagic standalone pedal aux detection and `GT6Wheel.txt` axis-0 steer/throttle collision guard, and lowered the minimum pad gamma clamp to `0.20` (slider `0.25`).
+  - **HDR Masked Clear, Target-B Mask & F11 Capture Limit (`#96`, `#108`):** extended `ld_mask_pso198` masked clears to `R16G16B16A16_FLOAT` (`0x0B`) and `X8R8G8B8` (`0x05`), fixed single-target `B` `M_COLOR_MASK_MRT`, and expanded `LD_FLAG_DUMP_LIMIT` (default `512`).
 - **Launcher Decrypt & Firmware Diagnostics (`#103`, `#104`, Patch `0218`):**
   - Renamed the EMAIN decrypt staging directory from `_setup/key` to `_setup/stage` so redaction never strips the decrypt failure path, switched console key injection to Unicode `KEY_EVENT_RECORD` pre-buffered before process start, and added sanitized `CONOUT$` tail logging on failure.
   - Added an automatic `--headless --installfw` fallback retry and `RPCS3.log` tail reporting when GUI firmware installation exits without opening a window, building on `0217`'s firmware detection improvements.
@@ -237,8 +243,14 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-23 ~ 2026-12-25, 패치 0212~0218)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-25, 패치 0212~0219)
 
+- **패치 `0219` — 창 리사이즈 크래시 · UTF-8 BOM 복호화 · 마우스 좌표 · DualSense · Simagic · 셰이더 수정 (`#103`, `#106`, `#94`, `#107`, `#105`, `#30`, `#96`, `#71`):**
+  - **Windows UTF-8 환경 복호화(`#103`):** `CP=65001` 환경에서 `.NET 4.8` `StandardInput`이 32자리 KLIC 앞에 3바이트 UTF-8 BOM을 붙여 RPCS3가 거부하던(`code 4`) 문제를 원시 ASCII 무-BOM 파이프 전송으로 해결했습니다.
+  - **창 크기 변경 크래시(`#106`):** `ld_backbuffer_follow()`의 백버퍼 RTV를 동기 직접 생성으로 변경하고 ImGui 폰트 아틀라스 업로드를 전용 Direct 커맨드 큐(`g_texQueue`)로 분리해 `LD_REC_THREAD=1` + `LD_REC_OVERLAY_ASYNC=1` 환경의 리사이즈/최대화 시 `nvwgf2umx.dll` `0xC0000005` 크래시를 제거했습니다.
+  - **메뉴 마우스 내비게이션(`#94`):** 하드코딩된 `1920×1080` 대신 GT6 실제 게스트 UI 캔버스(`0x0166D384`/`0x0166D380`, 아나모픽 `1440×1080`·`1280×720`)와 레터박스/필러박스 화면 영역을 동적 매핑하고 열 간격 핑퐁과 패드 보고 길이를 수정했습니다.
+  - **DualSense 진동·후면 패들(`#107`), Simagic P1000 페달(`#105`), 패드 감마(`#71`):** PS5 VCM 소형 모터 상시 진동 완화(`PAD_PS5_RUMBLE_0219=1` 기본 켜짐) 및 DualSense Edge 후면 패들(`PADDLE1..4`) 지원, Simagic 단독 페달 aux 인식 및 `GT6Wheel.txt` 축 0 충돌 방지, 패드 감마 하한 완화(`0.20`, 슬라이더 `0.25`)를 반영했습니다.
+  - **HDR 마스크 클리어 · 타깃 B 마스크 · F11 덤프 확장 (`#96`, `#108`):** `R16G16B16A16_FLOAT`(`0x0B`)·`X8R8G8B8`(`0x05`) 마스크 클리어 지원과 단일 타깃 B `M_COLOR_MASK_MRT`, `LD_FLAG_DUMP_LIMIT`(기본 `512`)을 추가했습니다.
 - **런처 복호화 · 펌웨어 설치 진단 및 폴백 (`#103`, `#104`, 패치 `0218`):**
   - EMAIN 복호화 임시 경로를 `_setup/key`에서 `_setup/stage`로 변경해 민감어 마스킹이 오류 경로를 가리지 않도록 수정하고, 콘솔 키 입력을 유니코드 `KEY_EVENT_RECORD` 선행 버퍼링 방식으로 교체했으며 실패 시 정제된 `CONOUT$` 출력 진단 로그를 남깁니다.
   - GUI 펌웨어 설치가 창 없이 종료될 때 `--headless --installfw` 자동 재시도와 `RPCS3.log` 진단 출력을 추가했습니다(`0217` 펌웨어 감지 개선 포함).

@@ -1191,13 +1191,13 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     target_link_libraries(${PROJECT_NAME} PRIVATE user32)
 endif()
 message(STATUS "PPU / port instruction set: ${GT6_PPU_ARCH}")
-# AUTO uses the measured 0218 shader preparation and 16-car race profile for Clang releases.
+# AUTO uses the measured 0219 shader preparation and 16-car race profile for Clang releases.
 # Profiles stay local. A source checkout without one still builds normally.
 # GEN writes default_*.profraw every 20 s. Merge with llvm-profdata and select
 # a custom profile with -DGT6_PGO=USE -DGT6_PGO_DATA=<file.profdata>.
 set(GT6_PGO "AUTO" CACHE STRING "Profile-guided optimisation: AUTO, OFF, GEN or USE")
 set(GT6_PGO_DATA "" CACHE FILEPATH "Override the default release profile (.profdata)")
-set(_gt6_release_profile "${CMAKE_CURRENT_SOURCE_DIR}/pgo/gt6_0218_20261225_151915.profdata")
+set(_gt6_release_profile "${CMAKE_CURRENT_SOURCE_DIR}/pgo/gt6_0219_20261226_011207.profdata")
 if(GT6_PGO STREQUAL "AUTO")
     set(GT6_PGO "OFF")
     if(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"
@@ -1218,8 +1218,8 @@ if(GT6_PGO STREQUAL "GEN" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 elseif(GT6_PGO STREQUAL "USE" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     if(NOT GT6_PGO_DATA AND EXISTS "${_gt6_release_profile}")
         file(SHA256 "${_gt6_release_profile}" _gt6_profile_sha256)
-        if(NOT _gt6_profile_sha256 STREQUAL "720a87e7b8d309f044b3d2237dc259a0631409a44b7a2c06d2831e11207cb4ba")
-            message(FATAL_ERROR "Unexpected 0218 release profile. Restore the measured file or set GT6_PGO_DATA explicitly.")
+        if(NOT _gt6_profile_sha256 STREQUAL "6976ccb9c78cb84bbe0b295dd6b4bbb6caa1737a99988f6dca80110f66ca003c")
+            message(FATAL_ERROR "Unexpected 0219 release profile. Restore the measured file or set GT6_PGO_DATA explicitly.")
         endif()
         get_filename_component(GT6_PGO_DATA "${_gt6_release_profile}" REALPATH)
     endif()
