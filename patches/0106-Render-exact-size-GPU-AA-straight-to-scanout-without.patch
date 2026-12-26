@@ -1,0 +1,257 @@
+From f1a00329e4a65eec624e19adc99d01bee4715cac Mon Sep 17 00:00:00 2001
+From: GT6 research <local@example.invalid>
+Date: Mon, 30 Nov 2026 12:23:43 +0100
+Subject: [PATCH 106/108] Render exact-size GPU AA straight to scanout without
+ two full image copies
+
+---
+ libs/video/rsx_live_draw.c              | 79 ++++++++++++++++++-------
+ libs/video/rsx_present_aa_plan.h        | 47 +++++++++++++++
+ libs/video/tests/test_live_lookup_cpu.c |  1 +
+ 3 files changed, 107 insertions(+), 20 deletions(-)
+ create mode 100644 libs/video/rsx_present_aa_plan.h
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index b539ca8..a100955 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -99,6 +99,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include "rsx_vertex_compact.h"
+ #include "rsx_vp_decompiler.h"
+ #include "rsx_gpu_aa.h"
++#include "rsx_present_aa_plan.h"
+ #include "rsx_point_sprite.h"
+ 
+ #include <ctype.h>
+@@ -291,6 +292,7 @@ typedef struct {
+     float ux, uy;             /* [GT6 0102] host pixels per guest pixel (0 or 1 = not upscaled) */
+     DXGI_FORMAT fmt;
+     ID3D12Resource* fb_tex;   /* feedback copy, see surface_feedback_srv */
++    rsx_present_aa_history aa_history;
+     u32 pitch;                /* guest row pitch of colour target 0 (bytes), 0 = unknown */
+     u32 mx0, my0, mx1, my1;   /* LD_SURFACE_MIRROR: what draws reached since the last copy into guest memory */
+     u32 mirror_stale;         /* guest memory under this surface was rewritten from another surface */
+@@ -6060,6 +6062,7 @@ static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+         if (s->swin[j].tex) { retire_texture(s->swin[j].tex); s->swin[j].tex = NULL; s->swin[j].cube = 0; }
+     ld_mirror_drop_surface(s);              /* pixels of the old resource that guest memory never got */
+     s->tex = replacement;
++    memset(&s->aa_history, 0, sizeof(s->aa_history));
+     s->location = location; s->offset = offset; s->w = res_w; s->h = res_h;
+     s->gw = want_w; s->gh = want_h; s->ux = up_x; s->uy = up_y;   /* [GT6 0102] */
+     /* The sole surface-address mutation site. Failed allocations leave both
+@@ -7627,11 +7630,10 @@ static void ld_present_aa(u32 slot, u32 buffer_id)
+     /* Keep this history across the runtime switch: enabling it again must
+      * not filter the same completed image twice. A new write generation gets
+      * a fresh feedback snapshot below, including after a disabled interval. */
+-    static u64 last_generation[MAX_SURFACES], last_serial[MAX_SURFACES];
+     if (!ld_gpu_aa_on()) return;
+     surface_t* s = &g.surfaces[slot];
+     if (!s->tex || !s->w || !s->h) return;
+-    if (last_serial[slot] == s->resource_serial && last_generation[slot] == s->last_write_generation) return;
++    if (rsx_present_aa_already_filtered(&s->aa_history, s->swin_wgen)) return;
+     u32 w = s->w, h = s->h;
+     if (buffer_id < 8 && g.display_buffers[buffer_id].valid) {
+         const display_buffer_t* d = &g.display_buffers[buffer_id];
+@@ -7664,8 +7666,7 @@ static void ld_present_aa(u32 slot, u32 buffer_id)
+     LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+     LDL_DrawInstanced(3, 1, 0, 0);
+     ld_surface_note_write(slot, LD_SURFACE_WRITE_COPY);
+-    last_generation[slot] = s->last_write_generation;
+-    last_serial[slot] = s->resource_serial;
++    rsx_present_aa_note_legacy(&s->aa_history, s->swin_wgen);
+     { static u32 told; if (PS3_LOG_FIRST(told, 4))
+         fprintf(stderr, "[gpu-aa] completed display %u, surface %u, visible %ux%u (allocation %ux%u)\n",
+                 buffer_id, slot, w, h, s->w, s->h); }
+@@ -19130,7 +19131,41 @@ void rsx_live_draw_present(u32 buffer_id)
+                     source->pitch, source->gw, source->gh, source->w, source->h);
+         }
+     }
+-    ld_present_aa(target, buffer_id);
++    /* In the exact-size case the AA triangle can write the back buffer
++     * directly. This removes both the feedback copy and the final scanout
++     * copy, and keeps the host-only filter out of guest render targets.
++     * Capture paths still see the old in-place AA for their readbacks. */
++    ld_backbuffer_follow();
++    if (!g.ready) return;
++    surface_t* presented_surface = &g.surfaces[target];
++    const display_buffer_t* scanout = buffer_id < 8 && g.display_buffers[buffer_id].valid
++        ? &g.display_buffers[buffer_id] : NULL;
++    const u32 scan_w = scanout ? ld_hx(presented_surface, scanout->width) : 0u;
++    const u32 scan_h = scanout ? ld_hy(presented_surface, scanout->height) : 0u;
++    const u32 bb_w = g_bb_w, bb_h = g_bb_h;
++    LONG lcw = 0, lch = 0;
++    const int client_known = ld_client_size(&lcw, &lch);
++    const int aspect_fit = client_known && lcw >= 16 && lch >= 16 && g.width && g.height &&
++        fabs(((double)lcw / lch) / ((double)g.width / g.height) - 1.0) > 0.005;
++    extern float cellAvconfExt_display_gamma(void);
++    const float tone = cellAvconfExt_display_gamma() * rsx_live_draw_present_gamma;
++    static int direct_enabled = -1;
++    if (direct_enabled < 0) {
++        const char* e = getenv("LD_GPU_AA_DIRECT");
++        direct_enabled = !(e && *e == '0') && !getenv("LD_RECORD") &&
++            !getenv("LD_SURF_DUMP") && !getenv("RSX_PARITY_DIAG") &&
++            !getenv("RSX_VALIDATION_DIR");
++    }
++    ID3D12PipelineState* direct_aa_pso = NULL;
++    const int direct_compatible = direct_enabled && !dump_every &&
++        !g.vertex_diag_dir[0] && ld_gpu_aa_on() && presented_surface->tex &&
++        presented_surface->fmt == DXGI_FORMAT_R8G8B8A8_UNORM &&
++        !aspect_fit && fabsf(tone - 1.0f) <= 0.002f;
++    if (rsx_present_aa_direct(&presented_surface->aa_history, presented_surface->swin_wgen,
++            presented_surface->w, presented_surface->h, scan_w, scan_h, bb_w, bb_h,
++            direct_compatible))
++        direct_aa_pso = ld_scaled_blit_pso_mode(DXGI_FORMAT_R8G8B8A8_UNORM, 1);
++    if (!direct_aa_pso) ld_present_aa(target, buffer_id);
+     if (dump_now) {
+         char path[MAX_PATH * 2];
+         snprintf(path, sizeof(path), "%s\\frame_%06u.ppm", dump_dir, dump_n - 1u);
+@@ -19174,7 +19209,6 @@ void rsx_live_draw_present(u32 buffer_id)
+           fflush(rec);
+       } }
+     const u32 current = current_surface();
+-    surface_t* presented_surface = &g.surfaces[target];
+     /* LD_PRESENT_DBG=1: is this surface actually finished? A surface whose last
+      * clear is NEWER than its last draw has been wiped and not redrawn -- that
+      * presents as a black frame. Counting them separates "we present the wrong
+@@ -19241,15 +19275,8 @@ void rsx_live_draw_present(u32 buffer_id)
+           last_present_target = target;
+       } }
+     ID3D12Resource* srcimg = presented_surface->tex;
+-    ld_backbuffer_follow();             /* [GT6 0104] the back buffer = the window's client area */
+-    const u32 bb_w = g_bb_w, bb_h = g_bb_h;
+     const u32 bbi = ld_bbi();           /* [GT6 0183] kept by the drawing thread while the records are on */
+     ID3D12Resource* bb = g.backbuf[bbi];
+-    const display_buffer_t* scanout = buffer_id < 8 && g.display_buffers[buffer_id].valid
+-        ? &g.display_buffers[buffer_id] : NULL;
+-    /* [GT6 0102] the scanout in the presented surface's host pixels (an upscaled display buffer is larger there) */
+-    const u32 scan_w = scanout ? ld_hx(presented_surface, scanout->width) : 0u;
+-    const u32 scan_h = scanout ? ld_hy(presented_surface, scanout->height) : 0u;
+     const rsx_present_copy_plan scanout_copy = rsx_present_plan_copy(
+         presented_surface->w, presented_surface->h, bb_w, bb_h, scan_w, scan_h);
+     if (!scanout_copy.whole_resource) {
+@@ -19268,8 +19295,7 @@ void rsx_live_draw_present(u32 buffer_id)
+     float fit_x = 0.0f, fit_y = 0.0f, fit_w = 0.0f, fit_h = 0.0f;
+     const u32 fit_src_w = scanout && scan_w ? scan_w : scanout_copy.width;
+     const u32 fit_src_h = scanout && scan_h ? scan_h : scanout_copy.height;
+-    { LONG lcw = 0, lch = 0;
+-      if (ld_client_size(&lcw, &lch) && fit_src_w && fit_src_h && g.width && g.height && bb_w && bb_h) {
++    { if (client_known && fit_src_w && fit_src_h && g.width && g.height && bb_w && bb_h) {
+           const double cw = (double)lcw, chh = (double)lch;
+           const double ca = cw / (chh > 0.0 ? chh : 1.0), pa = (double)g.width / (double)g.height;
+           if (cw >= 16.0 && chh >= 16.0 && fabs(ca / pa - 1.0) > 0.005) {
+@@ -19299,8 +19325,6 @@ void rsx_live_draw_present(u32 buffer_id)
+     D3D12_GPU_DESCRIPTOR_HANDLE stretch_table = {0};
+     /* [GT6 0101] With a brightness other than 1 the picture is drawn through the tone blit (out = in^tone) instead of
+      * copied - stretched or not, the same region the copy would fill. */
+-    extern float cellAvconfExt_display_gamma(void);
+-    const float tone = cellAvconfExt_display_gamma() * rsx_live_draw_present_gamma;
+     const int toned = tone > 0.05f && tone < 20.0f && fabsf(tone - 1.0f) > 0.002f && scanout_copy.width && scanout_copy.height;
+     int stretched = 0;
+     { static int env = -2;
+@@ -19310,13 +19334,22 @@ void rsx_live_draw_present(u32 buffer_id)
+       stretched = want && scanout && scan_w && scan_h &&
+           (scan_w != bb_w || scan_h != bb_h) &&
+           scan_w <= presented_surface->w && scan_h <= presented_surface->h;
+-      if ((stretched || toned || fitted) &&
+-          (stretch_pso = ld_scaled_blit_pso_mode(DXGI_FORMAT_R8G8B8A8_UNORM, toned ? 2 : 0)) != NULL) {
++      if (direct_aa_pso)
++          stretch_pso = direct_aa_pso;
++      else if (stretched || toned || fitted)
++          stretch_pso = ld_scaled_blit_pso_mode(DXGI_FORMAT_R8G8B8A8_UNORM, toned ? 2 : 0);
++      if (stretch_pso) {
+           u32 slots[SRV_TABLE_SIZE];
+           for (u32 i = 0; i < SRV_TABLE_SIZE; i++) slots[i] = SRV_WHITE;
+           slots[0] = SRV_SURFACE_BASE + target;
+           stretch_table = srv_table(slots);
+-          if (!stretch_table.ptr) stretch_pso = NULL;
++          if (!stretch_table.ptr) {
++              stretch_pso = NULL;
++              if (direct_aa_pso) {
++                  direct_aa_pso = NULL;
++                  ld_present_aa(target, buffer_id);
++              }
++          }
+       } }
+     if (stretch_pso) {
+         static unsigned told, told_tone;
+@@ -19370,6 +19403,12 @@ void rsx_live_draw_present(u32 buffer_id)
+         LDL_RSSetScissorRects(1, &sc);
+         LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+         LDL_DrawInstanced(3, 1, 0, 0);
++        if (direct_aa_pso) {
++            rsx_present_aa_note_direct(&presented_surface->aa_history, presented_surface->swin_wgen);
++            static u32 direct_logs;
++            if (PS3_LOG_FIRST(direct_logs, 4))
++                fprintf(stderr, "[gpu-aa] direct %ux%u scanout, no feedback or present copy\n", cw, ch);
++        }
+         sb[0].Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+         sb[0].Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+         LDL_ResourceBarrier(1, &sb[0]);
+diff --git a/libs/video/rsx_present_aa_plan.h b/libs/video/rsx_present_aa_plan.h
+new file mode 100644
+index 0000000..22ff732
+--- /dev/null
++++ b/libs/video/rsx_present_aa_plan.h
+@@ -0,0 +1,47 @@
++#ifndef RSX_PRESENT_AA_PLAN_H
++#define RSX_PRESENT_AA_PLAN_H
++
++#include <stdint.h>
++
++/* Both paths run the same edge shader over the same source rectangle at
++ * one output pixel per source texel. Any scaling, tone treatment or
++ * capture uses the existing two-stage path. */
++typedef struct rsx_present_aa_history {
++    uint32_t legacy_generation;
++    uint32_t direct_generation;
++    int legacy_valid, direct_valid;
++} rsx_present_aa_history;
++
++static inline int rsx_present_aa_already_filtered(
++    const rsx_present_aa_history* h, uint32_t generation)
++{
++    return h->legacy_valid && h->legacy_generation == generation;
++}
++
++static inline int rsx_present_aa_direct(
++    const rsx_present_aa_history* h, uint32_t generation,
++    uint32_t source_w, uint32_t source_h, uint32_t scan_w, uint32_t scan_h,
++    uint32_t output_w, uint32_t output_h, int compatible)
++{
++    return compatible && scan_w && scan_h &&
++        scan_w <= source_w && scan_h <= source_h &&
++        scan_w == output_w && scan_h == output_h &&
++        !rsx_present_aa_already_filtered(h, generation) &&
++        !(h->direct_valid && h->direct_generation == generation);
++}
++
++static inline void rsx_present_aa_note_direct(
++    rsx_present_aa_history* h, uint32_t generation)
++{
++    h->direct_generation = generation;
++    h->direct_valid = 1;
++}
++
++static inline void rsx_present_aa_note_legacy(
++    rsx_present_aa_history* h, uint32_t generation)
++{
++    h->legacy_generation = generation;
++    h->legacy_valid = 1;
++}
++
++#endif
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index 0f8fd92..ebb8f90 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -15,6 +15,7 @@
+ #include <time.h>
+ #include "../rsx_dispatch.h"
+ #include "../rsx_surface_key_index.h"
++#include "../rsx_present_aa_plan.h"
+ #include "live_lookup_types.inc"
+ 
+ static struct {
+-- 
+2.56.1
+

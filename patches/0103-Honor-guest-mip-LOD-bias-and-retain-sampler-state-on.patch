@@ -1,0 +1,285 @@
+From 4e6750fd4c12f8b42cc9e37c8214646e55e89733 Mon Sep 17 00:00:00 2001
+From: GT6 research <local@example.invalid>
+Date: Mon, 30 Nov 2026 09:54:55 +0100
+Subject: [PATCH 103/105] Honor guest mip LOD bias and retain sampler state on
+ cache overflow
+
+---
+ libs/video/rsx_live_draw.c         | 120 ++++++++++++++++-------------
+ libs/video/rsx_sampler_key_index.h |  29 +++++--
+ 2 files changed, 88 insertions(+), 61 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 0050ea6..2bc3d3d 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -179,7 +179,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define MAX_TEXTURES     8192
+ #define MAX_RETIRED_TEXTURES 4096
+ #define MAX_VTEX         64
+-#define MAX_SAMPLERS     128
++#define MAX_SAMPLERS     1024
+ /*
+  * A full live boot carries shader pairs from startup movies, menus, and AUTH
+  * into the orphanage.  The old 256-entry cap was already exhausted there,
+@@ -250,6 +250,7 @@ _Static_assert(SRV_TABLE_SIZE == RSX_SRV_MEMO_WIDTH, "SRV memo width");
+ #define SMP_CACHE_SLOTS  MAX_SAMPLERS
+ _Static_assert(SMP_CACHE_SLOTS <= RSX_SAMPLER_KEY_CAPACITY, "sampler key index capacity");
+ #define SMP_TABLE_SIZE   16
++#define SMP_TRANSIENT_BASE (SMP_CACHE_SLOTS + 1u)
+ /* A shader-visible SAMPLER heap is hard-capped at 2048 descriptors by D3D12
+  * (D3D12_MAX_SHADER_VISIBLE_SAMPLER_HEAP_SIZE). SMP_RING_TABLES*SMP_TABLE_SIZE
+  * must stay <= 2048, else CreateDescriptorHeap fails. Identical sampler
+@@ -511,7 +512,7 @@ typedef struct {
+     ID3D12DescriptorHeap*      smp_heap;
+     u32                        smp_step, smp_ring_used;
+     u32                        smp_ring_slots[SMP_RING_TABLES][SMP_TABLE_SIZE];
+-    u64                        smp_keys[SMP_CACHE_SLOTS];
++    rsx_sampler_key_value      smp_keys[SMP_CACHE_SLOTS];
+     u32                        n_samplers;
+     rsx_sampler_key_index      smp_key_index;
+ 
+@@ -2226,63 +2227,63 @@ static int ld_border_color_on(void)
+     if (on < 0) { const char* e = getenv("LD_BORDER_COLOR"); on = (e && *e == '0') ? 0 : 1; }
+     return on;
+ }
+-static D3D12_SAMPLER_DESC decode_sampler(const rsx_dsp_texture* t)
++/* Store effective LOD bounds and signed 5.8 guest bias for mipmapped
++ * filters. Keep the full border value separate from the packed state. */
++static rsx_sampler_key_value sampler_key(const rsx_dsp_texture* t)
++{
++    const u32 minf = (t->filter >> 16) & 7u;
++    const u32 magf = (t->filter >> 24) & 7u;
++    const u32 wrap_u = t->wrap & 15u;
++    const u32 wrap_v = (t->wrap >> 8) & 15u;
++    const u32 wrap_w = (t->wrap >> 16) & 15u;
++    const int mip_present = minf >= 3u && t->mipmaps > 1u;
++    const u32 min_lod = mip_present ? ((t->control0 >> 19) & 0xFFFu) : 0u;
++    u32 max_lod = mip_present ? ((t->control0 >> 7) & 0xFFFu) : 0u;
++    if (max_lod < min_lod) max_lod = min_lod;
++    const u32 bias = mip_present ? (t->filter & 0x1FFFu) : 0u;
++    const u32 border = ld_border_color_on() && (wrap_u == 4 || wrap_v == 4 || wrap_w == 4)
++        ? t->border_color : 0u;
++    rsx_sampler_key_value key = {
++        (u64)minf | ((u64)magf << 3) | ((u64)wrap_u << 6) |
++        ((u64)wrap_v << 10) | ((u64)wrap_w << 14) |
++        ((u64)max_lod << 18) | ((u64)min_lod << 30) | ((u64)bias << 42),
++        border
++    };
++    return key;
++}
++
++static D3D12_SAMPLER_DESC decode_sampler(rsx_sampler_key_value key)
+ {
+     D3D12_SAMPLER_DESC sd = {0};
+-    const u32 minf = (t->filter >> 16) & 0x7;
+-    const u32 magf = (t->filter >> 24) & 0x7;
++    const u64 state = key.state;
++    const u32 minf = state & 7u;
++    const u32 magf = (state >> 3) & 7u;
+     const int min_linear = (minf == 2 || minf == 4 || minf == 6);
+     const int mag_linear = (magf == 2);
+     const int mip_linear = (minf == 5 || minf == 6);
+-    const int mip_present = (minf >= 3);
+     D3D12_FILTER_TYPE mnf = min_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+     D3D12_FILTER_TYPE mgf = mag_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+     D3D12_FILTER_TYPE mpf = mip_linear ? D3D12_FILTER_TYPE_LINEAR : D3D12_FILTER_TYPE_POINT;
+     sd.Filter = D3D12_ENCODE_BASIC_FILTER(mnf, mgf, mpf, D3D12_FILTER_REDUCTION_TYPE_STANDARD);
+-    sd.AddressU = gcm_wrap(t->wrap);
+-    sd.AddressV = gcm_wrap(t->wrap >> 8);
+-    sd.AddressW = gcm_wrap(t->wrap >> 16);
+-    const u32 max_lod_fx = (t->control0 >> 7)  & 0xFFF;
+-    const u32 min_lod_fx = (t->control0 >> 19) & 0xFFF;
+-    sd.MinLOD = (float)min_lod_fx / 256.0f;
+-    sd.MaxLOD = mip_present ? (float)max_lod_fx / 256.0f : 0.0f;
+-    if (sd.MaxLOD < sd.MinLOD) sd.MaxLOD = sd.MinLOD;
++    sd.AddressU = gcm_wrap((u32)(state >> 6));
++    sd.AddressV = gcm_wrap((u32)(state >> 10));
++    sd.AddressW = gcm_wrap((u32)(state >> 14));
++    sd.MinLOD = (float)((state >> 30) & 0xFFFu) / 256.0f;
++    sd.MaxLOD = (float)((state >> 18) & 0xFFFu) / 256.0f;
++    int bias = (int)((state >> 42) & 0x1FFFu);
++    if (bias & 0x1000) bias -= 0x2000;
++    sd.MipLODBias = (float)bias / 256.0f;
++    if (sd.MipLODBias > D3D12_MIP_LOD_BIAS_MAX)
++        sd.MipLODBias = D3D12_MIP_LOD_BIAS_MAX;
+     sd.MaxAnisotropy = 1;
+-    /* Border colour [GT6 0036]. The address mode BORDER was mapped but the colour never set, so every lookup
+-     * outside a texture came back transparent black. Gran Turismo 6 reads its shadow map that way: a road pixel
+-     * outside the map's area must get the border value (far = lit); with 0 its exponential shadow term
+-     * 2^(w * depth - z) is 0 and the track beyond the map was black. The register is A8R8G8B8.
+-     * LD_BORDER_COLOR=0 = black, as before. */
+-    if (ld_border_color_on() && (sd.AddressU == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+-                                 sd.AddressV == D3D12_TEXTURE_ADDRESS_MODE_BORDER ||
+-                                 sd.AddressW == D3D12_TEXTURE_ADDRESS_MODE_BORDER)) {
+-        const u32 b = t->border_color;
+-        sd.BorderColor[0] = (float)((b >> 16) & 0xFFu) / 255.0f;
+-        sd.BorderColor[1] = (float)((b >> 8) & 0xFFu) / 255.0f;
+-        sd.BorderColor[2] = (float)(b & 0xFFu) / 255.0f;
+-        sd.BorderColor[3] = (float)(b >> 24) / 255.0f;
+-    }
++    sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
++    const u32 b = key.border;
++    sd.BorderColor[0] = (float)((b >> 16) & 0xFFu) / 255.0f;
++    sd.BorderColor[1] = (float)((b >> 8) & 0xFFu) / 255.0f;
++    sd.BorderColor[2] = (float)(b & 0xFFu) / 255.0f;
++    sd.BorderColor[3] = (float)(b >> 24) / 255.0f;
+     return sd;
+ }
+-/* Cache key of a sampler: exactly the fields decode_sampler reads, so two states share a descriptor only when
+- * they decode alike. The previous key kept wrap bits 0-11 (U and V, none of W at bits 16-19) and shifted the 21-bit
+- * LOD field of control0 left by 18, which drops its top seven bits: min LOD (control0 bits 19-30) above bit 20
+- * and the W address mode were lost, so states differing only there reused another state's descriptor. */
+-static u64 sampler_key(const rsx_dsp_texture* t)
+-{
+-    const u64 minf    = (t->filter >> 16) & 0x7;
+-    const u64 magf    = (t->filter >> 24) & 0x7;
+-    const u64 wrap_u  = t->wrap & 0xF;
+-    const u64 wrap_v  = (t->wrap >> 8) & 0xF;
+-    const u64 wrap_w  = (t->wrap >> 16) & 0xF;
+-    const u64 max_lod = (t->control0 >> 7) & 0xFFF;
+-    const u64 min_lod = (t->control0 >> 19) & 0xFFF;
+-    u64 key = minf | (magf << 3) | (wrap_u << 6) | (wrap_v << 10) | (wrap_w << 14) | (max_lod << 18) | (min_lod << 30);
+-    /* The border colour belongs to the state only where an axis uses it (decode_sampler). */
+-    if (ld_border_color_on() && (wrap_u == 4 || wrap_v == 4 || wrap_w == 4))
+-        key ^= ((u64)t->border_color + 1ull) * 0x9E3779B97F4A7C15ull;
+-    return key;
+-}
+ 
+ /* ---------------------------------------------------------------------------
+  * descriptor heap helpers
+@@ -2435,13 +2436,20 @@ static D3D12_CPU_DESCRIPTOR_HANDLE smp_cpu(u32 slot)
+     h.ptr += (size_t)slot * g.smp_step;
+     return h;
+ }
+-static u32 sampler_slot(const rsx_dsp_texture* t, u64 key)
++static u32 sampler_slot(const rsx_dsp_texture* t, u32 unit)
+ {
++    const rsx_sampler_key_value key = sampler_key(t);
+     const u32 cached = rsx_sampler_key_find(
+         &g.smp_key_index, g.smp_keys, g.n_samplers, key);
+     if (cached != RSX_SAMPLER_KEY_NOT_FOUND) return 1u + cached;
+-    if (g.n_samplers >= SMP_CACHE_SLOTS) return SMP_DEFAULT;
+-    D3D12_SAMPLER_DESC sd = decode_sampler(t);
++    D3D12_SAMPLER_DESC sd = decode_sampler(key);
++    if (g.n_samplers >= SMP_CACHE_SLOTS) {
++        /* One temporary CPU sampler per unit, copied to immutable GPU
++         * tables. These mutable slots must not be memoized by slot alone. */
++        const u32 slot = SMP_TRANSIENT_BASE + unit;
++        LDD_CreateSampler(&sd, smp_cpu(slot));
++        return slot;
++    }
+     const u32 slot = 1 + g.n_samplers;
+     LDD_CreateSampler(&sd, smp_cpu(slot));
+     g.smp_keys[g.n_samplers++] = key;
+@@ -2465,12 +2473,18 @@ static int sampler_table_find(const u32 slots[SMP_TABLE_SIZE])
+ {
+     static int linear = -1;
+     if (linear < 0) linear = getenv("LD_SMP_LINEAR") ? 1 : 0;
++    if (g_smp_tab_hashed > g.smp_ring_used) {
++        memset(g_smp_tab_hash, 0, sizeof g_smp_tab_hash);
++        g_smp_tab_hashed = 0;
++    }
++    if (g.n_samplers >= SMP_CACHE_SLOTS)
++        for (u32 i = 0; i < SMP_TABLE_SIZE; ++i)
++            if (slots[i] >= SMP_TRANSIENT_BASE) return -1;
+     if (linear) {
+         for (u32 i = 0; i < g.smp_ring_used; i++)
+             if (memcmp(g.smp_ring_slots[i], slots, sizeof(g.smp_ring_slots[i])) == 0) return (int)i;
+         return -1;
+     }
+-    if (g_smp_tab_hashed > g.smp_ring_used) { memset(g_smp_tab_hash, 0, sizeof g_smp_tab_hash); g_smp_tab_hashed = 0; }
+     for (; g_smp_tab_hashed < g.smp_ring_used; g_smp_tab_hashed++) {
+         u32 h = smp_tab_hash_of(g.smp_ring_slots[g_smp_tab_hashed]);
+         while (g_smp_tab_hash[h]) h = (h + 1u) & 511u;
+@@ -16193,7 +16207,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         int fw_at = -1;
+         u32 fb_x, fb_y;
+         texture_mask |= 1u << u;
+-        smp_slots[u] = sampler_slot(&t, sampler_key(&t));
++        smp_slots[u] = sampler_slot(&t, u);
+         /* Pick WHICH surface at this offset to sample.
+          *
+          * Matching on (location, offset) alone was fine when only one surface
+@@ -17912,7 +17926,7 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     /* sampler heaps */
+     D3D12_DESCRIPTOR_HEAP_DESC shd = {0};
+     shd.Type = D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER;
+-    shd.NumDescriptors = SMP_CACHE_SLOTS + 1; shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
++    shd.NumDescriptors = SMP_TRANSIENT_BASE + SMP_TABLE_SIZE; shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_NONE;
+     g.dev->lpVtbl->CreateDescriptorHeap(g.dev, &shd, &IID_ID3D12DescriptorHeap, (void**)&g.smp_cpu_heap);
+     shd.NumDescriptors = SMP_RING_TABLES * SMP_TABLE_SIZE;
+     shd.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+diff --git a/libs/video/rsx_sampler_key_index.h b/libs/video/rsx_sampler_key_index.h
+index b52ddce..605df0a 100644
+--- a/libs/video/rsx_sampler_key_index.h
++++ b/libs/video/rsx_sampler_key_index.h
+@@ -6,19 +6,32 @@
+ 
+ /* The live sampler key array is append-only until its device state is reset.
+  * Buckets contain array index + 1, not truncated keys: collisions still compare
+- * all 64 bits and duplicate keys retain the first slot, as the linear walk did.
++ * the complete key and duplicate keys retain the first slot, as the linear walk did.
+  */
+-#define RSX_SAMPLER_KEY_CAPACITY 128u
+-#define RSX_SAMPLER_KEY_BUCKETS 256u
++#define RSX_SAMPLER_KEY_CAPACITY 1024u
++#define RSX_SAMPLER_KEY_BUCKETS 2048u
+ #define RSX_SAMPLER_KEY_NOT_FOUND UINT32_MAX
+ 
++/* Border color is a separate 32-bit register, not a hash of the color. */
++typedef struct rsx_sampler_key_value {
++    uint64_t state;
++    uint32_t border;
++} rsx_sampler_key_value;
++
++static inline int rsx_sampler_key_equal(rsx_sampler_key_value a,
++                                        rsx_sampler_key_value b)
++{
++    return a.state == b.state && a.border == b.border;
++}
++
+ typedef struct rsx_sampler_key_index {
+     uint16_t buckets[RSX_SAMPLER_KEY_BUCKETS];
+     uint32_t indexed;
+ } rsx_sampler_key_index;
+ 
+-static inline uint32_t rsx_sampler_key_hash(uint64_t key)
++static inline uint32_t rsx_sampler_key_hash(rsx_sampler_key_value value)
+ {
++    uint64_t key = value.state ^ ((uint64_t)value.border * UINT64_C(0x9e3779b97f4a7c15));
+     key ^= key >> 33;
+     key *= UINT64_C(0xff51afd7ed558ccd);
+     key ^= key >> 33;
+@@ -26,8 +39,8 @@ static inline uint32_t rsx_sampler_key_hash(uint64_t key)
+ }
+ 
+ static inline uint32_t rsx_sampler_key_find(
+-    rsx_sampler_key_index* index, const uint64_t* keys,
+-    uint32_t count, uint64_t key)
++    rsx_sampler_key_index* index, const rsx_sampler_key_value* keys,
++    uint32_t count, rsx_sampler_key_value key)
+ {
+     if (count > RSX_SAMPLER_KEY_CAPACITY)
+         return RSX_SAMPLER_KEY_NOT_FOUND;
+@@ -38,7 +51,7 @@ static inline uint32_t rsx_sampler_key_find(
+         const uint32_t at = index->indexed;
+         uint32_t bucket = rsx_sampler_key_hash(keys[at]);
+         while (index->buckets[bucket] &&
+-               keys[index->buckets[bucket] - 1u] != keys[at])
++               !rsx_sampler_key_equal(keys[index->buckets[bucket] - 1u], keys[at]))
+             bucket = (bucket + 1u) & (RSX_SAMPLER_KEY_BUCKETS - 1u);
+         if (!index->buckets[bucket])
+             index->buckets[bucket] = (uint16_t)(at + 1u);
+@@ -46,7 +59,7 @@ static inline uint32_t rsx_sampler_key_find(
+     uint32_t bucket = rsx_sampler_key_hash(key);
+     while (index->buckets[bucket]) {
+         const uint32_t at = index->buckets[bucket] - 1u;
+-        if (keys[at] == key) return at;
++        if (rsx_sampler_key_equal(keys[at], key)) return at;
+         bucket = (bucket + 1u) & (RSX_SAMPLER_KEY_BUCKETS - 1u);
+     }
+     return RSX_SAMPLER_KEY_NOT_FOUND;
+-- 
+2.56.1
+

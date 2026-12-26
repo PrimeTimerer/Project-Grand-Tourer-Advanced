@@ -1,0 +1,340 @@
+From c59cf86def35a954b625446a0a7f49e0118ce134 Mon Sep 17 00:00:00 2001
+From: GT6 research <local@example.invalid>
+Date: Mon, 30 Nov 2026 09:54:05 +0100
+Subject: [PATCH 102/105] Reuse immutable SRV tables with descriptor-write and
+ ring invalidation
+
+---
+ libs/video/rsx_live_draw.c      | 73 +++++++++++++++++++++++----------
+ libs/video/rsx_srv_table_memo.h | 66 +++++++++++++++++++++++++++++
+ 2 files changed, 118 insertions(+), 21 deletions(-)
+ create mode 100644 libs/video/rsx_srv_table_memo.h
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 75731e0..0050ea6 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -147,6 +147,7 @@ static volatile long g_ld_ps1_vram_ready = 0;
+ #include "rsx_shader_prepare.h"
+ #include "rsx_texture_typed.h"
+ #include "rsx_sampler_key_index.h"
++#include "rsx_srv_table_memo.h"
+ #include "rsx_surface_key_index.h"
+ #include "rsx_texture_watch_policy.h"
+ #include "rsx_live_texture_metadata.h"
+@@ -237,6 +238,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+ #define SRV_VERTEX_PULL (SRV_ZDEPTH_VIEW_BASE + 16)
+ #define SRV_CPU_HEAP_SLOTS (SRV_VERTEX_PULL + 1)
+ #define SRV_TABLE_SIZE   16
++_Static_assert(SRV_TABLE_SIZE == RSX_SRV_MEMO_WIDTH, "SRV memo width");
+ /* 8192 since [GT6 0134] (it was 4096): a draw takes one or two tables and one block of each constant ring, and a dense
+  * race start has more than 4,096 of them in a frame - then the ring is full in the middle of the frame and the draw
+  * thread waits for the GPU (ld_flush "descriptor_ring", one to six times in five seconds in the dense-start runs
+@@ -477,6 +479,7 @@ typedef struct {
+     ID3D12DescriptorHeap*      srv_cpu_heap;
+     ID3D12DescriptorHeap*      srv_heap;
+     u32                        srv_step, srv_ring_used;
++    rsx_srv_table_memo         srv_memo;
+     ID3D12Resource*            white_tex;
+     texcache_t                 textures[MAX_TEXTURES];
+     struct {
+@@ -2298,9 +2301,21 @@ static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu(u32 slot)
+     h.ptr += (size_t)slot * g.srv_step;
+     return h;
+ }
++/* Invalidate on the producer before enqueueing a CPU descriptor mutation.
++ * The recording thread preserves the order of writes and table copies. */
++static D3D12_CPU_DESCRIPTOR_HANDLE srv_cpu_write(u32 slot)
++{
++    rsx_srv_memo_invalidate(&g.srv_memo, slot);
++    return srv_cpu(slot);
++}
++static void ld_srv_ring_reset(void)
++{
++    g.srv_ring_used = 0;
++    rsx_srv_memo_reset(&g.srv_memo);
++}
+ static void srv_write(u32 slot, ID3D12Resource* tex)
+ {
+-    LDD_CreateShaderResourceView(tex, NULL, srv_cpu(slot));
++    LDD_CreateShaderResourceView(tex, NULL, srv_cpu_write(slot));
+ }
+ static void srv_write_zdepth(u32 slot, ID3D12Resource* tex)
+ {
+@@ -2315,7 +2330,7 @@ static void srv_write_zdepth(u32 slot, ID3D12Resource* tex)
+         D3D12_SHADER_COMPONENT_MAPPING_FROM_MEMORY_COMPONENT_0,
+         D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1);
+     sd.Texture2D.MipLevels = 1;
+-    LDD_CreateShaderResourceView(tex, &sd, srv_cpu(slot));
++    LDD_CreateShaderResourceView(tex, &sd, srv_cpu_write(slot));
+ }
+ static void srv_write_zdepth_view(u32 slot, ID3D12Resource* tex,
+                                   const rsx_dsp_texture* t)
+@@ -2330,7 +2345,7 @@ static void srv_write_zdepth_view(u32 slot, ID3D12Resource* tex,
+     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+     sd.Shader4ComponentMapping = rsx_typed_texture_mapping(&f, t->format, t->remap);
+     sd.Texture2D.MipLevels = 1;
+-    LDD_CreateShaderResourceView(tex, &sd, srv_cpu(slot));
++    LDD_CreateShaderResourceView(tex, &sd, srv_cpu_write(slot));
+ }
+ static void srv_write_depth_source(u32 slot, ID3D12Resource* tex)
+ {
+@@ -2339,22 +2354,37 @@ static void srv_write_depth_source(u32 slot, ID3D12Resource* tex)
+     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+     sd.Texture2D.MipLevels = 1;
+-    LDD_CreateShaderResourceView(tex, &sd, srv_cpu(slot));
++    LDD_CreateShaderResourceView(tex, &sd, srv_cpu_write(slot));
+ }
+ static void uav_write_zdepth(u32 slot, ID3D12Resource* tex)
+ {
+     D3D12_UNORDERED_ACCESS_VIEW_DESC ud = {0};
+     ud.Format = DXGI_FORMAT_R32_FLOAT;
+     ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+-    LDD_CreateUnorderedAccessView(tex, NULL, &ud, srv_cpu(slot));
++    LDD_CreateUnorderedAccessView(tex, NULL, &ud, srv_cpu_write(slot));
+ }
+ static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
+ {
++    static int memo_on = -1;
++    if (memo_on < 0) {
++        const char* e = getenv("LD_SRV_TABLE_MEMO");
++        memo_on = !(e && e[0] == '0' && !e[1]);
++    }
++    if (memo_on) {
++        const u32 table = rsx_srv_memo_find(&g.srv_memo, slots);
++        if (table != UINT32_MAX) {
++            D3D12_GPU_DESCRIPTOR_HANDLE h;
++            g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, &h);
++            h.ptr += (u64)table * SRV_TABLE_SIZE * g.srv_step;
++            return h;
++        }
++    }
+     if (g.srv_ring_used >= SRV_RING_TABLES) {
+         D3D12_GPU_DESCRIPTOR_HANDLE invalid = {0};
+         return invalid;
+     }
+-    const u32 base = g.srv_ring_used++ * SRV_TABLE_SIZE;
++    const u32 table = g.srv_ring_used++;
++    const u32 base = table * SRV_TABLE_SIZE;
+     D3D12_CPU_DESCRIPTOR_HANDLE dst;
+     D3D12_CPU_DESCRIPTOR_HANDLE src[SRV_TABLE_SIZE];
+     const UINT dst_size = SRV_TABLE_SIZE;
+@@ -2366,6 +2396,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
+         src[i].ptr = src_base.ptr + (size_t)slots[i] * g.srv_step;
+     LDD_CopyDescriptors(1, &dst, &dst_size, SRV_TABLE_SIZE, src, NULL,
+         D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    if (memo_on) rsx_srv_memo_store(&g.srv_memo, slots, table);
+     D3D12_GPU_DESCRIPTOR_HANDLE h;
+     g.srv_heap->lpVtbl->GetGPUDescriptorHandleForHeapStart(g.srv_heap, &h);
+     h.ptr += (u64)base * g.srv_step;
+@@ -2846,7 +2877,7 @@ static void ld_flush(ld_flush_reason reason)
+          * indexes the old context's heap) starts over. */
+         g.upload_used = 0;
+         g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0;
+-        g.srv_ring_used = 0; g.smp_ring_used = 0;
++        ld_srv_ring_reset(); g.smp_ring_used = 0;
+ #if defined(YZ_PERF_PROFILE)
+         const u64 present_ticks = (u64)(ld_profile_qpc() - flush_begin);
+         g_ld_profile.total.flush_qpc += present_ticks;
+@@ -5038,7 +5069,7 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
+             desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+             desc.Texture2D.MipLevels = (UINT)-1;
+         }
+-        LDD_CreateShaderResourceView(entry->tex, &desc, srv_cpu(SRV_TEXTURE_BASE + index));
++        LDD_CreateShaderResourceView(entry->tex, &desc, srv_cpu_write(SRV_TEXTURE_BASE + index));
+         return;
+     }
+     const u32 base_fmt = entry->format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM;
+@@ -5067,7 +5098,7 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
+                                            (mapping[2] << 6) | (mapping[3] << 9) | (1u << 12);
+         }
+         desc.Texture3D.MipLevels = (UINT)-1;
+-        LDD_CreateShaderResourceView(entry->tex, &desc, srv_cpu(SRV_TEXTURE_BASE + index));
++        LDD_CreateShaderResourceView(entry->tex, &desc, srv_cpu_write(SRV_TEXTURE_BASE + index));
+         return;
+     }
+     if (entry->cubemap) {
+@@ -5092,7 +5123,7 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
+             : mapping[0] | (mapping[1] << 3) | (mapping[2] << 6) |
+               (mapping[3] << 9) | (1u << 12);
+         desc.TextureCube.MipLevels = (UINT)-1;
+-        LDD_CreateShaderResourceView(entry->tex, &desc, srv_cpu(SRV_TEXTURE_BASE + index));
++        LDD_CreateShaderResourceView(entry->tex, &desc, srv_cpu_write(SRV_TEXTURE_BASE + index));
+     } else if (compressed && entry->remap != 0xAAE4) {
+         static const u32 sel2d3d[4] = { 3, 0, 1, 2 };
+         static const u32 out2comp[4] = { 1, 2, 3, 0 };
+@@ -5112,7 +5143,7 @@ static void write_texture_srv(u32 index, const texcache_t* entry)
+                                        (mapping[2] << 6) | (mapping[3] << 9) |
+                                        (1u << 12);
+         desc.Texture2D.MipLevels = (UINT)-1;
+-        LDD_CreateShaderResourceView(entry->tex, &desc, srv_cpu(SRV_TEXTURE_BASE + index));
++        LDD_CreateShaderResourceView(entry->tex, &desc, srv_cpu_write(SRV_TEXTURE_BASE + index));
+     } else {
+         srv_write(SRV_TEXTURE_BASE + index, entry->tex);
+     }
+@@ -5626,7 +5657,7 @@ static void write_vertex_texture_srv(u32 index, ID3D12Resource* tex)
+     sd.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+     sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+     sd.Texture2D.MipLevels = 1;
+-    LDD_CreateShaderResourceView(tex, &sd, srv_cpu(SRV_VTEX_BASE + index));
++    LDD_CreateShaderResourceView(tex, &sd, srv_cpu_write(SRV_VTEX_BASE + index));
+ }
+ 
+ static u32 vertex_texture_srv_slot(const rsx_dsp_vertex_texture* vt)
+@@ -6778,7 +6809,7 @@ static int surface_cube_window(const rsx_dsp_texture* t)
+         desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+         desc.TextureCube.MipLevels = (UINT)-1;
+-        LDD_CreateShaderResourceView(wt, &desc, srv_cpu(SRV_SURF_WIN_BASE + (u32)si * LD_SWIN_PER + k));
++        LDD_CreateShaderResourceView(wt, &desc, srv_cpu_write(SRV_SURF_WIN_BASE + (u32)si * LD_SWIN_PER + k));
+         fprintf(stderr, "[cube-window] texture %u:0x%X %ux%u, %u levels, is surface %ux%u (slot %d.%u): filled by GPU copies, frame %u\n",
+                 t->location, t->offset, t->width, t->width, n, s->w, s->h, si, k, g_ld_frames);
+     }
+@@ -6896,7 +6927,7 @@ static int surface_cube_faces(const rsx_dsp_texture* t, u32 target)
+         desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURECUBE;
+         desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+         desc.TextureCube.MipLevels = 1;
+-        LDD_CreateShaderResourceView(wt, &desc, srv_cpu(SRV_SURF_WIN_BASE + (u32)face[0] * LD_SWIN_PER + k));
++        LDD_CreateShaderResourceView(wt, &desc, srv_cpu_write(SRV_SURF_WIN_BASE + (u32)face[0] * LD_SWIN_PER + k));
+         { static u32 told;
+           if (PS3_LOG_FIRST(told, 12))
+               fprintf(stderr, "[cube-faces] texture %u:0x%X %ux%u fmt=0x%02X remap=0x%04X: its six faces are the surfaces %d %d %d %d %d %d "
+@@ -8386,7 +8417,7 @@ static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th)
+         sd.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+         sd.Texture2D.MipLevels = 1;
+         sd.Texture2D.PlaneSlice = 1;
+-        LDD_CreateShaderResourceView(z->tex, &sd, srv_cpu(SRV_ZS_SOURCE_BASE + zi));
++        LDD_CreateShaderResourceView(z->tex, &sd, srv_cpu_write(SRV_ZS_SOURCE_BASE + zi));
+         z->sview_src = z->tex;
+         for (u32 k = 0; k < LD_ZS_VIEWS; k++) z->sview[k].valid = 0;
+     }
+@@ -8426,7 +8457,7 @@ static u32 zstencil_view(u32 zi, u32 remap, u32 tw, u32 th)
+         ud.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+         ud.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+         LDD_CreateUnorderedAccessView(view, NULL, &ud,
+-                                                 srv_cpu(UAV_ZS_VIEW_BASE + zi * LD_ZS_VIEWS + vi));
++                                                 srv_cpu_write(UAV_ZS_VIEW_BASE + zi * LD_ZS_VIEWS + vi));
+         srv_write(SRV_ZS_VIEW_BASE + zi * LD_ZS_VIEWS + vi, view);
+         fprintf(stderr, "[zstencil] zeta #%u %u:0x%X read as an A8R8G8B8 texture %ux%u (remap 0x%04X, view %u)\n",
+                 zi, z->location, z->offset, w, h, remap, vi);
+@@ -14316,7 +14347,7 @@ static void ld_movie_reset_rings(void)
+     g.ib_used = 0;
+     g.cb_used = 0;
+     g.ps_cb_used = 0;
+-    g.srv_ring_used = 0;
++    ld_srv_ring_reset();
+     g.smp_ring_used = 0;
+     g.depth_cleared = 0;
+ }
+@@ -15798,7 +15829,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         g.ib_used = 0;
+         g.cb_used = 0;
+         g.ps_cb_used = 0;
+-        g.srv_ring_used = 0;
++        ld_srv_ring_reset();
+         g.smp_ring_used = 0;
+     }
+     if (draw_vb_bytes)
+@@ -16580,7 +16611,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         raw.Buffer.FirstElement = g.vb_used / 4u;
+         raw.Buffer.NumElements = pull_plan.bytes / 4u;
+         raw.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_RAW;
+-        LDD_CreateShaderResourceView(g.vb, &raw, srv_cpu(SRV_VERTEX_PULL));
++        LDD_CreateShaderResourceView(g.vb, &raw, srv_cpu_write(SRV_VERTEX_PULL));
+         vtex_slots[3] = SRV_VERTEX_PULL;
+     }
+     const int have_vertex_table = vtex_mask != 0 || vertex_pull;
+@@ -16604,7 +16635,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         if (srv_full) g_ld_desc_flush_srv++; else g_ld_desc_flush_smp++;
+         ld_flush(LD_FLUSH_DESCRIPTOR_RING);
+         if (!g.ready) return;
+-        g.srv_ring_used = 0;
++        ld_srv_ring_reset();
+         g.smp_ring_used = 0;
+         ld_smp_first_heap();
+     }
+@@ -20189,7 +20220,7 @@ void rsx_live_draw_present(u32 buffer_id)
+ 
+     /* new frame: reset per-frame ring cursors */
+     g.vb_used = 0; g.ib_used = 0; g.cb_used = 0; g.ps_cb_used = 0;
+-    g.srv_ring_used = 0; g.smp_ring_used = 0;
++    ld_srv_ring_reset(); g.smp_ring_used = 0;
+ #if !defined(YZ_PERF_CLEAN)
+     g_ld_frame_vertex_constant_ring_recycles = 0;
+ #endif
+diff --git a/libs/video/rsx_srv_table_memo.h b/libs/video/rsx_srv_table_memo.h
+new file mode 100644
+index 0000000..8bf19e3
+--- /dev/null
++++ b/libs/video/rsx_srv_table_memo.h
+@@ -0,0 +1,66 @@
++#ifndef RSX_SRV_TABLE_MEMO_H
++#define RSX_SRV_TABLE_MEMO_H
++
++#include <stdint.h>
++#include <string.h>
++
++/* GPU tables stay immutable until ring recycling. Cache the last two distinct
++ * tables, invalidating entries when any referenced CPU descriptor changes. */
++#define RSX_SRV_MEMO_WIDTH 16u
++typedef struct rsx_srv_table_memo_entry {
++    uint32_t slots[RSX_SRV_MEMO_WIDTH];
++    uint32_t table_plus_one;
++} rsx_srv_table_memo_entry;
++
++typedef struct rsx_srv_table_memo {
++    rsx_srv_table_memo_entry entry[2];
++    unsigned recent;
++} rsx_srv_table_memo;
++
++static inline void rsx_srv_memo_reset(rsx_srv_table_memo* m)
++{
++    m->entry[0].table_plus_one = 0;
++    m->entry[1].table_plus_one = 0;
++    m->recent = 0;
++}
++
++static inline void rsx_srv_memo_invalidate(rsx_srv_table_memo* m, uint32_t slot)
++{
++    for (unsigned i = 0; i < 2; ++i) {
++        rsx_srv_table_memo_entry* e = &m->entry[i];
++        if (!e->table_plus_one) continue;
++        for (unsigned j = 0; j < RSX_SRV_MEMO_WIDTH; ++j) {
++            if (e->slots[j] == slot) {
++                e->table_plus_one = 0;
++                break;
++            }
++        }
++    }
++}
++
++static inline uint32_t rsx_srv_memo_find(rsx_srv_table_memo* m,
++                                        const uint32_t slots[RSX_SRV_MEMO_WIDTH])
++{
++    for (unsigned n = 0; n < 2; ++n) {
++        const unsigned i = m->recent ^ n;
++        const rsx_srv_table_memo_entry* e = &m->entry[i];
++        if (e->table_plus_one && !memcmp(e->slots, slots, sizeof e->slots)) {
++            m->recent = i;
++            return e->table_plus_one - 1u;
++        }
++    }
++    return UINT32_MAX;
++}
++
++static inline void rsx_srv_memo_store(rsx_srv_table_memo* m,
++                                     const uint32_t slots[RSX_SRV_MEMO_WIDTH],
++                                     uint32_t table)
++{
++    unsigned i = m->recent ^ 1u;
++    if (!m->entry[m->recent].table_plus_one) i = m->recent;
++    rsx_srv_table_memo_entry* e = &m->entry[i];
++    memcpy(e->slots, slots, sizeof e->slots);
++    e->table_plus_one = table + 1u;
++    m->recent = i;
++}
++#endif
+-- 
+2.56.1
+

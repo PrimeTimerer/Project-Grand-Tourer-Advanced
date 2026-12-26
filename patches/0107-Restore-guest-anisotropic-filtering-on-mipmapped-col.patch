@@ -1,0 +1,197 @@
+From 42fb33b8006567a8123429df78c35a8aa5bb92e1 Mon Sep 17 00:00:00 2001
+From: GT6 research <local@example.invalid>
+Date: Mon, 30 Nov 2026 12:25:07 +0100
+Subject: [PATCH 107/108] Restore guest anisotropic filtering on mipmapped
+ color textures with a conservative cap
+
+---
+ libs/video/rsx_live_draw.c                    | 33 +++++++++++++-
+ .../tests/generate_live_descriptor_fixture.py |  2 +-
+ libs/video/tests/test_live_descriptor_cpu.c   | 44 +++++++++++++++++++
+ tools/test_live_draw_sampler_key.py           | 17 +++++--
+ 4 files changed, 89 insertions(+), 7 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index a100955..f87733d 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2234,6 +2234,32 @@ static int ld_border_color_on(void)
+     if (on < 0) { const char* e = getenv("LD_BORDER_COLOR"); on = (e && *e == '0') ? 0 : 1; }
+     return on;
+ }
++/* Restore guest-requested anisotropy on ordinary normalized trilinear
++ * color textures. D3D12's anisotropic filter implies linear min/mag/mip;
++ * don't change point, nearest-mip, depth, unnormalized or convolution semantics.
++ * Default cap 4 bounds the additional sampling cost; 1 restores R3. */
++static u32 ld_sampler_aniso(const rsx_dsp_texture* t)
++{
++    const u32 request = (t->control0 >> 4) & 7u;
++    if (!request || t->dimension != 2u || t->cubemap || t->mipmaps <= 1u ||
++        (t->format & TEX_FMT_UNNORM) || ((t->filter >> 16) & 7u) != 6u ||
++        ((t->filter >> 24) & 7u) != 2u)
++        return 0;
++    const u32 format = t->format & TEX_FMT_BASE_MASK;
++    if (!((format >= 0x82u && format <= 0x88u) ||
++          format == 0x97u || format == 0x9Du || format == 0x9Eu))
++        return 0;
++    static int cap = -1;
++    if (cap < 0) {
++        const char* e = getenv("LD_ANISO_MAX");
++        const int v = e ? atoi(e) : 4;
++        cap = v < 1 ? 1 : v > 16 ? 16 : v;
++    }
++    if (cap == 1) return 0;
++    static const u8 levels[8] = {1, 2, 4, 6, 8, 10, 12, 16};
++    return levels[request] < (u32)cap ? levels[request] : (u32)cap;
++}
++
+ /* Store effective LOD bounds and signed 5.8 guest bias for mipmapped
+  * filters. Keep the full border value separate from the packed state. */
+ static rsx_sampler_key_value sampler_key(const rsx_dsp_texture* t)
+@@ -2253,7 +2279,8 @@ static rsx_sampler_key_value sampler_key(const rsx_dsp_texture* t)
+     rsx_sampler_key_value key = {
+         (u64)minf | ((u64)magf << 3) | ((u64)wrap_u << 6) |
+         ((u64)wrap_v << 10) | ((u64)wrap_w << 14) |
+-        ((u64)max_lod << 18) | ((u64)min_lod << 30) | ((u64)bias << 42),
++        ((u64)max_lod << 18) | ((u64)min_lod << 30) | ((u64)bias << 42) |
++        ((u64)ld_sampler_aniso(t) << 55),
+         border
+     };
+     return key;
+@@ -2282,7 +2309,9 @@ static D3D12_SAMPLER_DESC decode_sampler(rsx_sampler_key_value key)
+     sd.MipLODBias = (float)bias / 256.0f;
+     if (sd.MipLODBias > D3D12_MIP_LOD_BIAS_MAX)
+         sd.MipLODBias = D3D12_MIP_LOD_BIAS_MAX;
+-    sd.MaxAnisotropy = 1;
++    const u32 aniso = (u32)((state >> 55) & 31u);
++    sd.MaxAnisotropy = aniso ? aniso : 1u;
++    if (aniso) sd.Filter = D3D12_FILTER_ANISOTROPIC;
+     sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
+     const u32 b = key.border;
+     sd.BorderColor[0] = (float)((b >> 16) & 0xFFu) / 255.0f;
+diff --git a/libs/video/tests/generate_live_descriptor_fixture.py b/libs/video/tests/generate_live_descriptor_fixture.py
+index 8c0b1fe..3c4fb80 100644
+--- a/libs/video/tests/generate_live_descriptor_fixture.py
++++ b/libs/video/tests/generate_live_descriptor_fixture.py
+@@ -19,7 +19,7 @@ def extract(name):
+ 
+ sets = {
+     "live_srv_fixture.inc": ("srv_cpu", "srv_cpu_write", "ld_srv_ring_reset", "srv_table"),
+-    "live_sampler_fixture.inc": ("gcm_wrap", "sampler_key", "decode_sampler", "smp_cpu",
++    "live_sampler_fixture.inc": ("gcm_wrap", "ld_sampler_aniso", "sampler_key", "decode_sampler", "smp_cpu",
+         "sampler_slot", "smp_tab_hash_of", "sampler_table_find", "sampler_table", "sampler_table_needs_flush"),
+     "live_lru_fixture.inc": ("ld_tex_lru_less", "ld_tex_lru_sift", "ld_tex_lru_rebuild",
+         "ld_tex_lru_linear", "ld_tex_lru_victim")
+diff --git a/libs/video/tests/test_live_descriptor_cpu.c b/libs/video/tests/test_live_descriptor_cpu.c
+index e209f12..5564351 100644
+--- a/libs/video/tests/test_live_descriptor_cpu.c
++++ b/libs/video/tests/test_live_descriptor_cpu.c
+@@ -16,6 +16,8 @@
+ #include "../rsx_sampler_key_index.h"
+ #include "../rsx_srv_table_memo.h"
+ 
++#define TEX_FMT_UNNORM 0x40u
++#define TEX_FMT_BASE_MASK 0x9Fu
+ #define SRV_TABLE_SIZE RSX_SRV_MEMO_WIDTH
+ #define SRV_RING_TABLES 64
+ #define SMP_CACHE_SLOTS RSX_SAMPLER_KEY_CAPACITY
+@@ -198,6 +200,47 @@ static u32 bind_smp(const u32 slots[SMP_TABLE_SIZE])
+         CHECK(!memcmp(&smp_gpu_slots[base+i], &smp_cpu_slots[slots[i]], sizeof smp_cpu_slots[0]));
+     return base;
+ }
++/* Exercise actual sampler key and decode for all requested AF levels.
++ * Point/mip-nearest, non-normalized, cube, depth and no-mip remain unchanged. */
++static void test_anisotropy(void)
++{
++    const u32 before = checks;
++    const char* env = getenv("LD_ANISO_MAX");
++    int cap = env ? atoi(env) : 4;
++    if (cap < 1) cap = 1;
++    if (cap > 16) cap = 16;
++    const u32 levels[] = {1,2,4,6,8,10,12,16};
++    const u32 formats[] = {0x82,0x83,0x84,0x85,0x86,0x87,0x88,0x97,0x9d,0x9e,0x90,0x92,0x9a,0x9c,0xc5};
++    for (u32 f=0;f<sizeof formats/sizeof formats[0];++f)
++        for (u32 request=0;request<8;++request)
++            for (u32 minf=1;minf<=7;++minf)
++                for (u32 magf=1;magf<=2;++magf) {
++                    rsx_dsp_texture t = tex(0x1f80);
++                    t.dimension=2; t.format=formats[f];
++                    t.filter=(minf<<16)|(magf<<24)|0x1f80u;
++                    t.control0|=request<<4;
++                    u32 expected=1;
++                    if (f<10 && minf==6 && magf==2)
++                        expected=levels[request]<(u32)cap?levels[request]:(u32)cap;
++                    const rsx_sampler_key_value key=sampler_key(&t);
++                    D3D12_SAMPLER_DESC d=decode_sampler(key);
++                    CHECK(d.MaxAnisotropy==expected);
++                    CHECK((d.Filter==D3D12_FILTER_ANISOTROPIC)==(expected>1));
++                    CHECK(d.MipLODBias==(minf>=3?-0.5f:0.f));
++                    t.control0&=~(7u<<4);
++                    CHECK(rsx_sampler_key_equal(key,sampler_key(&t))==(expected==1));
++                }
++    rsx_dsp_texture t=tex(0);
++    t.dimension=2; t.format=0x86; t.control0|=7u<<4;
++    t.cubemap=1;
++    CHECK(decode_sampler(sampler_key(&t)).MaxAnisotropy==1);
++    t.cubemap=0; t.mipmaps=1;
++    CHECK(decode_sampler(sampler_key(&t)).MaxAnisotropy==1);
++    t.mipmaps=9; t.dimension=3;
++    CHECK(decode_sampler(sampler_key(&t)).MaxAnisotropy==1);
++    printf("Guest AF cap=%d: %u checks PASS\n",cap,checks-before);
++}
++
+ static void test_sampler(void)
+ {
+     const u32 before = checks;
+@@ -282,5 +325,6 @@ int main(void)
+ {
+     test_srv();
+     test_sampler();
++    test_anisotropy();
+     return 0;
+ }
+diff --git a/tools/test_live_draw_sampler_key.py b/tools/test_live_draw_sampler_key.py
+index 0619030..d081526 100644
+--- a/tools/test_live_draw_sampler_key.py
++++ b/tools/test_live_draw_sampler_key.py
+@@ -35,10 +35,13 @@ SAME = [
+ HARNESS = r'''
+ #include <stdio.h>
+ #include <stdint.h>
++#include <stdlib.h>
++#define TEX_FMT_BASE_MASK 0x9Fu
++#define TEX_FMT_UNNORM 0x40u
+ #include "rsx_sampler_key_index.h"
+ static int ld_border_color_on(void) { return 1; }
+-typedef uint32_t u32; typedef uint64_t u64;
+-typedef struct { u32 filter, wrap, control0, border_color, mipmaps; } rsx_dsp_texture;
++typedef uint32_t u32; typedef uint64_t u64; typedef uint8_t u8;
++typedef struct { u32 filter, wrap, control0, border_color, mipmaps, dimension, format, cubemap; } rsx_dsp_texture;
+ %s
+ int main(void) {
+     static const u32 v[][8] = { %s };
+@@ -54,13 +57,19 @@ int main(void) {
+ def sampler_key_source():
+     # newline="": the file mixes CRLF and LF lines
+     src = open(os.path.join(ROOT, "libs/video/rsx_live_draw.c"), newline="").read().replace("\r\n", "\n")
+-    m = re.search(r"static rsx_sampler_key_value sampler_key\(const rsx_dsp_texture\* t\)\s*\{", src)
++    m = re.search(r"static u32 ld_sampler_aniso\(const rsx_dsp_texture\* t\)\s*\{", src)
+     assert m, "sampler_key not found in libs/video/rsx_live_draw.c"
+     i, depth = m.end(), 1
+     while depth:
+         depth += {"{": 1, "}": -1}.get(src[i], 0)
+         i += 1
+-    return src[m.start():i]
++    start = m.start()
++    m = re.search(r"static rsx_sampler_key_value sampler_key\(const rsx_dsp_texture\* t\)\s*\{", src)
++    i, depth = m.end(), 1
++    while depth:
++        depth += {"{": 1, "}": -1}.get(src[i], 0)
++        i += 1
++    return src[start:i]
+ 
+ 
+ def compiler():
+-- 
+2.56.1
+

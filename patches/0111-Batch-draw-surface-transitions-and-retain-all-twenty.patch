@@ -1,0 +1,220 @@
+From a3e7b5fc60dd4a3cd06d709e8511637e3cc5fa1c Mon Sep 17 00:00:00 2001
+From: GT6 local research <local@invalid>
+Date: Mon, 30 Nov 2026 19:40:54 +0100
+Subject: [PATCH 111/113] Batch draw surface transitions and retain all twenty
+ shader texture bindings
+
+---
+ libs/video/rsx_live_draw.c                    | 63 +++++++++++--------
+ .../tests/generate_live_lookup_fixture.py     |  9 +--
+ libs/video/tests/test_live_lookup_cpu.c       | 46 +++++++++++++-
+ 3 files changed, 88 insertions(+), 30 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index c635d89..3682008 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -15782,6 +15782,39 @@ static D3D12_RECT ld_surface_scissor(const rsx_dsp_surface* sf, const surface_t*
+     return rect;
+ }
+ 
++/* There can be 16 fragment and 4 vertex texture bindings in one draw.
++ * Store every unique live render surface; the vertex bindings must not be
++ * dropped when all fragment units already refer to different surfaces. */
++#define LD_DRAW_SURFACE_CAP (RSX_DSP_NUM_TEXTURES + RSX_DSP_NUM_VERTEX_TEXTURES)
++static void ld_draw_surface_add(u32 surfaces[LD_DRAW_SURFACE_CAP], u32* count, u32 slot)
++{
++    for (u32 k = 0; k < *count; ++k)
++        if (surfaces[k] == slot) return;
++    /* At most one call for each fragment or vertex texture unit. */
++    if (*count < LD_DRAW_SURFACE_CAP) surfaces[(*count)++] = slot;
++}
++
++static void ld_draw_surface_barriers(const u32 surfaces[LD_DRAW_SURFACE_CAP], u32 count,
++                                     int to_sample)
++{
++    if (!count) return;
++    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
++                                       D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    D3D12_RESOURCE_BARRIER barriers[LD_DRAW_SURFACE_CAP];
++    D3D12_RESOURCE_BARRIER transition = {0};
++    transition.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++    transition.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++    transition.Transition.StateBefore = to_sample ? D3D12_RESOURCE_STATE_RENDER_TARGET : read;
++    transition.Transition.StateAfter = to_sample ? read : D3D12_RESOURCE_STATE_RENDER_TARGET;
++    for (u32 k = 0; k < count; ++k) {
++        transition.Transition.pResource = g.surfaces[surfaces[k]].tex;
++        barriers[k] = transition;
++    }
++    /* D3D12 processes the array in the same order as individual calls. The
++     * recording-thread wrapper also copies the entire array into one record. */
++    LDL_ResourceBarrier(count, barriers);
++}
++
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
+@@ -16297,7 +16330,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                      tup ? ld_hy(&g.surfaces[target], sf.clip_h) : sf.clip_h)
+         : 0;
+     u32 slots[SRV_TABLE_SIZE], smp_slots[SMP_TABLE_SIZE];
+-    u32 surf_used[SRV_TABLE_SIZE], n_surf_used = 0;
++    u32 surf_used[LD_DRAW_SURFACE_CAP], n_surf_used = 0;
+     u32 zdepth_used[SRV_TABLE_SIZE], n_zdepth_used = 0;
+     u32 texture_mask = 0;
+     for (u32 u = 0; u < SRV_TABLE_SIZE; u++) slots[u] = SRV_WHITE;
+@@ -16610,9 +16643,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             }
+             slots[u] = SRV_SURFACE_BASE + sampled;
+             g_ld_bind_surf++;
+-            int seen = 0;
+-            for (u32 k = 0; k < n_surf_used; k++) if (surf_used[k] == (u32)sampled) seen = 1;
+-            if (!seen && n_surf_used < SRV_TABLE_SIZE) surf_used[n_surf_used++] = (u32)sampled;
++            ld_draw_surface_add(surf_used, &n_surf_used, (u32)sampled);
+         } else {
+             int sampled_depth = -1;
+             const u32 texture_base_fmt =
+@@ -16764,9 +16795,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+               vtex_slots[u] = SRV_SURFACE_BASE + (u32)vsurf;
+               g_ld_vtex_binds++;
+               g_ld_vtex_surface_binds++;
+-              int seen = 0;
+-              for (u32 k = 0; k < n_surf_used; k++) if (surf_used[k] == (u32)vsurf) seen = 1;
+-              if (!seen && n_surf_used < SRV_TABLE_SIZE) surf_used[n_surf_used++] = (u32)vsurf;
++              ld_draw_surface_add(surf_used, &n_surf_used, (u32)vsurf);
+               static u32 said = 0;
+               if (PS3_LOG_FIRST(said, 8))
+                   fprintf(stderr, "[vtex] unit %u %u:0x%08X fmt=0x%02X %ux%u -> render surface[%d] %ux%u\n",
+@@ -16817,17 +16846,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         ld_smp_first_heap();
+     }
+ 
+-    D3D12_RESOURCE_BARRIER bar = {0};
+-    bar.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+-    bar.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
+-    for (u32 k = 0; k < n_surf_used; k++) {
+-        bar.Transition.pResource = g.surfaces[surf_used[k]].tex;
+-        bar.Transition.StateBefore = D3D12_RESOURCE_STATE_RENDER_TARGET;
+-        /* Pixel AND non-pixel: a surface may be bound as a vertex texture. */
+-        bar.Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+-                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+-        LDL_ResourceBarrier(1, &bar);
+-    }
++    ld_draw_surface_barriers(surf_used, n_surf_used, 1);
+     D3D12_CPU_DESCRIPTOR_HANDLE rtv = rtv_handle(LD_SWAP_BUFFERS + target);
+     D3D12_CPU_DESCRIPTOR_HANDLE dsv; int have_dsv = 0;
+     if (g.depth) {
+@@ -17179,13 +17198,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     g_ld_profile.total.vertex_upload_bytes += draw_vb_bytes;
+ #endif
+ 
+-    for (u32 k = 0; k < n_surf_used; k++) {
+-        bar.Transition.pResource = g.surfaces[surf_used[k]].tex;
+-        bar.Transition.StateBefore = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+-                                     D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+-        bar.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+-        LDL_ResourceBarrier(1, &bar);
+-    }
++    ld_draw_surface_barriers(surf_used, n_surf_used, 0);
+     /* A guest-side failure can occur before the next flip even though useful
+      * orphanage draws have already reached internal world targets.  Preserve
+      * a few progressively later surface snapshots directly from the draw
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+index 1d97d70..85290fd 100644
+--- a/libs/video/tests/generate_live_lookup_fixture.py
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -31,11 +31,11 @@ def extract_function(name):
+ 
+ 
+ defines = []
+-for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZS_VIEWS", "LD_INVALID_SURFACE"):
+-    match = re.search(r"^#define\s+" + name + r"\s+(\S+)", text, re.M)
++for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZS_VIEWS", "LD_INVALID_SURFACE", "LD_DRAW_SURFACE_CAP"):
++    match = re.search(r"^#define\s+" + name + r"[ \t]+([^\r\n]+)", text, re.M)
+     if not match:
+         raise ValueError(name)
+-    defines.append("#define " + name + " " + match.group(1))
++    defines.append("#define " + name + " " + match.group(1).split("/*", 1)[0].strip())
+ 
+ (dest / "live_lookup_types.inc").write_text(
+     "\n\n".join(defines + [extract_type("surface_t"), extract_type("zdepth_t")]) + "\n",
+@@ -43,7 +43,8 @@ for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZS_VIEWS", "LD_INVALID_SURFACE")
+ (dest / "live_lookup_functions.inc").write_text(
+     "\n\n".join(extract_function(name) for name in (
+         "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
+-        "ld_fragment_surface_find", "zdepth_get", "zdepth_snapshot")) + "\n",
++        "ld_fragment_surface_find", "zdepth_get", "zdepth_snapshot",
++        "ld_draw_surface_add", "ld_draw_surface_barriers")) + "\n",
+     encoding="utf-8")
+ (dest / "live_lookup_source_sha256.txt").write_text(
+     hashlib.sha256(source.read_bytes()).hexdigest() + "\n")
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index ebb8f90..935e192 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -89,8 +89,15 @@ static void LDL_ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR
+ static int depth_snapshot_descriptors(u32 i, D3D12_GPU_DESCRIPTOR_HANDLE* a,
+                                       D3D12_GPU_DESCRIPTOR_HANDLE* b)
+ { (void)i; a->ptr = 1; b->ptr = 2; return descriptors_available; }
++static D3D12_RESOURCE_BARRIER recorded_barriers[LD_DRAW_SURFACE_CAP];
++static UINT recorded_count;
+ static void LDL_ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER* b)
+-{ (void)n; (void)b; ++list_commands; }
++{
++    ++list_commands;
++    recorded_count = n;
++    if (n <= LD_DRAW_SURFACE_CAP)
++        memcpy(recorded_barriers, b, n * sizeof(*b));
++}
+ static void LDL_SetDescriptorHeaps(UINT n, ID3D12DescriptorHeap* const* heaps)
+ { (void)n; (void)heaps; ++list_commands; }
+ static void LDL_SetPipelineState(ID3D12PipelineState* p) { (void)p; ++list_commands; }
+@@ -350,11 +357,48 @@ static void benchmark(void)
+     }
+ }
+ 
++static void check_draw_surface_barriers(void)
++{
++    const u32 before = checks;
++    u32 surfaces[LD_DRAW_SURFACE_CAP], count = 0;
++    const unsigned calls_before = list_commands;
++    ld_draw_surface_barriers(surfaces, 0, 1);
++    CHECK(list_commands == calls_before);
++    for (u32 i=0; i<LD_DRAW_SURFACE_CAP; ++i) {
++        g.surfaces[i].tex = &resources[i];
++        ld_draw_surface_add(surfaces, &count, i);
++        ld_draw_surface_add(surfaces, &count, i);
++        CHECK(count == i+1);
++    }
++    CHECK(count == 20);
++    ld_draw_surface_add(surfaces, &count, 20);
++    CHECK(count == 20);
++    const D3D12_RESOURCE_STATES read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
++                                        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
++    for (int to_sample=1; to_sample>=0; --to_sample) {
++        ld_draw_surface_barriers(surfaces, count, to_sample);
++        CHECK(recorded_count == count);
++        CHECK(list_commands == calls_before + (unsigned)(2-to_sample));
++        for (u32 i=0; i<count; ++i) {
++            const D3D12_RESOURCE_BARRIER* b = &recorded_barriers[i];
++            CHECK(b->Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION &&
++                  b->Flags == D3D12_RESOURCE_BARRIER_FLAG_NONE);
++            CHECK(b->Transition.Subresource == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES);
++            CHECK(b->Transition.pResource == &resources[i]);
++            CHECK(b->Transition.StateBefore == (to_sample ? D3D12_RESOURCE_STATE_RENDER_TARGET : read));
++            CHECK(b->Transition.StateAfter == (to_sample ? read : D3D12_RESOURCE_STATE_RENDER_TARGET));
++        }
++    }
++    printf("Draw surface batch: %u checks PASS, %u API calls for 20 unique surfaces (old: at most 16 of 20)\n",
++           checks-before, list_commands-calls_before);
++}
++
+ int main(int argc, char** argv)
+ {
+     check_lookup();
+     check_alias();
+     check_allocation_and_snapshot();
++    check_draw_surface_barriers();
+     if (argc > 1 && !strcmp(argv[1], "--bench")) benchmark();
+     printf("Live lookup / alias / depth mock: %u checks PASS\n", checks);
+     return 0;

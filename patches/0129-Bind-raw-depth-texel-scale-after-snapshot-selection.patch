@@ -1,0 +1,466 @@
+From 5f402e18c9da8234a3bba1a51a864c9a07acc7d9 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Tue, 1 Dec 2026 02:08:46 +0100
+Subject: [PATCH] Bind raw depth texel scale after the actual snapshot is
+ selected
+
+---
+ libs/video/rsx_fp_decompiler.c                | 62 ++++++++++++---
+ libs/video/rsx_fp_decompiler.h                |  4 +
+ libs/video/rsx_live_draw.c                    | 76 ++++++++++++++++---
+ .../tests/generate_live_lookup_fixture.py     |  2 +-
+ .../tests/test_live_draw_depth_textures.c     | 23 ++++++
+ libs/video/tests/test_live_lookup_cpu.c       | 42 +++++++++-
+ libs/video/tests/test_live_unnorm_cpu.c       | 46 +++++++++++
+ 7 files changed, 231 insertions(+), 24 deletions(-)
+
+diff --git a/libs/video/rsx_fp_decompiler.c b/libs/video/rsx_fp_decompiler.c
+index e45e6e76..33d8fd6e 100644
+--- a/libs/video/rsx_fp_decompiler.c
++++ b/libs/video/rsx_fp_decompiler.c
+@@ -1743,26 +1743,31 @@ u32 rsx_fp_code_hash(const u8* ucode, u32 max_bytes)
+  * sampled with three coordinates, all in texels, so it is divided by its depth
+  * too (RPCS3's texture cache scales a 3D texture's r by 1/depth the same way).
+  */
+-int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
+-                              const u32 dim[][3], u32 cube_mask, u32 volume_mask)
++static int fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
++                                 const u32 dim[][3], u32 cube_mask, u32 volume_mask,
++                                 int buffered_scale)
+ {
+     if (!hlsl || !unnorm_mask) return 0;
+     int patched = 0;
++    u32 scale_slot = 0;
+ 
+     for (u32 u = 0; u < 16; u++) {
+         if (!((unnorm_mask >> u) & 1u)) continue;
+         if ((cube_mask >> u) & 1u) continue;
+-        const u32 w = dim[u][0], h = dim[u][1], d = dim[u][2];
+-        const int volume = (volume_mask >> u) & 1u;
+-        if (!w || !h || (volume && !d)) continue;
+-
+         char scale[80];
+-        if (volume)
+-            snprintf(scale, sizeof scale, " * float3(%.9g, %.9g, %.9g)",
+-                     1.0 / (double)w, 1.0 / (double)h, 1.0 / (double)d);
+-        else
+-            snprintf(scale, sizeof scale, " * float2(%.9g, %.9g)",
+-                     1.0 / (double)w, 1.0 / (double)h);
++        if (buffered_scale) {
++            snprintf(scale, sizeof scale, " * fp_depth_uv[%u].xy", scale_slot++);
++        } else {
++            const u32 w = dim[u][0], h = dim[u][1], d = dim[u][2];
++            const int volume = (volume_mask >> u) & 1u;
++            if (!w || !h || (volume && !d)) continue;
++            if (volume)
++                snprintf(scale, sizeof scale, " * float3(%.9g, %.9g, %.9g)",
++                         1.0 / (double)w, 1.0 / (double)h, 1.0 / (double)d);
++            else
++                snprintf(scale, sizeof scale, " * float2(%.9g, %.9g)",
++                         1.0 / (double)w, 1.0 / (double)h);
++        }
+         const u32 slen = (u32)strlen(scale);
+         const char* methods[] = {"Sample", "SampleBias", "SampleLevel"};
+         for (u32 method=0; method<3; ++method) {
+@@ -1806,6 +1811,39 @@ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
+     return patched;
+ }
+ 
++int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
++                              const u32 dim[][3], u32 cube_mask, u32 volume_mask)
++{
++    return fp_apply_unnorm_scale(hlsl, hlsl_size, unnorm_mask, dim, cube_mask, volume_mask, 0);
++}
++
++/* The live depth resolver can select or resize the resource after PSO lookup.
++ * Read the reciprocal logical dimensions from the per-draw pixel constants.
++ * Append packed float4 slots after the existing alpha and WPOS slots. */
++int rsx_fp_apply_depth_unnorm_cb(char* hlsl, u32 capacity, u32 mask)
++{
++    mask &= 0xffffu;
++    if (!mask) return 0;
++    const char alpha[] = "    float4 fp_alpha;\n";
++    const char wpos[] = "    float4 fp_wpos;\n";
++    char* at = hlsl ? strstr(hlsl, alpha) : NULL;
++    if (!at || strstr(hlsl, "fp_depth_uv[")) return -1;
++    at += sizeof alpha - 1;
++    const int has_wpos = !strncmp(at, wpos, sizeof wpos - 1);
++    if (has_wpos) at += sizeof wpos - 1;
++    u32 count = 0;
++    for (u32 remaining = mask; remaining; remaining &= remaining - 1u) ++count;
++    char declaration[96];
++    const int added = snprintf(declaration, sizeof declaration,
++        "%s    float4 fp_depth_uv[%u];\n", has_wpos ? "" : wpos, count);
++    const size_t len = strlen(hlsl);
++    if (added < 0 || (size_t)added >= sizeof declaration ||
++        len + (size_t)added + 1 > capacity) return -1;
++    memmove(at + added, at, len - (size_t)(at - hlsl) + 1);
++    memcpy(at, declaration, (size_t)added);
++    return fp_apply_unnorm_scale(hlsl, capacity, mask, NULL, 0, 0, 1);
++}
++
+ /*
+  * WPOS on an antialiased surface (see the header).
+  *
+diff --git a/libs/video/rsx_fp_decompiler.h b/libs/video/rsx_fp_decompiler.h
+index db00cf30..3c5f73b6 100644
+--- a/libs/video/rsx_fp_decompiler.h
++++ b/libs/video/rsx_fp_decompiler.h
+@@ -99,6 +99,10 @@ float rsx_fp_alpha_ref(u32 raw, u32 surface_color_format);
+ int rsx_fp_apply_unnorm_scale(char* hlsl, u32 hlsl_size, u32 unnorm_mask,
+                               const u32 dim[][3], u32 cube_mask, u32 volume_mask);
+ 
++/* Buffered live depth: packed inverse logical dimensions, after fp_wpos.
++ * Apply after rsx_fp_apply_wpos_scale_cb. Only 2D raw depth units in mask. */
++int rsx_fp_apply_depth_unnorm_cb(char* hlsl, u32 capacity, u32 mask);
++
+ /* WPOS on an antialiased surface held at its sample resolution (sx x sy
+  * samples a pixel, as in guest memory). The RSX runs the program once a pixel
+  * and WPOS is that pixel's window position; the host shades each sample and
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 6ecc462c..40dca7cc 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -995,6 +995,7 @@ typedef struct {
+     u32 vp_start, vp_instrs;
+     u32 fp_location, fp_offset, fp_size, fp_control;
+     u32 cube_mask, vtex_mask, txl_mask;
++    u32 depth_unnorm_mask;
+     u32 input_mask, input_stride;
+     u32 packed_offsets;
+ } ld_pso_metadata;
+@@ -8589,6 +8590,23 @@ static void ld_zeta_unnorm_dims(const zdepth_t* z, const rsx_dsp_texture* t,
+     }
+ }
+ 
++/* At binding time the actual snapshot, including any growth, is known.
++ * Failed resolves and RAM/colour fallback retain the declared guest size. */
++static void ld_depth_bound_uv(const rsx_dsp_texture* t, const zdepth_t* z,
++                              const ID3D12Resource* bound, float uv[2])
++{
++    u32 dim[3] = {t->width, t->height, 0};
++    if (z && bound && bound == z->snapshot) {
++        /* Match the actual resource even when the guest declaration exceeds
++         * the available snapshot in one dimension. The covered texels still
++         * have to map 1:1; missing pixels cannot be recovered by scaling. */
++        dim[0] = z->ux > 0.0f ? (u32)((float)z->snapshot_w/z->ux+0.5f) : z->snapshot_w;
++        dim[1] = z->uy > 0.0f ? (u32)((float)z->snapshot_h/z->uy+0.5f) : z->snapshot_h;
++    }
++    uv[0] = dim[0] ? (float)(1.0 / (double)dim[0]) : 1.0f;
++    uv[1] = dim[1] ? (float)(1.0 / (double)dim[1]) : 1.0f;
++}
++
+ /* Preserve the last completed depth-writing pass before the guest clears or
+  * reuses its live zeta.  The replay renderer gets these bytes from its
+  * captured cross-frame memory image; live rendering must explicitly retain
+@@ -11210,15 +11228,20 @@ static ID3D12PipelineState* get_pso(
+     u32 vol_mask = 0;
+     /* Texel-addressed (RSX_TEX_FMT_UNNORM) units need their coordinates divided
+      * by the texture size in the shader -- D3D12 has no unnormalised addressing
+-     * mode. The divisor is baked into the HLSL, so the sizes are part of the
+-     * PSO identity and must be in the key.
++     * mode. Ordinary textures keep literal divisors in the PSO key. Raw
++     * depth reads in buffered mode get the bound logical size at draw time.
+      * Only for the units the program samples [GT6 0036, block 5]: the size of a texel-addressed texture that an
+      * earlier draw left in a unit this program never reads changed the key and nothing else, so one program with
+      * one render state came as several pipeline states (seven different sets of left-over units in one captured
+      * Gran Turismo 6 frame). LD_UNNORM_ALL=1 = every enabled unit, as before.
+      * The three masks are found in one pass over the sampled units (it was three passes over all sixteen, 48
+      * register decodes a draw); with LD_CUBE_MASK_ALL=1 or LD_UNNORM_ALL=1 the pass covers all sixteen. */
+-    u32 unnorm_mask = 0;
++    u32 unnorm_mask = 0, depth_unnorm_mask = 0;
++    static int dynamic_depth_uv = -1;
++    if (dynamic_depth_uv < 0) {
++        const char* e = getenv("LD_DEPTH_UNNORM_DYNAMIC");
++        dynamic_depth_uv = !(e && *e == '0');
++    }
+     u32 unnorm_dim[16][3] = {{0}};
+     { static int all_units = -1, unnorm_all = -1, vol = -1;
+       if (all_units < 0) { const char* e = getenv("LD_CUBE_MASK_ALL"); all_units = (e && *e == '1') ? 1 : 0; }
+@@ -11253,13 +11276,17 @@ static ID3D12PipelineState* get_pso(
+           }
+           if (ut.cubemap && (all_units || sampled)) cube_mask |= 1u << uu;
+           if (vol && sampled && ut.dimension == 3 && !ut.cubemap) vol_mask |= 1u << uu;
+-          /* The shadow helper uses GetDimensions on the bound resource and
+-           * normalizes UN coordinates exactly once. Ordinary UN reads keep
+-           * their existing baked dimensions and cache identity. */
++          /* Shadow compare has its own normalization. Raw 2D depth uses
++           * late-bound scale constants; other UN reads retain literal scales. */
+           if ((shadow_mask >> uu) & 1u) continue;
+           if (!(ut.format & TEX_FMT_UNNORM) || !(unnorm_all || sampled)) continue;
+           if (!ut.width || !ut.height) continue;
+           unnorm_mask |= 1u << uu;
++          if (sampled && dynamic_depth_uv && ld_fp_constants_buffered() && !ut.cubemap &&
++              ut.dimension == 2 && ld_tex_reads_depth(ut.format)) {
++              depth_unnorm_mask |= 1u << uu;
++              continue;  /* no dimensions in the PSO key for these units */
++          }
+           unnorm_dim[uu][0] = ut.width;
+           unnorm_dim[uu][1] = ut.height;
+           if (vol_mask & (1u << uu)) unnorm_dim[uu][2] = ut.depth ? ut.depth : 1u;
+@@ -11462,7 +11489,12 @@ static ID3D12PipelineState* get_pso(
+     const u64 cen_flags = key;                   /* the census (ld_pso_cen_add) */
+     /* the texel-addressed units: found above with the cube and 3D masks */
+     key = fnv1a(&unnorm_mask, sizeof(unnorm_mask), key);
+-    if (unnorm_mask) key = fnv1a(unnorm_dim, sizeof(unnorm_dim), key);
++    if (unnorm_mask & ~depth_unnorm_mask) key = fnv1a(unnorm_dim, sizeof(unnorm_dim), key);
++    if (depth_unnorm_mask) {
++        const u32 tag = 0x314E5544u; /* DUN1: dynamic depth texel scale */
++        key = fnv1a(&tag, sizeof tag, key);
++        key = fnv1a(&depth_unnorm_mask, sizeof depth_unnorm_mask, key);
++    }
+     const u64 cen_unnorm = key;
+     if (masked_layout) {
+         static const u32 masked_layout_tag = 0x314B534Du; /* "MSK1" */
+@@ -11502,6 +11534,7 @@ static ID3D12PipelineState* get_pso(
+     g_ld_current_pso.fp_control = fp_ctrl;
+     g_ld_current_pso.cube_mask = cube_mask;
+     g_ld_current_pso.vtex_mask = vtex_mask;
++    g_ld_current_pso.depth_unnorm_mask = depth_unnorm_mask;
+     g_ld_current_pso.txl_mask = txl_mask;
+     g_ld_current_pso.input_mask =
+         masked_layout ? masked_layout->mask : 0xFFFFu;
+@@ -11622,7 +11655,7 @@ static ID3D12PipelineState* get_pso(
+             fi = -1;
+         if (fi > 0) {
+             const int np = rsx_fp_apply_unnorm_scale(
+-                ps_hlsl, sizeof(ps_hlsl), unnorm_mask, unnorm_dim, cube_mask, vol_mask);
++                ps_hlsl, sizeof(ps_hlsl), unnorm_mask & ~depth_unnorm_mask, unnorm_dim, cube_mask, vol_mask);
+             { static int n = 0;
+               if (PS3_LOG_FIRST(n, 8))
+                   fprintf(stderr, "[unnorm] mask=0x%X cube=0x%X dim0=%ux%u"
+@@ -11665,6 +11698,13 @@ static ID3D12PipelineState* get_pso(
+         if (PS3_LOG_FIRST(said, 4)) fprintf(stderr, "[upscale] a fragment program's WPOS could not be scaled: not drawn\n");
+         fi = -1;
+     }
++    if (fi > 0 && depth_unnorm_mask) {
++        const int patched = rsx_fp_apply_depth_unnorm_cb(ps_hlsl, sizeof ps_hlsl, depth_unnorm_mask);
++        if (patched < 0) fi = -1;
++        static u32 told;
++        if (PS3_LOG_FIRST(told, 8))
++            fprintf(stderr, "[unnorm-depth] mask=%04X late-bound sites=%d\n", depth_unnorm_mask, patched);
++    }
+     /* LD_FORCE_GREEN=1: make every fragment program return solid green.
+      *
+      * The same trick as LD_CLEAR_TEST, applied one stage later. Clears are
+@@ -12039,7 +12079,8 @@ static int ld_upload_pixel_constants(u32* out_offset)
+      * constants so fp_alpha retains a valid 16-byte slot. */
+     const u32 value_slots =
+         g.fp_constants.count ? g.fp_constants.count : 1u;
+-    const u32 data_bytes = (value_slots + 2u) * 16u;   /* [GT6 0112] fp_alpha, then fp_wpos */
++    const u32 depth_slots = (u32)__builtin_popcount(g_ld_current_pso.depth_unnorm_mask);
++    const u32 data_bytes = (value_slots + 2u + depth_slots) * 16u; /* alpha, WPOS, packed depth scales */
+     u32 offset = 0;
+     u32 allocation_bytes = 0;
+     int plan = rsx_fp_constant_ring_plan(
+@@ -16759,6 +16800,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     g_ld_fb_bound_n = 0;
+     ++g.depth_bind_serial;
+     const u32 bind_mask = ld_fragment_bind_mask(g_ld_fp_units);
++    const u32 depth_unnorm_mask = g_ld_current_pso.depth_unnorm_mask;
++    u8* depth_uv = depth_unnorm_mask ? g.ps_cb_mapped + ps_cb_offset +
++        ((g.fp_constants.count ? g.fp_constants.count : 1u) + 2u) * 16u : NULL;
+     /* Reserve space before resolving any textures; no stale depth view or
+      * half-built draw may result from a full descriptor ring. The common
+      * case skips the reservation calculation entirely. */
+@@ -16785,6 +16829,15 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+           if (fb0 && t.location == 1u && t.offset == 0x4003C0u)
+               t.offset = 0x400000u; }
+         if (!t.enabled) continue;
++        u8* depth_uv_slot = NULL;
++        if ((depth_unnorm_mask >> u) & 1u) {
++            /* Traversal and the HLSL array both pack units in ascending order. */
++            float uv[2];
++            ld_depth_bound_uv(&t, NULL, NULL, uv);
++            depth_uv_slot = depth_uv + 16u * (u32)__builtin_popcount(
++                depth_unnorm_mask & ((1u << u) - 1u));
++            memcpy(depth_uv_slot, uv, sizeof uv);
++        }
+         int fw_at = -1;
+         u32 fb_x, fb_y;
+         texture_mask |= 1u << u;
+@@ -17089,6 +17142,11 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             if (sampled_depth >= 0) {
+                 /* (the snapshot, or its top-left part for a smaller texture read with normalised coordinates) */
+                 ID3D12Resource* const zres = sampled_zres;
++                if (depth_uv_slot) {
++                    float uv[2];
++                    ld_depth_bound_uv(&t, &g.zdepths[sampled_depth], zres, uv);
++                    memcpy(depth_uv_slot, uv, sizeof uv);
++                }
+                 slots[u] = SRV_ZDEPTH_BASE + sampled_depth;
+                 if (ld_typed_textures_on()) {
+                     /* Each unit can view the same depth resource with a different
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+index 3dcacf9e..e15b33b2 100644
+--- a/libs/video/tests/generate_live_lookup_fixture.py
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -44,7 +44,7 @@ write_enum = re.search(r"enum \{\s*LD_SURFACE_WRITE_NONE\s*=.*?\};", text, re.S)
+ (dest / "live_lookup_functions.inc").write_text(
+     "\n\n".join(extract_function(name) for name in (
+         "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
+-        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "ld_zdepth_note_clear", "ld_zdepth_note_draw", "ld_zeta_unnorm_dims", "ld_zdepth_resolve", "zdepth_snapshot", "ld_zdepth_direct_window_on", "ld_zhx", "ld_zhy", "ld_zeta_view_slot", "zdepth_window", "ld_srv_compute_pack_on", "srv_compute_alloc", "zstencil_view",
++        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_grow_snapshot", "zdepth_get", "ld_zdepth_note_clear", "ld_zdepth_note_draw", "ld_zeta_unnorm_dims", "ld_depth_bound_uv", "ld_zdepth_resolve", "zdepth_snapshot", "ld_zdepth_direct_window_on", "ld_zhx", "ld_zhy", "ld_zeta_view_slot", "zdepth_window", "ld_srv_compute_pack_on", "srv_compute_alloc", "zstencil_view",
+         "ld_draw_surface_is_target", "ld_draw_surface_add", "ld_draw_surface_barriers",
+         "ld_feedback_note", "ld_feedback_memo_on", "surface_feedback_srv", "ld_fragment_feedback_bind",
+         "ld_surface_note_write", "ld_surface_upload")) + "\n",
+diff --git a/libs/video/tests/test_live_draw_depth_textures.c b/libs/video/tests/test_live_draw_depth_textures.c
+index 3ca697df..fc4e4372 100644
+--- a/libs/video/tests/test_live_draw_depth_textures.c
++++ b/libs/video/tests/test_live_draw_depth_textures.c
+@@ -128,5 +128,28 @@ int main(void)
+         for (u32 y=0;y<16;++y) for (u32 x=0;x<16;++x)
+             passed += x<8 ? rgb[(y*16+x)*3]>250 : rgb[(y*16+x)*3]<5;
+     ldh_check("RAM D24 compares the lower depth bits",passed==256);
++    /* Same-draw growth: the first pass has a 4x4 snapshot in a 64x64
++     * backing. The next 16x16, read-only pass grows that snapshot after its
++     * PSO lookup. Texel-space coordinates must still address the top-left
++     * 4x4 written by the first pass, without stretching across 16x16. */
++    const u32 late_zeta=0x00500000u, late_color=0x00600000u;
++    const u32 late_out=0x00610000u;
++    ldh_setup_quad(VTX,4,4,0,0);
++    for (u32 i=0;i<4;++i) {
++        const float x=(i==0 || i==3) ? -1.0f : 1.0f;
++        ldh_wf(VTX+i*48u+8u,0.8f*x);
++    }
++    ldh_surface(FMT_ARGB_Z24,late_color,64,late_zeta,64,4,4);
++    ldh_draw(FP_COL,X32,1,1,ALWAYS);
++    ldh_surface(FMT_ARGB_Z24,late_out,64,late_zeta,64,16,16);
++    ldh_texture0(late_zeta,0xF0u,4,4,64); /* D24, LINEAR | UNNORM */
++    ldh_draw(FP_TX,X32,1,0,ALWAYS);
++    u32 late_good=0;
++    if (ldh_read_rgb(late_out,"depth_unnorm_late_growth.ppm",rgb,16,16,&w,&h)==0 && w==16 && h==16)
++        for (u32 y=0;y<16;++y) for (u32 x=0;x<16;++x) {
++            const float expected=0.1f+0.8f*((x/4u)+0.5f)/4.0f;
++            late_good+=fabsf(rgb[(y*16+x)*3]/255.0f-expected)<=3.0f/255.0f;
++        }
++    ldh_check("UN depth uses the snapshot grown during the sampling draw",late_good==256);
+     return ldh_done(T);
+ }
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index 9558792f..fa16c05b 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -56,7 +56,7 @@ static int honor_zeta_track(void) { return 1; }
+ 
+ /* The real allocation and resolve code invokes these entry points.
+  * They count calls and can inject deterministic allocation failures. */
+-static unsigned create_calls, fail_call, retired, clears, grow_calls;
++static unsigned create_calls, fail_call, retired, clears;
+ static unsigned invalidations, resolves, list_commands;
+ static int descriptors_available = 1;
+ static ID3D12Resource resources[128];
+@@ -87,7 +87,6 @@ static ID3D12Device device = { &device_vtable };
+ #define SRV_DEPTH_SOURCE_BASE 100
+ #define SRV_ZDEPTH_BASE 1000
+ #define UAV_ZDEPTH_BASE 2000
+-static void zdepth_grow_snapshot(u32 i, u32 w, u32 h) { (void)i; (void)w; (void)h; ++grow_calls; }
+ static void retire_texture(ID3D12Resource* r) { if (r) ++retired; }
+ static void retire_depth_view_resource(ID3D12Resource* r) { if (g.zwin_uav_resource==r) g.zwin_uav_resource=NULL; retire_texture(r); }
+ static D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle(u32 i) { D3D12_CPU_DESCRIPTOR_HANDLE h = { i }; return h; }
+@@ -610,6 +609,45 @@ static void check_depth_texel_dims(void)
+     t.width=64; dims[0]=t.width; dims[1]=t.height;
+     ld_zeta_unnorm_dims(&z,&t,0,dims);
+     CHECK(dims[0]==64 && dims[1]==8);
++    /* The actual draw requests its DSV after PSO lookup. Exercise the real
++     * grow path and verify the scale follows the resource that is bound. */
++    memset(&g,0,sizeof g); g.dev=&device; g.width=g.height=128;
++    g.depth_snapshot_rootsig=(ID3D12RootSignature*)&resources[0];
++    g.depth_snapshot_pso=(ID3D12PipelineState*)&resources[0];
++    create_calls=fail_call=retired=resolves=0;
++    t.location=0; t.offset=0x10000; t.width=8; t.height=16;
++    t.format=0xB0u|TEX_FMT_UNNORM;
++    CHECK(zdepth_get(t.location,t.offset,32,64)==1);
++    zdepth_t* live=&g.zdepths[0];
++    ld_zdepth_note_draw(live,1,0);
++    ID3D12Resource* first=zdepth_window(0,&t);
++    CHECK(first && first==live->snapshot);
++    float uv[2];
++    ld_depth_bound_uv(&t,live,first,uv);
++    CHECK(uv[0]==1.0f/32 && uv[1]==1.0f/64);
++    CHECK(zdepth_get(t.location,t.offset,64,128)==1);
++    ID3D12Resource* grown=zdepth_window(0,&t);
++    CHECK(grown && grown!=first && grown==live->snapshot);
++    ld_depth_bound_uv(&t,live,grown,uv);
++    CHECK(uv[0]==1.0f/64 && uv[1]==1.0f/128);
++    live->ux=2.0f; live->uy=2.0f;
++    ld_depth_bound_uv(&t,live,grown,uv);
++    CHECK(uv[0]==1.0f/32 && uv[1]==1.0f/64);
++    t.width=128;
++    ld_depth_bound_uv(&t,live,grown,uv);
++    CHECK(uv[0]==1.0f/32 && uv[1]==1.0f/64);
++    t.width=8;
++    ld_zdepth_note_draw(live,1,0);
++    descriptors_available=0;
++    CHECK(zdepth_window(0,&t)==NULL);
++    ld_depth_bound_uv(&t,live,NULL,uv);
++    CHECK(uv[0]==1.0f/8 && uv[1]==1.0f/16);
++    descriptors_available=1;
++    /* A colour alias or guest fallback must not inherit stale zeta dims. */
++    ld_depth_bound_uv(&t,live,first,uv);
++    CHECK(uv[0]==1.0f/8 && uv[1]==1.0f/16);
++    ld_depth_bound_uv(&t,NULL,NULL,uv);
++    CHECK(uv[0]==1.0f/8 && uv[1]==1.0f/16);
+     printf("Depth texel-space dimensions: %u checks PASS\n",checks-before);
+ }
+ 
+diff --git a/libs/video/tests/test_live_unnorm_cpu.c b/libs/video/tests/test_live_unnorm_cpu.c
+index e3988434..bb982ed6 100644
+--- a/libs/video/tests/test_live_unnorm_cpu.c
++++ b/libs/video/tests/test_live_unnorm_cpu.c
+@@ -41,6 +41,52 @@ int main(void)
+     strcpy(hlsl,"rsx_tex[0].Sample(rsx_samp[0], q.xy)");
+     strcpy(old,hlsl);
+     CHECK(rsx_fp_apply_unnorm_scale(hlsl,(u32)strlen(hlsl)+1u,1,dim,0,0)==-1 && !strcmp(hlsl,old));
++    /* Sparse dynamic depth units use compact CB slots in ascending unit
++     * order even when ordinary texture units are interleaved. */
++    u8 program[64];
++    for (u32 op=0;op<4;++op) {
++        const u32 unit = op==0 ? 15u : op==1 ? 3u : op==2 ? 0u : 15u;
++        rsx_test_fp_instr(program+op*16,RSX_TEST_FP_OPC(ops[op])|RSX_TEST_FP_MASK_XYZW|
++            RSX_TEST_FP_TEXU(unit)|(op==1?RSX_TEST_FP_INSRC(0):RSX_TEST_FP_INSRC_TC0)|
++            (op==3?RSX_TEST_FP_END:0),RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);
++    }
++    for (u32 separate=0;separate<2;++separate) {
++        CHECK(rsx_fp_decompile_buffered_ex(program,sizeof program,0x40u,
++            separate?1u<<5:0,hlsl,sizeof hlsl,NULL)>0);
++        CHECK(rsx_fp_apply_unnorm_scale(hlsl,sizeof hlsl,1u,dim,0,0)==1);
++        CHECK(rsx_fp_apply_wpos_scale_cb(hlsl,sizeof hlsl)==1);
++        CHECK(rsx_fp_apply_depth_unnorm_cb(hlsl,sizeof hlsl,(1u<<3)|(1u<<15))==3);
++        CHECK(strstr(hlsl,"float4 fp_alpha;\n    float4 fp_wpos;\n    float4 fp_depth_uv[2];"));
++        CHECK(strstr(hlsl,"fp_depth_uv[0].xy)"));
++        CHECK(strstr(hlsl,"fp_depth_uv[1].xy)"));
++        CHECK(strstr(hlsl,"fp_depth_uv[1].xy,"));
++        CHECK(strstr(hlsl,"float2(0.125, 0.25),"));
++        CHECK(strstr(hlsl,"input.position.xy * fp_wpos.xy"));
++        CHECK(rsx_fp_apply_depth_unnorm_cb(hlsl,sizeof hlsl,1u<<3)==-1);
++    }
++    rsx_test_fp_instr(fp,RSX_TEST_FP_OPC(0x17u)|RSX_TEST_FP_MASK_XYZW|
++        RSX_TEST_FP_INSRC_TC0|RSX_TEST_FP_END,RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);
++    CHECK(rsx_fp_decompile_buffered_ex(fp,16,0x40u,0,hlsl,sizeof hlsl,NULL)>0);
++    strcpy(old,hlsl);
++    CHECK(rsx_fp_apply_depth_unnorm_cb(hlsl,sizeof hlsl,0)==0 && !strcmp(hlsl,old));
++    CHECK(rsx_fp_apply_depth_unnorm_cb(hlsl,(u32)strlen(hlsl)+1u,1)==-1 && !strcmp(hlsl,old));
++    CHECK(rsx_fp_apply_wpos_scale_cb(hlsl,sizeof hlsl)==0);
++    CHECK(rsx_fp_apply_depth_unnorm_cb(hlsl,sizeof hlsl,1)==1);
++    CHECK(strstr(hlsl,"float4 fp_alpha;\n    float4 fp_wpos;\n    float4 fp_depth_uv[1];"));
++    CHECK(!strstr(hlsl,"input.position.xy * fp_wpos.xy"));
++    u8 all_units[16*16];
++    for (u32 u=0;u<16;++u)
++        rsx_test_fp_instr(all_units+u*16,RSX_TEST_FP_OPC(0x17u)|RSX_TEST_FP_MASK_XYZW|
++            RSX_TEST_FP_TEXU(u)|RSX_TEST_FP_INSRC_TC0|(u==15?RSX_TEST_FP_END:0),
++            RSX_TEST_FP_SRC_INPUT|RSX_TEST_FP_SWZ_IDENT);
++    CHECK(rsx_fp_decompile_buffered_ex(all_units,sizeof all_units,0x40u,0,hlsl,sizeof hlsl,NULL)>0);
++    CHECK(rsx_fp_apply_depth_unnorm_cb(hlsl,sizeof hlsl,0xffffu)==16);
++    CHECK(strstr(hlsl,"float4 fp_depth_uv[16];"));
++    for (u32 u=0;u<16;++u) {
++        char needle[48];
++        snprintf(needle,sizeof needle,"fp_depth_uv[%u].xy)",u);
++        CHECK(strstr(hlsl,needle));
++    }
+     printf("Unnormalized TEX/TXP/TXB/TXL HLSL: %u checks PASS\n",checks);
+     return 0;
+ }
+-- 
+2.56.1
+
