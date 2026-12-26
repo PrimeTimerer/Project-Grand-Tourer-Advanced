@@ -44,6 +44,7 @@
 #include "spu_context.h"
 #include "spu_helpers.h"
 #include "ps3emu/ps3_ab.h"
+#include "gt6_carkeep_0222.h"
 
 #define GT6_AB_NATIVE_CULL 0x0080u   /* GT6_AB "cull" (main.cpp); the other bits: ps3recomp/include/ps3emu/ps3_ab.h */
 
@@ -480,6 +481,282 @@ static void nc_finish85(spu_context* ctx, uint32_t skipped)
     memcpy(ctx->gpr + 2, gpr + 2, 78 * sizeof *gpr);
 }
 
+/* [GT6 0222] GT6_CAR_KEEP_0222 integration for 0x13D20 (default 0 = OFF).
+ *   0 = OFF (zero-overhead single relaxed load)
+ *   1 = ON  (active cache: copy packed output & update r3, skip cull loop)
+ *   2 = SHADOW/PARITY (run both cull loop & cache, verify byte-for-byte) */
+static atomic_int s_ck_mode_0222 = -1;
+static gt6_ck_cache_t s_ck_cache_0222;
+static uint8_t* s_ck_slab_0222;
+static atomic_int s_ck_init_0222 = 0; /* 0=uninit, 1=initing, 2=ready */
+static atomic_uint_fast64_t s_ck_calls_0222 = 0;
+static SPU_THREAD_LOCAL float t_ck_lod_y_0222 = 1.0f;
+
+static inline int gt6_ck_mode_fast_0222(void)
+{
+    int m = atomic_load_explicit(&s_ck_mode_0222, memory_order_relaxed);
+    if (__builtin_expect(m < 0, 0)) {
+        m = gt6_ck_mode_from_env();
+        atomic_store_explicit(&s_ck_mode_0222, m, memory_order_relaxed);
+    }
+    return m;
+}
+
+static void gt6_ck_ensure_init_0222(int mode)
+{
+    if (atomic_load_explicit(&s_ck_init_0222, memory_order_acquire) == 2)
+        return;
+    int expected = 0;
+    if (!atomic_compare_exchange_strong_explicit(&s_ck_init_0222, &expected, 1,
+            memory_order_acq_rel, memory_order_acquire)) {
+        while (atomic_load_explicit(&s_ck_init_0222, memory_order_acquire) != 2)
+            _mm_pause();
+        return;
+    }
+    const uint32_t mb = gt6_ck_mb_from_env();
+    uint32_t bytes = mb * 1024u * 1024u;
+    uint8_t* slab = (uint8_t*)malloc(bytes);
+    if (!slab) {
+        bytes = 32u * 1024u * 1024u;
+        slab = (uint8_t*)malloc(bytes);
+    }
+    if (slab && gt6_ck_init(&s_ck_cache_0222, 0x50000000u, bytes, GT6_CK_TABLE_DEFAULT, mode)) {
+        s_ck_slab_0222 = slab;
+    } else {
+        free(slab);
+        s_ck_slab_0222 = NULL;
+        s_ck_cache_0222.mode = GT6_CK_MODE_OFF;
+    }
+    atomic_store_explicit(&s_ck_init_0222, 2, memory_order_release);
+}
+
+const gt6_ck_stats_t* gt6_native_cull_ck_stats_0222(void)
+{
+    return &s_ck_cache_0222.stats;
+}
+
+void gt6_native_cull_ck_set_lod_0222(float y)
+{
+    t_ck_lod_y_0222 = y;
+}
+
+void gt6_native_cull_ck_reset_0222(int mode)
+{
+    if (mode != GT6_CK_MODE_OFF) {
+        gt6_ck_ensure_init_0222(mode);
+        if (s_ck_cache_0222.table) {
+            gt6_ck_reset_epoch(&s_ck_cache_0222);
+            memset(&s_ck_cache_0222.stats, 0, sizeof(s_ck_cache_0222.stats));
+            s_ck_cache_0222.mode = mode;
+        }
+    }
+    atomic_store_explicit(&s_ck_calls_0222, 0u, memory_order_relaxed);
+    atomic_store_explicit(&s_ck_mode_0222, mode, memory_order_release);
+}
+
+/* [GT6 0222] Bit-exact 2-group (8-triangle) AVX2/FMA determinant kernel for 0x13D20
+ * (default ON, rollback GT6_NATIVE_SPU_0222=0). Returns 1 if fast AVX2 path executed
+ * all 8 lanes (no input > 2^40 in mag), or 0 if caller should use the exact helper path. */
+static atomic_int s_native_spu_0222 = -1;
+int gt6_native_spu_0222_on(void)
+{
+    int e = atomic_load_explicit(&s_native_spu_0222, memory_order_relaxed);
+    if (__builtin_expect(e < 0, 0)) {
+        const char* v = getenv("GT6_NATIVE_SPU_0222");
+        e = !(v && v[0] == '0' && v[1] == '\0');
+        atomic_store_explicit(&s_native_spu_0222, e, memory_order_relaxed);
+    }
+    return e;
+}
+
+void gt6_native_spu_0222_reset_0222(int mode)
+{
+    if (mode < 0) {
+        atomic_store_explicit(&s_native_spu_0222, -1, memory_order_release);
+    } else {
+        atomic_store_explicit(&s_native_spu_0222, mode != 0 ? 1 : 0, memory_order_release);
+    }
+}
+
+static inline __m256 xr_pos0_256(__m256 s)
+{
+    const __m256i i = _mm256_castps_si256(s);
+    return _mm256_castsi256_ps(_mm256_andnot_si256(_mm256_cmpeq_epi32(i, _mm256_set1_epi32((int)0x80000000u)), i));
+}
+
+static inline int gt6_native_cull_det8_avx2_0222_inl(const __m256i X[3], const __m256i Y[3], const __m256i W[3],
+                                                     __m256i* out_det, __m256i* out_p4)
+{
+    const __m256i absm = _mm256_set1_epi32(0x7FFFFFFF);
+    __m256i mx = _mm256_max_epu32(_mm256_and_si256(X[0], absm), _mm256_and_si256(X[1], absm));
+    mx = _mm256_max_epu32(mx, _mm256_max_epu32(_mm256_and_si256(X[2], absm), _mm256_and_si256(Y[0], absm)));
+    mx = _mm256_max_epu32(mx, _mm256_max_epu32(_mm256_and_si256(Y[1], absm), _mm256_and_si256(Y[2], absm)));
+    mx = _mm256_max_epu32(mx, _mm256_max_epu32(_mm256_and_si256(W[0], absm), _mm256_and_si256(W[1], absm)));
+    mx = _mm256_max_epu32(mx, _mm256_and_si256(W[2], absm));
+    const __m256i big = _mm256_cmpgt_epi32(mx, _mm256_set1_epi32(0x537FFFFF));
+    if (__builtin_expect(!_mm256_testz_si256(big, big), 0))
+        return 0;
+    const __m256 neg = _mm256_castsi256_ps(_mm256_set1_epi32((int)0x80000000u));
+    const __m256 x0 = _mm256_castsi256_ps(X[0]), x1 = _mm256_castsi256_ps(X[1]), x2 = _mm256_castsi256_ps(X[2]);
+    const __m256 y0 = _mm256_castsi256_ps(Y[0]), y1 = _mm256_castsi256_ps(Y[1]), y2 = _mm256_castsi256_ps(Y[2]);
+    const __m256 f59 = xr_pos0_256(_mm256_mul_ps(x1, y2));
+    const __m256 f73 = xr_pos0_256(_mm256_mul_ps(x2, y0));
+    const __m256 f78 = xr_pos0_256(_mm256_fmadd_ps(_mm256_xor_ps(y1, neg), x2, f59));
+    const __m256 f4  = xr_pos0_256(_mm256_mul_ps(x0, y1));
+    const __m256 f39 = xr_pos0_256(_mm256_fmadd_ps(_mm256_xor_ps(y2, neg), x0, f73));
+    const __m256 f43 = xr_pos0_256(_mm256_mul_ps(f78, _mm256_castsi256_ps(W[0])));
+    const __m256 f44 = xr_pos0_256(_mm256_fmadd_ps(_mm256_xor_ps(y0, neg), x1, f4));
+    const __m256 f57 = xr_pos0_256(_mm256_fmadd_ps(f39, _mm256_castsi256_ps(W[1]), f43));
+    *out_det = _mm256_castps_si256(xr_pos0_256(_mm256_fmadd_ps(f44, _mm256_castsi256_ps(W[2]), f57)));
+    *out_p4  = _mm256_castps_si256(f4);
+    return 1;
+}
+
+int gt6_native_cull_det8_avx2_0222(const __m256i X[3], const __m256i Y[3], const __m256i W[3],
+                                   __m256i* out_det, __m256i* out_p4)
+{
+    return gt6_native_cull_det8_avx2_0222_inl(X, Y, W, out_det, out_p4);
+}
+
+static inline void nc_decode_group(const uint8_t* ls, uint32_t bitpos, u128 r6,
+                                   uint32_t vbase, uint32_t width, uint32_t cnt,
+                                   int fast, int usual, int try11, uint32_t fast_bo,
+                                   __m128i bswap, __m128i lsq, __m128i vb4, __m128i cntv,
+                                   __m128i X[3], __m128i Y[3], __m128i W[3], __m128i F[3])
+{
+    __m128i rec[12];
+    if (usual && (bitpos & 127u) <= fast_bo && try11) {
+        /* Groups 0 and 1 fit in the first window. Group 2 starts at
+         * byte 11 or 12 and fits in the overlapping window at byte 11. */
+        const uint8_t* stream = ls + (bitpos >> 3);
+        const __m128i lo = _mm_loadu_si128((const __m128i*)stream);
+        const __m128i hi = _mm_loadu_si128((const __m128i*)(stream + 11u));
+        const unsigned b0 = bitpos & 7u;
+        NC_COUNT(1, 3);
+#pragma clang loop unroll(full)
+        for (unsigned k = 0; k < 3; ++k) {
+            const __m128i be = _mm_shuffle_epi8(k == 2 ? hi : lo, s_dc11[b0][k]);
+            const __m128i d = _mm_srli_epi32(_mm_sllv_epi32(be, s_dsh[11][b0][k]), 17);
+            nc_load4(ls, _mm_and_si128(_mm_add_epi32(d, vb4), lsq), rec + 4 * k);
+        }
+    } else if (usual && (bitpos & 127u) <= fast_bo) {
+        const __m128i u0 = _mm_loadu_si128((const __m128i*)(ls + (bitpos >> 3)));
+        const __m128i u1 = _mm_loadu_si128((const __m128i*)(ls + (bitpos >> 3) + 16u));
+        const unsigned b0 = bitpos & 7u;
+        NC_COUNT(0, 6);
+        for (int k = 0; k < 3; ++k) {
+            const __m128i be = _mm_or_si128(_mm_shuffle_epi8(u0, s_dc0[width][b0][k]), _mm_shuffle_epi8(u1, s_dc1[width][b0][k]));
+            __m128i d = _mm_sllv_epi32(be, s_dsh[width][b0][k]);
+            d = _mm_and_si128(_mm_add_epi32(_mm_srl_epi32(d, cntv), vb4), lsq);
+            nc_load4(ls, d, rec + 4 * k);
+        }
+    } else if (fast) {
+        const uint32_t at = (bitpos >> 3) & ~15u;
+        const __m128i lo = _mm_loadu_si128((const __m128i*)(ls + at));
+        const __m128i hi = _mm_loadu_si128((const __m128i*)(ls + at + 16u));
+        const uint32_t splat = (bitpos & 127u) * 0x01010101u;
+        for (unsigned k = 0; k < 3; ++k)
+            nc_load4(ls, nc_decode_win(lo, hi, splat + r6._u32[k], cntv, vb4, lsq), rec + 4 * k);
+    } else {
+        uint8_t win[36];
+        memcpy(win, ls + ((bitpos >> 3) & SPU_LS_MASK & ~15u), 16);
+        memcpy(win + 16, ls + (((bitpos >> 3) + 16u) & SPU_LS_MASK & ~15u), 16);
+        memcpy(win + 32, win, 4);
+        const uint32_t splat = (bitpos & 127u) * 0x01010101u;
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t s = splat + r6._u32[k];               /* r64 / r18, word k = SPU bytes 4k..4k+3 */
+            for (int j = 0; j < 4; ++j) {
+                const unsigned sh = 24u - 8u * (unsigned)j;
+                const uint32_t o = ((s >> 3) >> sh) & 31u, b = (s >> sh) & 7u;
+                uint32_t v;
+                memcpy(&v, win + o, 4);
+                const uint32_t x = __builtin_bswap32(v) << b;
+                const uint32_t idx16 = cnt < 32u ? x >> cnt : 0u;
+                rec[4 * k + j] = _mm_loadu_si128((const __m128i*)(ls + ((vbase + idx16) & SPU_LS_MASK & ~15u)));
+            }
+        }
+    }
+    if (!fast)
+        for (unsigned i = 0; i < 12; ++i)
+            rec[i] = _mm_shuffle_epi8(rec[i], bswap);
+    /* x, y, w, flags of the three vertices of the four triangles */
+    for (int r = 0; r < 3; ++r) {
+        const __m128i t0 = _mm_unpacklo_epi32(rec[r], rec[3 + r]), t1 = _mm_unpacklo_epi32(rec[6 + r], rec[9 + r]);
+        const __m128i t2 = _mm_unpackhi_epi32(rec[r], rec[3 + r]), t3 = _mm_unpackhi_epi32(rec[6 + r], rec[9 + r]);
+        X[r] = _mm_unpacklo_epi64(t0, t1); Y[r] = _mm_unpackhi_epi64(t0, t1);
+        W[r] = _mm_unpacklo_epi64(t2, t3); F[r] = _mm_unpackhi_epi64(t2, t3);
+    }
+    if (fast) {
+        for (unsigned r = 0; r < 3; ++r) {
+            X[r] = _mm_shuffle_epi8(X[r], bswap);
+            Y[r] = _mm_shuffle_epi8(Y[r], bswap);
+            W[r] = _mm_shuffle_epi8(W[r], bswap);
+        }
+    }
+}
+
+static inline u128 nc_det4_one(const __m128i X[3], const __m128i Y[3], const __m128i W[3], u128* p4)
+{
+    /* every input below 2^40 in magnitude (no Inf / NaN pattern = the SPU's extended range either): no product
+     * or sum on the way can reach FLT_MAX (2^123 at most), so the helpers would take every lane as the native
+     * op gives it and raise the same exception flags; otherwise the helpers themselves, as the loop does */
+    const __m128i absm = _mm_set1_epi32(0x7FFFFFFF);
+    __m128i mx = _mm_max_epu32(_mm_and_si128(X[0], absm), _mm_and_si128(X[1], absm));
+    mx = _mm_max_epu32(mx, _mm_max_epu32(_mm_and_si128(X[2], absm), _mm_and_si128(Y[0], absm)));
+    mx = _mm_max_epu32(mx, _mm_max_epu32(_mm_and_si128(Y[1], absm), _mm_and_si128(Y[2], absm)));
+    mx = _mm_max_epu32(mx, _mm_max_epu32(_mm_and_si128(W[0], absm), _mm_and_si128(W[1], absm)));
+    mx = _mm_max_epu32(mx, _mm_and_si128(W[2], absm));
+    const __m128i big = _mm_cmpgt_epi32(mx, _mm_set1_epi32(0x537FFFFF));   /* biased exponent above 166 */
+    if (__builtin_expect(_mm_testz_si128(big, big), 1)) {
+        const __m128 x0 = _mm_castsi128_ps(X[0]), x1 = _mm_castsi128_ps(X[1]), x2 = _mm_castsi128_ps(X[2]);
+        const __m128 y0 = _mm_castsi128_ps(Y[0]), y1 = _mm_castsi128_ps(Y[1]), y2 = _mm_castsi128_ps(Y[2]);
+        const __m128 f59 = xr_pos0(_mm_mul_ps(x1, y2));
+        const __m128 f73 = xr_pos0(_mm_mul_ps(x2, y0));
+        const __m128 f78 = xr_pos0(_mm_fmadd_ps(XR_NEG(y1), x2, f59));
+        const __m128 f4 = xr_pos0(_mm_mul_ps(x0, y1));
+        const __m128 f39 = xr_pos0(_mm_fmadd_ps(XR_NEG(y2), x0, f73));
+        const __m128 f43 = xr_pos0(_mm_mul_ps(f78, _mm_castsi128_ps(W[0])));
+        const __m128 f44 = xr_pos0(_mm_fmadd_ps(XR_NEG(y0), x1, f4));
+        const __m128 f57 = xr_pos0(_mm_fmadd_ps(f39, _mm_castsi128_ps(W[1]), f43));
+        *p4 = cu(_mm_castps_si128(f4));
+        return cu(_mm_castps_si128(xr_pos0(_mm_fmadd_ps(f44, _mm_castsi128_ps(W[2]), f57))));
+    } else {
+        const u128 p59 = spu__xr_fm(cu(X[1]), cu(Y[2]));
+        const u128 p73 = spu__xr_fm(cu(X[2]), cu(Y[0]));
+        const u128 p78 = spu__xr_fma(cu(Y[1]), cu(X[2]), p59, 0x80000000u, 0);
+        *p4 = spu__xr_fm(cu(X[0]), cu(Y[1]));
+        const u128 p39 = spu__xr_fma(cu(Y[2]), cu(X[0]), p73, 0x80000000u, 0);
+        const u128 p43 = spu__xr_fm(p78, cu(W[0]));
+        const u128 p44 = spu__xr_fma(cu(Y[0]), cu(X[1]), *p4, 0x80000000u, 0);
+        const u128 p57 = spu__xr_fma(p39, cu(W[1]), p43, 0, 0);
+        return spu__xr_fma(p44, cu(W[2]), p57, 0, 0);
+    }
+}
+
+static inline void nc_pack_store_group(uint8_t* ls, u128 det, const __m128i F[3],
+                                       int fast, u128 zero, __m128i bswap, __m128i hi16,
+                                       const uint8_t rev4[16], uint32_t* io_r3)
+{
+    uint32_t r3 = *io_r3;
+    const __m128i back = cm(spu_fcgt(zero, det));
+    /* kept: ceqhi(flags AND, 0) and not back, bit 0 of each word; gb puts word 0 in bit 3 */
+    const __m128i fand = _mm_and_si128(F[2], _mm_and_si128(F[0], F[1]));
+    const __m128i flags = fast ? _mm_srli_epi32(fand, 16) : fand;
+    const __m128i keep = _mm_andnot_si128(back, _mm_cmpeq_epi16(flags, _mm_setzero_si128()));
+    const unsigned mask = rev4[_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(keep, 31)))];
+    /* the 32 bytes below r3 (the module's tables on r62 = the v0 | v1 halves and on v2's flags word, in
+     * local-store byte order), stored as the lifted loop's three quadword stores leave them: the quadword at
+     * r3 - 32 - (r3 & 15) is the first 16 rotated right by r3 & 15, then the 32 bytes themselves at r3 - 32 */
+    const __m128i pair = fast ? _mm_or_si128(_mm_andnot_si128(hi16, F[0]), _mm_slli_epi32(F[1], 16))
+                              : _mm_shuffle_epi8(_mm_or_si128(_mm_and_si128(F[0], hi16), _mm_srli_epi32(F[1], 16)), bswap);
+    const __m128i v2f = fast ? F[2] : _mm_shuffle_epi8(F[2], bswap);
+    const __m128i lo = _mm_or_si128(_mm_shuffle_epi8(pair, s_pa[mask][0]), _mm_shuffle_epi8(v2f, s_pb[mask][0]));
+    const __m128i hi = _mm_or_si128(_mm_shuffle_epi8(pair, s_pa[mask][1]), _mm_shuffle_epi8(v2f, s_pb[mask][1]));
+    _mm_storeu_si128((__m128i*)(ls + ((r3 & ~15u) - 32u)), _mm_shuffle_epi8(lo, s_rot[r3 & 15u]));
+    _mm256_storeu_si256((__m256i*)(ls + r3 - 32u), _mm256_set_m128i(hi, lo));
+    *io_r3 = r3 - 6u * (uint32_t)__builtin_popcount(mask);
+}
+
 int gt6_native_cull_13d20(spu_context* ctx)
 {
     if (!gt6_cull_on())
@@ -571,6 +848,44 @@ int gt6_native_cull_13d20(spu_context* ctx)
                 usual ? "the usual" : "another", groups, width);
     }
 
+    /* [GT6 0222] GT6_CAR_KEEP_0222 lookup (0 = OFF single-load bypass) */
+    const int ck_mode = gt6_ck_mode_fast_0222();
+    const uint32_t r3_orig = r3;
+    gt6_ck_key128_t ck_key = { 0, 0 };
+    uint8_t ck_bucket = 0;
+    int ck_promote = 0;
+    const gt6_ck_entry_t* ck_hit = NULL;
+    if (__builtin_expect(ck_mode != GT6_CK_MODE_OFF, 0)) {
+        gt6_ck_ensure_init_0222(ck_mode);
+        if (s_ck_slab_0222 && s_ck_cache_0222.table) {
+            ck_bucket = gt6_ck_lod_bucket(t_ck_lod_y_0222);
+            const uint64_t s_hash = gt6_ck_hash_bytes(ls + s_lo, (size_t)(s_hi - s_lo), (uint64_t)bit0);
+            const uint64_t v_hash = gt6_ck_hash_bytes(ls + v_lo, (size_t)v_span, s_hash);
+            const uint64_t p_hash = gt6_ck_hash_bytes(&r6, sizeof(r6), (uint64_t)(r3 & 15u));
+            const uint32_t attr_sig = (groups << 16) | ((width & 0xFFu) << 8) | (step & 0xFFu);
+            ck_key = gt6_ck_make_key(0x13D20u, attr_sig, vbase, v_hash, p_hash, ck_bucket);
+            ck_hit = gt6_ck_lookup(&s_ck_cache_0222, ck_key, ck_bucket, &ck_promote);
+            if (ck_mode == GT6_CK_MODE_ON && ck_hit) {
+                const uint32_t out_bytes = ck_hit->idx_count * 2u;
+                const uint32_t rel = ck_hit->ib_ea - s_ck_cache_0222.kept_base_ea;
+                if (out_bytes <= r3_orig && out_bytes <= ck_hit->size_bytes &&
+                    (uint64_t)rel + out_bytes <= (uint64_t)s_ck_cache_0222.kept_size) {
+                    if (out_bytes > 0u)
+                        memcpy(ls + (r3_orig - out_bytes), s_ck_slab_0222 + rel, out_bytes);
+                    ctx->gpr[3]._u32[0] = r3_orig - out_bytes;
+                    if (fast) {
+                        nc_finish85(ctx, groups - 1u);
+                    } else {
+                        ctx->gpr[2] = spu_ls_read128(ctx, 0x162E0);
+                        for (int k = 0; k < 4; ++k)
+                            ctx->gpr[8]._u32[k] -= groups;
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+
     const __m128i bswap = _mm_setr_epi8(3, 2, 1, 0, 7, 6, 5, 4, 11, 10, 9, 8, 15, 14, 13, 12);
     const __m128i hi16 = _mm_set1_epi32((int)0xFFFF0000u), lsq = _mm_set1_epi32((int)(SPU_LS_MASK & ~15u));
     const __m128i vb4 = _mm_set1_epi32((int)vbase), cntv = _mm_cvtsi32_si128((int)cnt);
@@ -578,135 +893,83 @@ int gt6_native_cull_13d20(spu_context* ctx)
     static const uint8_t rev4[16] = { 0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15 };
     u128 p4 = ctx->gpr[4];
     uint32_t bitpos = bit0;
-    for (uint32_t g = 0; g < groups - (uint32_t)fast; ++g, bitpos += step) {
-        /* the twelve records */
-        __m128i rec[12];
-        if (usual && (bitpos & 127u) <= fast_bo && try11) {
-            /* Groups 0 and 1 fit in the first window. Group 2 starts at
-             * byte 11 or 12 and fits in the overlapping window at byte 11. */
-            const uint8_t* stream = ls + (bitpos >> 3);
-            const __m128i lo = _mm_loadu_si128((const __m128i*)stream);
-            const __m128i hi = _mm_loadu_si128((const __m128i*)(stream + 11u));
-            const unsigned b0 = bitpos & 7u;
-            NC_COUNT(1, 3);
-#pragma clang loop unroll(full)
-            for (unsigned k = 0; k < 3; ++k) {
-                const __m128i be = _mm_shuffle_epi8(k == 2 ? hi : lo, s_dc11[b0][k]);
-                const __m128i d = _mm_srli_epi32(_mm_sllv_epi32(be, s_dsh[11][b0][k]), 17);
-                nc_load4(ls, _mm_and_si128(_mm_add_epi32(d, vb4), lsq), rec + 4 * k);
+    const uint32_t ngroups = groups - (uint32_t)fast;
+    const int use_avx2 = gt6_native_spu_0222_on();
+    for (uint32_t g = 0; g < ngroups; ) {
+        if (use_avx2 && (g + 1u < ngroups)) {
+            __m128i X0[3], Y0[3], W0[3], F0[3];
+            __m128i X1[3], Y1[3], W1[3], F1[3];
+            nc_decode_group(ls, bitpos, r6, vbase, width, cnt, fast, usual, try11, fast_bo,
+                            bswap, lsq, vb4, cntv, X0, Y0, W0, F0);
+            bitpos += step;
+            nc_decode_group(ls, bitpos, r6, vbase, width, cnt, fast, usual, try11, fast_bo,
+                            bswap, lsq, vb4, cntv, X1, Y1, W1, F1);
+            bitpos += step;
+            __m256i X8[3], Y8[3], W8[3], det8, p4_8;
+            for (int r = 0; r < 3; ++r) {
+                X8[r] = _mm256_set_m128i(X1[r], X0[r]);
+                Y8[r] = _mm256_set_m128i(Y1[r], Y0[r]);
+                W8[r] = _mm256_set_m128i(W1[r], W0[r]);
             }
-        } else if (usual && (bitpos & 127u) <= fast_bo) {
-            const __m128i u0 = _mm_loadu_si128((const __m128i*)(ls + (bitpos >> 3)));
-            const __m128i u1 = _mm_loadu_si128((const __m128i*)(ls + (bitpos >> 3) + 16u));
-            const unsigned b0 = bitpos & 7u;
-            NC_COUNT(0, 6);
-            for (int k = 0; k < 3; ++k) {
-                const __m128i be = _mm_or_si128(_mm_shuffle_epi8(u0, s_dc0[width][b0][k]), _mm_shuffle_epi8(u1, s_dc1[width][b0][k]));
-                __m128i d = _mm_sllv_epi32(be, s_dsh[width][b0][k]);
-                d = _mm_and_si128(_mm_add_epi32(_mm_srl_epi32(d, cntv), vb4), lsq);
-                nc_load4(ls, d, rec + 4 * k);
-            }
-        } else if (fast) {
-            const uint32_t at = (bitpos >> 3) & ~15u;
-            const __m128i lo = _mm_loadu_si128((const __m128i*)(ls + at));
-            const __m128i hi = _mm_loadu_si128((const __m128i*)(ls + at + 16u));
-            const uint32_t splat = (bitpos & 127u) * 0x01010101u;
-            for (unsigned k = 0; k < 3; ++k)
-                nc_load4(ls, nc_decode_win(lo, hi, splat + r6._u32[k], cntv, vb4, lsq), rec + 4 * k);
-        } else {
-            uint8_t win[36];
-            memcpy(win, ls + ((bitpos >> 3) & SPU_LS_MASK & ~15u), 16);
-            memcpy(win + 16, ls + (((bitpos >> 3) + 16u) & SPU_LS_MASK & ~15u), 16);
-            memcpy(win + 32, win, 4);
-            const uint32_t splat = (bitpos & 127u) * 0x01010101u;
-            for (int k = 0; k < 3; ++k) {
-                const uint32_t s = splat + r6._u32[k];               /* r64 / r18, word k = SPU bytes 4k..4k+3 */
-                for (int j = 0; j < 4; ++j) {
-                    const unsigned sh = 24u - 8u * (unsigned)j;
-                    const uint32_t o = ((s >> 3) >> sh) & 31u, b = (s >> sh) & 7u;
-                    uint32_t v;
-                    memcpy(&v, win + o, 4);
-                    const uint32_t x = __builtin_bswap32(v) << b;
-                    const uint32_t idx16 = cnt < 32u ? x >> cnt : 0u;
-                    rec[4 * k + j] = _mm_loadu_si128((const __m128i*)(ls + ((vbase + idx16) & SPU_LS_MASK & ~15u)));
-                }
-            }
-        }
-        if (!fast)
-            for (unsigned i = 0; i < 12; ++i)
-                rec[i] = _mm_shuffle_epi8(rec[i], bswap);
-        /* x, y, w, flags of the three vertices of the four triangles */
-        __m128i X[3], Y[3], W[3], F[3];
-        for (int r = 0; r < 3; ++r) {
-            const __m128i t0 = _mm_unpacklo_epi32(rec[r], rec[3 + r]), t1 = _mm_unpacklo_epi32(rec[6 + r], rec[9 + r]);
-            const __m128i t2 = _mm_unpackhi_epi32(rec[r], rec[3 + r]), t3 = _mm_unpackhi_epi32(rec[6 + r], rec[9 + r]);
-            X[r] = _mm_unpacklo_epi64(t0, t1); Y[r] = _mm_unpackhi_epi64(t0, t1);
-            W[r] = _mm_unpacklo_epi64(t2, t3); F[r] = _mm_unpackhi_epi64(t2, t3);
-        }
-        if (fast) {
-            for (unsigned r = 0; r < 3; ++r) {
-                X[r] = _mm_shuffle_epi8(X[r], bswap);
-                Y[r] = _mm_shuffle_epi8(Y[r], bswap);
-                W[r] = _mm_shuffle_epi8(W[r], bswap);
-            }
-        }
-        /* the determinant, operation for operation as the loop (13E88) computes it */
-        u128 det;
-        {
-            /* every input below 2^40 in magnitude (no Inf / NaN pattern = the SPU's extended range either): no product
-             * or sum on the way can reach FLT_MAX (2^123 at most), so the helpers would take every lane as the native
-             * op gives it and raise the same exception flags; otherwise the helpers themselves, as the loop does */
-            const __m128i absm = _mm_set1_epi32(0x7FFFFFFF);
-            __m128i mx = _mm_max_epu32(_mm_and_si128(X[0], absm), _mm_and_si128(X[1], absm));
-            mx = _mm_max_epu32(mx, _mm_max_epu32(_mm_and_si128(X[2], absm), _mm_and_si128(Y[0], absm)));
-            mx = _mm_max_epu32(mx, _mm_max_epu32(_mm_and_si128(Y[1], absm), _mm_and_si128(Y[2], absm)));
-            mx = _mm_max_epu32(mx, _mm_max_epu32(_mm_and_si128(W[0], absm), _mm_and_si128(W[1], absm)));
-            mx = _mm_max_epu32(mx, _mm_and_si128(W[2], absm));
-            const __m128i big = _mm_cmpgt_epi32(mx, _mm_set1_epi32(0x537FFFFF));   /* biased exponent above 166 */
-            if (__builtin_expect(_mm_testz_si128(big, big), 1)) {
-                const __m128 x0 = _mm_castsi128_ps(X[0]), x1 = _mm_castsi128_ps(X[1]), x2 = _mm_castsi128_ps(X[2]);
-                const __m128 y0 = _mm_castsi128_ps(Y[0]), y1 = _mm_castsi128_ps(Y[1]), y2 = _mm_castsi128_ps(Y[2]);
-                const __m128 f59 = xr_pos0(_mm_mul_ps(x1, y2));
-                const __m128 f73 = xr_pos0(_mm_mul_ps(x2, y0));
-                const __m128 f78 = xr_pos0(_mm_fmadd_ps(XR_NEG(y1), x2, f59));
-                const __m128 f4 = xr_pos0(_mm_mul_ps(x0, y1));
-                const __m128 f39 = xr_pos0(_mm_fmadd_ps(XR_NEG(y2), x0, f73));
-                const __m128 f43 = xr_pos0(_mm_mul_ps(f78, _mm_castsi128_ps(W[0])));
-                const __m128 f44 = xr_pos0(_mm_fmadd_ps(XR_NEG(y0), x1, f4));
-                const __m128 f57 = xr_pos0(_mm_fmadd_ps(f39, _mm_castsi128_ps(W[1]), f43));
-                det = cu(_mm_castps_si128(xr_pos0(_mm_fmadd_ps(f44, _mm_castsi128_ps(W[2]), f57))));
-                p4 = cu(_mm_castps_si128(f4));
+            u128 det0, det1;
+            if (__builtin_expect(gt6_native_cull_det8_avx2_0222_inl(X8, Y8, W8, &det8, &p4_8), 1)) {
+                det0 = cu(_mm256_castsi256_si128(det8));
+                det1 = cu(_mm256_extracti128_si256(det8, 1));
+                p4 = cu(_mm256_extracti128_si256(p4_8, 1));
             } else {
-                const u128 p59 = spu__xr_fm(cu(X[1]), cu(Y[2]));
-                const u128 p73 = spu__xr_fm(cu(X[2]), cu(Y[0]));
-                const u128 p78 = spu__xr_fma(cu(Y[1]), cu(X[2]), p59, 0x80000000u, 0);
-                p4 = spu__xr_fm(cu(X[0]), cu(Y[1]));
-                const u128 p39 = spu__xr_fma(cu(Y[2]), cu(X[0]), p73, 0x80000000u, 0);
-                const u128 p43 = spu__xr_fm(p78, cu(W[0]));
-                const u128 p44 = spu__xr_fma(cu(Y[0]), cu(X[1]), p4, 0x80000000u, 0);
-                const u128 p57 = spu__xr_fma(p39, cu(W[1]), p43, 0, 0);
-                det = spu__xr_fma(p44, cu(W[2]), p57, 0, 0);
+                det0 = nc_det4_one(X0, Y0, W0, &p4);
+                det1 = nc_det4_one(X1, Y1, W1, &p4);
             }
+            nc_pack_store_group(ls, det0, F0, fast, zero, bswap, hi16, rev4, &r3);
+            nc_pack_store_group(ls, det1, F1, fast, zero, bswap, hi16, rev4, &r3);
+            g += 2u;
+        } else {
+            __m128i X[3], Y[3], W[3], F[3];
+            nc_decode_group(ls, bitpos, r6, vbase, width, cnt, fast, usual, try11, fast_bo,
+                            bswap, lsq, vb4, cntv, X, Y, W, F);
+            bitpos += step;
+            const u128 det = nc_det4_one(X, Y, W, &p4);
+            nc_pack_store_group(ls, det, F, fast, zero, bswap, hi16, rev4, &r3);
+            g += 1u;
         }
-        const __m128i back = cm(spu_fcgt(zero, det));
-        /* kept: ceqhi(flags AND, 0) and not back, bit 0 of each word; gb puts word 0 in bit 3 */
-        const __m128i fand = _mm_and_si128(F[2], _mm_and_si128(F[0], F[1]));
-        const __m128i flags = fast ? _mm_srli_epi32(fand, 16) : fand;
-        const __m128i keep = _mm_andnot_si128(back, _mm_cmpeq_epi16(flags, _mm_setzero_si128()));
-        const unsigned mask = rev4[_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(keep, 31)))];
-        /* the 32 bytes below r3 (the module's tables on r62 = the v0 | v1 halves and on v2's flags word, in
-         * local-store byte order), stored as the lifted loop's three quadword stores leave them: the quadword at
-         * r3 - 32 - (r3 & 15) is the first 16 rotated right by r3 & 15, then the 32 bytes themselves at r3 - 32 */
-        const __m128i pair = fast ? _mm_or_si128(_mm_andnot_si128(hi16, F[0]), _mm_slli_epi32(F[1], 16))
-                                  : _mm_shuffle_epi8(_mm_or_si128(_mm_and_si128(F[0], hi16), _mm_srli_epi32(F[1], 16)), bswap);
-        const __m128i v2f = fast ? F[2] : _mm_shuffle_epi8(F[2], bswap);
-        const __m128i lo = _mm_or_si128(_mm_shuffle_epi8(pair, s_pa[mask][0]), _mm_shuffle_epi8(v2f, s_pb[mask][0]));
-        const __m128i hi = _mm_or_si128(_mm_shuffle_epi8(pair, s_pa[mask][1]), _mm_shuffle_epi8(v2f, s_pb[mask][1]));
-        _mm_storeu_si128((__m128i*)(ls + ((r3 & ~15u) - 32u)), _mm_shuffle_epi8(lo, s_rot[r3 & 15u]));
-        _mm256_storeu_si256((__m256i*)(ls + r3 - 32u), _mm256_set_m128i(hi, lo));
-        r3 -= 6u * (uint32_t)__builtin_popcount(mask);
     }
     ctx->gpr[3]._u32[0] = r3;
+    if (__builtin_expect(ck_mode != GT6_CK_MODE_OFF, 0) && s_ck_slab_0222 && s_ck_cache_0222.table) {
+        const uint32_t out_bytes = r3_orig - r3;
+        if (ck_mode == GT6_CK_MODE_PARITY && ck_hit) {
+            const uint32_t rel = ck_hit->ib_ea - s_ck_cache_0222.kept_base_ea;
+            if (out_bytes == ck_hit->idx_count * 2u &&
+                (uint64_t)rel + out_bytes <= (uint64_t)s_ck_cache_0222.kept_size) {
+                (void)gt6_ck_parity_compare(&s_ck_cache_0222, ls + r3, s_ck_slab_0222 + rel, out_bytes);
+            } else {
+                GT6_CK_INC(&s_ck_cache_0222.stats.parity_checks);
+                GT6_CK_INC(&s_ck_cache_0222.stats.parity_mismatches);
+            }
+        } else if (ck_promote && out_bytes <= r3_orig) {
+            const gt6_ck_entry_t* pe = gt6_ck_promote(&s_ck_cache_0222, ck_key, ck_bucket,
+                                                      0u, out_bytes > 0u ? out_bytes : 16u,
+                                                      out_bytes / 2u, 0u);
+            if (pe && out_bytes > 0u) {
+                const uint32_t rel = pe->ib_ea - s_ck_cache_0222.kept_base_ea;
+                if ((uint64_t)rel + out_bytes <= (uint64_t)s_ck_cache_0222.kept_size)
+                    memcpy(s_ck_slab_0222 + rel, ls + r3, out_bytes);
+            }
+        }
+        if (ck_mode == GT6_CK_MODE_PARITY) {
+            const uint64_t calls = atomic_fetch_add_explicit(&s_ck_calls_0222, 1u, memory_order_relaxed) + 1u;
+            if (calls == 1u || (calls % 500u) == 0u) {
+                fprintf(stderr,
+                        "[gt6-ck] calls=%llu hits=%llu misses=%llu promotions=%llu parity_checks=%llu parity_mismatches=%llu bytes_used=%llu\n",
+                        (unsigned long long)calls,
+                        (unsigned long long)GT6_CK_LOAD(&s_ck_cache_0222.stats.hits),
+                        (unsigned long long)GT6_CK_LOAD(&s_ck_cache_0222.stats.misses),
+                        (unsigned long long)GT6_CK_LOAD(&s_ck_cache_0222.stats.promotions),
+                        (unsigned long long)GT6_CK_LOAD(&s_ck_cache_0222.stats.parity_checks),
+                        (unsigned long long)GT6_CK_LOAD(&s_ck_cache_0222.stats.parity_mismatches),
+                        (unsigned long long)GT6_CK_LOAD(&s_ck_cache_0222.stats.bytes_used));
+            }
+        }
+    }
     if (fast) {
         nc_finish85(ctx, groups - 1u);
         return 1;
@@ -719,5 +982,149 @@ int gt6_native_cull_13d20(spu_context* ctx)
 }
 
 #else
+static inline void nc_decode_group(const uint8_t* ls, uint32_t bitpos, u128 r6,
+                                   uint32_t vbase, uint32_t width, uint32_t cnt,
+                                   int fast, int usual, int try11, uint32_t fast_bo,
+                                   __m128i bswap, __m128i lsq, __m128i vb4, __m128i cntv,
+                                   __m128i X[3], __m128i Y[3], __m128i W[3], __m128i F[3])
+{
+    __m128i rec[12];
+    if (usual && (bitpos & 127u) <= fast_bo && try11) {
+        /* Groups 0 and 1 fit in the first window. Group 2 starts at
+         * byte 11 or 12 and fits in the overlapping window at byte 11. */
+        const uint8_t* stream = ls + (bitpos >> 3);
+        const __m128i lo = _mm_loadu_si128((const __m128i*)stream);
+        const __m128i hi = _mm_loadu_si128((const __m128i*)(stream + 11u));
+        const unsigned b0 = bitpos & 7u;
+        NC_COUNT(1, 3);
+#pragma clang loop unroll(full)
+        for (unsigned k = 0; k < 3; ++k) {
+            const __m128i be = _mm_shuffle_epi8(k == 2 ? hi : lo, s_dc11[b0][k]);
+            const __m128i d = _mm_srli_epi32(_mm_sllv_epi32(be, s_dsh[11][b0][k]), 17);
+            nc_load4(ls, _mm_and_si128(_mm_add_epi32(d, vb4), lsq), rec + 4 * k);
+        }
+    } else if (usual && (bitpos & 127u) <= fast_bo) {
+        const __m128i u0 = _mm_loadu_si128((const __m128i*)(ls + (bitpos >> 3)));
+        const __m128i u1 = _mm_loadu_si128((const __m128i*)(ls + (bitpos >> 3) + 16u));
+        const unsigned b0 = bitpos & 7u;
+        NC_COUNT(0, 6);
+        for (int k = 0; k < 3; ++k) {
+            const __m128i be = _mm_or_si128(_mm_shuffle_epi8(u0, s_dc0[width][b0][k]), _mm_shuffle_epi8(u1, s_dc1[width][b0][k]));
+            __m128i d = _mm_sllv_epi32(be, s_dsh[width][b0][k]);
+            d = _mm_and_si128(_mm_add_epi32(_mm_srl_epi32(d, cntv), vb4), lsq);
+            nc_load4(ls, d, rec + 4 * k);
+        }
+    } else if (fast) {
+        const uint32_t at = (bitpos >> 3) & ~15u;
+        const __m128i lo = _mm_loadu_si128((const __m128i*)(ls + at));
+        const __m128i hi = _mm_loadu_si128((const __m128i*)(ls + at + 16u));
+        const uint32_t splat = (bitpos & 127u) * 0x01010101u;
+        for (unsigned k = 0; k < 3; ++k)
+            nc_load4(ls, nc_decode_win(lo, hi, splat + r6._u32[k], cntv, vb4, lsq), rec + 4 * k);
+    } else {
+        uint8_t win[36];
+        memcpy(win, ls + ((bitpos >> 3) & SPU_LS_MASK & ~15u), 16);
+        memcpy(win + 16, ls + (((bitpos >> 3) + 16u) & SPU_LS_MASK & ~15u), 16);
+        memcpy(win + 32, win, 4);
+        const uint32_t splat = (bitpos & 127u) * 0x01010101u;
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t s = splat + r6._u32[k];               /* r64 / r18, word k = SPU bytes 4k..4k+3 */
+            for (int j = 0; j < 4; ++j) {
+                const unsigned sh = 24u - 8u * (unsigned)j;
+                const uint32_t o = ((s >> 3) >> sh) & 31u, b = (s >> sh) & 7u;
+                uint32_t v;
+                memcpy(&v, win + o, 4);
+                const uint32_t x = __builtin_bswap32(v) << b;
+                const uint32_t idx16 = cnt < 32u ? x >> cnt : 0u;
+                rec[4 * k + j] = _mm_loadu_si128((const __m128i*)(ls + ((vbase + idx16) & SPU_LS_MASK & ~15u)));
+            }
+        }
+    }
+    if (!fast)
+        for (unsigned i = 0; i < 12; ++i)
+            rec[i] = _mm_shuffle_epi8(rec[i], bswap);
+    /* x, y, w, flags of the three vertices of the four triangles */
+    for (int r = 0; r < 3; ++r) {
+        const __m128i t0 = _mm_unpacklo_epi32(rec[r], rec[3 + r]), t1 = _mm_unpacklo_epi32(rec[6 + r], rec[9 + r]);
+        const __m128i t2 = _mm_unpackhi_epi32(rec[r], rec[3 + r]), t3 = _mm_unpackhi_epi32(rec[6 + r], rec[9 + r]);
+        X[r] = _mm_unpacklo_epi64(t0, t1); Y[r] = _mm_unpackhi_epi64(t0, t1);
+        W[r] = _mm_unpacklo_epi64(t2, t3); F[r] = _mm_unpackhi_epi64(t2, t3);
+    }
+    if (fast) {
+        for (unsigned r = 0; r < 3; ++r) {
+            X[r] = _mm_shuffle_epi8(X[r], bswap);
+            Y[r] = _mm_shuffle_epi8(Y[r], bswap);
+            W[r] = _mm_shuffle_epi8(W[r], bswap);
+        }
+    }
+}
+
+static inline u128 nc_det4_one(const __m128i X[3], const __m128i Y[3], const __m128i W[3], u128* p4)
+{
+    /* every input below 2^40 in magnitude (no Inf / NaN pattern = the SPU's extended range either): no product
+     * or sum on the way can reach FLT_MAX (2^123 at most), so the helpers would take every lane as the native
+     * op gives it and raise the same exception flags; otherwise the helpers themselves, as the loop does */
+    const __m128i absm = _mm_set1_epi32(0x7FFFFFFF);
+    __m128i mx = _mm_max_epu32(_mm_and_si128(X[0], absm), _mm_and_si128(X[1], absm));
+    mx = _mm_max_epu32(mx, _mm_max_epu32(_mm_and_si128(X[2], absm), _mm_and_si128(Y[0], absm)));
+    mx = _mm_max_epu32(mx, _mm_max_epu32(_mm_and_si128(Y[1], absm), _mm_and_si128(Y[2], absm)));
+    mx = _mm_max_epu32(mx, _mm_max_epu32(_mm_and_si128(W[0], absm), _mm_and_si128(W[1], absm)));
+    mx = _mm_max_epu32(mx, _mm_and_si128(W[2], absm));
+    const __m128i big = _mm_cmpgt_epi32(mx, _mm_set1_epi32(0x537FFFFF));   /* biased exponent above 166 */
+    if (__builtin_expect(_mm_testz_si128(big, big), 1)) {
+        const __m128 x0 = _mm_castsi128_ps(X[0]), x1 = _mm_castsi128_ps(X[1]), x2 = _mm_castsi128_ps(X[2]);
+        const __m128 y0 = _mm_castsi128_ps(Y[0]), y1 = _mm_castsi128_ps(Y[1]), y2 = _mm_castsi128_ps(Y[2]);
+        const __m128 f59 = xr_pos0(_mm_mul_ps(x1, y2));
+        const __m128 f73 = xr_pos0(_mm_mul_ps(x2, y0));
+        const __m128 f78 = xr_pos0(_mm_fmadd_ps(XR_NEG(y1), x2, f59));
+        const __m128 f4 = xr_pos0(_mm_mul_ps(x0, y1));
+        const __m128 f39 = xr_pos0(_mm_fmadd_ps(XR_NEG(y2), x0, f73));
+        const __m128 f43 = xr_pos0(_mm_mul_ps(f78, _mm_castsi128_ps(W[0])));
+        const __m128 f44 = xr_pos0(_mm_fmadd_ps(XR_NEG(y0), x1, f4));
+        const __m128 f57 = xr_pos0(_mm_fmadd_ps(f39, _mm_castsi128_ps(W[1]), f43));
+        *p4 = cu(_mm_castps_si128(f4));
+        return cu(_mm_castps_si128(xr_pos0(_mm_fmadd_ps(f44, _mm_castsi128_ps(W[2]), f57))));
+    } else {
+        const u128 p59 = spu__xr_fm(cu(X[1]), cu(Y[2]));
+        const u128 p73 = spu__xr_fm(cu(X[2]), cu(Y[0]));
+        const u128 p78 = spu__xr_fma(cu(Y[1]), cu(X[2]), p59, 0x80000000u, 0);
+        *p4 = spu__xr_fm(cu(X[0]), cu(Y[1]));
+        const u128 p39 = spu__xr_fma(cu(Y[2]), cu(X[0]), p73, 0x80000000u, 0);
+        const u128 p43 = spu__xr_fm(p78, cu(W[0]));
+        const u128 p44 = spu__xr_fma(cu(Y[0]), cu(X[1]), *p4, 0x80000000u, 0);
+        const u128 p57 = spu__xr_fma(p39, cu(W[1]), p43, 0, 0);
+        return spu__xr_fma(p44, cu(W[2]), p57, 0, 0);
+    }
+}
+
+static inline void nc_pack_store_group(uint8_t* ls, u128 det, const __m128i F[3],
+                                       int fast, u128 zero, __m128i bswap, __m128i hi16,
+                                       const uint8_t rev4[16], uint32_t* io_r3)
+{
+    uint32_t r3 = *io_r3;
+    const __m128i back = cm(spu_fcgt(zero, det));
+    /* kept: ceqhi(flags AND, 0) and not back, bit 0 of each word; gb puts word 0 in bit 3 */
+    const __m128i fand = _mm_and_si128(F[2], _mm_and_si128(F[0], F[1]));
+    const __m128i flags = fast ? _mm_srli_epi32(fand, 16) : fand;
+    const __m128i keep = _mm_andnot_si128(back, _mm_cmpeq_epi16(flags, _mm_setzero_si128()));
+    const unsigned mask = rev4[_mm_movemask_ps(_mm_castsi128_ps(_mm_slli_epi32(keep, 31)))];
+    /* the 32 bytes below r3 (the module's tables on r62 = the v0 | v1 halves and on v2's flags word, in
+     * local-store byte order), stored as the lifted loop's three quadword stores leave them: the quadword at
+     * r3 - 32 - (r3 & 15) is the first 16 rotated right by r3 & 15, then the 32 bytes themselves at r3 - 32 */
+    const __m128i pair = fast ? _mm_or_si128(_mm_andnot_si128(hi16, F[0]), _mm_slli_epi32(F[1], 16))
+                              : _mm_shuffle_epi8(_mm_or_si128(_mm_and_si128(F[0], hi16), _mm_srli_epi32(F[1], 16)), bswap);
+    const __m128i v2f = fast ? F[2] : _mm_shuffle_epi8(F[2], bswap);
+    const __m128i lo = _mm_or_si128(_mm_shuffle_epi8(pair, s_pa[mask][0]), _mm_shuffle_epi8(v2f, s_pb[mask][0]));
+    const __m128i hi = _mm_or_si128(_mm_shuffle_epi8(pair, s_pa[mask][1]), _mm_shuffle_epi8(v2f, s_pb[mask][1]));
+    _mm_storeu_si128((__m128i*)(ls + ((r3 & ~15u) - 32u)), _mm_shuffle_epi8(lo, s_rot[r3 & 15u]));
+    _mm256_storeu_si256((__m256i*)(ls + r3 - 32u), _mm256_set_m128i(hi, lo));
+    *io_r3 = r3 - 6u * (uint32_t)__builtin_popcount(mask);
+}
+
 int gt6_native_cull_13d20(spu_context* ctx) { (void)ctx; return 0; }
+const gt6_ck_stats_t* gt6_native_cull_ck_stats_0222(void) { return NULL; }
+void gt6_native_cull_ck_set_lod_0222(float y) { (void)y; }
+void gt6_native_cull_ck_reset_0222(int mode) { (void)mode; }
+int gt6_native_spu_0222_on(void) { return 0; }
+void gt6_native_spu_0222_reset_0222(int mode) { (void)mode; }
 #endif

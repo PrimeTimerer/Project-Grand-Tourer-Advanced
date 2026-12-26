@@ -75,7 +75,20 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-26, Patches 0212–0221)
+## Recent Updates (2026-12-23 – 2026-12-26, Patches 0212–0223)
+
+- **Patch `0223` — Flag Logo Interior Fix, Nonadjacent SRV Cache, RT Dump Telemetry & Live Inlined AVX2 Cull (`#108`, `#96`):**
+  - **Waving Flag Logo Interior Fix (`#108`):** fixed `_rsx_divsq` in `rsx_fp_decompiler.c` so `OP_DIVSQ` without `FP_OUT_SAT` returns signed `±1e18` (clamped to `±65504`) instead of `0.0` when `ddx/ddy == 0` in solid interiors (`n != 0`), restoring vivid logo interiors while keeping AA edges and `n == 0` unchanged (verified by `test_flag_logo_108.c` on D3D12 WARP Debug and `103/103` `test_fp_decompiler.c`).
+  - **Render-Target Dump Telemetry (`#96`):** added per-draw `rt_ea=%08X tgt=%u` to F11 `flag_frame_*.txt` dumps in `rsx_live_draw.c` to pinpoint display-buffer / surface aliasing across Results compositing passes.
+  - **Nonadjacent 256-Entry SRV Cache & Live `[rsx-0222]` Telemetry:** wired `rsx_material_0222.h`'s 256-entry nonadjacent SRV cache (`LD_RSX_SRV_CACHE_0222=1`, default ON, rollback `=0`) into `srv_table()` with independent `srv_generation` invalidation (preserving the 2048-entry material/PSO index on ring resets), hooked `rsx_ww_note_write()` into `LD_WW_BITMAP_0222` mode `1/2`, fixed mode `2` `bm_missed` shadow auditing, and added 5-second `[rsx-0222]` telemetry.
+  - **Live Inlined AVX2 Cull (`GT6_NATIVE_SPU_0222`):** inlined the 8-triangle AVX2 determinant kernel directly inside `gt6_native_cull_13d20` (`1.223x` full-loop speedup, `R3_DIFFS=0 BYTE_DIFFS=0`) and added `[gt6-ck]` shadow telemetry.
+
+- **Patch `0222` — Phase 0 + Phase 1 + Phase 2 Foundation (Zero-Regression Gate, SYSRV, DXC Pre-Seed, Material Index, Write-Watch Bitmap, 2W Front-End, CarKeep & AVX2 Cull):**
+  - Added the automated 4-tier release gate (`tools/verify_release_gate.py`) and `check_nv40_resets.py` to prevent silent state/PGO/shader regressions.
+  - Fixed `GT6_SYSRV_LIFT` `0x029EC` (`stop 0x101`) exit handling in `spu_channels.c` (kept opt-in), added cache-line-aligned `SPU_DMA_FAST_0222` gate (default ON, rollback `=0`), and added `_mm_pause()` inside sub-ms `usleep` spins (`SYS_USLEEP_PAUSE_0222`, default ON).
+  - Upgraded `rsx_priority_0217.h` with a collision-free O(1) lookup table and `LD_SHADER_PRIORITY_PRESEED_0222` (default ON) to promote recurring hot PSOs on first encounter.
+  - Added modular RSX front-end headers wired cleanly into `rsx_live_draw.c`: `LD_RSX_MATERIAL_0222` persistent 2048-entry pipeline/SRV index (default ON, `22.34x` vs linear scan), `LD_VCONST_DIRTY_0222` upload skip (default ON), `LD_WW_BITMAP_0222` 8 KB lock-free software dirty-page bitmap (default `0` OFF / `=2` shadow audit / `=1` active, with `LD_WW_KEPT_SKIP_0222=1` `RSX_KEPT_EA` exclusion), and `rsx_frontend_0222.h` 2-worker chunked draw-prep dispatcher (opt-in `0` default).
+  - Added Phase 2 foundation `gt6_carkeep_0222.h` (`GT6_CAR_KEEP_0222`, default `0` OFF / `=2` shadow parity / `=1` active in `0x13D20`) and bit-exact 8-triangle AVX2 determinant kernel (`1.31x`, `BIT_DIFFS=0`), plus standalone `0220` test stubs in `test_priority_0217.c` and `test_rsx_0219_resize_overlay_sync.c`.
 
 - **Patch `0221` — Headless PKG Retry, Setup Decrypt Hardening, Live Racing DLSS Camera Priority, DualSense Edge Rumble, Mouse Vertical Nav & MRT Mask Reset (`#104`, `#103`, `#102`, `#107`, `#94`, `#96`):**
   - **Headless Package Install Fallback (`#104`):** retries `--headless --installpkg` with stale-log-safe `PackageEvidence` validation and `RPCS3.log` tail reporting when the GUI PKG dialog fails to open or exits early (e.g. under Wine after the Qt crash).
@@ -253,7 +266,20 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-23 ~ 2026-12-26, 패치 0212~0221)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-26, 패치 0212~0223)
+
+- **패치 `0223` — 깃발 로고 내부 색상 수정, 비인접 SRV 캐시, RT 덤프 텔레메트리 및 인라인 AVX2 컬링 (`#108`, `#96`):**
+  - **깃발 로고 내부 바래짐 수정 (`#108`):** `rsx_fp_decompiler.c`의 `_rsx_divsq`가 `FP_OUT_SAT` 없는 `OP_DIVSQ`에서 `ddx/ddy == 0`(`n != 0`)일 때 `0.0` 대신 부호 있는 `±1e18`(±65504 클램프)을 반환하도록 수정해, 안티앨리어싱 경계와 `n == 0` 동작을 유지하면서 로고 내부 선명한 색상을 복원했습니다 (`test_flag_logo_108.c` WARP 디버그 통과, `test_fp_decompiler.c` `103/103`).
+  - **렌더 타깃 덤프 텔레메트리 (`#96`):** 결과 화면 합성 패스의 디스플레이 버퍼/서피스 앨리어싱 추적을 위해 `rsx_live_draw.c` F11 `flag_frame_*.txt` 덤프에 드로우별 `rt_ea=%08X tgt=%u`를 추가했습니다.
+  - **비인접 256엔트리 SRV 캐시 및 `[rsx-0222]` 텔레메트리:** `rsx_material_0222.h`의 256엔트리 비인접 SRV 캐시(`LD_RSX_SRV_CACHE_0222=1`, 기본 켜짐, `=0` 복귀)를 독립 `srv_generation` 무효화(링 리셋 시 2048엔트리 Material/PSO 인덱스 보존)와 함께 `srv_table()`에 연결하고, `rsx_ww_note_write()` 비트맵 훅, `LD_WW_BITMAP_0222=2` `bm_missed` 섀도우 감사 및 5초 `[rsx-0222]` 텔레메트리를 추가했습니다.
+  - **라이브 인라인 AVX2 컬링 (`GT6_NATIVE_SPU_0222`):** 8삼각형 AVX2 행렬식 커널을 `gt6_native_cull_13d20` 루프에 직접 인라인(`1.223x` 전체 루프 가속, `R3_DIFFS=0 BYTE_DIFFS=0`)하고 `[gt6-ck]` 섀도우 텔레메트리를 추가했습니다.
+
+- **패치 `0222` — Phase 0 · 1 · 2 기반 (무회귀 4단계 검증 게이트 · SYSRV · DXC 선행 큐잉 · Material 인덱스 · Write-Watch 비트맵 · 2W 프론트엔드 · CarKeep · AVX2 컬링):**
+  - 상태/PGO/셰이더 회귀를 차단하는 4단계 자동 검증 게이트(`tools/verify_release_gate.py`)와 `check_nv40_resets.py`를 추가했습니다.
+  - `spu_channels.c`의 `GT6_SYSRV_LIFT` `0x029EC`(`stop 0x101`) 종료 처리를 수정(옵트인 유지)하고, 캐시라인 정렬 `SPU_DMA_FAST_0222` 게이트(기본 켜짐, `=0` 복귀) 및 서브 ms `usleep` 스핀 `_mm_pause()`(`SYS_USLEEP_PAUSE_0222`, 기본 켜짐)를 추가했습니다.
+  - `rsx_priority_0217.h`에 충돌 없는 O(1) 조회 테이블과 `LD_SHADER_PRIORITY_PRESEED_0222`(기본 켜짐)를 추가해 반복 핫 PSO를 첫 조우 즉시 비동기 대기열 선두로 올립니다.
+  - `rsx_live_draw.c`에 모듈형 RSX 프론트엔드 훅을 연결했습니다: `LD_RSX_MATERIAL_0222` 2048엔트리 파이프라인/SRV 인덱스(기본 켜짐, 선형 탐색 대비 `22.34x`), `LD_VCONST_DIRTY_0222` 중복 업로드 생략(기본 켜짐), `LD_WW_BITMAP_0222` 8 KB 무잠금 비트맵(기본 `0` 꺼짐 / `=2` 섀도우 감사 / `=1` 활성, `LD_WW_KEPT_SKIP_0222=1` `RSX_KEPT_EA` 제외 포함), `rsx_frontend_0222.h` 2워커 청크 디스패처(기본 `0` 옵트인).
+  - Phase 2 기반 `gt6_carkeep_0222.h`(`GT6_CAR_KEEP_0222`, 기본 `0` / `=2` 패리티 / `=1` 활성, `0x13D20` 연동)와 비트 완전 일치 8삼각형 AVX2 행렬식 커널(`1.31x`, `BIT_DIFFS=0`)을 추가했고, `test_priority_0217.c`·`test_rsx_0219_resize_overlay_sync.c` 독립 빌드 스텁을 보완했습니다.
 
 - **패치 `0221` — 헤드리스 PKG 폴백 · 복호화 보강 · 라이브 레이싱 DLSS 카메라 우선순위 · DualSense Edge 진동 · 마우스 세로 이동 · MRT 마스크 초기화 (`#104`, `#103`, `#102`, `#107`, `#94`, `#96`):**
   - **헤드리스 패키지 설치 폴백(`#104`):** GUI PKG 대화상자가 열리지 않거나 조기 종료될 때(Wine 환경 등) `PackageEvidence` 검증과 `RPCS3.log` 꼬리 기록을 포함해 `--headless --installpkg`로 자동 재시도합니다.

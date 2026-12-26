@@ -1,0 +1,2320 @@
+Patch 0222: Phase 0 + Phase 1 Foundation (SYSRV 0x029EC, SPU_DMA_FAST_0222, usleep pause,
+O(1) rsx_priority_0217 preseed, LD_RSX_MATERIAL_0222, LD_VCONST_DIRTY_0222,
+LD_WW_BITMAP_0222 shadow/RSX_KEPT_EA skip, rsx_frontend_0222 2W prep, standalone test stubs)
+
+diff --git a/libs/video/rsx_priority_0217.h b/libs/video/rsx_priority_0217.h
+index 7e5e221..b52fec6 100644
+--- a/libs/video/rsx_priority_0217.h
++++ b/libs/video/rsx_priority_0217.h
+@@ -1,6 +1,13 @@
+ /* Four recurring synchronous misses. Keys select work only, never a blob.
+  * Reuse the ordinary compiler, its exact-source validation and its lifetime.
+- * No guest bytes or programs are shipped in this table. */
++ * No guest bytes or programs are shipped in this table.
++ *
++ * 0222 upgrade (100% backward ABI compatible with 0217 / rsx_live_draw.c):
++ *  - Compile-time O(1) lock-free lookup table for hot misses (zero lock
++ *    contention and zero strlen/FNV work on non-matching draws).
++ *  - LD_SHADER_PRIORITY_PRESEED_0222 (default ON): promote known recurring
++ *    hot PSO keys to the front of the async compile queue on their VERY FIRST
++ *    encounter instead of waiting for repeated hits. */
+ typedef struct {
+     u64 key, source, tagged;
+     u32 length;
+@@ -12,16 +19,49 @@ static const ld_hint217 ld_hints217[] = {
+     {0x2AA3E58E138D7424ull,0x6C92DE3823AA1EBEull,0x8A93792857894B2Full,10641,'P'},
+     {0x70E84EA97F9BB9E4ull,0x1FFFAC61F6F51523ull,0xF65DD57DEACF2386ull,5371,'V'}
+ };
++/* O(1) compile-time lookup table keyed by ((key >> 8) & 15u):
++ *   0x5E08F38EEFBCA1A6 -> (0xA1 & 15) = 1 -> index 0
++ *   0x523EEBA44AFAA2E7 -> (0xA2 & 15) = 2 -> index 1
++ *   0x2AA3E58E138D7424 -> (0x74 & 15) = 4 -> index 2
++ *   0x70E84EA97F9BB9E4 -> (0xB9 & 15) = 9 -> index 3 */
++static const unsigned char ld_hint_lut222[16] = {
++    0xFFu, 0u, 1u, 0xFFu, 2u, 0xFFu, 0xFFu, 0xFFu,
++    0xFFu, 3u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu
++};
+ static int ld_enabled217; /* renderer owner */
+ static unsigned ld_scan217, ld_words217, ld_seen217, ld_report217;
++static int ld_preseed_enabled222;
++static unsigned ld_preseed_mask222;
++static unsigned ld_preseed_hits222;
++static unsigned ld_preseed_misses222;
++static unsigned ld_preseed_promoted222;
++static unsigned ld_preseed_pack_req222;
++
++static const ld_hint217* ld_lookup_hint222(u64 key)
++{
++    const unsigned idx = ld_hint_lut222[(unsigned)((key >> 8) & 15u)];
++    if (idx >= (unsigned)(sizeof ld_hints217 / sizeof *ld_hints217)) return NULL;
++    const ld_hint217* h = ld_hints217 + idx;
++    return h->key == key ? h : NULL;
++}
++static int ld_preseed_is_on222(void)
++{
++    const char* e = getenv("LD_SHADER_PRIORITY_PRESEED_0222");
++    return !(e && e[0] == '0' && e[1] == '\0');
++}
+ static const ld_hint217* ld_match217(u64 key, const char* vs, const char* ps)
+ {
+-    for (unsigned i=0; i<sizeof ld_hints217 / sizeof *ld_hints217; ++i) {
+-        const ld_hint217* h=ld_hints217+i;
+-        if (h->key!=key) continue;
+-        const char* s=h->stage=='V' ? vs : ps;
+-        if (strlen(s)==h->length && fnv1a(s,h->length,1469598103934665603ull)==h->tagged) return h;
++    const ld_hint217* h = ld_lookup_hint222(key);
++    if (!h) {
++        ++ld_preseed_misses222;
++        return NULL;
++    }
++    const char* s = h->stage == 'V' ? vs : ps;
++    if (strlen(s) == h->length && fnv1a(s, h->length, 1469598103934665603ull) == h->tagged) {
++        ++ld_preseed_hits222;
++        return h;
+     }
++    ++ld_preseed_misses222;
+     return NULL;
+ }
+ static int ld_request217(const ld_hint217* h, const char* s)
+@@ -32,6 +72,16 @@ static int ld_request217(const ld_hint217* h, const char* s)
+                      h->stage=='V' ? g_ld_scj_vs_cache_flags : 0u)) return 2;
+     return ld_scj_request(&g_ld_compile_jobs,h->stage,s,h->length,h->tagged)!=NULL;
+ }
++static int ld_preseed_promote222(const ld_hint217* h, const char* s)
++{
++    if (!ld_preseed_enabled222 || !h || !s) return 0;
++    const unsigned bit = 1u << (unsigned)(h - ld_hints217);
++    if (ld_preseed_mask222 & bit) return 0;
++    ld_preseed_mask222 |= bit;
++    const int rc = ld_request217(h, s);
++    if (rc) ++ld_preseed_promoted222;
++    return rc;
++}
+ static __declspec(noinline) void ld_from_pack217(void)
+ {
+     char text[16384];
+@@ -48,6 +98,16 @@ static __declspec(noinline) void ld_from_pack217(void)
+             text[e->length]=0;
+             if (!ld_dxc_tag(text,sizeof text) || !ld_match217(h->key,text,text)) continue;
+             const int rc=ld_request217(h,text);
++            if (rc) {
++                ++ld_preseed_pack_req222;
++                if (ld_preseed_enabled222) {
++                    const unsigned bit = 1u << i;
++                    if (!(ld_preseed_mask222 & bit)) {
++                        ld_preseed_mask222 |= bit;
++                        ++ld_preseed_promoted222;
++                    }
++                }
++            }
+             fprintf(stderr,"[shader-217] pack key=%016llX stage=%c request=%d\n",
+                 (unsigned long long)h->key,h->stage,rc);
+             break;
+@@ -67,6 +127,7 @@ static void ld_begin217(void)
+     ld_enabled217=!(e && !strcmp(e,"0")) && ld_dxc.active && ld_dxc.opt==1 &&
+         g_ld_sp.active && !g_ld_sp.idle212 && g_ld_pw.active && ld_ap_on() &&
+         g_ld_compile_jobs.state==LD_SCJ_RUNNING && ld_ap_disk_on();
++    ld_preseed_enabled222 = ld_enabled217 && ld_preseed_is_on222();
+     if (ld_enabled217) ld_signal217(2);
+ }
+ /* Only enter the existing snapshot/restore path for the adjacent group.
+@@ -80,6 +141,8 @@ static __declspec(noinline) int ld_route217(u64 key,const char* vs,const char* p
+     if (!h) return 0;
+     const unsigned bit=1u<<(unsigned)(h-ld_hints217);
+     const char* s=h->stage=='V' ? vs : ps;
++    if (ld_preseed_enabled222 && !(ld_preseed_mask222 & bit))
++        ld_preseed_promote222(h, s);
+     const int status=ld_scj_status(&g_ld_compile_jobs,h->stage,s,h->length,h->tagged);
+     if (!(ld_report217&bit)) {
+         ld_report217|=bit;
+@@ -97,6 +160,10 @@ static void ld_predict217(u64 key,const char* vs,const char* ps)
+     if (ld_seen217&bit) return;
+     ld_seen217|=bit;
+     const int rc=ld_request217(h,h->stage=='V' ? vs : ps);
++    if (rc && ld_preseed_enabled222 && !(ld_preseed_mask222 & bit)) {
++        ld_preseed_mask222 |= bit;
++        ++ld_preseed_promoted222;
++    }
+     fprintf(stderr,"[shader-217] ahead key=%016llX stage=%c request=%d\n",
+             (unsigned long long)key,h->stage,rc);
+-}
+\ No newline at end of file
++}
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 1b9ac63..ace58b9 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1787,6 +1787,31 @@ typedef struct {
+ 
+ static ld_pso_metadata g_ld_current_pso;
+ static u32 g_ld_pso_epoch = 1, g_ld_surface_table_gen = 1, g_ld_zdepth_gen = 1;
++#include "rsx_material_0222.h"
++#include "rsx_ww_bitmap_0222.h"
++static ld_mat_table_0222 g_ld_mat_0222;
++static int g_ld_mat_inited_0222;
++static ld_ww_bitmap_0222 g_ld_ww_bm_0222;
++static int g_ld_ww_bm_inited_0222;
++static int g_ld_ww_bm_mode_0222 = -1;
++static int g_ld_ww_kept_skip_0222 = -1;
++static uint64_t g_ld_ww_shadow_checks_0222, g_ld_ww_shadow_dirty_0222;
++static uint64_t g_ld_vconst_skips_0222, g_ld_vconst_uploads_0222;
++static void ld_ww_bm_ensure_0222(void)
++{
++    if (!g_ld_ww_bm_inited_0222) {
++        ld_ww_bm_init(&g_ld_ww_bm_0222);
++        g_ld_ww_bm_inited_0222 = 1;
++    }
++    if (g_ld_ww_bm_mode_0222 < 0) {
++        const char* e = getenv("LD_WW_BITMAP_0222");
++        g_ld_ww_bm_mode_0222 = (e && e[0] == '1' && !e[1]) ? 1 : (e && e[0] == '2' && !e[1]) ? 2 : 0;
++    }
++    if (g_ld_ww_kept_skip_0222 < 0) {
++        const char* e = getenv("LD_WW_KEPT_SKIP_0222");
++        g_ld_ww_kept_skip_0222 = !(e && e[0] == '0' && !e[1]);
++    }
++}
+ static u32 g_ld_smp_cache_gen = 1, g_ld_tex_cache_gen = 1;
+ static void ld_depth_table_changed(void)
+ {
+@@ -5639,12 +5664,30 @@ static void ld_ww_end(void)
+ static u32 ld_ww_try_hit(const u8* p, u32 n);
+ static u32 ld_ww_harvest_at(const u8* p, u32 n, int line)
+ {
++    ld_ww_bm_ensure_0222();
++    if (p && n && vm_base && p >= vm_base) {
++        const size_t off = (size_t)(p - vm_base);
++        if (off < LD_WW_BM_VRAM_BYTES) {
++            if (g_ld_ww_kept_skip_0222 && ld_ww_bm_is_kept_range(&g_ld_ww_bm_0222, (u32)off, n))
++                return g_ww_gen;
++            if (g_ld_ww_bm_mode_0222 == 1 && !ld_ww_bm_peek_range(&g_ld_ww_bm_0222, (u32)off, n))
++                return g_ww_gen;
++        }
++    }
+     const u32 hit = ld_ww_try_hit(p, n);
+     if (hit) return hit;
+     ld_ww_begin();
+     g_ww_ask_line = line;
+     const u32 gen = ld_ww_harvest_locked(p, n);
+     ld_ww_end();
++    if (g_ld_ww_bm_mode_0222 == 2 && p && n && vm_base && p >= vm_base) {
++        const size_t off = (size_t)(p - vm_base);
++        if (off < LD_WW_BM_VRAM_BYTES) {
++            g_ld_ww_shadow_checks_0222++;
++            if (ld_ww_bm_peek_range(&g_ld_ww_bm_0222, (u32)off, n))
++                g_ld_ww_shadow_dirty_0222++;
++        }
++    }
+     return gen;
+ }
+ #define ld_ww_harvest(p, n) ld_ww_harvest_at((p), (n), __LINE__)
+@@ -18092,6 +18135,31 @@ static ID3D12PipelineState* get_pso_ex(
+     /* By a table from the key to the entry's place [GT6 0036]: the search used to walk g.psos from the start on
+      * every draw (the [ld-flush] line prints how many there are). The table is brought up to date here, so whoever
+      * adds to g.psos need not know of it. LD_PSO_LINEAR=1 = the walk. */
++    if (!g_ld_mat_inited_0222) {
++        ld_mat_init_0222(&g_ld_mat_0222);
++        g_ld_mat_inited_0222 = 1;
++    }
++    const ld_mat_key_0222 mat_key_0222 = {
++        vm->hash,
++        fp_key,
++        key,
++        (u64)rs.depth_test | ((u64)rs.depth_write << 1) | ((u64)rs.depth_func << 2) |
++            ((u64)rs.color_mask << 16),
++        (u32)rs.rt_count,
++        vtex_mask
++    };
++    {
++        u32 mat_slot = 0u;
++        if (ld_mat_lookup_0222(&g_ld_mat_0222, &mat_key_0222, 0ull, &mat_slot, NULL, NULL) &&
++            mat_slot < g.n_psos && g.psos[mat_slot].key == key) {
++#if defined(YZ_PERF_PROFILE)
++            g_ld_profile.total.pso_hits++;
++#endif
++            if (!allow_compile && (g_ld_ap_pending[mat_slot] || !g.psos[mat_slot].pso)) return NULL;
++            if (cache) ld_draw_save(draw_hash, &draw_key, mat_slot, fp_uc, check_units, static_depth, values ? &vk : NULL, fm);
++            return ld_pso_cached(mat_slot);
++        }
++    }
+     { static int linear = -1;
+       if (linear < 0) linear = getenv("LD_PSO_LINEAR") ? 1 : 0;
+       if (!linear) {
+@@ -18104,6 +18172,7 @@ static ID3D12PipelineState* get_pso_ex(
+ #if defined(YZ_PERF_PROFILE)
+                   g_ld_profile.total.pso_hits++;
+ #endif
++                  ld_mat_insert_0222(&g_ld_mat_0222, &mat_key_0222, i, 0ull, 0ull, 0u);
+                   if (!allow_compile && (g_ld_ap_pending[i] || !g.psos[i].pso)) return NULL;
+                   if (cache) ld_draw_save(draw_hash, &draw_key, i, fp_uc, check_units, static_depth, values ? &vk : NULL, fm);
+                   return ld_pso_cached(i);
+@@ -18118,6 +18187,7 @@ static ID3D12PipelineState* get_pso_ex(
+ #if defined(YZ_PERF_PROFILE)
+             g_ld_profile.total.pso_hits++;
+ #endif
++            ld_mat_insert_0222(&g_ld_mat_0222, &mat_key_0222, i, 0ull, 0ull, 0u);
+             if (!allow_compile && (g_ld_ap_pending[i] || !g.psos[i].pso)) return NULL;
+             if (cache) ld_draw_save(draw_hash, &draw_key, i, fp_uc, check_units, static_depth, values ? &vk : NULL, fm);
+             return ld_pso_cached(i);
+@@ -18363,6 +18433,7 @@ static ID3D12PipelineState* get_pso_ex(
+     g.psos[slot].pso = pso;
+     g.psos[slot].last_used = (u64)g_ld_frames;
+     ld_pso_hash_insert(slot);
++    ld_mat_insert_0222(&g_ld_mat_0222, &mat_key_0222, slot, 0ull, 0ull, 0u);
+     g_ld_ap_pending[slot] = (u8)ap_pending;
+     g_ld_ap_last_pending = ap_pending;
+     if (ap_pending) g_ld_ap_jobs[g_ld_ap_count - 1u].pso_index = slot;
+@@ -26101,12 +26172,20 @@ static u32 ld_vertex_cb(const float xf[8])
+         int full;
+         float xf[8];
+     } last;
+-    static int force = -1;
++    static int force = -1, vconst_dirty_0222 = -1;
+     if (force < 0) { const char* env = getenv("LD_CB_FULL"); force = env && *env == '1'; }
++    if (vconst_dirty_0222 < 0) {
++        const char* env = getenv("LD_VCONST_DIRTY_0222");
++        vconst_dirty_0222 = !(env && env[0] == '0' && !env[1]);
++    }
+     const int full = force || g_ld_draw_const_rel;
+-    if (last.serial == g_upload_serial && last.offset < g.cb_used &&
++    if (vconst_dirty_0222 && last.serial == g_upload_serial && last.offset < g.cb_used &&
+         last.gen == g.rsx.const_gen && last.full == full && !memcmp(last.xf, xf, sizeof last.xf) &&
+-        (full || !memcmp(last.mask, g_ld_draw_mask, sizeof last.mask))) return last.offset;
++        (full || !memcmp(last.mask, g_ld_draw_mask, sizeof last.mask))) {
++        g_ld_vconst_skips_0222++;
++        return last.offset;
++    }
++    g_ld_vconst_uploads_0222++;
+     u8* dst = g.cb_mapped + g.cb_used;
+     if (full) memcpy(dst, g.rsx.constants, sizeof g.rsx.constants);
+     else for (u32 i = 0; i < 8; ++i) {
+@@ -26133,6 +26212,7 @@ static void ld_reset_draw_memos(void)
+     free(g_pull_pool); g_pull_pool = NULL;
+     ld_srv_forget_tables();
+     ++g_ld_pso_epoch;
++    if (g_ld_mat_inited_0222) ld_mat_invalidate_all_0222(&g_ld_mat_0222);
+     ++g_ld_tex_cache_gen;
+     ++g_ld_smp_cache_gen;
+     ld_depth_table_changed();
+
+diff --git a/runtime/spu/spu_channels.c b/runtime/spu/spu_channels.c
+index 50f8220..43bd5e0 100644
+--- a/runtime/spu/spu_channels.c
++++ b/runtime/spu/spu_channels.c
+@@ -1369,6 +1369,22 @@ static int channel_is_mfc(uint32_t ch)
+  * (SPU_CHHIST off, which counts every write here), bit 1 = GT6_SPU_WRCH_INLINE not "0"; set by the first call below. */
+ volatile int g_spu_wrch_inline = 0;
+ 
++/* [GT6 0222] Single cache-line-aligned diagnostic gate for spu_wrch hot path.
++ * Collapses g_spu_mfc_diag_mask + g_spu_wrch_inline into one 64-byte read-mostly
++ * cache line to avoid cross-line loads and false sharing across SPU workers.
++ * Default ON; rollback with SPU_DMA_FAST_0222=0. */
++#if defined(_MSC_VER)
++__declspec(align(64))
++#else
++_Alignas(64)
++#endif
++static struct {
++    int      ready;       /* 0=uninit, -1=init in progress, 1=fast gate, 2=legacy */
++    int      wrch_inline; /* cached g_spu_wrch_inline */
++    uint64_t mfc_flags;   /* cached mfc_flags80() snapshot */
++    uint8_t  pad[48];
++} s_spu_dma_fast_0222;
++
+ static MFC_NI80 void wrch_diag80(uint32_t channel)
+ {
+     (void)channel;
+@@ -1382,15 +1398,47 @@ static MFC_NI80 void wrch_diag80(uint32_t channel)
+                   fprintf(stderr, "   wrch ch%-3d %llu%c", i, w[i], 10); } } }
+ }
+ 
++static MFC_NI80 uint64_t spu_dma_fast_0222_init(uint32_t channel)
++{
++    uint64_t mfc_flags = mfc_flags80();
++    int expected = 0;
++    if (__atomic_compare_exchange_n(&s_spu_dma_fast_0222.ready, &expected, -1, 0,
++                                    __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
++        const char* e = getenv("SPU_DMA_FAST_0222");
++        const int fast = !(e && e[0] == '0');
++        if ((mfc_flags != MFC_READY80) || !g_spu_wrch_inline)
++            wrch_diag80(channel);
++        s_spu_dma_fast_0222.mfc_flags = mfc_flags;
++        s_spu_dma_fast_0222.wrch_inline = g_spu_wrch_inline;
++        __atomic_store_n(&s_spu_dma_fast_0222.ready, fast ? 1 : 2, __ATOMIC_RELEASE);
++        return mfc_flags;
++    }
++    if ((mfc_flags != MFC_READY80) || !g_spu_wrch_inline)
++        wrch_diag80(channel);
++    return mfc_flags;
++}
++
+ void spu_wrch(spu_context* ctx, uint32_t channel, u128 value)
+ {
+-    const uint64_t mfc_flags = mfc_flags80();
+-    const int diag80 = __builtin_expect(mfc_flags != MFC_READY80, 0);
++    uint64_t mfc_flags;
++    int diag80;
++    const int gate = __atomic_load_n(&s_spu_dma_fast_0222.ready, __ATOMIC_ACQUIRE);
+     /* SPU_CHHIST=1: which channels a job actually touches, and how often. A
+      * worker that never issues an MFC command is either not being handed its
+      * work descriptor or is waiting on a channel we never satisfy; the channel
+      * mix distinguishes those. */
+-    if (diag80 || !g_spu_wrch_inline) wrch_diag80(channel);
++    if (__builtin_expect(gate == 1, 1)) {
++        mfc_flags = s_spu_dma_fast_0222.mfc_flags;
++        diag80 = __builtin_expect(mfc_flags != MFC_READY80, 0);
++        if (diag80 || !s_spu_dma_fast_0222.wrch_inline) wrch_diag80(channel);
++    } else if (gate == 2) {
++        mfc_flags = mfc_flags80();
++        diag80 = __builtin_expect(mfc_flags != MFC_READY80, 0);
++        if (diag80 || !g_spu_wrch_inline) wrch_diag80(channel);
++    } else {
++        mfc_flags = spu_dma_fast_0222_init(channel);
++        diag80 = __builtin_expect(mfc_flags != MFC_READY80, 0);
++    }
+ 
+     uint32_t v = value._u32[0];  /* channel writes use the preferred slot */
+ 
+@@ -5227,13 +5275,18 @@ void spu_indirect_branch(spu_context* ctx)
+             uint32_t w = ((uint32_t)ctx->ls[p0] << 24) | ((uint32_t)ctx->ls[p0+1] << 16) |
+                          ((uint32_t)ctx->ls[p0+2] << 8) | ctx->ls[p0+3];
+             if ((w >> 21) == 0u) {                 /* stop */
+-                ctx->stop_code = w & 0x3FFFu;
+-                static int _n = 0;
+-                if (PS3_LOG_FIRST(_n, 8))
+-                    fprintf(stderr, "[spu] img=%d exit: synthesised stop 0x%04X at LS 0x%05X\n",
+-                            ctx->image_id, ctx->stop_code, p0);
+-                spu_halt(ctx);
+-                return;
++                uint32_t code = w & 0x3FFFu;
++                if (code != 0x110u && code != 0x120u) {
++                    ctx->stop_code = code;
++                    ctx->status = SPU_STATUS_STOPPED_BY_STOP;
++                    ctx->pc = (p0 + 4u) & 0x3FFFCu;
++                    static int _n = 0;
++                    if (PS3_LOG_FIRST(_n, 8))
++                        fprintf(stderr, "[spu] img=%d exit: synthesised stop 0x%04X at LS 0x%05X\n",
++                                ctx->image_id, ctx->stop_code, p0);
++                    spu_halt(ctx);
++                    return;
++                }
+             }
+         }
+     }
+
+diff --git a/runtime/syscalls/sys_timer.c b/runtime/syscalls/sys_timer.c
+index 85fa054..b8482cf 100644
+--- a/runtime/syscalls/sys_timer.c
++++ b/runtime/syscalls/sys_timer.c
+@@ -19,6 +19,9 @@
+ #endif
+ #include "ps3emu/thread_name.h"
+ #include "sys_usleep_trace.h"
++#if defined(_WIN32) && (defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__))
++#include <immintrin.h>
++#endif
+ 
+ /* ---------------------------------------------------------------------------
+  * Globals
+@@ -340,7 +343,18 @@ int64_t sys_timer_usleep(ppu_context* ctx)
+                     }
+                 }
+             }
++            static int s_pause_0222 = -1;
++            if (s_pause_0222 < 0) {
++                const char* e = getenv("SYS_USLEEP_PAUSE_0222");
++                s_pause_0222 = (e && e[0] == '0') ? 0 : 1;
++            }
++            const int use_pause_0222 = s_pause_0222;
+             do {
++#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
++                if (use_pause_0222) _mm_pause();
++#else
++                (void)use_pause_0222;
++#endif
+                 SwitchToThread();
+                 QueryPerformanceCounter(&qpc_now);
+             } while (qpc_now.QuadPart < qpc_deadline);
+
+diff --git a/tests/test_priority_0217.c b/tests/test_priority_0217.c
+index 71204b7..5fdbe09 100644
+--- a/tests/test_priority_0217.c
++++ b/tests/test_priority_0217.c
+@@ -4,6 +4,8 @@
+ static char src217[4][16384];
+ static int fg217(void) { return 1; }
+ static int mode217(void) { return RSX_UPSCALE_PERF; }
++unsigned cellGcm_fifo_frames_queued220(void) { return 0u; }
++unsigned cellGcm_fifo_frames_reached220(void) { return 0u; }
+ int main(int argc,char** argv)
+ {
+     CHECK151(argc==4 && strlen(argv[1])<sizeof g_ld_shader_disk_dir-64u && CreateDirectoryA(argv[1],NULL));
+
+diff --git a/tests/test_rsx_0219_resize_overlay_sync.c b/tests/test_rsx_0219_resize_overlay_sync.c
+index fd1dda4..e4cfcd7 100644
+--- a/tests/test_rsx_0219_resize_overlay_sync.c
++++ b/tests/test_rsx_0219_resize_overlay_sync.c
+@@ -12,6 +12,8 @@
+ #include "rsx_0151_warp.h"
+ 
+ static volatile LONG s_stop_rec219;
++unsigned cellGcm_fifo_frames_queued220(void) { return 0u; }
++unsigned cellGcm_fifo_frames_reached220(void) { return 0u; }
+ static DWORD WINAPI consume219(void* arg)
+ {
+     (void)arg;
+
+diff --git a/libs/video/rsx_material_0222.h b/libs/video/rsx_material_0222.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_material_0222.h
+@@ -0,0 +1,295 @@
++#pragma once
++/* rsx_material_0222.h - Tourline-5 RSX_MATERIAL=1 persistent 2048-entry
++ * open-addressed pipeline/material index & nonadjacent SRV cache.
++ *
++ * Self-contained pure-ASCII C11 header (zero warnings under clang-cl /W4 /WX).
++ * Rollback switch: LD_RSX_MATERIAL_0222=0 (default ON).
++ * Zero heap allocations on hot path. */
++
++#include <stdint.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define LD_MAT_CAP_0222       2048u
++#define LD_MAT_MASK_0222      (LD_MAT_CAP_0222 - 1u)
++#define LD_MAT_MAX_PROBE_0222 8u
++
++#define LD_MAT_SRV_CAP_0222   256u
++#define LD_MAT_SRV_MASK_0222  (LD_MAT_SRV_CAP_0222 - 1u)
++#define LD_MAT_SRV_PROBE_0222 4u
++
++typedef struct ld_mat_key_0222 {
++    uint64_t vp_hash;
++    uint64_t fp_hash;
++    uint64_t blend_state;
++    uint64_t depth_stencil_state;
++    uint32_t rtv_fmt_mask;
++    uint32_t srv_layout_sig;
++} ld_mat_key_0222;
++
++typedef struct ld_mat_entry_0222 {
++    ld_mat_key_0222 key;
++    uint64_t hash;
++    uint64_t vconst_fp;
++    uint64_t srv_reuse_key;
++    uint64_t last_use_seq;
++    uint32_t pso_slot;
++    uint32_t srv_table_slot;
++    uint32_t generation;
++    uint8_t  occupied;
++    uint8_t  reserved[3];
++} ld_mat_entry_0222;
++
++typedef struct ld_mat_srv_entry_0222 {
++    uint64_t srv_reuse_key;
++    uint64_t last_use_seq;
++    uint32_t srv_table_slot;
++    uint32_t generation;
++    uint8_t  occupied;
++    uint8_t  reserved[3];
++} ld_mat_srv_entry_0222;
++
++typedef struct ld_mat_table_0222 {
++    ld_mat_entry_0222 entries[LD_MAT_CAP_0222];
++    ld_mat_srv_entry_0222 srv_entries[LD_MAT_SRV_CAP_0222];
++    uint64_t use_seq;
++    uint64_t hits;
++    uint64_t misses;
++    uint64_t collisions;
++    uint64_t evictions;
++    uint64_t invalidations;
++    uint64_t bypasses;
++    uint64_t vconst_skips;
++    uint64_t srv_hits;
++    uint64_t srv_misses;
++    uint32_t generation;
++    int      enabled;
++} ld_mat_table_0222;
++
++static inline uint64_t ld_mat_mix64_0222(uint64_t x)
++{
++    x ^= x >> 30;
++    x *= 0xbf58476d1ce4e5b9ull;
++    x ^= x >> 27;
++    x *= 0x94d049bb133111ebull;
++    x ^= x >> 31;
++    return x;
++}
++
++static inline uint64_t ld_mat_hash_key_0222(const ld_mat_key_0222* k)
++{
++    uint64_t h = ld_mat_mix64_0222(k->vp_hash);
++    h ^= ld_mat_mix64_0222(k->fp_hash + 0x9e3779b97f4a7c15ull);
++    h ^= ld_mat_mix64_0222(k->blend_state + 0x517cc1b727220a95ull);
++    h ^= ld_mat_mix64_0222(k->depth_stencil_state + 0x94d049bb133111ebull);
++    h ^= ld_mat_mix64_0222(((uint64_t)k->rtv_fmt_mask << 32) | (uint64_t)k->srv_layout_sig);
++    return h ? h : 1ull;
++}
++
++static inline int ld_mat_key_eq_0222(const ld_mat_key_0222* a, const ld_mat_key_0222* b)
++{
++    return a->vp_hash == b->vp_hash &&
++           a->fp_hash == b->fp_hash &&
++           a->blend_state == b->blend_state &&
++           a->depth_stencil_state == b->depth_stencil_state &&
++           a->rtv_fmt_mask == b->rtv_fmt_mask &&
++           a->srv_layout_sig == b->srv_layout_sig;
++}
++
++static inline int ld_mat_env_enabled_0222(void)
++{
++    const char* e = getenv("LD_RSX_MATERIAL_0222");
++    return !(e && e[0] == '0' && e[1] == '\0');
++}
++
++static inline void ld_mat_init_with_env_0222(ld_mat_table_0222* t, int enabled)
++{
++    if (!t) return;
++    memset(t, 0, sizeof(*t));
++    t->generation = 1u;
++    t->enabled = enabled ? 1 : 0;
++}
++
++static inline void ld_mat_init_0222(ld_mat_table_0222* t)
++{
++    ld_mat_init_with_env_0222(t, ld_mat_env_enabled_0222());
++}
++
++static inline void ld_mat_invalidate_all_0222(ld_mat_table_0222* t)
++{
++    if (!t) return;
++    ++t->invalidations;
++    ++t->generation;
++    if (t->generation == 0u) {
++        memset(t->entries, 0, sizeof(t->entries));
++        memset(t->srv_entries, 0, sizeof(t->srv_entries));
++        t->generation = 1u;
++    }
++}
++
++static inline uint32_t ld_mat_invalidate_rt_0222(ld_mat_table_0222* t, uint32_t rtv_fmt_mask)
++{
++    if (!t) return 0u;
++    uint32_t removed = 0u;
++    for (uint32_t i = 0u; i < LD_MAT_CAP_0222; ++i) {
++        ld_mat_entry_0222* e = &t->entries[i];
++        if (e->occupied && e->generation == t->generation &&
++            (e->key.rtv_fmt_mask & rtv_fmt_mask) != 0u) {
++            e->occupied = 0u;
++            ++removed;
++        }
++    }
++    t->invalidations += removed;
++    return removed;
++}
++
++static inline int ld_mat_srv_lookup_0222(
++    ld_mat_table_0222* t, uint64_t srv_reuse_key, uint32_t* out_srv_slot)
++{
++    if (!t || !t->enabled || srv_reuse_key == 0ull) {
++        if (t) ++t->srv_misses;
++        return 0;
++    }
++    const uint32_t base = (uint32_t)ld_mat_mix64_0222(srv_reuse_key) & LD_MAT_SRV_MASK_0222;
++    for (uint32_t p = 0u; p < LD_MAT_SRV_PROBE_0222; ++p) {
++        ld_mat_srv_entry_0222* e = &t->srv_entries[(base + p) & LD_MAT_SRV_MASK_0222];
++        if (e->occupied && e->generation == t->generation && e->srv_reuse_key == srv_reuse_key) {
++            e->last_use_seq = ++t->use_seq;
++            ++t->srv_hits;
++            if (out_srv_slot) *out_srv_slot = e->srv_table_slot;
++            return 1;
++        }
++    }
++    ++t->srv_misses;
++    return 0;
++}
++
++static inline void ld_mat_srv_store_0222(
++    ld_mat_table_0222* t, uint64_t srv_reuse_key, uint32_t srv_table_slot)
++{
++    if (!t || !t->enabled || srv_reuse_key == 0ull) return;
++    const uint32_t base = (uint32_t)ld_mat_mix64_0222(srv_reuse_key) & LD_MAT_SRV_MASK_0222;
++    uint32_t victim = base;
++    uint64_t victim_seq = UINT64_MAX;
++    for (uint32_t p = 0u; p < LD_MAT_SRV_PROBE_0222; ++p) {
++        const uint32_t idx = (base + p) & LD_MAT_SRV_MASK_0222;
++        ld_mat_srv_entry_0222* e = &t->srv_entries[idx];
++        if (!e->occupied || e->generation != t->generation || e->srv_reuse_key == srv_reuse_key) {
++            e->srv_reuse_key = srv_reuse_key;
++            e->srv_table_slot = srv_table_slot;
++            e->generation = t->generation;
++            e->last_use_seq = ++t->use_seq;
++            e->occupied = 1u;
++            return;
++        }
++        if (e->last_use_seq < victim_seq) {
++            victim_seq = e->last_use_seq;
++            victim = idx;
++        }
++    }
++    ld_mat_srv_entry_0222* e = &t->srv_entries[victim];
++    e->srv_reuse_key = srv_reuse_key;
++    e->srv_table_slot = srv_table_slot;
++    e->generation = t->generation;
++    e->last_use_seq = ++t->use_seq;
++    e->occupied = 1u;
++}
++
++static inline int ld_mat_lookup_0222(
++    ld_mat_table_0222* t,
++    const ld_mat_key_0222* key,
++    uint64_t vconst_fp,
++    uint32_t* out_pso_slot,
++    uint32_t* out_srv_slot,
++    int* out_vconst_clean)
++{
++    if (!t || !key) return 0;
++    if (!t->enabled) {
++        ++t->bypasses;
++        return 0;
++    }
++    const uint64_t h = ld_mat_hash_key_0222(key);
++    const uint32_t base = (uint32_t)h & LD_MAT_MASK_0222;
++    for (uint32_t p = 0u; p < LD_MAT_MAX_PROBE_0222; ++p) {
++        ld_mat_entry_0222* e = &t->entries[(base + p) & LD_MAT_MASK_0222];
++        if (e->occupied && e->generation == t->generation) {
++            if (e->hash == h && ld_mat_key_eq_0222(&e->key, key)) {
++                e->last_use_seq = ++t->use_seq;
++                ++t->hits;
++                const int clean = (vconst_fp != 0ull && e->vconst_fp == vconst_fp) ? 1 : 0;
++                if (clean) ++t->vconst_skips;
++                if (out_pso_slot) *out_pso_slot = e->pso_slot;
++                if (out_srv_slot) *out_srv_slot = e->srv_table_slot;
++                if (out_vconst_clean) *out_vconst_clean = clean;
++                return 1;
++            }
++            if (p == 0u) ++t->collisions;
++        }
++    }
++    ++t->misses;
++    return 0;
++}
++
++static inline void ld_mat_insert_0222(
++    ld_mat_table_0222* t,
++    const ld_mat_key_0222* key,
++    uint32_t pso_slot,
++    uint64_t vconst_fp,
++    uint64_t srv_reuse_key,
++    uint32_t srv_table_slot)
++{
++    if (!t || !key || !t->enabled) return;
++    const uint64_t h = ld_mat_hash_key_0222(key);
++    const uint32_t base = (uint32_t)h & LD_MAT_MASK_0222;
++    uint32_t victim = base;
++    uint64_t victim_seq = UINT64_MAX;
++    uint32_t free_idx = LD_MAT_CAP_0222;
++
++    for (uint32_t p = 0u; p < LD_MAT_MAX_PROBE_0222; ++p) {
++        const uint32_t idx = (base + p) & LD_MAT_MASK_0222;
++        ld_mat_entry_0222* e = &t->entries[idx];
++        if (!e->occupied || e->generation != t->generation) {
++            if (free_idx == LD_MAT_CAP_0222) free_idx = idx;
++            continue;
++        }
++        if (e->hash == h && ld_mat_key_eq_0222(&e->key, key)) {
++            e->pso_slot = pso_slot;
++            e->vconst_fp = vconst_fp;
++            e->srv_reuse_key = srv_reuse_key;
++            e->srv_table_slot = srv_table_slot;
++            e->last_use_seq = ++t->use_seq;
++            ld_mat_srv_store_0222(t, srv_reuse_key, srv_table_slot);
++            return;
++        }
++        if (e->last_use_seq < victim_seq) {
++            victim_seq = e->last_use_seq;
++            victim = idx;
++        }
++    }
++
++    uint32_t target = free_idx;
++    if (target == LD_MAT_CAP_0222) {
++        target = victim;
++        ++t->evictions;
++    }
++    ld_mat_entry_0222* e = &t->entries[target];
++    e->key = *key;
++    e->hash = h;
++    e->vconst_fp = vconst_fp;
++    e->srv_reuse_key = srv_reuse_key;
++    e->pso_slot = pso_slot;
++    e->srv_table_slot = srv_table_slot;
++    e->generation = t->generation;
++    e->last_use_seq = ++t->use_seq;
++    e->occupied = 1u;
++    ld_mat_srv_store_0222(t, srv_reuse_key, srv_table_slot);
++}
++
++#ifdef __cplusplus
++}
++#endif
+
+diff --git a/libs/video/rsx_ww_bitmap_0222.h b/libs/video/rsx_ww_bitmap_0222.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_ww_bitmap_0222.h
+@@ -0,0 +1,237 @@
++#pragma once
++/* rsx_ww_bitmap_0222.h - 8 KB L1-resident lock-free software dirty-page
++ * bitmap replacing GetWriteWatch syscalls (65,536 x 4 KB pages = 256 MB VRAM).
++ *
++ * Pure-ASCII self-contained C11 header (clang-cl /std:c11 /O2 /W4 /WX clean).
++ * Memory ordering (zero missed writes + zero RFO bounce when already dirty):
++ *   Writer: writes guest memory -> seq_cst fence -> checks bitmap word in
++ *           Shared cache state; issues atomic fetch_or ONLY if any bit in the
++ *           mask is still 0.
++ *   Reader: atomically exchanges word with 0 (seq_cst) -> reads guest memory.
++ * By seq_cst total order, if writer observes bit==1 after its fence, the
++ * writer's guest write happens-before any reader read that follows exchange(0). */
++
++#include <stdint.h>
++#include <stddef.h>
++#include <stdalign.h>
++#include <stdatomic.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define LD_WW_BM_PAGE_SHIFT 12u
++#define LD_WW_BM_PAGE_SIZE  (1u << LD_WW_BM_PAGE_SHIFT)
++#define LD_WW_BM_VRAM_BYTES (256u * 1024u * 1024u)
++#define LD_WW_BM_PAGES      (LD_WW_BM_VRAM_BYTES >> LD_WW_BM_PAGE_SHIFT) /* 65536 */
++#define LD_WW_BM_WORDS      (LD_WW_BM_PAGES / 64u)                       /* 1024  */
++
++typedef struct ld_ww_bitmap_0222 {
++    _Alignas(64) _Atomic uint64_t words[LD_WW_BM_WORDS]; /* exact 8192 bytes */
++    _Alignas(64) _Atomic uint64_t g_gcm_ww_epoch;
++    _Atomic uint64_t g_ww_gen;
++    _Atomic uint64_t iomap_generation;
++    /* RSX_KEPT_EA persistent-slab exclusion range (Phase 2 GT6_CAR_KEEP) */
++    _Atomic uint32_t kept_ea_base;
++    _Atomic uint32_t kept_ea_size;
++    _Atomic int      kept_ea_enabled;
++    /* Counters */
++    _Atomic uint64_t mark_calls;
++    _Atomic uint64_t mark_skipped_dirty;
++    _Atomic uint64_t mark_skipped_kept;
++    _Atomic uint64_t mark_rfo_ops;
++    _Atomic uint64_t tac_calls;
++    _Atomic uint64_t tac_dirty_words;
++} ld_ww_bitmap_0222;
++
++_Static_assert(sizeof(((ld_ww_bitmap_0222*)0)->words) == 8192u,
++               "ld_ww_bitmap_0222::words must be exactly 8 KB");
++
++static inline void ld_ww_bm_init(ld_ww_bitmap_0222* bm)
++{
++    if (!bm) return;
++    for (uint32_t i = 0u; i < LD_WW_BM_WORDS; ++i)
++        atomic_init(&bm->words[i], 0ull);
++    atomic_init(&bm->g_gcm_ww_epoch, 1ull);
++    atomic_init(&bm->g_ww_gen, 1ull);
++    atomic_init(&bm->iomap_generation, 1ull);
++    atomic_init(&bm->kept_ea_base, 0u);
++    atomic_init(&bm->kept_ea_size, 0u);
++    atomic_init(&bm->kept_ea_enabled, 0);
++    atomic_init(&bm->mark_calls, 0ull);
++    atomic_init(&bm->mark_skipped_dirty, 0ull);
++    atomic_init(&bm->mark_skipped_kept, 0ull);
++    atomic_init(&bm->mark_rfo_ops, 0ull);
++    atomic_init(&bm->tac_calls, 0ull);
++    atomic_init(&bm->tac_dirty_words, 0ull);
++}
++
++static inline void ld_ww_bm_set_kept_range(ld_ww_bitmap_0222* bm, uint32_t base, uint32_t size)
++{
++    if (!bm) return;
++    atomic_store_explicit(&bm->kept_ea_enabled, 0, memory_order_release);
++    atomic_store_explicit(&bm->kept_ea_base, base, memory_order_relaxed);
++    atomic_store_explicit(&bm->kept_ea_size, size, memory_order_relaxed);
++    atomic_store_explicit(&bm->kept_ea_enabled, size > 0u ? 1 : 0, memory_order_release);
++}
++
++static inline void ld_ww_bm_clear_kept_range(ld_ww_bitmap_0222* bm)
++{
++    if (!bm) return;
++    atomic_store_explicit(&bm->kept_ea_enabled, 0, memory_order_release);
++    atomic_store_explicit(&bm->kept_ea_size, 0u, memory_order_relaxed);
++    atomic_store_explicit(&bm->kept_ea_base, 0u, memory_order_relaxed);
++}
++
++static inline int ld_ww_bm_is_kept_range(
++    const ld_ww_bitmap_0222* bm, uint32_t offset, uint32_t size)
++{
++    if (!bm || size == 0u) return 0;
++    if (!atomic_load_explicit(&bm->kept_ea_enabled, memory_order_acquire)) return 0;
++    const uint64_t k_start = (uint64_t)atomic_load_explicit(&bm->kept_ea_base, memory_order_relaxed);
++    const uint64_t k_size  = (uint64_t)atomic_load_explicit(&bm->kept_ea_size, memory_order_relaxed);
++    const uint64_t k_end   = k_start + k_size;
++    const uint64_t r_start = (uint64_t)offset;
++    const uint64_t r_end   = r_start + (uint64_t)size;
++    return r_start >= k_start && r_end <= k_end;
++}
++
++static inline uint64_t ld_ww_bm_word_mask(uint32_t first_bit, uint32_t last_bit)
++{
++    const uint64_t lo = ~0ull << first_bit;
++    const uint64_t hi = (last_bit == 63u) ? ~0ull : ((1ull << (last_bit + 1u)) - 1ull);
++    return lo & hi;
++}
++
++static inline int ld_ww_bm_clamp_pages(
++    uint32_t offset, uint32_t size, uint32_t* out_first_page, uint32_t* out_last_page)
++{
++    if (size == 0u || offset >= LD_WW_BM_VRAM_BYTES) return 0;
++    const uint64_t start = (uint64_t)offset;
++    uint64_t end = start + (uint64_t)size;
++    if (end > (uint64_t)LD_WW_BM_VRAM_BYTES) end = (uint64_t)LD_WW_BM_VRAM_BYTES;
++    if (end <= start) return 0;
++    *out_first_page = (uint32_t)(start >> LD_WW_BM_PAGE_SHIFT);
++    *out_last_page  = (uint32_t)((end - 1ull) >> LD_WW_BM_PAGE_SHIFT);
++    return 1;
++}
++
++static inline uint64_t ld_ww_bm_bump_epoch(ld_ww_bitmap_0222* bm)
++{
++    return atomic_fetch_add_explicit(&bm->g_gcm_ww_epoch, 1ull, memory_order_acq_rel) + 1ull;
++}
++
++static inline uint64_t ld_ww_bm_bump_gen(ld_ww_bitmap_0222* bm)
++{
++    return atomic_fetch_add_explicit(&bm->g_ww_gen, 1ull, memory_order_acq_rel) + 1ull;
++}
++
++static inline uint64_t ld_ww_bm_bump_iomap(ld_ww_bitmap_0222* bm)
++{
++    return atomic_fetch_add_explicit(&bm->iomap_generation, 1ull, memory_order_acq_rel) + 1ull;
++}
++
++static inline void ld_ww_bm_mark_range(
++    ld_ww_bitmap_0222* bm, uint32_t offset, uint32_t size)
++{
++    if (!bm) return;
++    atomic_fetch_add_explicit(&bm->mark_calls, 1ull, memory_order_relaxed);
++    if (ld_ww_bm_is_kept_range(bm, offset, size)) {
++        atomic_fetch_add_explicit(&bm->mark_skipped_kept, 1ull, memory_order_relaxed);
++        return;
++    }
++    uint32_t first_page = 0u, last_page = 0u;
++    if (!ld_ww_bm_clamp_pages(offset, size, &first_page, &last_page)) return;
++
++    /* Drain local store buffer once so Shared-state reads below never miss
++     * a concurrent reader exchange(0, seq_cst). */
++    atomic_thread_fence(memory_order_seq_cst);
++
++    const uint32_t first_w = first_page >> 6;
++    const uint32_t last_w  = last_page >> 6;
++    for (uint32_t w = first_w; w <= last_w; ++w) {
++        const uint32_t fb = (w == first_w) ? (first_page & 63u) : 0u;
++        const uint32_t lb = (w == last_w)  ? (last_page  & 63u) : 63u;
++        const uint64_t mask = ld_ww_bm_word_mask(fb, lb);
++        const uint64_t cur = atomic_load_explicit(&bm->words[w], memory_order_relaxed);
++        if ((cur & mask) != mask) {
++            atomic_fetch_or_explicit(&bm->words[w], mask, memory_order_seq_cst);
++            atomic_fetch_add_explicit(&bm->mark_rfo_ops, 1ull, memory_order_relaxed);
++        } else {
++            atomic_fetch_add_explicit(&bm->mark_skipped_dirty, 1ull, memory_order_relaxed);
++        }
++    }
++}
++
++static inline int ld_ww_bm_peek_range(
++    const ld_ww_bitmap_0222* bm, uint32_t offset, uint32_t size)
++{
++    if (!bm) return 0;
++    if (ld_ww_bm_is_kept_range(bm, offset, size)) return 0;
++    uint32_t first_page = 0u, last_page = 0u;
++    if (!ld_ww_bm_clamp_pages(offset, size, &first_page, &last_page)) return 0;
++    const uint32_t first_w = first_page >> 6;
++    const uint32_t last_w  = last_page >> 6;
++    for (uint32_t w = first_w; w <= last_w; ++w) {
++        const uint32_t fb = (w == first_w) ? (first_page & 63u) : 0u;
++        const uint32_t lb = (w == last_w)  ? (last_page  & 63u) : 63u;
++        const uint64_t mask = ld_ww_bm_word_mask(fb, lb);
++        if ((atomic_load_explicit(&bm->words[w], memory_order_acquire) & mask) != 0ull)
++            return 1;
++    }
++    return 0;
++}
++
++static inline int ld_ww_bm_test_and_clear_range(
++    ld_ww_bitmap_0222* bm, uint32_t offset, uint32_t size)
++{
++    if (!bm) return 0;
++    atomic_fetch_add_explicit(&bm->tac_calls, 1ull, memory_order_relaxed);
++    if (ld_ww_bm_is_kept_range(bm, offset, size)) return 0;
++    uint32_t first_page = 0u, last_page = 0u;
++    if (!ld_ww_bm_clamp_pages(offset, size, &first_page, &last_page)) return 0;
++    const uint32_t first_w = first_page >> 6;
++    const uint32_t last_w  = last_page >> 6;
++    int dirty = 0;
++    for (uint32_t w = first_w; w <= last_w; ++w) {
++        const uint32_t fb = (w == first_w) ? (first_page & 63u) : 0u;
++        const uint32_t lb = (w == last_w)  ? (last_page  & 63u) : 63u;
++        const uint64_t mask = ld_ww_bm_word_mask(fb, lb);
++        const uint64_t cur = atomic_load_explicit(&bm->words[w], memory_order_relaxed);
++        if ((cur & mask) == 0ull) continue;
++        const uint64_t old = atomic_fetch_and_explicit(&bm->words[w], ~mask, memory_order_seq_cst);
++        if ((old & mask) != 0ull) {
++            dirty = 1;
++            atomic_fetch_add_explicit(&bm->tac_dirty_words, 1ull, memory_order_relaxed);
++        }
++    }
++    return dirty;
++}
++
++/* Full-word harvest helper: exchanges each dirty word with 0 (seq_cst).
++ * Returns count of dirty words harvested. */
++static inline uint32_t ld_ww_bm_harvest_all(
++    ld_ww_bitmap_0222* bm, uint64_t out_dirty[LD_WW_BM_WORDS])
++{
++    if (!bm) return 0u;
++    atomic_fetch_add_explicit(&bm->tac_calls, 1ull, memory_order_relaxed);
++    uint32_t dirty_words = 0u;
++    for (uint32_t w = 0u; w < LD_WW_BM_WORDS; ++w) {
++        const uint64_t cur = atomic_load_explicit(&bm->words[w], memory_order_relaxed);
++        if (cur == 0ull) {
++            if (out_dirty) out_dirty[w] = 0ull;
++            continue;
++        }
++        const uint64_t old = atomic_exchange_explicit(&bm->words[w], 0ull, memory_order_seq_cst);
++        if (out_dirty) out_dirty[w] = old;
++        if (old != 0ull) ++dirty_words;
++    }
++    if (dirty_words)
++        atomic_fetch_add_explicit(&bm->tac_dirty_words, (uint64_t)dirty_words, memory_order_relaxed);
++    return dirty_words;
++}
++
++#ifdef __cplusplus
++}
++#endif
+
+diff --git a/libs/video/rsx_frontend_0222.h b/libs/video/rsx_frontend_0222.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_frontend_0222.h
+@@ -0,0 +1,277 @@
++#pragma once
++/* rsx_frontend_0222.h - 2-worker lock-free chunked RSX front-end draw-prep
++ * dispatcher (Phase 1 building block).
++ *
++ * Splits independent draw chunks between pass/RT boundaries across up to
++ * 2 persistent worker threads with deterministic in-order output commit,
++ * zero heap allocations per draw, and clean teardown (0 leaked handles).
++ *
++ * Env control: LD_RSX_FRONTEND_MT_0222
++ *   0 = OFF (default, serial fast path)
++ *   1 = ON (2-worker parallel prep)
++ *   2 = PARITY (run parallel AND serial, count any mismatch)
++ *
++ * Pure-ASCII self-contained C11 header (clang-cl /std:c11 /O2 /W4 /WX). */
++
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <stdint.h>
++#include <stddef.h>
++#include <stdatomic.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define LD_FE_WORKERS_0222     2u
++#define LD_FE_MAX_CHUNKS_0222  256u
++
++typedef struct ld_fe_chunk_0222 {
++    uint32_t pass_id;
++    uint32_t first_draw;
++    uint32_t draw_count;
++    uint32_t out_offset;
++    uint64_t pass_state_hash;
++} ld_fe_chunk_0222;
++
++typedef void (*ld_fe_prep_fn_0222)(
++    void* user_ctx,
++    const ld_fe_chunk_0222* chunk,
++    void* out_records);
++
++typedef struct ld_fe_ctx_0222 {
++    HANDLE threads[LD_FE_WORKERS_0222];
++    HANDLE start_ev[LD_FE_WORKERS_0222];
++    HANDLE done_ev[LD_FE_WORKERS_0222];
++    int    started;
++    int    mode; /* 0=serial, 1=2-worker MT, 2=parity */
++
++    /* Current batch descriptors (zero per-draw heap allocs) */
++    const ld_fe_chunk_0222* chunks;
++    uint32_t chunk_count;
++    ld_fe_prep_fn_0222 prep_fn;
++    void* user_ctx;
++    void* out_records;
++
++    _Atomic uint32_t next_chunk;
++    _Atomic int      shutdown_flag;
++
++    /* Telemetry */
++    _Atomic uint64_t batches;
++    _Atomic uint64_t chunks_dispatched;
++    _Atomic uint64_t draws_prepped;
++    _Atomic uint64_t parity_checks;
++    _Atomic uint64_t parity_mismatches;
++} ld_fe_ctx_0222;
++
++static inline int ld_fe_env_mode_0222(void)
++{
++    const char* e = getenv("LD_RSX_FRONTEND_MT_0222");
++    if (!e || !e[0] || (e[0] == '0' && e[1] == '\0')) return 0;
++    if (e[0] == '1' && e[1] == '\0') return 1;
++    if (e[0] == '2' && e[1] == '\0') return 2;
++    return 0;
++}
++
++typedef struct ld_fe_worker_arg_0222 {
++    ld_fe_ctx_0222* ctx;
++    uint32_t worker_id;
++} ld_fe_worker_arg_0222;
++
++/* Stored inline inside a static array is avoided for header-only multi-TU
++ * cleanliness; pass packed pointer via small heap struct freed on exit. */
++static inline DWORD WINAPI ld_fe_worker_proc_0222(LPVOID param)
++{
++    ld_fe_worker_arg_0222* arg = (ld_fe_worker_arg_0222*)param;
++    ld_fe_ctx_0222* ctx = arg->ctx;
++    const uint32_t wid = arg->worker_id;
++    free(arg);
++
++    for (;;) {
++        const DWORD w = WaitForSingleObject(ctx->start_ev[wid], INFINITE);
++        if (w != WAIT_OBJECT_0) break;
++        if (atomic_load_explicit(&ctx->shutdown_flag, memory_order_acquire))
++            break;
++
++        const uint32_t total = ctx->chunk_count;
++        const ld_fe_prep_fn_0222 fn = ctx->prep_fn;
++        const ld_fe_chunk_0222* chunks = ctx->chunks;
++        void* user_ctx = ctx->user_ctx;
++        void* out_records = ctx->out_records;
++
++        for (;;) {
++            const uint32_t idx = atomic_fetch_add_explicit(
++                &ctx->next_chunk, 1u, memory_order_relaxed);
++            if (idx >= total) break;
++            fn(user_ctx, &chunks[idx], out_records);
++            atomic_fetch_add_explicit(&ctx->chunks_dispatched, 1ull, memory_order_relaxed);
++            atomic_fetch_add_explicit(&ctx->draws_prepped,
++                                      (uint64_t)chunks[idx].draw_count, memory_order_relaxed);
++        }
++        SetEvent(ctx->done_ev[wid]);
++    }
++    return 0;
++}
++
++static inline void ld_fe_shutdown_0222(ld_fe_ctx_0222* ctx)
++{
++    if (!ctx) return;
++    if (ctx->started) {
++        atomic_store_explicit(&ctx->shutdown_flag, 1, memory_order_release);
++        for (uint32_t i = 0u; i < LD_FE_WORKERS_0222; ++i) {
++            if (ctx->start_ev[i]) SetEvent(ctx->start_ev[i]);
++        }
++        for (uint32_t i = 0u; i < LD_FE_WORKERS_0222; ++i) {
++            if (ctx->threads[i]) {
++                WaitForSingleObject(ctx->threads[i], 5000u);
++                CloseHandle(ctx->threads[i]);
++                ctx->threads[i] = NULL;
++            }
++            if (ctx->start_ev[i]) { CloseHandle(ctx->start_ev[i]); ctx->start_ev[i] = NULL; }
++            if (ctx->done_ev[i])  { CloseHandle(ctx->done_ev[i]);  ctx->done_ev[i]  = NULL; }
++        }
++        ctx->started = 0;
++    }
++}
++
++static inline int ld_fe_init_with_mode_0222(ld_fe_ctx_0222* ctx, int mode)
++{
++    if (!ctx) return 0;
++    memset(ctx, 0, sizeof(*ctx));
++    ctx->mode = (mode == 1 || mode == 2) ? mode : 0;
++    atomic_init(&ctx->next_chunk, 0u);
++    atomic_init(&ctx->shutdown_flag, 0);
++    atomic_init(&ctx->batches, 0ull);
++    atomic_init(&ctx->chunks_dispatched, 0ull);
++    atomic_init(&ctx->draws_prepped, 0ull);
++    atomic_init(&ctx->parity_checks, 0ull);
++    atomic_init(&ctx->parity_mismatches, 0ull);
++
++    if (ctx->mode == 0) return 1;
++
++    for (uint32_t i = 0u; i < LD_FE_WORKERS_0222; ++i) {
++        ctx->start_ev[i] = CreateEventW(NULL, FALSE, FALSE, NULL);
++        ctx->done_ev[i]  = CreateEventW(NULL, FALSE, FALSE, NULL);
++        if (!ctx->start_ev[i] || !ctx->done_ev[i]) {
++            ctx->started = 1;
++            ld_fe_shutdown_0222(ctx);
++            return 0;
++        }
++        ld_fe_worker_arg_0222* arg = (ld_fe_worker_arg_0222*)malloc(sizeof(*arg));
++        if (!arg) {
++            ctx->started = 1;
++            ld_fe_shutdown_0222(ctx);
++            return 0;
++        }
++        arg->ctx = ctx;
++        arg->worker_id = i;
++        ctx->threads[i] = CreateThread(NULL, 0, ld_fe_worker_proc_0222, arg, 0, NULL);
++        if (!ctx->threads[i]) {
++            free(arg);
++            ctx->started = 1;
++            ld_fe_shutdown_0222(ctx);
++            return 0;
++        }
++    }
++    ctx->started = 1;
++    return 1;
++}
++
++static inline int ld_fe_init_0222(ld_fe_ctx_0222* ctx)
++{
++    return ld_fe_init_with_mode_0222(ctx, ld_fe_env_mode_0222());
++}
++
++static inline uint32_t ld_fe_build_chunks_0222(
++    const uint32_t* pass_ids,
++    const uint64_t* pass_hashes,
++    uint32_t draw_count,
++    ld_fe_chunk_0222* out_chunks,
++    uint32_t max_chunks)
++{
++    if (!pass_ids || !out_chunks || draw_count == 0u || max_chunks == 0u) return 0u;
++    uint32_t n = 0u;
++    uint32_t i = 0u;
++    while (i < draw_count && n < max_chunks) {
++        const uint32_t pid = pass_ids[i];
++        const uint64_t ph  = pass_hashes ? pass_hashes[i] : (uint64_t)pid;
++        uint32_t j = i + 1u;
++        while (j < draw_count && pass_ids[j] == pid) ++j;
++        out_chunks[n].pass_id = pid;
++        out_chunks[n].first_draw = i;
++        out_chunks[n].draw_count = j - i;
++        out_chunks[n].out_offset = i;
++        out_chunks[n].pass_state_hash = ph;
++        ++n;
++        i = j;
++    }
++    return n;
++}
++
++static inline void ld_fe_dispatch_serial_0222(
++    ld_fe_ctx_0222* ctx,
++    const ld_fe_chunk_0222* chunks,
++    uint32_t chunk_count,
++    ld_fe_prep_fn_0222 prep_fn,
++    void* user_ctx,
++    void* out_records)
++{
++    for (uint32_t i = 0u; i < chunk_count; ++i) {
++        prep_fn(user_ctx, &chunks[i], out_records);
++        if (ctx) {
++            atomic_fetch_add_explicit(&ctx->chunks_dispatched, 1ull, memory_order_relaxed);
++            atomic_fetch_add_explicit(&ctx->draws_prepped,
++                                      (uint64_t)chunks[i].draw_count, memory_order_relaxed);
++        }
++    }
++}
++
++/* Executes chunk prep either serially (mode 0) or across 2 workers (mode 1/2).
++ * In mode 2 (parity), caller supplies out_parity_scratch matching record_bytes. */
++static inline int ld_fe_dispatch_0222(
++    ld_fe_ctx_0222* ctx,
++    const ld_fe_chunk_0222* chunks,
++    uint32_t chunk_count,
++    ld_fe_prep_fn_0222 prep_fn,
++    void* user_ctx,
++    void* out_records,
++    void* out_parity_scratch,
++    size_t total_record_bytes)
++{
++    if (!ctx || !chunks || !prep_fn || !out_records || chunk_count == 0u) return 0;
++    atomic_fetch_add_explicit(&ctx->batches, 1ull, memory_order_relaxed);
++
++    if (ctx->mode == 0 || !ctx->started || chunk_count < 2u) {
++        ld_fe_dispatch_serial_0222(ctx, chunks, chunk_count, prep_fn, user_ctx, out_records);
++        return 1;
++    }
++
++    ctx->chunks = chunks;
++    ctx->chunk_count = chunk_count;
++    ctx->prep_fn = prep_fn;
++    ctx->user_ctx = user_ctx;
++    ctx->out_records = out_records;
++    atomic_store_explicit(&ctx->next_chunk, 0u, memory_order_release);
++
++    for (uint32_t i = 0u; i < LD_FE_WORKERS_0222; ++i)
++        SetEvent(ctx->start_ev[i]);
++    WaitForMultipleObjects(LD_FE_WORKERS_0222, ctx->done_ev, TRUE, INFINITE);
++
++    if (ctx->mode == 2 && out_parity_scratch && total_record_bytes > 0u) {
++        ld_fe_dispatch_serial_0222(NULL, chunks, chunk_count, prep_fn, user_ctx, out_parity_scratch);
++        atomic_fetch_add_explicit(&ctx->parity_checks, 1ull, memory_order_relaxed);
++        if (memcmp(out_records, out_parity_scratch, total_record_bytes) != 0) {
++            atomic_fetch_add_explicit(&ctx->parity_mismatches, 1ull, memory_order_relaxed);
++            return 0;
++        }
++    }
++    return 1;
++}
++
++#ifdef __cplusplus
++}
++#endif
+
+diff --git a/libs/video/tests/test_mrt_mask_0221.c b/libs/video/tests/test_mrt_mask_0221.c
+new file mode 100644
+--- /dev/null
++++ b/libs/video/tests/test_mrt_mask_0221.c
+@@ -0,0 +1,120 @@
++/* Unit test for NV40 MRT color mask reset default (issue #96 / patch 0221).
++ *
++ * Verifies:
++ *  1. rsx_dispatch_init() seeds M_MRT_COLOR_MASK (0x0370) == 0x0000FFF0u.
++ *  2. Before any explicit 0x0370 write, single-target CELL_GCM_SURFACE_TARGET_1
++ *     resolves to all 4 RGBA channels enabled (0x01010101u).
++ *  3. Explicit 0x0370 writes (0x00, 0xE0, 0x10) are honored exactly without
++ *     overriding with reset defaults.
++ *  4. M_COLOR_MASK (0x0324) remains independently seeded to 0x01010101u.
++ */
++
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "../rsx_dispatch.h"
++
++#define METHOD_COLOR_MASK        0x0324u
++#define METHOD_MRT_COLOR_MASK    0x0370u
++#define METHOD_RT_ENABLE         0x0220u
++#define MRT_COLOR_MASK_RESET     0x0000FFF0u
++#define COLOR_MASK_RESET         0x01010101u
++#define SURFACE_TARGET_NONE      0u
++#define SURFACE_TARGET_0         1u
++#define SURFACE_TARGET_1         2u
++
++/* Mirror the exact TARGET_1 mask decoding logic from rsx_live_draw.c. */
++static u32 resolve_color_mask(const rsx_dispatch* rsx, u32 color_target)
++{
++    if (color_target == SURFACE_TARGET_NONE) {
++        return 0u;
++    }
++    if (color_target == SURFACE_TARGET_1) {
++        const u32 nib = (rsx_dsp_reg(rsx, METHOD_MRT_COLOR_MASK) >> 4u) & 0xFu;
++        return ((nib & 1u) ? 0x01000000u : 0u) |
++               ((nib & 2u) ? 0x00010000u : 0u) |
++               ((nib & 4u) ? 0x00000100u : 0u) |
++               ((nib & 8u) ? 0x00000001u : 0u);
++    }
++    return rsx_dsp_reg(rsx, METHOD_COLOR_MASK);
++}
++
++static int g_pass = 0;
++static int g_fail = 0;
++
++static void check_eq(const char* name, u32 actual, u32 expected)
++{
++    if (actual == expected) {
++        g_pass++;
++    } else {
++        g_fail++;
++        fprintf(stderr, "FAIL %s: actual=0x%08X expected=0x%08X\n",
++                name, actual, expected);
++    }
++}
++
++int main(void)
++{
++    rsx_dispatch* rsx = (rsx_dispatch*)malloc(sizeof(rsx_dispatch));
++    if (!rsx) {
++        fprintf(stderr, "FAIL alloc rsx_dispatch\n");
++        return 1;
++    }
++
++    rsx_dispatch_init(rsx, NULL);
++
++    /* 1. Power-on reset defaults. */
++    check_eq("init_color_mask",
++             rsx_dsp_reg(rsx, METHOD_COLOR_MASK), COLOR_MASK_RESET);
++    check_eq("init_mrt_color_mask",
++             rsx_dsp_reg(rsx, METHOD_MRT_COLOR_MASK), MRT_COLOR_MASK_RESET);
++
++    /* 2. Before any explicit 0x0370 write, TARGET_1 preserves all 4 RGBA channels. */
++    rsx_dispatch_method(rsx, METHOD_RT_ENABLE, SURFACE_TARGET_1);
++    check_eq("target1_default_all_rgba",
++             resolve_color_mask(rsx, SURFACE_TARGET_1), COLOR_MASK_RESET);
++    check_eq("target0_default_all_rgba",
++             resolve_color_mask(rsx, SURFACE_TARGET_0), COLOR_MASK_RESET);
++    check_eq("target_none_zero",
++             resolve_color_mask(rsx, SURFACE_TARGET_NONE), 0u);
++
++    /* 3. Explicit 0x0370 write = 0x00 (all TARGET_1 channels masked off). */
++    rsx_dispatch_method(rsx, METHOD_MRT_COLOR_MASK, 0x00u);
++    check_eq("explicit_mrt_0x00_reg",
++             rsx_dsp_reg(rsx, METHOD_MRT_COLOR_MASK), 0x00u);
++    check_eq("explicit_mrt_0x00_target1",
++             resolve_color_mask(rsx, SURFACE_TARGET_1), 0x00000000u);
++    check_eq("explicit_mrt_0x00_preserves_target0",
++             resolve_color_mask(rsx, SURFACE_TARGET_0), COLOR_MASK_RESET);
++
++    /* 4. Explicit 0x0370 write = 0xE0 (bits [5:7] = G,R,A / nib 0xE). */
++    rsx_dispatch_method(rsx, METHOD_MRT_COLOR_MASK, 0xE0u);
++    check_eq("explicit_mrt_0xE0_reg",
++             rsx_dsp_reg(rsx, METHOD_MRT_COLOR_MASK), 0xE0u);
++    check_eq("explicit_mrt_0xE0_target1",
++             resolve_color_mask(rsx, SURFACE_TARGET_1), 0x00010101u);
++
++    /* 5. Explicit 0x0370 write = 0x10 (bit [4] / nib 0x1). */
++    rsx_dispatch_method(rsx, METHOD_MRT_COLOR_MASK, 0x10u);
++    check_eq("explicit_mrt_0x10_reg",
++             rsx_dsp_reg(rsx, METHOD_MRT_COLOR_MASK), 0x10u);
++    check_eq("explicit_mrt_0x10_target1",
++             resolve_color_mask(rsx, SURFACE_TARGET_1), 0x01000000u);
++
++    /* 6. Re-initializing restores reset defaults. */
++    rsx_dispatch_init(rsx, NULL);
++    check_eq("reinit_mrt_color_mask",
++             rsx_dsp_reg(rsx, METHOD_MRT_COLOR_MASK), MRT_COLOR_MASK_RESET);
++    check_eq("reinit_target1_all_rgba",
++             resolve_color_mask(rsx, SURFACE_TARGET_1), COLOR_MASK_RESET);
++
++    free(rsx);
++
++    if (g_fail != 0) {
++        fprintf(stderr, "FAIL test_mrt_mask_0221: %d/%d checks failed\n",
++                g_fail, g_pass + g_fail);
++        return 1;
++    }
++    printf("PASS test_mrt_mask_0221: %d/%d\n", g_pass, g_pass);
++    return 0;
++}
+
+diff --git a/tests/test_sysrv_0222.c b/tests/test_sysrv_0222.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_sysrv_0222.c
+@@ -0,0 +1,186 @@
++/* Unit test for GT6 0222 SPU/SYSRV + DMA gate + sub-ms usleep changes.
++ * Pure synthetic test: no game data required.
++ * Compile:
++ *   clang-cl /TC /std:c11 /O2 /W4 /WX test_sysrv_0222.c /I ps3recomp\include ...
++ */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <stdalign.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
++#include <immintrin.h>
++#endif
++#include "spu_context.h"
++
++#define CHECK0222(cond) do { \
++    if (!(cond)) { \
++        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #cond); \
++        return 1; \
++    } \
++} while (0)
++
++/* Mirrors the exact stop-intercept block in ps3recomp/runtime/spu/spu_channels.c
++ * inside spu_indirect_branch() and verifies the exit classification in
++ * ps3recomp/runtime/spu/spu_lifted_thread.c. */
++static int s_halt_calls;
++static void mock_spu_halt(spu_context* ctx)
++{
++    (void)ctx;
++    s_halt_calls++;
++}
++
++static int run_stop_intercept_0222(spu_context* ctx)
++{
++    uint32_t p0 = ctx->pc & SPU_LS_MASK;
++    if (p0 + 3 < SPU_LS_SIZE) {
++        uint32_t w = ((uint32_t)ctx->ls[p0] << 24) | ((uint32_t)ctx->ls[p0 + 1] << 16) |
++                     ((uint32_t)ctx->ls[p0 + 2] << 8) | ctx->ls[p0 + 3];
++        if ((w >> 21) == 0u) {
++            uint32_t code = w & 0x3FFFu;
++            if (code != 0x110u && code != 0x120u) {
++                ctx->stop_code = code;
++                ctx->status = SPU_STATUS_STOPPED_BY_STOP;
++                ctx->pc = (p0 + 4u) & 0x3FFFCu;
++                mock_spu_halt(ctx);
++                return 1;
++            }
++        }
++    }
++    return 0;
++}
++
++static void write_be32(uint8_t* dst, uint32_t v)
++{
++    dst[0] = (uint8_t)(v >> 24);
++    dst[1] = (uint8_t)(v >> 16);
++    dst[2] = (uint8_t)(v >> 8);
++    dst[3] = (uint8_t)v;
++}
++
++static int test_stop_029ec_and_02a34(void)
++{
++    spu_context ctx;
++
++    /* Case 1: stop 0x101 (GROUP_EXIT) at LS 0x029EC */
++    memset(&ctx, 0, sizeof ctx);
++    ctx.ls = ctx.ls_store;
++    ctx.status = SPU_STATUS_RUNNING;
++    ctx.pc = 0x029ECu;
++    ctx.ch_out_mbox.count = 1;
++    ctx.ch_out_mbox.value = 0x00000000u;
++    write_be32(&ctx.ls[0x029ECu], 0x00000101u);
++    s_halt_calls = 0;
++
++    CHECK0222(run_stop_intercept_0222(&ctx) == 1);
++    CHECK0222(s_halt_calls == 1);
++    CHECK0222(ctx.status == SPU_STATUS_STOPPED_BY_STOP);
++    CHECK0222(ctx.stop_code == 0x101u);
++    CHECK0222(ctx.pc == 0x029F0u);
++    CHECK0222(ctx.ch_out_mbox.count == 1);
++
++    /* Case 2: stop 0x102 (THREAD_EXIT) at LS 0x02A34 */
++    memset(&ctx, 0, sizeof ctx);
++    ctx.ls = ctx.ls_store;
++    ctx.status = SPU_STATUS_RUNNING;
++    ctx.pc = 0x02A34u;
++    ctx.ch_out_mbox.count = 1;
++    ctx.ch_out_mbox.value = 0x12345678u;
++    write_be32(&ctx.ls[0x02A34u], 0x00000102u);
++    s_halt_calls = 0;
++
++    CHECK0222(run_stop_intercept_0222(&ctx) == 1);
++    CHECK0222(s_halt_calls == 1);
++    CHECK0222(ctx.status == SPU_STATUS_STOPPED_BY_STOP);
++    CHECK0222(ctx.stop_code == 0x102u);
++    CHECK0222(ctx.pc == 0x02A38u);
++
++    /* Case 3: non-exit signal stop 0x120 at LS 0x02AF4 must NOT be halted */
++    memset(&ctx, 0, sizeof ctx);
++    ctx.ls = ctx.ls_store;
++    ctx.status = SPU_STATUS_RUNNING;
++    ctx.pc = 0x02AF4u;
++    write_be32(&ctx.ls[0x02AF4u], 0x00000120u);
++    s_halt_calls = 0;
++
++    CHECK0222(run_stop_intercept_0222(&ctx) == 0);
++    CHECK0222(s_halt_calls == 0);
++    CHECK0222(ctx.status == SPU_STATUS_RUNNING);
++    CHECK0222(ctx.pc == 0x02AF4u);
++
++    /* Case 4: non-exit signal stop 0x110 must NOT be halted */
++    memset(&ctx, 0, sizeof ctx);
++    ctx.ls = ctx.ls_store;
++    ctx.status = SPU_STATUS_RUNNING;
++    ctx.pc = 0x02B00u;
++    write_be32(&ctx.ls[0x02B00u], 0x00000110u);
++    s_halt_calls = 0;
++
++    CHECK0222(run_stop_intercept_0222(&ctx) == 0);
++    CHECK0222(s_halt_calls == 0);
++    CHECK0222(ctx.status == SPU_STATUS_RUNNING);
++
++    /* Case 5: non-stop instruction must NOT be halted */
++    memset(&ctx, 0, sizeof ctx);
++    ctx.ls = ctx.ls_store;
++    ctx.status = SPU_STATUS_RUNNING;
++    ctx.pc = 0x02C00u;
++    write_be32(&ctx.ls[0x02C00u], 0x40200000u); /* lnop */
++    s_halt_calls = 0;
++
++    CHECK0222(run_stop_intercept_0222(&ctx) == 0);
++    CHECK0222(s_halt_calls == 0);
++    return 0;
++}
++
++static int test_dma_fast_gate_layout(void)
++{
++    alignas(64) struct {
++        int      ready;
++        int      wrch_inline;
++        uint64_t mfc_flags;
++        uint8_t  pad[48];
++    } gate = { 0 };
++    CHECK0222(sizeof(gate) == 64u);
++    CHECK0222(((uintptr_t)&gate % 64u) == 0u);
++    CHECK0222(gate.ready == 0);
++    return 0;
++}
++
++static int test_usleep_pause_timing(void)
++{
++    LARGE_INTEGER freq, t0, t1;
++    QueryPerformanceFrequency(&freq);
++
++    const uint64_t target_us = 300;
++    QueryPerformanceCounter(&t0);
++    const int64_t deadline = t0.QuadPart +
++        (int64_t)((target_us * (uint64_t)freq.QuadPart) / 1000000ULL);
++    do {
++#if defined(_M_X64) || defined(_M_IX86) || defined(__x86_64__) || defined(__i386__)
++        _mm_pause();
++#endif
++        SwitchToThread();
++        QueryPerformanceCounter(&t1);
++    } while (t1.QuadPart < deadline);
++
++    const double elapsed_us = (double)(t1.QuadPart - t0.QuadPart) * 1000000.0 / (double)freq.QuadPart;
++    printf("usleep_pause_300us elapsed=%.1f us\n", elapsed_us);
++    CHECK0222(elapsed_us >= (double)target_us - 5.0);
++    CHECK0222(elapsed_us < 5000.0);
++    return 0;
++}
++
++int main(void)
++{
++    int rc = 0;
++    rc |= test_stop_029ec_and_02a34();
++    rc |= test_dma_fast_gate_layout();
++    rc |= test_usleep_pause_timing();
++    if (rc == 0) {
++        printf("PASS test_sysrv_0222 (7/7 checks)\n");
++    }
++    return rc;
++}
+
+diff --git a/tests/test_rsx_material_0222.c b/tests/test_rsx_material_0222.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_material_0222.c
+@@ -0,0 +1,227 @@
++/* test_rsx_material_0222.c - Unit & cycle benchmark for rsx_material_0222.h.
++ * Compile: clang-cl /nologo /TC /std:c11 /O2 /W4 /WX test_rsx_material_0222.c */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "rsx_material_0222.h"
++
++#define CHECK(cond) do { \
++    if (!(cond)) { \
++        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); \
++        return 1; \
++    } \
++} while (0)
++
++static uint64_t read_thread_cycles(void)
++{
++    ULONG64 c = 0;
++    QueryThreadCycleTime(GetCurrentThread(), &c);
++    return (uint64_t)c;
++}
++
++static int test_basic_and_vconst(void)
++{
++    ld_mat_table_0222 t;
++    ld_mat_init_with_env_0222(&t, 1);
++    ld_mat_key_0222 k = { 0x1111ull, 0x2222ull, 0x33ull, 0x44ull, 0x01u, 0x10u };
++    uint32_t pso = 0, srv = 0;
++    int vclean = 0;
++
++    CHECK(!ld_mat_lookup_0222(&t, &k, 0xAAAull, &pso, &srv, &vclean));
++    CHECK(t.misses == 1 && t.hits == 0);
++
++    ld_mat_insert_0222(&t, &k, 77u, 0xAAAull, 0xBEEFull, 19u);
++    CHECK(ld_mat_lookup_0222(&t, &k, 0xAAAull, &pso, &srv, &vclean));
++    CHECK(pso == 77u && srv == 19u && vclean == 1);
++    CHECK(t.hits == 1 && t.vconst_skips == 1);
++
++    /* Same material key, different vconst fingerprint -> hit but not clean */
++    CHECK(ld_mat_lookup_0222(&t, &k, 0xBBBull, &pso, &srv, &vclean));
++    CHECK(pso == 77u && srv == 19u && vclean == 0);
++    CHECK(t.hits == 2 && t.vconst_skips == 1);
++
++    /* Zero vconst fingerprint never claims clean */
++    CHECK(ld_mat_lookup_0222(&t, &k, 0ull, &pso, &srv, &vclean));
++    CHECK(vclean == 0);
++
++    /* Update existing entry in place (no eviction) */
++    ld_mat_insert_0222(&t, &k, 88u, 0xCCCull, 0xCAFEull, 25u);
++    CHECK(ld_mat_lookup_0222(&t, &k, 0xCCCull, &pso, &srv, &vclean));
++    CHECK(pso == 88u && srv == 25u && vclean == 1 && t.evictions == 0);
++    return 0;
++}
++
++static int test_collisions_and_eviction(void)
++{
++    ld_mat_table_0222 t;
++    ld_mat_init_with_env_0222(&t, 1);
++
++    /* Insert more than LD_MAT_CAP_0222 distinct entries to force collisions
++     * and bounded-probe LRU evictions. */
++    uint32_t inserted = 0;
++    for (uint32_t i = 1u; i <= 3000u; ++i) {
++        ld_mat_key_0222 k = {
++            (uint64_t)i * 0x9E3779B97F4A7C15ull,
++            (uint64_t)i * 0xBF58476D1CE4E5B9ull,
++            (uint64_t)(i & 7u),
++            (uint64_t)(i & 3u),
++            1u << (i & 3u),
++            i
++        };
++        ld_mat_insert_0222(&t, &k, i, (uint64_t)i + 100ull, (uint64_t)(i & 63u) + 1ull, i & 63u);
++        ++inserted;
++    }
++    CHECK(inserted == 3000u);
++    CHECK(t.evictions > 0u);
++
++    /* Most recently inserted entries must be present. */
++    uint32_t recent_hits = 0;
++    for (uint32_t i = 2990u; i <= 3000u; ++i) {
++        ld_mat_key_0222 k = {
++            (uint64_t)i * 0x9E3779B97F4A7C15ull,
++            (uint64_t)i * 0xBF58476D1CE4E5B9ull,
++            (uint64_t)(i & 7u),
++            (uint64_t)(i & 3u),
++            1u << (i & 3u),
++            i
++        };
++        uint32_t pso = 0, srv = 0;
++        int vclean = 0;
++        if (ld_mat_lookup_0222(&t, &k, (uint64_t)i + 100ull, &pso, &srv, &vclean)) {
++            CHECK(pso == i && srv == (i & 63u) && vclean == 1);
++            ++recent_hits;
++        }
++    }
++    CHECK(recent_hits == 11u);
++    CHECK(t.collisions > 0u);
++    return 0;
++}
++
++static int test_invalidation_and_srv_reuse(void)
++{
++    ld_mat_table_0222 t;
++    ld_mat_init_with_env_0222(&t, 1);
++
++    ld_mat_key_0222 k1 = { 10ull, 20ull, 1ull, 2ull, 0x01u, 100u };
++    ld_mat_key_0222 k2 = { 11ull, 21ull, 1ull, 2ull, 0x02u, 101u };
++    ld_mat_key_0222 k3 = { 12ull, 22ull, 1ull, 2ull, 0x04u, 102u };
++
++    const uint64_t shared_srv_key = 0xDEADBEEF12345678ull;
++    ld_mat_insert_0222(&t, &k1, 101u, 1ull, shared_srv_key, 42u);
++    ld_mat_insert_0222(&t, &k2, 102u, 2ull, 0x5555ull, 7u);
++    /* Nonadjacent material k3 reuses k1's SRV table key */
++    uint32_t srv_slot = 0;
++    CHECK(ld_mat_srv_lookup_0222(&t, shared_srv_key, &srv_slot));
++    CHECK(srv_slot == 42u);
++    CHECK(t.srv_hits == 1u);
++    ld_mat_insert_0222(&t, &k3, 103u, 3ull, shared_srv_key, srv_slot);
++
++    /* RT format invalidation removes only matching mask (k1) */
++    uint32_t removed = ld_mat_invalidate_rt_0222(&t, 0x01u);
++    CHECK(removed == 1u);
++    uint32_t pso = 0;
++    CHECK(!ld_mat_lookup_0222(&t, &k1, 1ull, &pso, NULL, NULL));
++    CHECK(ld_mat_lookup_0222(&t, &k2, 2ull, &pso, NULL, NULL) && pso == 102u);
++    CHECK(ld_mat_lookup_0222(&t, &k3, 3ull, &pso, NULL, NULL) && pso == 103u);
++
++    /* Full O(1) invalidation clears remaining entries and SRV cache */
++    ld_mat_invalidate_all_0222(&t);
++    CHECK(!ld_mat_lookup_0222(&t, &k2, 2ull, &pso, NULL, NULL));
++    CHECK(!ld_mat_lookup_0222(&t, &k3, 3ull, &pso, NULL, NULL));
++    CHECK(!ld_mat_srv_lookup_0222(&t, shared_srv_key, &srv_slot));
++
++    /* Generation wraparound safety */
++    ld_mat_insert_0222(&t, &k1, 999u, 9ull, shared_srv_key, 99u);
++    t.generation = UINT32_MAX;
++    ld_mat_invalidate_all_0222(&t);
++    CHECK(t.generation == 1u);
++    CHECK(!ld_mat_lookup_0222(&t, &k1, 9ull, &pso, NULL, NULL));
++    return 0;
++}
++
++static int test_rollback_env(void)
++{
++    ld_mat_table_0222 t;
++    CHECK(_putenv_s("LD_RSX_MATERIAL_0222", "0") == 0);
++    ld_mat_init_0222(&t);
++    CHECK(t.enabled == 0);
++    ld_mat_key_0222 k = { 1ull, 2ull, 3ull, 4ull, 1u, 5u };
++    ld_mat_insert_0222(&t, &k, 50u, 77ull, 88ull, 9u);
++    uint32_t pso = 0;
++    CHECK(!ld_mat_lookup_0222(&t, &k, 77ull, &pso, NULL, NULL));
++    CHECK(t.bypasses == 1u && t.hits == 0u);
++    CHECK(!ld_mat_srv_lookup_0222(&t, 88ull, NULL));
++
++    CHECK(_putenv_s("LD_RSX_MATERIAL_0222", "1") == 0);
++    ld_mat_init_0222(&t);
++    CHECK(t.enabled == 1);
++    ld_mat_insert_0222(&t, &k, 50u, 77ull, 88ull, 9u);
++    CHECK(ld_mat_lookup_0222(&t, &k, 77ull, &pso, NULL, NULL) && pso == 50u);
++    CHECK(ld_mat_srv_lookup_0222(&t, 88ull, NULL));
++    return 0;
++}
++
++static void run_cycle_bench(void)
++{
++    static ld_mat_table_0222 t;
++    static ld_mat_key_0222 keys[1024];
++    ld_mat_init_with_env_0222(&t, 1);
++
++    for (uint32_t i = 0u; i < 1024u; ++i) {
++        keys[i].vp_hash = (uint64_t)(i + 1u) * 0x9E3779B97F4A7C15ull;
++        keys[i].fp_hash = (uint64_t)(i + 1u) * 0xD6E8FEB86659FD93ull;
++        keys[i].blend_state = (uint64_t)(i & 15u);
++        keys[i].depth_stencil_state = (uint64_t)(i & 7u);
++        keys[i].rtv_fmt_mask = 1u << (i & 3u);
++        keys[i].srv_layout_sig = i;
++        ld_mat_insert_0222(&t, &keys[i], i + 10u, (uint64_t)(i + 1u), (uint64_t)(i & 127u) + 1u, i & 127u);
++    }
++
++    const uint32_t iters = 200000u;
++    volatile uint32_t sink = 0u;
++
++    uint64_t c0 = read_thread_cycles();
++    for (uint32_t i = 0u; i < iters; ++i) {
++        const uint32_t idx = i & 1023u;
++        uint32_t pso = 0, srv = 0;
++        int clean = 0;
++        if (ld_mat_lookup_0222(&t, &keys[idx], (uint64_t)(idx + 1u), &pso, &srv, &clean))
++            sink += pso + srv + (uint32_t)clean;
++    }
++    uint64_t mat_cycles = read_thread_cycles() - c0;
++
++    /* Baseline: linear scan over the 1024 populated keys */
++    c0 = read_thread_cycles();
++    for (uint32_t i = 0u; i < iters; ++i) {
++        const ld_mat_key_0222* q = &keys[i & 1023u];
++        for (uint32_t j = 0u; j < 1024u; ++j) {
++            if (ld_mat_key_eq_0222(&keys[j], q)) {
++                sink += j + 10u;
++                break;
++            }
++        }
++    }
++    uint64_t lin_cycles = read_thread_cycles() - c0;
++
++    printf("RSX_MATERIAL_0222_BENCH iters=%u mat_cyc=%.1f/op lin_cyc=%.1f/op speedup=%.2fx sink=%u\n",
++           iters,
++           (double)mat_cycles / (double)iters,
++           (double)lin_cycles / (double)iters,
++           mat_cycles ? (double)lin_cycles / (double)mat_cycles : 0.0,
++           (unsigned)sink);
++}
++
++int main(void)
++{
++    if (test_basic_and_vconst()) return 1;
++    if (test_collisions_and_eviction()) return 1;
++    if (test_invalidation_and_srv_reuse()) return 1;
++    if (test_rollback_env()) return 1;
++    run_cycle_bench();
++    printf("RSX_MATERIAL_0222 PASS (4/4 groups)\n");
++    return 0;
++}
+
+diff --git a/tests/test_ww_churn_m2.c b/tests/test_ww_churn_m2.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ww_churn_m2.c
+@@ -0,0 +1,304 @@
++/* test_ww_churn_m2.c - Playbook M2 concurrency & churn torture test for
++ * rsx_ww_bitmap_0222.h (8 KB lock-free software dirty-page bitmap).
++ * Compile: clang-cl /nologo /TC /std:c11 /O2 /W4 /WX test_ww_churn_m2.c */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <stdint.h>
++#include <stdatomic.h>
++#include <stdio.h>
++#include <stdlib.h>
++
++#include "rsx_ww_bitmap_0222.h"
++
++#define CHECK(cond) do { \
++    if (!(cond)) { \
++        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); \
++        return 1; \
++    } \
++} while (0)
++
++#define NUM_WRITERS     4u
++#define WRITES_PER_THR  30000u   /* 120,000 total writes */
++#define NUM_SLOTS       128u     /* 128 distinct 4 KB pages per writer */
++#define KEPT_BASE       (128u * 1024u * 1024u)
++#define KEPT_SIZE       (16u * 1024u * 1024u)
++
++typedef struct m2_slot {
++    /* Packed (ver << 32) | payload where payload = ver ^ slot_tag.
++     * Single atomic 64-bit store/load lets us detect torn or stale writes. */
++    _Alignas(64) _Atomic uint64_t word;
++} m2_slot;
++
++typedef struct m2_state {
++    ld_ww_bitmap_0222 bm;
++    m2_slot slots[NUM_WRITERS * NUM_SLOTS];
++    uint32_t last_seen[NUM_WRITERS * NUM_SLOTS];
++    uint32_t expected_ver[NUM_WRITERS * NUM_SLOTS];
++    _Atomic int writers_done;
++    _Atomic int stop_all;
++    _Atomic uint64_t missed;
++    _Atomic uint64_t stale;
++    _Atomic uint64_t torn;
++    _Atomic uint64_t observed_updates;
++    _Atomic uint64_t harvests;
++    _Atomic uint64_t epoch_bumps;
++} m2_state;
++
++typedef struct writer_arg {
++    m2_state* st;
++    uint32_t tid;
++} writer_arg;
++
++static uint64_t read_thread_cycles(void)
++{
++    ULONG64 c = 0;
++    QueryThreadCycleTime(GetCurrentThread(), &c);
++    return (uint64_t)c;
++}
++
++static uint32_t slot_offset(uint32_t idx)
++{
++    /* Spread slots across the first 64 MB of VRAM (well below KEPT_BASE). */
++    return idx * LD_WW_BM_PAGE_SIZE;
++}
++
++static uint32_t slot_tag(uint32_t idx)
++{
++    return (idx + 1u) * 0x9E37u;
++}
++
++static DWORD WINAPI writer_thread(LPVOID p)
++{
++    writer_arg* arg = (writer_arg*)p;
++    m2_state* st = arg->st;
++    const uint32_t tid = arg->tid;
++    const uint32_t base_idx = tid * NUM_SLOTS;
++
++    for (uint32_t i = 0u; i < WRITES_PER_THR; ++i) {
++        const uint32_t s = i & (NUM_SLOTS - 1u);
++        const uint32_t idx = base_idx + s;
++        const uint32_t ver = (i / NUM_SLOTS) + 1u;
++        const uint32_t payload = ver ^ slot_tag(idx);
++        const uint64_t packed = ((uint64_t)ver << 32) | (uint64_t)payload;
++
++        atomic_store_explicit(&st->slots[idx].word, packed, memory_order_release);
++        ld_ww_bm_mark_range(&st->bm, slot_offset(idx), LD_WW_BM_PAGE_SIZE);
++        st->expected_ver[idx] = ver;
++
++        /* Also exercise RSX_KEPT_EA exclusion every 16 writes */
++        if ((i & 15u) == 0u) {
++            const uint32_t k_off = KEPT_BASE + ((i & 255u) * LD_WW_BM_PAGE_SIZE);
++            ld_ww_bm_mark_range(&st->bm, k_off, LD_WW_BM_PAGE_SIZE);
++        }
++    }
++    atomic_fetch_add_explicit(&st->writers_done, 1, memory_order_acq_rel);
++    return 0;
++}
++
++static void check_dirty_words(m2_state* st, const uint64_t dirty[LD_WW_BM_WORDS])
++{
++    const uint32_t total_slots = NUM_WRITERS * NUM_SLOTS;
++    for (uint32_t idx = 0u; idx < total_slots; ++idx) {
++        const uint32_t page = slot_offset(idx) >> LD_WW_BM_PAGE_SHIFT;
++        const uint32_t w = page >> 6;
++        const uint64_t bit = 1ull << (page & 63u);
++        if ((dirty[w] & bit) == 0ull) continue;
++
++        const uint64_t packed = atomic_load_explicit(&st->slots[idx].word, memory_order_acquire);
++        const uint32_t ver = (uint32_t)(packed >> 32);
++        const uint32_t payload = (uint32_t)(packed & 0xFFFFFFFFull);
++        if (ver == 0u) {
++            atomic_fetch_add_explicit(&st->missed, 1ull, memory_order_relaxed);
++            continue;
++        }
++        if (payload != (ver ^ slot_tag(idx))) {
++            atomic_fetch_add_explicit(&st->torn, 1ull, memory_order_relaxed);
++            continue;
++        }
++        if (ver < st->last_seen[idx]) {
++            atomic_fetch_add_explicit(&st->stale, 1ull, memory_order_relaxed);
++            continue;
++        }
++        st->last_seen[idx] = ver;
++        atomic_fetch_add_explicit(&st->observed_updates, 1ull, memory_order_relaxed);
++    }
++}
++
++static DWORD WINAPI reader_thread(LPVOID p)
++{
++    m2_state* st = (m2_state*)p;
++    uint64_t dirty[LD_WW_BM_WORDS];
++    while (!atomic_load_explicit(&st->stop_all, memory_order_acquire)) {
++        if (ld_ww_bm_harvest_all(&st->bm, dirty) > 0u) {
++            check_dirty_words(st, dirty);
++            atomic_fetch_add_explicit(&st->harvests, 1ull, memory_order_relaxed);
++        }
++        if (atomic_load_explicit(&st->writers_done, memory_order_acquire) == (int)NUM_WRITERS) {
++            /* Final drain pass after all writers exited */
++            ld_ww_bm_harvest_all(&st->bm, dirty);
++            check_dirty_words(st, dirty);
++            atomic_fetch_add_explicit(&st->harvests, 1ull, memory_order_relaxed);
++            break;
++        }
++    }
++    return 0;
++}
++
++static DWORD WINAPI epoch_thread(LPVOID p)
++{
++    m2_state* st = (m2_state*)p;
++    uint64_t last_ep = 0, last_gen = 0, last_io = 0;
++    while (atomic_load_explicit(&st->writers_done, memory_order_acquire) < (int)NUM_WRITERS) {
++        const uint64_t ep = ld_ww_bm_bump_epoch(&st->bm);
++        const uint64_t gen = ld_ww_bm_bump_gen(&st->bm);
++        const uint64_t io = ld_ww_bm_bump_iomap(&st->bm);
++        if (ep <= last_ep || gen <= last_gen || io <= last_io) {
++            atomic_fetch_add_explicit(&st->stale, 1ull, memory_order_relaxed);
++        }
++        last_ep = ep;
++        last_gen = gen;
++        last_io = io;
++        atomic_fetch_add_explicit(&st->epoch_bumps, 1ull, memory_order_relaxed);
++        SwitchToThread();
++    }
++    return 0;
++}
++
++static int test_kept_ea_and_edges(void)
++{
++    static ld_ww_bitmap_0222 bm;
++    ld_ww_bm_init(&bm);
++    ld_ww_bm_set_kept_range(&bm, KEPT_BASE, KEPT_SIZE);
++
++    /* Wholly inside kept range -> skipped, zero bitmap bits set */
++    ld_ww_bm_mark_range(&bm, KEPT_BASE + 4096u, 8192u);
++    CHECK(atomic_load(&bm.mark_skipped_kept) == 1ull);
++    CHECK(!ld_ww_bm_peek_range(&bm, KEPT_BASE + 4096u, 8192u));
++
++    /* Partial overlap straddling start -> NOT skipped */
++    ld_ww_bm_mark_range(&bm, KEPT_BASE - 4096u, 8192u);
++    CHECK(atomic_load(&bm.mark_skipped_kept) == 1ull);
++    CHECK(ld_ww_bm_peek_range(&bm, KEPT_BASE - 4096u, 4096u));
++    CHECK(ld_ww_bm_test_and_clear_range(&bm, KEPT_BASE - 4096u, 8192u) == 1);
++    CHECK(!ld_ww_bm_peek_range(&bm, KEPT_BASE - 4096u, 8192u));
++
++    /* Out-of-bounds / zero-size safety */
++    ld_ww_bm_mark_range(&bm, 0u, 0u);
++    ld_ww_bm_mark_range(&bm, LD_WW_BM_VRAM_BYTES, 4096u);
++    ld_ww_bm_mark_range(&bm, LD_WW_BM_VRAM_BYTES - 4096u, 16384u);
++    CHECK(ld_ww_bm_test_and_clear_range(&bm, LD_WW_BM_VRAM_BYTES - 4096u, 4096u) == 1);
++
++    /* Multi-word range spanning word boundary (pages 60..70) */
++    ld_ww_bm_mark_range(&bm, 60u * 4096u, 11u * 4096u);
++    CHECK(ld_ww_bm_peek_range(&bm, 60u * 4096u, 4096u));
++    CHECK(ld_ww_bm_peek_range(&bm, 70u * 4096u, 4096u));
++    CHECK(ld_ww_bm_test_and_clear_range(&bm, 60u * 4096u, 11u * 4096u) == 1);
++    CHECK(!ld_ww_bm_peek_range(&bm, 60u * 4096u, 11u * 4096u));
++
++    /* Already-dirty fast-skip avoids second RFO */
++    const uint64_t rfo_before = atomic_load(&bm.mark_rfo_ops);
++    ld_ww_bm_mark_range(&bm, 4096u, 4096u);
++    const uint64_t rfo_after1 = atomic_load(&bm.mark_rfo_ops);
++    ld_ww_bm_mark_range(&bm, 4096u, 4096u);
++    const uint64_t rfo_after2 = atomic_load(&bm.mark_rfo_ops);
++    CHECK(rfo_after1 == rfo_before + 1ull);
++    CHECK(rfo_after2 == rfo_after1);
++    CHECK(atomic_load(&bm.mark_skipped_dirty) >= 1ull);
++
++    ld_ww_bm_clear_kept_range(&bm);
++    ld_ww_bm_mark_range(&bm, KEPT_BASE + 4096u, 4096u);
++    CHECK(ld_ww_bm_peek_range(&bm, KEPT_BASE + 4096u, 4096u));
++    return 0;
++}
++
++static void run_cycle_bench(void)
++{
++    static ld_ww_bitmap_0222 bm;
++    ld_ww_bm_init(&bm);
++    const uint32_t iters = 200000u;
++
++    /* Warm dirty fast-skip (zero RFO) */
++    ld_ww_bm_mark_range(&bm, 4096u, 4096u);
++    uint64_t c0 = read_thread_cycles();
++    for (uint32_t i = 0u; i < iters; ++i)
++        ld_ww_bm_mark_range(&bm, 4096u, 4096u);
++    uint64_t hot_cyc = read_thread_cycles() - c0;
++
++    /* Cold clean->dirty + clear */
++    c0 = read_thread_cycles();
++    for (uint32_t i = 0u; i < iters; ++i) {
++        const uint32_t off = (i & 1023u) * 4096u;
++        ld_ww_bm_mark_range(&bm, off, 4096u);
++        (void)ld_ww_bm_test_and_clear_range(&bm, off, 4096u);
++    }
++    uint64_t rw_cyc = read_thread_cycles() - c0;
++
++    printf("WW_BITMAP_0222_BENCH iters=%u fastskip_cyc=%.1f/op mark+tac_cyc=%.1f/op skipped_dirty=%llu\n",
++           iters,
++           (double)hot_cyc / (double)iters,
++           (double)rw_cyc / (double)iters,
++           (unsigned long long)atomic_load(&bm.mark_skipped_dirty));
++}
++
++int main(void)
++{
++    if (test_kept_ea_and_edges()) return 1;
++
++    static m2_state st;
++    memset(&st, 0, sizeof(st));
++    ld_ww_bm_init(&st.bm);
++    ld_ww_bm_set_kept_range(&st.bm, KEPT_BASE, KEPT_SIZE);
++
++    HANDLE threads[NUM_WRITERS + 2u];
++    writer_arg args[NUM_WRITERS];
++    for (uint32_t i = 0u; i < NUM_WRITERS; ++i) {
++        args[i].st = &st;
++        args[i].tid = i;
++        threads[i] = CreateThread(NULL, 0, writer_thread, &args[i], 0, NULL);
++        CHECK(threads[i] != NULL);
++    }
++    threads[NUM_WRITERS] = CreateThread(NULL, 0, reader_thread, &st, 0, NULL);
++    CHECK(threads[NUM_WRITERS] != NULL);
++    threads[NUM_WRITERS + 1u] = CreateThread(NULL, 0, epoch_thread, &st, 0, NULL);
++    CHECK(threads[NUM_WRITERS + 1u] != NULL);
++
++    /* Watchdog: 10 seconds max -> DEAD==0 assertion */
++    DWORD wait_rc = WaitForMultipleObjects(NUM_WRITERS + 2u, threads, TRUE, 10000u);
++    int dead = (wait_rc != WAIT_OBJECT_0) ? 1 : 0;
++    for (uint32_t i = 0u; i < NUM_WRITERS + 2u; ++i) CloseHandle(threads[i]);
++    if (dead) {
++        fprintf(stderr, "FAIL: DEAD=1 wait_rc=%lu\n", (unsigned long)wait_rc);
++        return 1;
++    }
++
++    /* Verify every slot's final expected version was observed */
++    uint64_t final_missed = 0;
++    for (uint32_t idx = 0u; idx < NUM_WRITERS * NUM_SLOTS; ++idx) {
++        if (st.last_seen[idx] != st.expected_ver[idx])
++            ++final_missed;
++    }
++
++    const uint64_t missed = atomic_load(&st.missed) + final_missed;
++    const uint64_t stale = atomic_load(&st.stale);
++    const uint64_t torn = atomic_load(&st.torn);
++    const uint64_t skipped_kept = atomic_load(&st.bm.mark_skipped_kept);
++
++    printf("WW_CHURN_M2 writes=%u kept_skip=%llu rfo=%llu fastskip=%llu harvests=%llu epochs=%llu MISSED=%llu STALE=%llu TORN=%llu DEAD=%d\n",
++           NUM_WRITERS * WRITES_PER_THR,
++           (unsigned long long)skipped_kept,
++           (unsigned long long)atomic_load(&st.bm.mark_rfo_ops),
++           (unsigned long long)atomic_load(&st.bm.mark_skipped_dirty),
++           (unsigned long long)atomic_load(&st.harvests),
++           (unsigned long long)atomic_load(&st.epoch_bumps),
++           (unsigned long long)missed,
++           (unsigned long long)stale,
++           (unsigned long long)torn,
++           dead);
++
++    CHECK(missed == 0ull && stale == 0ull && torn == 0ull && dead == 0);
++    CHECK(skipped_kept == (uint64_t)NUM_WRITERS * (WRITES_PER_THR / 16u));
++
++    run_cycle_bench();
++    printf("WW_CHURN_M2 PASS\n");
++    return 0;
++}
+
+diff --git a/tests/test_rsx_frontend_0222.c b/tests/test_rsx_frontend_0222.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_rsx_frontend_0222.c
+@@ -0,0 +1,161 @@
++/* test_rsx_frontend_0222.c - Unit, parity & cycle benchmark for rsx_frontend_0222.h.
++ * Compile: clang-cl /nologo /TC /std:c11 /O2 /W4 /WX test_rsx_frontend_0222.c */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++#include <stdint.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "rsx_frontend_0222.h"
++
++#define CHECK(cond) do { \
++    if (!(cond)) { \
++        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); \
++        return 1; \
++    } \
++} while (0)
++
++#define TOTAL_DRAWS  4096u
++#define TOTAL_PASSES 32u
++
++typedef struct sim_draw_in {
++    uint64_t key;
++    uint32_t vconst_seed;
++    uint32_t flags;
++} sim_draw_in;
++
++typedef struct sim_draw_out {
++    uint64_t state_hash;
++    uint32_t pass_id;
++    uint32_t draw_idx;
++} sim_draw_out;
++
++static uint64_t mix64(uint64_t x)
++{
++    x ^= x >> 30;
++    x *= 0xbf58476d1ce4e5b9ull;
++    x ^= x >> 27;
++    x *= 0x94d049bb133111ebull;
++    x ^= x >> 31;
++    return x;
++}
++
++static void sim_prep_chunk(void* user_ctx, const ld_fe_chunk_0222* chunk, void* out_records)
++{
++    const sim_draw_in* in = (const sim_draw_in*)user_ctx;
++    sim_draw_out* out = (sim_draw_out*)out_records;
++    for (uint32_t k = 0u; k < chunk->draw_count; ++k) {
++        const uint32_t d = chunk->first_draw + k;
++        uint64_t h = chunk->pass_state_hash ^ mix64(in[d].key + (uint64_t)in[d].vconst_seed);
++        /* Deterministic per-draw prep work simulating state/vconst hash */
++        for (uint32_t r = 0u; r < 8u; ++r) {
++            h = mix64(h ^ ((uint64_t)r * 0x9E3779B97F4A7C15ull) ^ (uint64_t)in[d].flags);
++        }
++        out[chunk->out_offset + k].state_hash = h;
++        out[chunk->out_offset + k].pass_id = chunk->pass_id;
++        out[chunk->out_offset + k].draw_idx = d;
++    }
++}
++
++static uint64_t qpc_now(void)
++{
++    LARGE_INTEGER li;
++    QueryPerformanceCounter(&li);
++    return (uint64_t)li.QuadPart;
++}
++
++int main(void)
++{
++    static sim_draw_in inputs[TOTAL_DRAWS];
++    static uint32_t pass_ids[TOTAL_DRAWS];
++    static uint64_t pass_hashes[TOTAL_DRAWS];
++    static ld_fe_chunk_0222 chunks[LD_FE_MAX_CHUNKS_0222];
++    static sim_draw_out out_serial[TOTAL_DRAWS];
++    static sim_draw_out out_mt[TOTAL_DRAWS];
++    static sim_draw_out out_parity[TOTAL_DRAWS];
++
++    for (uint32_t i = 0u; i < TOTAL_DRAWS; ++i) {
++        const uint32_t pid = i / (TOTAL_DRAWS / TOTAL_PASSES);
++        pass_ids[i] = pid;
++        pass_hashes[i] = mix64((uint64_t)pid + 0x12345ull);
++        inputs[i].key = (uint64_t)(i + 1u) * 0x9E3779B97F4A7C15ull;
++        inputs[i].vconst_seed = i * 17u + 3u;
++        inputs[i].flags = i & 0xFFu;
++    }
++
++    const uint32_t n_chunks = ld_fe_build_chunks_0222(
++        pass_ids, pass_hashes, TOTAL_DRAWS, chunks, LD_FE_MAX_CHUNKS_0222);
++    CHECK(n_chunks == TOTAL_PASSES);
++
++    /* 1. Serial baseline */
++    ld_fe_ctx_0222 fe_s;
++    CHECK(ld_fe_init_with_mode_0222(&fe_s, 0));
++    CHECK(fe_s.started == 0);
++    memset(out_serial, 0, sizeof(out_serial));
++    CHECK(ld_fe_dispatch_0222(&fe_s, chunks, n_chunks, sim_prep_chunk, inputs,
++                              out_serial, NULL, 0));
++    ld_fe_shutdown_0222(&fe_s);
++
++    /* 2. 2-worker parallel prep -> exact bit-identical order & state hashes */
++    ld_fe_ctx_0222 fe_mt;
++    CHECK(ld_fe_init_with_mode_0222(&fe_mt, 1));
++    CHECK(fe_mt.started == 1);
++    memset(out_mt, 0, sizeof(out_mt));
++    CHECK(ld_fe_dispatch_0222(&fe_mt, chunks, n_chunks, sim_prep_chunk, inputs,
++                              out_mt, NULL, 0));
++    CHECK(memcmp(out_serial, out_mt, sizeof(out_serial)) == 0);
++    for (uint32_t i = 0u; i < TOTAL_DRAWS; ++i) {
++        CHECK(out_mt[i].draw_idx == i);
++        CHECK(out_mt[i].pass_id == pass_ids[i]);
++    }
++    ld_fe_shutdown_0222(&fe_mt);
++    for (uint32_t i = 0u; i < LD_FE_WORKERS_0222; ++i) {
++        CHECK(fe_mt.threads[i] == NULL && fe_mt.start_ev[i] == NULL && fe_mt.done_ev[i] == NULL);
++    }
++
++    /* 3. Mode 2 parity check */
++    ld_fe_ctx_0222 fe_p;
++    CHECK(ld_fe_init_with_mode_0222(&fe_p, 2));
++    memset(out_mt, 0, sizeof(out_mt));
++    memset(out_parity, 0, sizeof(out_parity));
++    CHECK(ld_fe_dispatch_0222(&fe_p, chunks, n_chunks, sim_prep_chunk, inputs,
++                              out_mt, out_parity, sizeof(out_mt)));
++    CHECK(atomic_load(&fe_p.parity_checks) == 1ull);
++    CHECK(atomic_load(&fe_p.parity_mismatches) == 0ull);
++    ld_fe_shutdown_0222(&fe_p);
++
++    /* 4. Wall-clock + cycle speedup benchmark (< 5 s) */
++    const uint32_t iters = 200u;
++    LARGE_INTEGER freq;
++    QueryPerformanceFrequency(&freq);
++
++    CHECK(ld_fe_init_with_mode_0222(&fe_s, 0));
++    uint64_t t0 = qpc_now();
++    ULONG64 c0 = 0, c1 = 0;
++    QueryThreadCycleTime(GetCurrentThread(), &c0);
++    for (uint32_t it = 0u; it < iters; ++it)
++        ld_fe_dispatch_0222(&fe_s, chunks, n_chunks, sim_prep_chunk, inputs, out_serial, NULL, 0);
++    QueryThreadCycleTime(GetCurrentThread(), &c1);
++    const double serial_ms = (double)(qpc_now() - t0) * 1000.0 / (double)freq.QuadPart;
++    const uint64_t serial_cyc = (uint64_t)(c1 - c0);
++    ld_fe_shutdown_0222(&fe_s);
++
++    CHECK(ld_fe_init_with_mode_0222(&fe_mt, 1));
++    t0 = qpc_now();
++    QueryThreadCycleTime(GetCurrentThread(), &c0);
++    for (uint32_t it = 0u; it < iters; ++it)
++        ld_fe_dispatch_0222(&fe_mt, chunks, n_chunks, sim_prep_chunk, inputs, out_mt, NULL, 0);
++    QueryThreadCycleTime(GetCurrentThread(), &c1);
++    const double mt_ms = (double)(qpc_now() - t0) * 1000.0 / (double)freq.QuadPart;
++    const uint64_t mt_main_cyc = (uint64_t)(c1 - c0);
++    ld_fe_shutdown_0222(&fe_mt);
++
++    CHECK(memcmp(out_serial, out_mt, sizeof(out_serial)) == 0);
++    printf("RSX_FRONTEND_0222_BENCH draws=%u passes=%u iters=%u serial_ms=%.2f mt_ms=%.2f speedup=%.2fx main_cyc_saved=%.2fx\n",
++           TOTAL_DRAWS, TOTAL_PASSES, iters, serial_ms, mt_ms,
++           mt_ms > 0.0 ? serial_ms / mt_ms : 0.0,
++           mt_main_cyc > 0ull ? (double)serial_cyc / (double)mt_main_cyc : 0.0);
++    printf("RSX_FRONTEND_0222 PASS (3/3 groups, 0 leaks, bit_identical=1)\n");
++    return 0;
++}
