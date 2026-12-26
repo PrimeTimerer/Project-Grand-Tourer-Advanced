@@ -29,6 +29,7 @@ namespace GT6Launcher
                 TestDiagnosis0xC0000409();
                 TestSetupLogRotationOnRetry(root);
                 TestFirmwareEvidence217(root);
+                TestPackageEvidence104();
                 TestDecryptDiagnostics();
                 TestMergeErrorFormattingAndRecovery(root);
                 TestMergeRunEnvironment();
@@ -78,6 +79,25 @@ namespace GT6Launcher
             Check(SetupAgent.FirmwareEvidence("", "", true) != SetupAgent.Ok, "no evidence");
         }
 
+        static void TestPackageEvidence104()
+        {
+            string failure;
+            const string ok1 = "00:01 Successfully installed update01.pkg (title_id=BCES01893, version=01.01).";
+            const string ok2 = "00:02 Successfully installed update02.pkg (title_id=BCES01893, version=01.02).";
+            const string invalid = "Cannot install invalid package: 'bad.pkg'";
+            const string partial = "Partially installed bad.pkg (title_id=BCES01893).";
+            const string aborted = "Aborted installation of bad.pkg.";
+            Check(SetupAgent.PackageEvidence("", "", out failure) == SetupAgent.BadCall, "empty package log");
+            Check(SetupAgent.PackageEvidence("", ok1, out failure) == SetupAgent.Ok, "fresh headless package install");
+            Check(SetupAgent.PackageEvidence(ok1, ok1 + "\ninitializing", out failure) == SetupAgent.BadCall, "stale package install marker");
+            Check(SetupAgent.PackageEvidence(ok1, "init\n" + ok1, out failure) == SetupAgent.BadCall, "old package success in rewritten log");
+            Check(SetupAgent.PackageEvidence(ok1, ok2, out failure) == SetupAgent.Ok, "fresh package success after restart");
+            Check(SetupAgent.PackageEvidence("", invalid, out failure) == SetupAgent.Failed && failure.Contains("invalid package"), "invalid package failure");
+            Check(SetupAgent.PackageEvidence("", partial, out failure) == SetupAgent.Failed && failure.Contains("Partially installed"), "partial package failure");
+            Check(SetupAgent.PackageEvidence("", aborted, out failure) == SetupAgent.Failed && failure.Contains("Aborted installation"), "aborted package failure");
+            Check(SetupAgent.PackageEvidence("", ok1 + "\n" + invalid, out failure) == SetupAgent.Failed, "explicit package failure wins");
+        }
+
         static void TestDecryptDiagnostics()
         {
             string sample = Guid.NewGuid().ToString("N");
@@ -121,13 +141,24 @@ namespace GT6Launcher
                 "line containing key word must be stripped");
             using (var ms = new MemoryStream())
             {
-                SetupAgent.WritePipeInput(ms, sample);
+                var sw = new StreamWriter(ms, new UTF8Encoding(true));
+                SetupAgent.WritePipeInputAndClose(sw.BaseStream, sample);
                 byte[] raw = ms.ToArray();
                 Check(raw.Length == sample.Length + 1 && raw[0] == (byte)sample[0] && raw[raw.Length - 1] == (byte)'\n',
-                    "WritePipeInput must emit raw ASCII key + LF with zero UTF-8 BOM");
+                    "WritePipeInputAndClose must emit raw ASCII key + LF with zero leading or trailing UTF-8 BOM");
                 Check(!(raw.Length >= 3 && raw[0] == 0xEF && raw[1] == 0xBB && raw[2] == 0xBF),
-                    "WritePipeInput must never emit a UTF-8 BOM");
+                    "WritePipeInputAndClose must never emit a leading UTF-8 BOM");
+                Check(!(raw.Length >= 3 && raw[raw.Length - 3] == 0xEF && raw[raw.Length - 2] == 0xBB && raw[raw.Length - 1] == 0xBF),
+                    "WritePipeInputAndClose must never emit a trailing UTF-8 BOM from StreamWriter.Dispose");
             }
+            Check(SetupAgent.IsValidKlic(sample), "valid 32-hex sample must pass IsValidKlic");
+            Check(!SetupAgent.IsValidKlic(null) && !SetupAgent.IsValidKlic("") && !SetupAgent.IsValidKlic(sample.Substring(1)), "wrong length must fail IsValidKlic");
+            Check(!SetupAgent.IsValidKlic(new string('0', 32)), "all-zero key must fail IsValidKlic");
+            Check(!SetupAgent.IsValidKlic("g" + sample.Substring(1)), "non-hex char must fail IsValidKlic");
+            SetupAgent.KeyRecord[] recs = SetupAgent.BuildKeyRecords(sample);
+            Check(recs.Length == (sample.Length + 1) * 2 && recs[0].eventType == 1 && recs[0].keyDown == 1 && recs[1].keyDown == 0 &&
+                  recs[recs.Length - 2].character == '\r' && recs[recs.Length - 2].virtualKey == 0x0D,
+                  "BuildKeyRecords must produce keyDown/keyUp pairs ending with CR");
         }
 
         static void TestBatSetParsing(string root)

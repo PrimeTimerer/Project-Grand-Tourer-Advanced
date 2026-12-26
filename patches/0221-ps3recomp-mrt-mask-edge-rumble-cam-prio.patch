@@ -1,0 +1,417 @@
+Patch 0221: TARGET_1 MRT Mask Reset, DualSense Edge Rumble & Live Racing DLSS Camera Priority (#96, #107, #102)
+
+- libs/video/rsx_dispatch.c: seed rsx->regs[M_MRT_COLOR_MASK >> 2] = 0x0000FFF0u at
+  rsx_dispatch_init() so single-target B draws before explicit 0x0370 writes keep RGBA active (#96).
+- libs/input/cellPad.c & tests/test_pad_ldd_gt6.c: track s_sdl_ps5_edge[port] and default
+  DualSense Edge (0x054C:0x0DF2) small motor to 0 on SDL < 3.4.0 (SDL#13771) with
+  PAD_PS5_EDGE_SMALL_LEVEL override; keep standard DualSense (0x0CE6) and large motor active (#107).
+- libs/video/rsx_upscale_0176.h, tests/test_upscale_0213.c, tests/run_upscale_0213.py:
+  add camera slot priority upgrade (LD_UPSCALE_CAM_PRIO_0221, default ON, cam_upgrades= telemetry)
+  so main-scene glare_site (prio=1) upgrades secondary PassAddLight (prio=0) on the same seq (#102).
+
+diff --git a/libs/video/rsx_dispatch.c b/libs/video/rsx_dispatch.c
+index 67c330c..271cc18 100644
+--- a/libs/video/rsx_dispatch.c
++++ b/libs/video/rsx_dispatch.c
+@@ -251,6 +251,10 @@ void rsx_dispatch_init(rsx_dispatch* rsx, const rsx_dispatch_sink* sink)
+      * the seed, consumers substituted mask=ALL for 0 and force-wrote the
+      * depth-only pass's garbage FP output (the blue-character class). */
+     rsx->regs[M_COLOR_MASK >> 2] = 0x01010101u;
++    /* NV40 reset state enables A,R,G,B on MRT outputs 1..3 (0x0000FFF0).
++     * Patch 0219 reads bits [4:7] when only TARGET_1 (buffer B) is bound;
++     * leaving 0x0370 zero silently drops all color writes when unwritten. */
++    rsx->regs[M_MRT_COLOR_MASK >> 2] = 0x0000FFF0u;
+ 
+     /* NV40 reset state is counter-clockwise front winding.  Leaving this
+      * register zero made a live stream that relied on the hardware default
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+index 3f34f7c..88408ec 100644
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -10,6 +10,7 @@ typedef struct ld_cam_slot220_t {
+     volatile u32 ver;
+     u32 frame_seq;
+     int valid;
++    int prio;
+     double vp[16];
+ } ld_cam_slot220_t;
+ 
+@@ -54,10 +55,11 @@ static struct {
+     float jsign218;
+     u32 diag_dw1, diag_dw0;
+     int mv_mode220, have_xf220, have_prev220, logged_mv220;
++    int cam_prio221;
+     u32 cam_seq220;
+     float xf220[7];
+     double prev_m220[4][4];
+-    u64 cam_hits220, cam_misses220;
++    u64 cam_hits220, cam_misses220, cam_upgrades221;
+ } ld_up76;
+ static volatile LONG ld_cut76;
+ void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1); }
+@@ -66,7 +68,7 @@ int rsx_live_draw_upscale_wants_camera_0220(void)
+     return ld_up76.plugin && ld_up76.use_mv && ld_up76.mv_mode220 == 2 &&
+            !ld_up76.zero_mv215 && !ld_up76.stable217 && !ld_up76.failure;
+ }
+-void rsx_live_draw_upscale_set_camera_0220(const float view_col[16], const float proj_col[16])
++void rsx_live_draw_upscale_set_camera_prio_0220(const float view_col[16], const float proj_col[16], int prio)
+ {
+     if (!view_col || !proj_col) return;
+     for (int i = 0; i < 16; ++i) {
+@@ -103,22 +105,29 @@ void rsx_live_draw_upscale_set_camera_0220(const float view_col[16], const float
+         const u32 gen = __atomic_add_fetch(&ld_cam220.direct_seq, 1u, __ATOMIC_RELAXED);
+         d->frame_seq = gen;
+         d->valid = 1;
++        d->prio = prio;
+         memcpy(d->vp, vp, sizeof vp);
+         __atomic_fetch_add(&d->ver, 1u, __ATOMIC_RELEASE);
+         return;
+     }
+     ld_cam_slot220_t* slot = &ld_cam220.slots[seq & 15u];
++    int upgraded = 0;
+     {
+         const u32 v0 = __atomic_load_n(&slot->ver, __ATOMIC_ACQUIRE);
+         if ((v0 & 1u) == 0u && slot->valid && slot->frame_seq == seq) {
++            const int prev_prio = slot->prio;
+             __atomic_thread_fence(__ATOMIC_ACQUIRE);
+             const u32 v1 = __atomic_load_n(&slot->ver, __ATOMIC_RELAXED);
+-            if (v0 == v1) return;
++            if (v0 == v1) {
++                if (!ld_up76.cam_prio221 || prio <= prev_prio) return;
++                upgraded = 1;
++            }
+         }
+     }
+     __atomic_fetch_add(&slot->ver, 1u, __ATOMIC_ACQ_REL);
+     slot->frame_seq = seq;
+     slot->valid = 1;
++    slot->prio = prio;
+     memcpy(slot->vp, vp, sizeof vp);
+     __atomic_fetch_add(&slot->ver, 1u, __ATOMIC_RELEASE);
+     {
+@@ -126,9 +135,15 @@ void rsx_live_draw_upscale_set_camera_0220(const float view_col[16], const float
+         __atomic_fetch_add(&lat->ver, 1u, __ATOMIC_ACQ_REL);
+         lat->frame_seq = seq;
+         lat->valid = 1;
++        lat->prio = prio;
+         memcpy(lat->vp, vp, sizeof vp);
+         __atomic_fetch_add(&lat->ver, 1u, __ATOMIC_RELEASE);
+     }
++    if (upgraded) __atomic_add_fetch(&ld_up76.cam_upgrades221, 1u, __ATOMIC_RELAXED);
++}
++void rsx_live_draw_upscale_set_camera_0220(const float view_col[16], const float proj_col[16])
++{
++    rsx_live_draw_upscale_set_camera_prio_0220(view_col, proj_col, 0);
+ }
+ 
+ static void ld_up_transition76(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+@@ -224,6 +239,10 @@ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+         ld_up76.mv_mode220=1;
+     else
+         ld_up76.mv_mode220=2;
++    {
++        const char* prio=getenv("LD_UPSCALE_CAM_PRIO_0221");
++        ld_up76.cam_prio221=!(prio && *prio=='0');
++    }
+ }
+ static int ld_up_init214(void)
+ {
+@@ -901,10 +920,11 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+         ld_up_transition76(bb,D3D12_RESOURCE_STATE_COPY_DEST,rt);
+     }
+     if (ld_up76.diag218 && (ld_up76.index%120u)==0u) {
+-        fprintf(stderr,"[upscale-hook] diag218 frame=%u index=%llu dw1=%u dw0=%u j=(%.4f,%.4f) sign=%.0f cam_hits=%llu cam_misses=%llu\n",
++        fprintf(stderr,"[upscale-hook] diag218 frame=%u index=%llu dw1=%u dw0=%u j=(%.4f,%.4f) sign=%.0f cam_hits=%llu cam_misses=%llu cam_upgrades=%llu\n",
+             g_ld_frames,(unsigned long long)ld_up76.index,ld_up76.diag_dw1,ld_up76.diag_dw0,
+             ld_up76.jx,ld_up76.jy,(double)ld_up76.jsign218,
+-            (unsigned long long)ld_up76.cam_hits220,(unsigned long long)ld_up76.cam_misses220);
++            (unsigned long long)ld_up76.cam_hits220,(unsigned long long)ld_up76.cam_misses220,
++            (unsigned long long)ld_up76.cam_upgrades221);
+     }
+     ld_up76.evaluated=1;
+     ld_up76.last_time=now;
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+index a3086dc..54d0222 100644
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -165,6 +165,7 @@ static int pad_latch_enabled(void)
+  * GUID of the last one it had so that pad gets the same port back. */
+ static SDL_GameController* s_sdl_controllers[PAD_MAX_HOST_PORTS];
+ static u8 s_sdl_ps5[PAD_MAX_HOST_PORTS];
++static u8 s_sdl_ps5_edge[PAD_MAX_HOST_PORTS];
+ #ifdef _WIN32
+ static u8 s_sdl_ds3[PAD_MAX_HOST_PORTS];
+ #endif
+@@ -334,6 +335,18 @@ static u16 pad_ps5_small_level(void)
+     return v > 65535L ? 0xFFFFu : (u16)v;
+ }
+ 
++static u16 pad_ps5_edge_small_level(int sdl_edge_fixed)
++{
++    const char* e = getenv("PAD_PS5_EDGE_SMALL_LEVEL");
++    if (e && *e) {
++        char* end = NULL;
++        const long v = strtol(e, &end, 0);
++        if (end != e && v >= 0)
++            return v > 65535L ? 0xFFFFu : (u16)v;
++    }
++    return sdl_edge_fixed ? pad_ps5_small_level() : 0u;
++}
++
+ /* The two host motor levels (0-65535) for a PS3 actuator request. */
+ static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
+ {
+@@ -342,13 +355,23 @@ static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
+ }
+ 
+ /* DualSense VCM motors buzz noticeably on PS3's 1-bit small actuator and
+- * sub-threshold large requests; scale hi and gate the VCM noise floor. */
+-static void pad_rumble_levels_for(u8 small_on, u8 large, int ps5, u16* lo, u16* hi)
++ * sub-threshold large requests; scale hi and gate the VCM noise floor.
++ * DualSense Edge (054c:0df2) under SDL < 3.4.0 is affected by upstream
++ * SDL#13771 (binary all-or-nothing rumble), so default its small motor to 0
++ * unless PAD_PS5_EDGE_SMALL_LEVEL is explicitly set or SDL >= 3.4.0. */
++static void pad_rumble_levels_for(u8 small_on, u8 large, int ps5,
++                                  int ps5_edge, int sdl_edge_fixed,
++                                  u16* lo, u16* hi)
+ {
+     if (ps5 && pad_ps5_rumble_on()) {
+         const u32 scaled = large < 8u ? 0u : (u32)(large - 7u) * 264u;
+         *lo = (u16)(scaled > 0xFFFFu ? 0xFFFFu : scaled);
+-        *hi = small_on ? pad_ps5_small_level() : 0u;
++        if (!small_on)
++            *hi = 0u;
++        else if (ps5_edge)
++            *hi = pad_ps5_edge_small_level(sdl_edge_fixed);
++        else
++            *hi = pad_ps5_small_level();
+         return;
+     }
+     pad_rumble_levels(small_on, large, lo, hi);
+@@ -831,6 +854,18 @@ static int pad_sdl_is_ps5(SDL_GameController* gc)
+     return v == 0x054Cu && (p == 0x0CE6u || p == 0x0DF2u);
+ }
+ 
++static int pad_ps5_sdl_edge_rumble_fixed(void)
++{
++    SDL_version v;
++    v.major = 0;
++    v.minor = 0;
++    v.patch = 0;
++    SDL_GetVersion(&v);
++    /* Do NOT use SDL_VERSIONNUM: in SDL2 it is major*1000 + minor*100 + patch,
++     * so 2.32.10 (5210) would wrongly compare greater than 3.4.0 (3400). */
++    return v.major > 3 || (v.major == 3 && v.minor >= 4);
++}
++
+ /* Whether the extra-button table applies to this controller: a Steam Controller,
+  * a DualSense Edge (PADDLE1..4), or any controller once PAD_EXTRA_BUTTONS is set. */
+ static int pad_sdl_extra_applies(SDL_GameController* gc)
+@@ -2407,6 +2442,7 @@ static void pad_sdl_close(int p, int gone)
+     SDL_GameControllerClose(gc);
+     s_sdl_controllers[p] = NULL;
+     s_sdl_ps5[p] = 0;
++    s_sdl_ps5_edge[p] = 0;
+ #ifdef _WIN32
+     s_sdl_ds3[p] = 0;
+ #endif
+@@ -2467,6 +2503,7 @@ static void pad_sdl_scan(void)
+         }
+         s_sdl_controllers[port] = gc;
+         s_sdl_ps5[port] = (u8)pad_sdl_is_ps5(gc);
++        s_sdl_ps5_edge[port] = (u8)pad_sdl_is_dualsense_edge(gc);
+ #ifdef _WIN32
+         s_sdl_ds3[port] = SDL_GameControllerGetVendor(gc) == 0x054c &&
+                           SDL_GameControllerGetProduct(gc) == 0x0268;
+@@ -2710,6 +2747,7 @@ static void pad_init_backend(void)
+     pad_extra_init();
+     memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
+     memset(s_sdl_ps5, 0, sizeof(s_sdl_ps5));
++    memset(s_sdl_ps5_edge, 0, sizeof(s_sdl_ps5_edge));
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
+     rig_selftest_start();
+ 
+@@ -3967,13 +4005,17 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+ 
+     pad_lock();
+     int ps5 = 0;
++    int ps5_edge = 0;
++    int sdl_edge_fixed = 1;
+ #if PAD_BACKEND_SDL2
+     ps5 = s_sdl_ps5[port_no] != 0;
++    ps5_edge = s_sdl_ps5_edge[port_no] != 0;
++    sdl_edge_fixed = pad_ps5_sdl_edge_rumble_fixed();
+ #endif
+     u16 lo, hi;
+     pad_rumble_levels_for(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+                           param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE],
+-                          ps5, &lo, &hi);
++                          ps5, ps5_edge, sdl_edge_fixed, &lo, &hi);
+     s_rumble[port_no].lo = lo;
+     s_rumble[port_no].hi = hi;
+ 
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+index 51c7cc5..5435588 100644
+--- a/libs/input/tests/test_pad_ldd_gt6.c
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -377,12 +377,13 @@ SDL_bool SDLCALL SDL_SetHint(const char *name, const char *value)
+     (void)value;
+     return SDL_TRUE;
+ }
++static Uint8 s_mock_sdl_major = 2, s_mock_sdl_minor = 32, s_mock_sdl_patch = 10;
+ void SDLCALL SDL_GetVersion(SDL_version *ver)
+ {
+     if (ver) {
+-        ver->major = 2;
+-        ver->minor = 30;
+-        ver->patch = 0;
++        ver->major = s_mock_sdl_major;
++        ver->minor = s_mock_sdl_minor;
++        ver->patch = s_mock_sdl_patch;
+     }
+ }
+ void *SDLCALL SDL_memset(void *dst, int c, size_t len)
+@@ -946,11 +947,40 @@ static void test_0219_dualsense_and_simagic(void)
+     /* DualSense Edge (054c:0df2) also detected as PS5 & enables PADDLE1..4 */
+     reset_pad_and_sdl();
+     s_pad_initialized = 1;
++    s_mock_sdl_major = 2; s_mock_sdl_minor = 32; s_mock_sdl_patch = 10;
++    (void)_putenv("PAD_PS5_RUMBLE_0219=");
++    (void)_putenv("PAD_PS5_SMALL_LEVEL=");
++    (void)_putenv("PAD_PS5_EDGE_SMALL_LEVEL=");
+     configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
+                         6, 20, 1, "DualSense Edge Wireless Controller");
+     s_devs[0].gc_type = SDL_CONTROLLER_TYPE_UNKNOWN; /* test VID:PID fallback too */
+     pad_sdl_scan();
+-    CHECK(s_sdl_ps5[0] == 1 && pad_sdl_extra_applies(s_fake_pad) == 1);
++    CHECK(s_sdl_ps5[0] == 1 && s_sdl_ps5_edge[0] == 1 && pad_sdl_extra_applies(s_fake_pad) == 1);
++
++    /* Under SDL < 3.4.0 (SDL#13771), Edge defaults small motor to 0 while large >= 8 stays active */
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == 0u && s_rumble_last_hi == 0u);
++
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 20u; /* (20-7)*264 = 3432 */
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == 3432u && s_rumble_last_hi == 0u);
++
++    /* Under SDL >= 3.4.0, Edge uses PAD_PS5_SMALL_LEVEL (0x3000) */
++    s_mock_sdl_major = 3; s_mock_sdl_minor = 4; s_mock_sdl_patch = 0;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == 0u && s_rumble_last_hi == 0x3000u);
++
++    /* PAD_PS5_EDGE_SMALL_LEVEL overrides both SDL < 3.4.0 and SDL >= 3.4.0 */
++    s_mock_sdl_major = 2; s_mock_sdl_minor = 32; s_mock_sdl_patch = 10;
++    (void)_putenv("PAD_PS5_EDGE_SMALL_LEVEL=0x1800");
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_hi == 0x1800u);
++    (void)_putenv("PAD_PS5_EDGE_SMALL_LEVEL=");
+ 
+     /* Non-PS5 pad (Xbox One) keeps legacy levels even with PAD_PS5_RUMBLE_0219=1 */
+     reset_pad_and_sdl();
+diff --git a/tests/test_upscale_0213.c b/tests/test_upscale_0213.c
+index 319d04b..f29532c 100644
+--- a/tests/test_upscale_0213.c
++++ b/tests/test_upscale_0213.c
+@@ -19,7 +19,7 @@ static ID3D12PipelineState* marker;
+ static ID3D12RootSignature* marker_root;
+ static int use_mv,superres,perf214;
+ static int controlled215,no_jitter215,no_mv215,test218;
+-static int test220,reproj_static220,reproj_pan220,reproj_cut220,reproj_missing220,reproj_block220;
++static int test220,reproj_static220,reproj_pan220,reproj_cut220,reproj_missing220,reproj_block220,reproj_prio221;
+ static u32 mock_frames_queued220,mock_frames_reached220;
+ u32 cellGcm_fifo_frames_queued220(void) { return mock_frames_queued220; }
+ u32 cellGcm_fifo_frames_reached220(void) { return mock_frames_reached220; }
+@@ -343,7 +343,8 @@ int main(int argc,char** argv)
+     reproj_cut220=!strcmp(argv[1],"reproj_cut");
+     reproj_missing220=!strcmp(argv[1],"reproj_missing");
+     reproj_block220=!strcmp(argv[1],"reproj_block");
+-    test220=reproj_static220||reproj_pan220||reproj_cut220||reproj_missing220||reproj_block220;
++    reproj_prio221=!strcmp(argv[1],"reproj_prio");
++    test220=reproj_static220||reproj_pan220||reproj_cut220||reproj_missing220||reproj_block220||reproj_prio221;
+     controlled215=!strncmp(argv[1],"perf215",7) || test218;
+     no_jitter215=!strncmp(argv[1],"perf215",7) && argv[1][7]=='0';
+     no_mv215=!strncmp(argv[1],"perf215",7) && strlen(argv[1])==9 && argv[1][8]=='0';
+@@ -470,8 +471,8 @@ int main(int argc,char** argv)
+     float view0_220[16]={0},proj0_220[16]={0},view1_220[16]={0},proj1_220[16]={0};
+     if (test220) {
+         make_cam220(0.0f,0.0f,(float)W213/(float)H213,view0_220,proj0_220);
+-        make_cam220(reproj_pan220||reproj_cut220?-0.05f:0.0f,
+-                    reproj_pan220||reproj_cut220?0.015f:0.0f,
++        make_cam220(reproj_pan220||reproj_cut220||reproj_prio221?-0.05f:0.0f,
++                    reproj_pan220||reproj_cut220||reproj_prio221?0.015f:0.0f,
+                     (float)W213/(float)H213,view1_220,proj1_220);
+     }
+     for(unsigned i=0;i<2;i++) {
+@@ -483,7 +484,7 @@ int main(int argc,char** argv)
+         }
+         float xf[8]={0};
+         if (test220) { xf[0]=1.0f; xf[1]=1.0f; xf[2]=0.5f; xf[6]=0.5f; }
+-        if (reproj_pan220) {
++        if (reproj_pan220||reproj_prio221) {
+             mock_frames_queued220=i+1u;
+             mock_frames_reached220=i+1u;
+         }
+@@ -497,11 +498,20 @@ int main(int argc,char** argv)
+             bad_view[0]=-bad_view[0]; /* det3 = -1.0 */
+             rsx_live_draw_upscale_set_camera_0220(bad_view,proj0_220);
+             if (i==0) {
+-                rsx_live_draw_upscale_set_camera_0220(view0_220,proj0_220);
+-                if (reproj_pan220) {
+-                    float secondary_view[16];
+-                    make_cam220(5.0f,0.2f,(float)W213/(float)H213,secondary_view,proj0_220);
+-                    rsx_live_draw_upscale_set_camera_0220(secondary_view,proj0_220);
++                if (reproj_prio221) {
++                    /* Simulate mirror/secondary pass (prio=0) running before main scene (prio=1). */
++                    float wrong_view[16];
++                    make_cam220(5.0f,0.2f,(float)W213/(float)H213,wrong_view,proj0_220);
++                    rsx_live_draw_upscale_set_camera_prio_0220(wrong_view,proj0_220,0);
++                    rsx_live_draw_upscale_set_camera_prio_0220(view0_220,proj0_220,1);
++                    rsx_live_draw_upscale_set_camera_prio_0220(wrong_view,proj0_220,1);
++                } else {
++                    rsx_live_draw_upscale_set_camera_0220(view0_220,proj0_220);
++                    if (reproj_pan220) {
++                        float secondary_view[16];
++                        make_cam220(5.0f,0.2f,(float)W213/(float)H213,secondary_view,proj0_220);
++                        rsx_live_draw_upscale_set_camera_0220(secondary_view,proj0_220);
++                    }
+                 }
+             } else {
+                 if (reproj_cut220) rsx_live_draw_upscale_camera_cut();
+@@ -575,7 +585,8 @@ int main(int argc,char** argv)
+         if (reproj_block220) CHECK151(ld_up76.current && ld_up76.history && ld_up76.mv);
+         else CHECK151(!ld_up76.current && !ld_up76.history && ld_up76.mv);
+         if (reproj_missing220) CHECK151(ld_up76.cam_misses220>=2u);
+-        if (reproj_pan220) CHECK151(ld_up76.cam_hits220>=2u);
++        if (reproj_pan220||reproj_prio221) CHECK151(ld_up76.cam_hits220>=2u);
++        if (reproj_prio221) CHECK151(ld_up76.cam_upgrades221==1u);
+     }
+     ld_flush(LD_FLUSH_READBACK);ld_rec_sync();
+     if (perf214) {
+diff --git a/tests/run_upscale_0213.py b/tests/run_upscale_0213.py
+index 180ea51..aba994b 100644
+--- a/tests/run_upscale_0213.py
++++ b/tests/run_upscale_0213.py
+@@ -77,7 +77,8 @@ def main():
+              ("reproj_pan_right", "reproj_pan", dict(RSX_MV="1")),
+              ("reproj_camera_cut", "reproj_cut", dict(RSX_MV="1")),
+              ("reproj_missing_cam", "reproj_missing", dict(RSX_MV="1")),
+-             ("reproj_block_rollback", "reproj_block", dict(RSX_MV="1", LD_UPSCALE_MV_MODE_0220="block"))]
++             ("reproj_block_rollback", "reproj_block", dict(RSX_MV="1", LD_UPSCALE_MV_MODE_0220="block")),
++             ("reproj_prio_upgrade", "reproj_prio", dict(RSX_MV="1"))]
+     for label, mode, flags in cases:
+         raw = run(label, home / "upscale.exe", mode, **flags)
+         assert "WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" in raw and "DIFFS=0" in raw, raw
+@@ -101,7 +102,7 @@ def main():
+             assert raw.count("[upscale-hook] diag218") == 1 and "dw1=1 dw0=1" in raw, raw
+         elif mode.startswith("perf218"):
+             assert "[upscale-hook] diag218" not in raw, raw
+-        if mode in ("reproj_static", "reproj_pan"):
++        if mode in ("reproj_static", "reproj_pan", "reproj_prio"):
+             assert "[upscale-hook] mv220 active mode=reproj" in raw, raw
+         print(label, next(s for s in raw.splitlines() if s.startswith(("ISSUE102 ", "PLUGIN81 "))), flush=True)
+     print("PASS", len(cases), "WARP DEBUG errors=0 warnings=0 COM_FINAL_REFS=0 DIFFS=0")

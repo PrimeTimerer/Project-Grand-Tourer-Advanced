@@ -536,55 +536,135 @@ namespace GT6Launcher
             }
         }
 
-        // "PKG Installation": "Precompile caches" off (it would compile the game for the emulator), Install.
-        static int Package(string tool, string package)
+        // Check package installation log evidence. Uses the pre-attempt log snapshot so
+        // a previous package's "Successfully installed" line cannot satisfy this attempt.
+        internal static int PackageEvidence(string before, string current, out string failure)
         {
-            Process process = Start(tool, "--installpkg \"" + package + "\"");
+            failure = "";
+            if (string.IsNullOrEmpty(current))
+                return BadCall;
+            if (!string.IsNullOrEmpty(before) && current.StartsWith(before, StringComparison.Ordinal))
+                current = current.Substring(before.Length);
+            Match fail = Regex.Match(current,
+                "Cannot install invalid package[^\r\n]*|Failed to install[^\r\n]*|Partially installed[^\r\n]*|Aborted installation of[^\r\n]*|Installation failed[^\r\n]*|PKG decryption failed[^\r\n]*",
+                RegexOptions.IgnoreCase);
+            if (fail.Success)
+            {
+                failure = fail.Value;
+                return Failed;
+            }
+            const string success = "Successfully installed";
+            if (!current.Contains(success))
+                return BadCall;
+            if (!string.IsNullOrEmpty(before))
+                foreach (string line in current.Split('\n'))
+                    if (line.Contains(success) && !before.Contains(line.TrimEnd('\r')))
+                        return Ok;
+            return string.IsNullOrEmpty(before) ? Ok : BadCall;
+        }
+
+        static int PackageAttempt(string tool, string args, bool allowDialog, string pkgName, out int exitCode, out bool sawDialog)
+        {
+            exitCode = 0;
+            sawDialog = false;
+            string before = Log(tool);
+            Process process = Start(tool, args);
             try
             {
-                IntPtr window = WaitWindow("PKG Installation", process, 60000);
-                if (window == IntPtr.Zero)
-                {
-                    Note("package: no dialog for " + Path.GetFileName(package));
-                    return NoDialog;
-                }
-                AutomationElement dialog = AutomationElement.FromHandle(window);
-                foreach (string box in new[] { "Precompile caches", "Add desktop shortcut(s)", "Add Start menu shortcut(s)", "Add Steam Shortcut(s) (Steam must be closed)" })
-                {
-                    AutomationElement check = Named(dialog, box);
-                    object pattern;
-                    if (check != null && check.TryGetCurrentPattern(TogglePattern.Pattern, out pattern) && ((TogglePattern)pattern).Current.ToggleState == ToggleState.On)
-                        ((TogglePattern)pattern).Toggle();
-                }
-                if (!Press(dialog, "Install"))
-                {
-                    Note("package: no Install button");
-                    return NoDialog;
-                }
                 var watch = Stopwatch.StartNew();
-                while (watch.Elapsed.TotalSeconds < 1800 && !process.HasExited)
+                bool startedInstall = !allowDialog;
+                while (watch.Elapsed.TotalSeconds < 1800)
                 {
-                    string log = Log(tool);
-                    if (log.Contains("Successfully installed"))
+                    bool exited = process.HasExited;
+                    string failure;
+                    int evidence = PackageEvidence(before, Log(tool), out failure);
+                    if (evidence == Failed)
                     {
-                        Note("package: " + Path.GetFileName(package) + " installed in " + watch.Elapsed.TotalSeconds.ToString("0.0") + " s");
+                        if (exited)
+                            exitCode = process.ExitCode;
+                        Note("package: " + Private(failure));
+                        return Failed;
+                    }
+                    if (evidence == Ok && (!exited || process.ExitCode == 0))
+                    {
+                        if (exited)
+                            exitCode = process.ExitCode;
+                        Note("package: " + pkgName + " installed in " + watch.Elapsed.TotalSeconds.ToString("0.0", CultureInfo.InvariantCulture) + " s (dialog=" + sawDialog + ")");
                         Thread.Sleep(300);
                         return Ok;
                     }
-                    Match failure = Regex.Match(log, "Failed to install[^\r\n]*|Installation failed[^\r\n]*|PKG decryption failed[^\r\n]*");
-                    if (failure.Success)
+                    if (exited)
                     {
-                        Note("package: " + failure.Value);
-                        return Failed;
+                        exitCode = process.ExitCode;
+                        Note("package: exited before validated install, exit=" + exitCode + " dialog=" + sawDialog);
+                        return sawDialog ? Failed : NoDialog;
+                    }
+                    if (!startedInstall)
+                    {
+                        IntPtr window = FindWindowW(null, "PKG Installation");
+                        if (window != IntPtr.Zero)
+                        {
+                            sawDialog = true;
+                            AutomationElement dialog = AutomationElement.FromHandle(window);
+                            foreach (string box in new[] { "Precompile caches", "Add desktop shortcut(s)", "Add Start menu shortcut(s)", "Add Steam Shortcut(s) (Steam must be closed)" })
+                            {
+                                AutomationElement check = Named(dialog, box);
+                                object pattern;
+                                if (check != null && check.TryGetCurrentPattern(TogglePattern.Pattern, out pattern) && ((TogglePattern)pattern).Current.ToggleState == ToggleState.On)
+                                    ((TogglePattern)pattern).Toggle();
+                            }
+                            if (!Press(dialog, "Install"))
+                            {
+                                Note("package: no Install button");
+                                return NoDialog;
+                            }
+                            startedInstall = true;
+                        }
+                        else if (watch.Elapsed.TotalSeconds >= 60)
+                        {
+                            Note("package: no dialog for " + pkgName);
+                            return NoDialog;
+                        }
                     }
                     Thread.Sleep(200);
                 }
-                Note("package: " + Path.GetFileName(package) + " not installed in time");
+                Note("package: " + pkgName + " not installed in time");
                 return Timeout;
             }
             finally
             {
                 End(process);
+                process.Dispose();
+            }
+        }
+
+        // "PKG Installation": "Precompile caches" off (it would compile the game for the emulator), Install.
+        // If the GUI dialog fails to open or crashes before installing (e.g. under Wine), retry once with
+        // RPCS3's native "--headless --installpkg" CLI path (precompile_caches defaults to false, no shortcuts).
+        static int Package(string tool, string package)
+        {
+            string name = Path.GetFileName(package);
+            try
+            {
+                int exitCode;
+                bool sawDialog;
+                int rc = PackageAttempt(tool, "--installpkg \"" + package + "\"", true, name, out exitCode, out sawDialog);
+                if (rc == NoDialog)
+                {
+                    Note("package: retrying headless for " + name);
+                    rc = PackageAttempt(tool, "--headless --installpkg \"" + package + "\"", false, name, out exitCode, out sawDialog);
+                }
+                if (rc != Ok)
+                {
+                    string tail = Tail(Log(tool));
+                    if (tail.Length > 0)
+                        Note("package RPCS3.log:\r\n" + tail);
+                }
+                return rc;
+            }
+            finally
+            {
+                RemoveToolLogs(tool);
             }
         }
 
@@ -600,6 +680,14 @@ namespace GT6Launcher
         static extern IntPtr CreateFileW(string name, uint access, uint share, IntPtr security, uint disposition, uint flags, IntPtr template);
         [DllImport("kernel32.dll")]
         static extern bool WriteConsoleInputW(IntPtr input, KeyRecord[] records, int count, out int written);
+        [DllImport("kernel32.dll")]
+        static extern bool FlushConsoleInputBuffer(IntPtr input);
+        [DllImport("kernel32.dll")]
+        static extern bool GetNumberOfConsoleInputEvents(IntPtr input, out uint count);
+        [DllImport("kernel32.dll")]
+        static extern uint GetConsoleCP();
+        [DllImport("user32.dll")]
+        static extern uint MapVirtualKeyW(uint code, uint mapType);
         [DllImport("kernel32.dll")]
         static extern bool GetConsoleScreenBufferInfo(IntPtr output, out ConsoleBufferInfo info);
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
@@ -651,9 +739,46 @@ namespace GT6Launcher
             return 0;
         }
 
-        // Types a line into this process's console (the one RPCS3 attaches to and reads from).
-        static bool TypeIntoConsole(string line)
+        internal static bool IsValidKlic(string key)
         {
+            if (key == null || key.Length != 32)
+                return false;
+            bool allZero = true;
+            for (int i = 0; i < key.Length; i++)
+            {
+                char c = key[i];
+                bool hex = (c >= '0' && c <= '9') || (c >= 'A' && c <= 'F') || (c >= 'a' && c <= 'f');
+                if (!hex)
+                    return false;
+                if (c != '0')
+                    allZero = false;
+            }
+            return !allZero;
+        }
+
+        internal static KeyRecord[] BuildKeyRecords(string line)
+        {
+            var records = new List<KeyRecord>();
+            if (line == null)
+                return records.ToArray();
+            foreach (char c in line + "\r")
+            {
+                ushort vk = KeyVirtualCode(c);
+                ushort scan = vk != 0 ? (ushort)MapVirtualKeyW(vk, 0) : (ushort)0;
+                for (int down = 1; down >= 0; down--)
+                    records.Add(new KeyRecord { eventType = 1, keyDown = down, repeat = 1, virtualKey = vk, scanCode = scan, character = c });
+            }
+            return records.ToArray();
+        }
+
+        // Types a line into this process's console (the one RPCS3 attaches to and reads from).
+        // Sets console input mode to ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT (0x3) only so
+        // ENABLE_ECHO_INPUT, ENABLE_VIRTUAL_TERMINAL_INPUT, mouse, and window flags cannot interfere,
+        // and flushes any stray input events before queuing the keystroke records.
+        static bool TypeIntoConsole(string line, out uint modeBefore, out uint modeAfter)
+        {
+            modeBefore = 0;
+            modeAfter = 0;
             if (line == null)
                 return false;
             IntPtr input = CreateFileW("CONIN$", 0xC0000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
@@ -661,15 +786,31 @@ namespace GT6Launcher
                 return false;
             try
             {
-                uint mode;
-                if (!GetConsoleMode(input, out mode) || !SetConsoleMode(input, (mode & ~4u) | 3u)) // -ENABLE_ECHO_INPUT +PROCESSED/LINE
+                if (!GetConsoleMode(input, out modeBefore))
                     return false;
-                var records = new List<KeyRecord>();
-                foreach (char c in line + "\r")
-                    for (int down = 1; down >= 0; down--)
-                        records.Add(new KeyRecord { eventType = 1, keyDown = down, repeat = 1, virtualKey = KeyVirtualCode(c), character = c });
+                modeAfter = 3u; // ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT
+                if (!SetConsoleMode(input, modeAfter))
+                    return false;
+                FlushConsoleInputBuffer(input);
+                KeyRecord[] records = BuildKeyRecords(line);
                 int written;
-                return WriteConsoleInputW(input, records.ToArray(), records.Count, out written) && written == records.Count;
+                return WriteConsoleInputW(input, records, records.Length, out written) && written == records.Length;
+            }
+            finally
+            {
+                CloseHandle(input);
+            }
+        }
+
+        static int ConsoleInputEventsLeft()
+        {
+            IntPtr input = CreateFileW("CONIN$", 0x80000000u, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+            if (input == new IntPtr(-1))
+                return -1;
+            try
+            {
+                uint count;
+                return GetNumberOfConsoleInputEvents(input, out count) ? (int)count : -1;
             }
             finally
             {
@@ -679,8 +820,9 @@ namespace GT6Launcher
 
         // Write raw ASCII to the redirected stdin pipe without StreamWriter's
         // Console.InputEncoding preamble (on Windows UTF-8 CP=65001, .NET 4.8's
-        // StandardInput prepends a 3-byte UTF-8 BOM, turning a 32-char hex KLIC
-        // into 35 bytes that RPCS3 rejects with "Hexadecimal only, 32 characters:").
+        // StandardInput writes a 3-byte UTF-8 BOM on Dispose/Flush even when
+        // writing through BaseStream directly). Always dispose BaseStream directly
+        // via WritePipeInputAndClose to avoid triggering StreamWriter.Dispose().
         internal static void WritePipeInput(Stream stream, string key)
         {
             if (stream == null || key == null)
@@ -688,6 +830,20 @@ namespace GT6Launcher
             byte[] bytes = Encoding.ASCII.GetBytes(key + "\n");
             stream.Write(bytes, 0, bytes.Length);
             stream.Flush();
+        }
+
+        internal static void WritePipeInputAndClose(Stream rawStream, string key)
+        {
+            if (rawStream == null)
+                return;
+            try
+            {
+                WritePipeInput(rawStream, key);
+            }
+            finally
+            {
+                rawStream.Dispose();
+            }
         }
 
         static string ReadConsoleTail(string key)
@@ -799,6 +955,8 @@ namespace GT6Launcher
             var output = new DiagnosticTail();
             var error = new DiagnosticTail();
             bool ownConsole = false, queued = false, pipe = false, timeout = false, source = false;
+            uint conModeBefore = 0, conModeAfter = 0, conCp = 0;
+            int conLeft = -1;
             long bytes = -1;
             string reason = "start", exit = "unavailable", stdout = "", stderr = "";
             bool success = false;
@@ -820,7 +978,9 @@ namespace GT6Launcher
                     return false;
                 }
                 ownConsole = key != null && AllocConsole();
-                queued = ownConsole && TypeIntoConsole(key);
+                if (ownConsole)
+                    conCp = GetConsoleCP();
+                queued = ownConsole && TypeIntoConsole(key, out conModeBefore, out conModeAfter);
                 var info = new ProcessStartInfo(Path.Combine(tool, "rpcs3.exe"), "--decrypt \"" + file + "\"")
                 {
                     WorkingDirectory = tool, UseShellExecute = false, CreateNoWindow = true,
@@ -836,10 +996,10 @@ namespace GT6Launcher
                         process.BeginErrorReadLine();
                         try
                         {
-                            using (StreamWriter writer = process.StandardInput)
-                            {
-                                WritePipeInput(writer.BaseStream, key);
-                            }
+                            // Do NOT wrap process.StandardInput in a using block: StreamWriter.Dispose()
+                            // flushes the Console.InputEncoding preamble (UTF-8 BOM) onto BaseStream even
+                            // when all writes bypassed StreamWriter. Close BaseStream directly instead.
+                            WritePipeInputAndClose(process.StandardInput.BaseStream, key);
                             pipe = true;
                         }
                         catch (IOException)
@@ -886,8 +1046,12 @@ namespace GT6Launcher
                 {
                     if (!success)
                     {
+                        if (ownConsole)
+                            conLeft = ConsoleInputEventsLeft();
                         Note("decrypt: " + reason + ", exit=" + exit + ", elapsed_s=" + watch.Elapsed.TotalSeconds.ToString("0.000", CultureInfo.InvariantCulture) +
-                            ", timeout=" + timeout + ", source=" + source + ", bytes=" + bytes + ", console=" + ownConsole + ", queued=" + queued + ", pipeClosed=" + pipe);
+                            ", timeout=" + timeout + ", source=" + source + ", bytes=" + bytes + ", console=" + ownConsole + ", queued=" + queued + ", pipeClosed=" + pipe +
+                            ", valid=" + IsValidKlic(key) + ", keyLen=" + (key == null ? -1 : key.Length) +
+                            ", conCP=" + conCp + ", conMode=0x" + conModeBefore.ToString("X") + "->0x" + conModeAfter.ToString("X") + ", conLeft=" + conLeft);
                         if (stdout.Length > 0) Note("decrypt stdout:\r\n" + stdout);
                         if (stderr.Length > 0) Note("decrypt stderr:\r\n" + stderr);
                         if (ownConsole)

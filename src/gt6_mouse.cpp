@@ -205,6 +205,7 @@ struct MouseState {
     Rect tap_from = {};
     unsigned blocked = 0;
     float settle_x = 0.f, settle_y = 0.f;
+    float move_dx = 0.f, move_dy = 0.f;
 } s_p;
 
 void cursor_hidden(HWND game, bool hide) {
@@ -356,6 +357,8 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
     const bool rb = inside && ((GetAsyncKeyState(swap ? VK_LBUTTON : VK_RBUTTON) & 0x8000) != 0);
 
     const bool moved = s_p.last_pos.x >= 0 && (abs(cp.x - s_p.last_pos.x) + abs(cp.y - s_p.last_pos.y)) >= 2;
+    const float step_dx = s_p.last_pos.x >= 0 ? static_cast<float>(cp.x - s_p.last_pos.x) : 0.f;
+    const float step_dy = s_p.last_pos.y >= 0 ? static_cast<float>(cp.y - s_p.last_pos.y) : 0.f;
     s_p.last_pos = cp;
     const bool l_down = lb && !s_p.lb;
     const bool r_down = rb && !s_p.rb;
@@ -378,6 +381,8 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         if (moved) {
             s_p.last_move = now;
             s_p.taps = 0;
+            s_p.move_dx = step_dx;
+            s_p.move_dy = step_dy;
             if (s_p.blocked && !s_p.tap) {
                 const Rect cur = read_rect(p);
                 if (rect_valid(cur, ui_w, ui_h) && want_dir(cur, ux, uy, 0.f) == 0) {
@@ -499,7 +504,8 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         return;
     }
 
-    const int d = want_dir(r, ux, uy, 24.f);
+    const int d = gt6_mouse_focus::choose_step_dir(
+        r.x0, r.y0, r.x1, r.y1, ux, uy, 24.f, s_p.move_dx, s_p.move_dy);
     if (s_p.click_until) {
         if (now >= s_p.click_until) s_p.click_until = 0;
         else if (d == 0 || s_p.blocked == 0xFu || (s_p.blocked & dir_bit(d))) {

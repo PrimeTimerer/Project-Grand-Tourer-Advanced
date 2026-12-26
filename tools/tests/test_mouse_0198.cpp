@@ -411,6 +411,61 @@ static int test_gap_no_ping_pong() {
     return 0;
 }
 
+static int test_vertical_column_move() {
+    if (_putenv_s("GT6_MOUSE_PAD_ARBITRATION", "0") != 0 ||
+        _putenv_s("GT6_MOUSE_POINTER", "1") != 0)
+        return 40;
+    // Direct helper check: when outside on both axes and moving predominantly
+    // vertically, choose_step_dir MUST pick vertical instead of jumping column.
+    if (gt6_mouse_focus::choose_step_dir(86.f, 200.f, 380.f, 300.f,
+                                         418.f, 330.f, 24.f, 0.f, 80.f) != 2 ||
+        gt6_mouse_focus::choose_step_dir(86.f, 200.f, 380.f, 300.f,
+                                         418.f, 170.f, 24.f, 0.f, -80.f) != -2 ||
+        gt6_mouse_focus::choose_step_dir(86.f, 200.f, 380.f, 300.f,
+                                         418.f, 330.f, 24.f, 80.f, 0.f) != 1 ||
+        gt6_mouse_focus::choose_step_dir(86.f, 200.f, 380.f, 300.f,
+                                         48.f, 330.f, 24.f, -2.f, 40.f) != 2) {
+        fputs("choose_step_dir vertical preference mismatch\n", stderr);
+        return 41;
+    }
+
+    uint8_t* const saved_vm = vm_base;
+    const MouseState saved_sp = s_p;
+    const RECT saved_cr = cr198;
+    const POINT saved_pt = pt198;
+    const int saved_aspect = rsx_live_draw_present_aspect_milli;
+
+    vm_base = guest;
+    cr198 = {0, 0, 1920, 1080};
+    rsx_live_draw_present_aspect_milli = 0;
+    s_p = MouseState{};
+    g_inject.store(0);
+    g_release_pulses.store(0);
+    g_phys_btns.store(0);
+
+    // Start on row 1 left column [86..380, 200..300] at x=418 (past x1+24=404).
+    // Moving purely vertically down to y=330 (|dx|=38 > |dy|=30 from rect edge)
+    // previously injected kRight into the neighboring column; it MUST inject kDown.
+    pt198 = {418, 250};
+    tick198 += 500;
+    show_rect198(86.f, 200.f, 380.f, 300.f);
+    pt198 = {418, 330};
+    tick198 += 16;
+    show_rect198(86.f, 200.f, 380.f, 300.f);
+    if (report198(0) != kDown) {
+        fputs("vertical move along column edge jumped horizontally\n", stderr);
+        return 42;
+    }
+
+    vm_base = saved_vm;
+    s_p = saved_sp;
+    cr198 = saved_cr;
+    pt198 = saved_pt;
+    rsx_live_draw_present_aspect_milli = saved_aspect;
+    puts("VERTICAL_COLUMN_MOVE down_preferred=ok up_preferred=ok horiz_preserved=ok");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "report") == 0) return test_reports(argc == 2);
     vm_base=guest;
@@ -421,6 +476,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "invalid") == 0) return invalid_settle198();
     if (argc == 2 && strcmp(argv[1], "coord") == 0) return test_coord_mapping();
     if (argc == 2 && strcmp(argv[1], "gap") == 0) return test_gap_no_ping_pong();
+    if (argc == 2 && strcmp(argv[1], "vert") == 0) return test_vertical_column_move();
 
     const bool enabled = argc == 1;
     if (_putenv_s("GT6_MOUSE_PAD_ARBITRATION", enabled ? "1" : "0") != 0 ||
@@ -487,6 +543,8 @@ int main(int argc, char** argv) {
         int rc = test_coord_mapping();
         if (rc != 0) return rc;
         rc = test_gap_no_ping_pong();
+        if (rc != 0) return rc;
+        rc = test_vertical_column_move();
         if (rc != 0) return rc;
     }
     return 0;

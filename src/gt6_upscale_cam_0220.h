@@ -21,6 +21,7 @@ extern "C" {
 #endif
 int  rsx_live_draw_upscale_wants_camera_0220(void);
 void rsx_live_draw_upscale_set_camera_0220(const float view_col[16], const float proj_col[16]);
+void rsx_live_draw_upscale_set_camera_prio_0220(const float view_col[16], const float proj_col[16], int prio);
 #ifdef __cplusplus
 }
 #endif
@@ -44,7 +45,7 @@ static inline int gt6_upscale_read_guest_0220(const uint8_t* guest_vm_base, uint
 #endif
 }
 
-static inline void gt6_upscale_capture_camera_0220(const uint8_t* guest_vm_base, uint64_t vm_size) {
+static inline void gt6_upscale_capture_camera_prio_0220(const uint8_t* guest_vm_base, uint64_t vm_size, int prio) {
     if (!guest_vm_base || !rsx_live_draw_upscale_wants_camera_0220()) return;
 
     /* PGLUT manager at 0x017E6700:
@@ -74,7 +75,11 @@ static inline void gt6_upscale_capture_camera_0220(const uint8_t* guest_vm_base,
         memcpy(&proj[i], &pw, 4);
     }
 
-    rsx_live_draw_upscale_set_camera_0220(view, proj);
+    rsx_live_draw_upscale_set_camera_prio_0220(view, proj, prio);
+}
+
+static inline void gt6_upscale_capture_camera_0220(const uint8_t* guest_vm_base, uint64_t vm_size) {
+    gt6_upscale_capture_camera_prio_0220(guest_vm_base, vm_size, 0);
 }
 
 #endif /* GT6_UPSCALE_CAM_0220_H */

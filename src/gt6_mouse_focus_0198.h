@@ -93,4 +93,21 @@ inline bool physical_controls_focus(bool enabled, bool mouse_owns_focus, uint32_
     return (enabled || mouse_owns_focus) && (physical & 0xFFFFu) != 0;
 }
 
+// Choose the D-pad direction from focused widget rect (x0,y0)-(x1,y1) toward
+// pointer (ux,uy). When outside on both axes, prefer vertical if the user's
+// pointer motion is predominantly vertical so moving up/down along a column
+// edge or gap does not jump focus into a neighboring column.
+inline int choose_step_dir(float x0, float y0, float x1, float y1,
+                           float ux, float uy, float band,
+                           float move_dx, float move_dy) {
+    const float dx = ux < x0 - band ? ux - x0 : ux > x1 + band ? ux - x1 : 0.f;
+    const float dy = uy < y0 - band ? uy - y0 : uy > y1 + band ? uy - y1 : 0.f;
+    if (dx == 0.f && dy == 0.f) return 0;
+    if (dx != 0.f && dy != 0.f && std::fabs(move_dy) > std::fabs(move_dx)) {
+        return dy > 0.f ? 2 : -2;
+    }
+    if (std::fabs(dx) >= std::fabs(dy)) return dx > 0.f ? 1 : -1;
+    return dy > 0.f ? 2 : -2;
+}
+
 }  // namespace gt6_mouse_focus

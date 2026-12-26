@@ -75,7 +75,14 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-25, Patches 0212–0220)
+## Recent Updates (2026-12-23 – 2026-12-26, Patches 0212–0221)
+
+- **Patch `0221` — Headless PKG Retry, Setup Decrypt Hardening, Live Racing DLSS Camera Priority, DualSense Edge Rumble, Mouse Vertical Nav & MRT Mask Reset (`#104`, `#103`, `#102`, `#107`, `#94`, `#96`):**
+  - **Headless Package Install Fallback (`#104`):** retries `--headless --installpkg` with stale-log-safe `PackageEvidence` validation and `RPCS3.log` tail reporting when the GUI PKG dialog fails to open or exits early (e.g. under Wine after the Qt crash).
+  - **Setup Decrypt Hardening (`#103`):** closes `process.StandardInput.BaseStream` directly via `WritePipeInputAndClose` (eliminating a trailing 3-byte UTF-8 BOM emitted by `StreamWriter.Dispose()`), resets `CONIN$` mode strictly to `ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT` with `FlushConsoleInputBuffer` and `MapVirtualKeyW` scan codes, and adds non-secret diagnostics (`valid`, `keyLen`, `conCP`, `conMode`, `conLeft`).
+  - **Live Racing Camera Priority for DLSS MVs (`#102`):** upgrades `glare_site` (`0x008C9900`) main-scene camera capture (`prio=1`) over secondary `PassAddLight::render` (`0x008D1278`, `prio=0`) writes for the same frame sequence (`LD_UPSCALE_CAM_PRIO_0221=1`, default ON; `cam_upgrades=` in `diag218`).
+  - **DualSense Edge Rumble Fix (`#107`):** disables the small VCM motor (`hi=0`) on DualSense Edge (`0x054C:0x0DF2`) under SDL `< 3.4.0` (bundled SDL2 `2.32.10`, avoiding `SDL#13771` constant throttle rumble) while keeping large-motor impacts active and standard DualSense (`0x0CE6`) unchanged (`PAD_PS5_EDGE_SMALL_LEVEL` override).
+  - **My Home Vertical Mouse Nav (`#94`) & `TARGET_1` MRT Mask Reset (`#96`):** added movement-direction-aware `choose_step_dir()` so vertical mouse moves near column gaps stay vertical across 1080p–4K, and seeded `rsx->regs[M_MRT_COLOR_MASK >> 2] = 0x0000FFF0u` at `rsx_dispatch_init()`.
 
 - **Patch `0220` — True Depth + Camera-Reprojection Sub-Pixel Motion Vectors for External Upscalers / DLSS (`#102`):**
   - Captures GT6's live 3D `View` (`0x1706`) and `Proj` (`0x1701`) matrices from guest memory (`gt6_upscale_cam_0220.h`) and feeds true camera-reprojection sub-pixel motion vectors to external upscalers (`LD_UPSCALE_MV_MODE_0220=reproj|zero|block`, default `reproj` when valid camera matrices + depth are present), eliminating the distant-building "heat haze" wobble caused by 8×8 color block matching.
@@ -246,7 +253,14 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-23 ~ 2026-12-25, 패치 0212~0220)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-26, 패치 0212~0221)
+
+- **패치 `0221` — 헤드리스 PKG 폴백 · 복호화 보강 · 라이브 레이싱 DLSS 카메라 우선순위 · DualSense Edge 진동 · 마우스 세로 이동 · MRT 마스크 초기화 (`#104`, `#103`, `#102`, `#107`, `#94`, `#96`):**
+  - **헤드리스 패키지 설치 폴백(`#104`):** GUI PKG 대화상자가 열리지 않거나 조기 종료될 때(Wine 환경 등) `PackageEvidence` 검증과 `RPCS3.log` 꼬리 기록을 포함해 `--headless --installpkg`로 자동 재시도합니다.
+  - **셋업 복호화 입력 보강(`#103`):** `StreamWriter.Dispose()`가 뒤에 붙이던 3바이트 UTF-8 BOM을 `WritePipeInputAndClose`로 제거하고, `CONIN$` 모드를 `ENABLE_PROCESSED_INPUT | ENABLE_LINE_INPUT`으로 고정(버퍼 플러시 및 `MapVirtualKeyW` 스캔 코드 포함)했으며 비민감 진단값(`valid`, `keyLen`, `conCP`, `conMode`, `conLeft`)을 추가했습니다.
+  - **라이브 레이싱 DLSS 카메라 우선순위(`#102`):** 같은 프레임 시퀀스에서 `glare_site`(`0x008C9900`, `prio=1`) 메인 씬 카메라가 `PassAddLight::render`(`0x008D1278`, `prio=0`) 보조 패스 카메라보다 우선하도록 개선했습니다(`LD_UPSCALE_CAM_PRIO_0221=1` 기본 켜짐, `diag218`에 `cam_upgrades=` 추가).
+  - **DualSense Edge 진동 수정(`#107`):** SDL `< 3.4.0`(번들 SDL2 `2.32.10`)에서 `SDL#13771` 상시 진동 버그가 있는 DualSense Edge(`0x054C:0x0DF2`)의 소형 모터(`hi=0`)를 비활성화하되 대형 모터 충격과 일반 DualSense(`0x0CE6`)는 유지합니다(`PAD_PS5_EDGE_SMALL_LEVEL`로 재정의 가능).
+  - **마이 홈 마우스 세로 이동(`#94`) · `TARGET_1` MRT 마스크 초기화(`#96`):** 이동 방향 기반 `choose_step_dir()`로 1080p–4K 열 간격 근처 세로 이동 오류를 수정하고 `rsx_dispatch_init()`에 `M_MRT_COLOR_MASK = 0x0000FFF0u` 기본값을 설정했습니다.
 
 - **패치 `0220` — 외부 업스케일러 / DLSS용 실제 깊이 + 카메라 역투영 서브픽셀 모션 벡터 (`#102`):**
   - GT6의 실시간 3D `View`(`0x1706`) 및 `Proj`(`0x1701`) 행렬을 게스트 메모리에서 캡처해(`gt6_upscale_cam_0220.h`) 실제 카메라 역투영 서브픽셀 모션 벡터를 외부 업스케일러에 전달합니다(`LD_UPSCALE_MV_MODE_0220=reproj|zero|block`, 카메라·깊이 가용 시 기본 `reproj`). 이를 통해 8×8 컬러 블록 매칭으로 발생하던 원거리 건물 "아지랑이(heat haze)" 흔들림을 제거했습니다.
