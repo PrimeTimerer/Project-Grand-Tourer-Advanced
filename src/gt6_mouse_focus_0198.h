@@ -99,15 +99,24 @@ inline bool physical_controls_focus(bool enabled, bool mouse_owns_focus, uint32_
 // edge or gap does not jump focus into a neighboring column.
 inline int choose_step_dir(float x0, float y0, float x1, float y1,
                            float ux, float uy, float band,
-                           float move_dx, float move_dy) {
+                           float move_dx, float move_dy, bool horizontal = false) {
     const float dx = ux < x0 - band ? ux - x0 : ux > x1 + band ? ux - x1 : 0.f;
     const float dy = uy < y0 - band ? uy - y0 : uy > y1 + band ? uy - y1 : 0.f;
     if (dx == 0.f && dy == 0.f) return 0;
     if (dx != 0.f && dy != 0.f && std::fabs(move_dy) > std::fabs(move_dx)) {
         return dy > 0.f ? 2 : -2;
     }
+    // In a row gap, prefer an intentional sweep towards the next column.
+    // Keep the existing distance rule for ties, stops and reverse motion.
+    if (horizontal && dx * move_dx > 0.f && dy != 0.f &&
+        std::fabs(move_dx) > std::fabs(move_dy)) return dx > 0.f ? 1 : -1;
     if (std::fabs(dx) >= std::fabs(dy)) return dx > 0.f ? 1 : -1;
     return dy > 0.f ? 2 : -2;
+}
+
+inline bool hold_blocked_horizontal(bool enabled, int dir, float mx, float my, bool clicking) {
+    return enabled && !clicking && (dir == 1 || dir == -1) &&
+           mx * static_cast<float>(dir) > 0.f && std::fabs(mx) > std::fabs(my);
 }
 
 }  // namespace gt6_mouse_focus

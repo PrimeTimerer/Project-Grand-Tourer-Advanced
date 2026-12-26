@@ -1,4 +1,4 @@
-# Makes the release zip of a package folder for GitHub Releases: GT6_PC_<yyyyMMdd-HHmm>.zip, the stamp being the time
+﻿# Makes the release zip of a package folder for GitHub Releases: GT6_PC_<yyyyMMdd-HHmm>.zip, the stamp being the time
 # of the newest of the game exes and the launcher. Only the app files go in (launcher, game exes, bats, DLLs, trainer,
 # notes) plus version.txt; game data, saves, mods, logs, settings, backups and the car / parts lists never do. The
 # launcher's updater (launcher\Update.cs) installs exactly this zip and compares the stamp in its name.
@@ -59,7 +59,7 @@ $latest = [ordered]@{
     html_url = ''
     assets   = @([ordered]@{ name = "GT6_PC_$stamp.zip"; size = $size; browser_download_url = $zip })
 }
-$latest | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath (Join-Path $OutDir 'latest.json') -Encoding utf8NoBOM
+[IO.File]::WriteAllText((Join-Path $OutDir 'latest.json'), ($latest | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
 "{0}  ({1:N1} MB, {2} files, version {3})" -f $zip, ($size / 1MB), ($files.Count + 1), $stamp
 if ($Repository) {
     # Not run here: publishing is the maintainer's decision. The launcher finds the newest release of the repository and

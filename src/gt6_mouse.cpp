@@ -504,8 +504,9 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         return;
     }
 
+    static const bool horizontal225 = env_int("GT6_MOUSE_HORIZ_0225", 1) != 0;
     const int d = gt6_mouse_focus::choose_step_dir(
-        r.x0, r.y0, r.x1, r.y1, ux, uy, 24.f, s_p.move_dx, s_p.move_dy);
+        r.x0, r.y0, r.x1, r.y1, ux, uy, 24.f, s_p.move_dx, s_p.move_dy, horizontal225);
     if (s_p.click_until) {
         if (now >= s_p.click_until) s_p.click_until = 0;
         else if (d == 0 || s_p.blocked == 0xFu || (s_p.blocked & dir_bit(d))) {
@@ -526,6 +527,8 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
     if (d == 0 || s_p.taps >= 24) return;
     int go = d;
     if (s_p.blocked & dir_bit(go)) {
+        if (gt6_mouse_focus::hold_blocked_horizontal(horizontal225, go, s_p.move_dx,
+                                                    s_p.move_dy, s_p.click_until != 0)) return;
         go = want_dir_axis(r, ux, uy, 24.f, abs(d) == 1 ? 2 : 1);
         if (!go || (s_p.blocked & dir_bit(go))) return;
     }

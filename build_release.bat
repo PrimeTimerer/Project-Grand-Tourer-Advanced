@@ -14,8 +14,10 @@ if not exist "%GAMEDIR%\EMAIN.ELF" (
   echo Missing canonical game data. Check game.path.
   exit /b 1
 )
+if not defined GT6_BUILD_JOBS set "GT6_BUILD_JOBS=8"
 cmake -S . -B build-release -G Ninja -DCMAKE_BUILD_TYPE=Release ^
   -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl ^
   "-DPython3_EXECUTABLE=%PY%" ^
+  "-DGT6_LINK_THREADS=%GT6_BUILD_JOBS%" ^
   "-DPORT_SPU_INPUTS=%GAMEDIR%\EMAIN.ELF;%GAMEDIR%\firmware\libsre.prx" || exit /b 1
-cmake --build build-release -j 16 %* || exit /b 1
+start /b /wait /belownormal "" cmake --build build-release -j %GT6_BUILD_JOBS% %* || exit /b 1

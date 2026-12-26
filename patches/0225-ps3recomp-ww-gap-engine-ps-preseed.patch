@@ -1,0 +1,261 @@
+diff --git a/include/ps3emu/ww_shadow_0223.h b/include/ps3emu/ww_shadow_0223.h
+index 6d2236a..57b7fd8 100644
+--- a/include/ps3emu/ww_shadow_0223.h
++++ b/include/ps3emu/ww_shadow_0223.h
+@@ -6,7 +6,7 @@
+ #ifdef __cplusplus
+ extern "C" {
+ #endif
+-enum { WW_PPU223, WW_SPU223, WW_RSX223 };
++enum { WW_PPU223, WW_SPU223, WW_RSX223, WW_PARTIAL225, WW_DCBZ225, WW_ENGINE225 };
+ typedef void (*ww_shadow_fn223)(uint32_t ea, uint32_t bytes, unsigned origin);
+ #if defined(_MSC_VER)
+ __declspec(selectany) ww_shadow_fn223 g_ww_shadow223 = 0;
+diff --git a/libs/video/rsx_draw_engine.c b/libs/video/rsx_draw_engine.c
+index 21d601d..aaa013e 100644
+--- a/libs/video/rsx_draw_engine.c
++++ b/libs/video/rsx_draw_engine.c
+@@ -26,7 +26,14 @@
+ 
+ /* Guest memory and the RSX offset resolvers, declared the way every backend
+  * that reads guest data declares them (rsx_vertex_fetch.h). */
++#include "ps3emu/ww_shadow_0223.h"
+ extern u8* vm_base;
++static void eng_mark225(const u8* dst, u32 bytes)
++{
++    const uintptr_t off = (uintptr_t)dst - (uintptr_t)vm_base;
++    if (vm_base && off <= UINT32_MAX && bytes <= 0x100000000ull - off)
++        ww_shadow_note223((u32)off, bytes, WW_ENGINE225);
++}
+ u32 cellGcmResolveLocated(int local, u32 offset);
+ /* cellGcmSys.c: the display buffers registered before the engine came up. */
+ void cellGcm_replay_display_buffers_to_engine(void);
+@@ -907,6 +914,7 @@ void rsx_draw_engine_guest_read(u32 location, u32 offset, u32 pitch, u32 w, u32
+             eng_row_convert(src, src, n, 0, 1);   /* in place: one pixel per load/store */
+         }
+         memcpy(dst, src + skip, bytes);
++        eng_mark225(dst, bytes);
+     }
+ }
+ 
+@@ -1558,6 +1566,7 @@ static int eng_zdepth_to_guest(u32 slot)
+         u8* dst = (u8*)eng_guest_ptr(NULL, z->location, z->offset + r * z->pitch, w * bpp);
+         if (!dst) return 0;
+         eng_depth_row_to_guest(dst, s_depth_rows + (size_t)r * w, w, bpp);
++        eng_mark225(dst, w * bpp);
+     }
+     z->guest_dirty = 0;
+     eng_textures_touch(z->location, z->offset, z->pitch * h);
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index dcb6035..a51d905 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -1798,6 +1798,32 @@ static _Atomic int g_ld_ww_bm_inited_0222;
+  * for pages actually returned by successful OS resets, covering RSX VRAM
+  * (0xC0000000..0xCFFFFFFF) and RSX IO / sys_memory as well as Main RAM. */
+ static ld_ww_bm4g_0224 g_ww_pending224;
++/* Keep the original signals independent. Rows: watched 64K, other local,
++ * nonlocal. Columns: original missing, partial, dcbz, dispatch, mixed,
++ * still missing. Only charge extra producers on an original miss. */
++static ld_ww_bm4g_0224 g_ww_extra225[3];
++static uint64_t g_ww_gap225[3][6];
++static uint32_t g_ww_first225[3];
++static unsigned g_ww_first_seen225;
++static int ld_ww_missing225(u32 pg, u32 frame)
++{
++    const int old = ld_ww_bm4g_test_and_clear_page(&g_ww_pending224, pg);
++    unsigned mask = 0u;
++    for (unsigned i = 0; i < 3; ++i)
++        if (ld_ww_bm4g_test_and_clear_page(&g_ww_extra225[i], pg)) mask |= 1u << i;
++    if (old) return 0;
++    if (frame >= 300u) {
++        const unsigned area = (pg >> 4) == 0xC4B4u ? 0u : (pg >> 16) == 12u ? 1u : 2u;
++        const unsigned k = !mask ? 5u : mask == 1u ? 1u : mask == 2u ? 2u : mask == 4u ? 3u : 4u;
++        ++g_ww_gap225[area][0];
++        ++g_ww_gap225[area][k];
++        if (!mask && !(g_ww_first_seen225 & (1u << area))) {
++            g_ww_first225[area] = pg << 12;
++            g_ww_first_seen225 |= 1u << area;
++        }
++    }
++    return !mask;
++}
+ static _Atomic uint64_t g_ww_marks223[3];
+ static uint64_t g_ww_pages223, g_ww_unmarked223, g_ww_outside223; /* g_ww_lock */
+ static uint32_t g_ww_unmarked_seen224[16];
+@@ -1847,6 +1873,11 @@ static uint64_t ld_srv_reuse_key_0222(const u32 slots[SRV_TABLE_SIZE])
+ static void ld_ww_writer223(u32 ea, u32 bytes, unsigned origin)
+ {
+     if (!bytes) return;
++    if (origin >= WW_PARTIAL225) {
++        if (origin <= WW_ENGINE225)
++            ld_ww_bm4g_mark_range(&g_ww_extra225[origin - WW_PARTIAL225], ea, bytes);
++        return; /* Shadow-only. Do not index the legacy three-element table. */
++    }
+     if (ea < LD_WW_BM_VRAM_BYTES)
+         ld_ww_bm_mark_range(&g_ld_ww_bm_0222, ea, bytes);
+     ld_ww_bm4g_mark_range(&g_ww_pending224, ea, bytes);
+@@ -1862,6 +1893,7 @@ static BOOL CALLBACK ld_ww_init223(PINIT_ONCE once, PVOID arg, PVOID* context)
+     g_ld_ww_kept_skip_0222 = !(k && k[0] == '0' && !k[1]);
+     if (g_ld_ww_bm_mode_0222 == 2) {
+         ld_ww_bm4g_init(&g_ww_pending224);
++        for (unsigned i = 0; i < 3; ++i) ld_ww_bm4g_init(&g_ww_extra225[i]);
+         __atomic_store_n(&g_ww_shadow223, ld_ww_writer223, __ATOMIC_RELEASE);
+     }
+     atomic_store_explicit(&g_ld_ww_bm_inited_0222, 1, memory_order_release);
+@@ -6444,7 +6476,7 @@ static void ld_ww_record_reset(u32 pg)
+             const u32 cur_fr = __atomic_load_n(&g_ld_frames, __ATOMIC_RELAXED);
+             ++g_ww_pages223;
+             if (cur_fr >= 300u) ++g_ww_pages_post224;
+-            if (!ld_ww_bm4g_test_and_clear_page(&g_ww_pending224, pg)) {
++            if (ld_ww_missing225(pg, cur_fr)) {
+                 ++g_ww_unmarked223;
+                 if (cur_fr >= 300u) {
+                     ++g_ww_unmarked_cnt_post224;
+@@ -7268,6 +7300,19 @@ static void ld_ww_stats(void)
+                 (unsigned long long)g_ww_outside223, (unsigned long long)g_ww_pages_post224,
+                 (unsigned long long)g_ww_unmarked_cnt_post224, (unsigned long long)g_ww_marks223[WW_PPU223],
+                 (unsigned long long)g_ww_marks223[WW_SPU223], (unsigned long long)g_ww_marks223[WW_RSX223]);
++    if (g_ld_ww_bm_inited_0222 && g_ld_ww_bm_mode_0222 == 2) {
++        for (unsigned i = 0; i < 3; ++i) {
++            const uint64_t* r = g_ww_gap225[i];
++            fprintf(stderr, "[ww-gap-0225] post300 area=%s base=%llu partial=%llu dcbz=%llu "
++                    "engine=%llu mixed=%llu left=%llu sample_valid=%u first_window_ea=%08X\n",
++                    i == 0 ? "C4B4" : i == 1 ? "other_local" : "nonlocal",
++                    (unsigned long long)r[0], (unsigned long long)r[1], (unsigned long long)r[2],
++                    (unsigned long long)r[3], (unsigned long long)r[4], (unsigned long long)r[5],
++                    (g_ww_first_seen225 >> i) & 1u, g_ww_first225[i]);
++            g_ww_first225[i] = 0;
++        }
++        g_ww_first_seen225 = 0;
++    }
+     state = g_ld_wwsub_ab; frame0 = g_ld_frames;
+     g_ww_sub_static_skips = 0;
+     g_ww_static_skips = 0;
+diff --git a/libs/video/rsx_priority_0217.h b/libs/video/rsx_priority_0217.h
+index 64e96bd..6d5524b 100644
+--- a/libs/video/rsx_priority_0217.h
++++ b/libs/video/rsx_priority_0217.h
+@@ -17,29 +17,41 @@ static const ld_hint217 ld_hints217[] = {
+     {0x5E08F38EEFBCA1A6ull,0x4B3455B451CEEF5Bull,0x51027CFD749E4B4Eull,7020,'V'},
+     {0x523EEBA44AFAA2E7ull,0x0A7F0044B83D93FDull,0xBB5A36E5D82FE788ull,15599,'P'},
+     {0x2AA3E58E138D7424ull,0x6C92DE3823AA1EBEull,0x8A93792857894B2Full,10641,'P'},
+-    {0x70E84EA97F9BB9E4ull,0x1FFFAC61F6F51523ull,0xF65DD57DEACF2386ull,5371,'V'}
++    {0x70E84EA97F9BB9E4ull,0x1FFFAC61F6F51523ull,0xF65DD57DEACF2386ull,5371,'V'},
++    /* 0225: four recurring PS misses with verified untagged pack inputs. */
++    {0xD97D0149DC35CB18ull,0xBA4F0A23493688BAull,0xC4831C5B01B2C29Bull,24137,'P'},
++    {0xFD8BD00A245027F4ull,0xBB4498C9AA4A297Aull,0x95C45A048854E35Bull,24137,'P'},
++    {0xD36801F66667F3D8ull,0x91B7A66E30B1B256ull,0x3CD36CA5C2749F77ull,24201,'P'},
++    {0x450EFBD8439E7A45ull,0xC2B92CBA3DE7340Aull,0x50039F475446798Bull,24137,'P'},
+ };
++static int ld_hot225;
+ /* O(1) compile-time lookup table keyed by ((key >> 8) & 15u):
+  *   0x5E08F38EEFBCA1A6 -> (0xA1 & 15) = 1 -> index 0
+  *   0x523EEBA44AFAA2E7 -> (0xA2 & 15) = 2 -> index 1
+  *   0x2AA3E58E138D7424 -> (0x74 & 15) = 4 -> index 2
+  *   0x70E84EA97F9BB9E4 -> (0xB9 & 15) = 9 -> index 3 */
+ static const unsigned char ld_hint_lut222[16] = {
+-    0xFFu, 0u, 1u, 0xFFu, 2u, 0xFFu, 0xFFu, 0xFFu,
+-    0xFFu, 3u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu
++    0xFFu, 0u, 1u, 6u, 2u, 0xFFu, 0xFFu, 5u,
++    0xFFu, 3u, 7u, 4u, 0xFFu, 0xFFu, 0xFFu, 0xFFu
+ };
+ static int ld_enabled217; /* renderer owner */
+ static unsigned ld_scan217, ld_words217, ld_seen217, ld_report217;
+ static int ld_preseed_enabled222;
+-static unsigned ld_preseed_mask222;
+-static unsigned ld_preseed_hits222;
+-static unsigned ld_preseed_misses222;
+-static unsigned ld_preseed_promoted222;
++/* The pack loader and draw owner may finish in either order. */
++static _Atomic unsigned ld_preseed_mask222;
++static _Atomic unsigned ld_preseed_hits222;
++static _Atomic unsigned ld_preseed_misses222;
++static _Atomic unsigned ld_preseed_promoted222;
++static void ld_count_ready225(unsigned bit)
++{
++    if (!(atomic_fetch_or_explicit(&ld_preseed_mask222,bit,memory_order_relaxed) & bit))
++        ++ld_preseed_promoted222;
++}
+ static unsigned ld_preseed_pack_req222;
+ static int ld_preseed_diag_done224;
+ static int ld_preseed_rc_init224;
+-static int ld_preseed_last_rc224[sizeof ld_hints217 / sizeof *ld_hints217];
+-static u64 ld_ps_slow_keys224[32];
++static _Atomic int ld_preseed_last_rc224[sizeof ld_hints217 / sizeof *ld_hints217];
++static u64 ld_ps_slow_keys224[40];
+ static unsigned ld_ps_slow_count224;
+ 
+ static void ld_preseed_rc_reset224(void)
+@@ -74,7 +86,7 @@ static void ld_preseed_diag_once224(void)
+ static const ld_hint217* ld_lookup_hint222(u64 key)
+ {
+     const unsigned idx = ld_hint_lut222[(unsigned)((key >> 8) & 15u)];
+-    if (idx >= (unsigned)(sizeof ld_hints217 / sizeof *ld_hints217)) return NULL;
++    if (idx >= (ld_hot225 ? 8u : 4u)) return NULL;
+     const ld_hint217* h = ld_hints217 + idx;
+     return h->key == key ? h : NULL;
+ }
+@@ -109,7 +121,8 @@ static int ld_request217(const ld_hint217* h, const char* s)
+ static void ld_ps_slow_log224(u64 key, char stage, u32 src_len, u64 tag_hash, double ms)
+ {
+     if (ms <= 20.0) return;
+-    if (ld_ps_slow_count224 >= 32u) return;
++    /* Keep eight slots for late draws in the opt-in trace. */
++    if (ld_ps_slow_count224 >= (ld_hot225 && g_ld_frames >= 4000u ? 40u : 32u)) return;
+     for (unsigned i = 0; i < ld_ps_slow_count224; ++i) {
+         if (ld_ps_slow_keys224[i] == key) return;
+     }
+@@ -132,16 +145,13 @@ static int ld_preseed_promote222(const ld_hint217* h, const char* s)
+     if (ld_preseed_mask222 & bit) return 0;
+     const int rc = ld_request217(h, s);
+     ld_preseed_rc_set224(idx, rc);
+-    if (rc) {
+-        ld_preseed_mask222 |= bit;
+-        ++ld_preseed_promoted222;
+-    }
++    if (rc) ld_count_ready225(bit);
+     return rc;
+ }
+ static __declspec(noinline) void ld_from_pack217(void)
+ {
+-    char text[16384];
+-    for (unsigned i=0; i<sizeof ld_hints217 / sizeof *ld_hints217; ++i) {
++    char text[24576]; /* 24201 includes DXC tag, reserve the terminator. */
++    for (unsigned i=0; i<(ld_hot225 ? 8u : 4u); ++i) {
+         const ld_hint217* h=ld_hints217+i;
+         const u32 b=rsx_spk_bucket_index(h->stage,h->source);
+         if (InterlockedCompareExchange(&g_ld_mc_stop,0,0)) return;
+@@ -159,10 +169,7 @@ static __declspec(noinline) void ld_from_pack217(void)
+                 ++ld_preseed_pack_req222;
+                 if (ld_preseed_enabled222) {
+                     const unsigned bit = 1u << i;
+-                    if (!(ld_preseed_mask222 & bit)) {
+-                        ld_preseed_mask222 |= bit;
+-                        ++ld_preseed_promoted222;
+-                    }
++                    ld_count_ready225(bit);
+                 }
+             }
+             fprintf(stderr,"[shader-217] pack key=%016llX stage=%c request=%d\n",
+@@ -186,6 +193,8 @@ static void ld_begin217(void)
+         g_ld_compile_jobs.state==LD_SCJ_RUNNING && ld_ap_disk_on();
+     ld_enabled217 = base_ok && g_ld_sp.active && !g_ld_sp.idle212;
+     ld_preseed_enabled222 = base_ok && ld_preseed_is_on222();
++    const char* hot = getenv("LD_SHADER_HINTS_0225");
++    ld_hot225 = ld_preseed_enabled222 && !(hot && hot[0] == '0' && !hot[1]);
+     ld_preseed_rc_reset224();
+     ld_preseed_diag_once224();
+     if (ld_enabled217 || ld_preseed_enabled222) ld_signal217(2);
+@@ -223,10 +232,7 @@ static void ld_predict217(u64 key,const char* vs,const char* ps)
+     ld_seen217|=bit;
+     const int rc=ld_request217(h,h->stage=='V' ? vs : ps);
+     ld_preseed_rc_set224((unsigned)(h - ld_hints217), rc);
+-    if (rc && ld_preseed_enabled222 && !(ld_preseed_mask222 & bit)) {
+-        ld_preseed_mask222 |= bit;
+-        ++ld_preseed_promoted222;
+-    }
++    if (rc && ld_preseed_enabled222) ld_count_ready225(bit);
+     fprintf(stderr,"[shader-217] ahead key=%016llX stage=%c request=%d\n",
+             (unsigned long long)key,h->stage,rc);
+ }

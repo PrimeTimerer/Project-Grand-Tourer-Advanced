@@ -2633,12 +2633,39 @@ static int sm_upper_consume(spu_context* ctx, int options,
 #endif
 #endif
 
+#ifndef GT6_CK_SHADOW_0225
+#define GT6_CK_SHADOW_0225 1
+#endif
+#ifdef GT6_CK_SHADOW_0225
+#include "gt6_ck_shadow_0225.h"
+static SPU_THREAD_LOCAL int sm_ck_mode225 = -1;
+static SPU_THREAD_LOCAL ck225_probe sm_ck225;
+static void sm_ck_sample225(const spu_context* ctx, const u128* matrix)
+{
+    if (sm_ck_mode225 < 0) sm_ck_mode225 = gt6_ck_mode_from_env();
+    if (sm_ck_mode225 != GT6_CK_MODE_PARITY || ctx->image_id != 249 ||
+        (ctx->gpr[0]._u32[0] & 0x3fffcu) != 0x9B7Cu) return;
+    ck225_probe* p = &sm_ck225;
+    ck225_observe(p,sm_ck_mode225,ctx->ls,ctx->gpr[4]._u32[0],ctx->gpr[5]._u32[0],ctx->gpr[8]._u32[0],matrix);
+    const uint64_t seen = p->valid + p->rejected;
+    if (!(seen & (seen - 1u)))
+        fprintf(stderr,"[ck-local-0225] worker=%p valid=%llu skip=%llu compared=%llu equal=%llu different=%llu "
+                "view_changed_equal=%llu bytes=%llu equal_bytes=%llu\n", (void*)p,
+                (unsigned long long)p->valid, (unsigned long long)p->rejected,
+                (unsigned long long)p->parity.stats.parity_checks, (unsigned long long)p->equal,
+                (unsigned long long)p->parity.stats.parity_mismatches, (unsigned long long)p->changed_view,
+                (unsigned long long)p->bytes, (unsigned long long)p->equal_bytes);
+}
+#endif
 static inline int sm_xform_14480(spu_context* ctx, int options)
 {
     u128* const g = ctx->gpr;
     uint8_t* const ls = ctx->ls;
     u128 matrix[4];
     if (!sm_xform_guard(ctx, g, options, matrix)) return 0;
+#ifdef GT6_CK_SHADOW_0225
+    sm_ck_sample225(ctx, matrix);
+#endif
 
     const uint32_t n = g[8]._u32[0];
     const uint32_t stride = g[5]._u32[0];

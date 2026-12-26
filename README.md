@@ -75,8 +75,15 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-26, Patches 0212–0223)
+## Recent Updates (2026-12-23 – 2026-12-26, Patches 0212–0225)
 
+- **Patch `0225` — My Home Horizontal Mouse Navigation Fix (`#94`), Live 24 KB PS Preseed Expansion & Low-CPU PGO Build Pipeline:**
+  - Fixed horizontal column-sweep jumps in My Home's first menu column (`choose_step_dir` intentional horizontal sweep preference + `hold_blocked_horizontal`, default ON, rollback `GT6_MOUSE_HORIZ_0225=0`, `407/407` regression matrix PASS).
+  - Widened shader preseed buffer (`16 KB -> 24 KB`) and added 4 verified recurring 24 KB race pixel shaders to the O(1) async preseed table (`LD_SHADER_HINTS_0225=1` default ON, rollback `=0`) while keeping `preseed_enabled=1` active in default idle prepare mode.
+  - Added full 4 GiB software write-watch shadow attribution (`rsx_draw_engine.c` guest readbacks + `[ww-gap-0225]` diagnostics; `LD_WW_BITMAP_0222=0` default OFF) and opt-in `0x14480` SmoothMesh car-local shadow telemetry (`GT6_CAR_KEEP_0222=0` default OFF).
+- **Patch `0224` — Redirected `PS3_QUIET=1` Logging Fix (`210x` Smaller Logs), Preseed Activation & 4 GiB VRAM Write-Watch Shadow Audit:**
+  - Fixed redirected `stderr` (`tty=0`) ignoring `PS3_QUIET=1`, eliminating >1M lines of per-frame `[evt]`/`[WAIT]`/`[SPU]` lock contention (`test_stdio_verbose_0224` `7/7` PASS).
+  - Fixed `LD_SHADER_PRIORITY_PRESEED_0222` retry lockout and default activation when idle prepare is active; expanded software write-watch shadow coverage to the full 4 GiB guest space (covering RSX VRAM `0xC0000000+` and `sys_memory.c`).
 - **Patch `0223` — Flag Logo Interior Fix, Nonadjacent SRV Cache, RT Dump Telemetry & Live Inlined AVX2 Cull (`#108`, `#96`):**
   - **Waving Flag Logo Interior Fix (`#108`):** fixed `_rsx_divsq` in `rsx_fp_decompiler.c` so `OP_DIVSQ` without `FP_OUT_SAT` returns signed `±1e18` (clamped to `±65504`) instead of `0.0` when `ddx/ddy == 0` in solid interiors (`n != 0`), restoring vivid logo interiors while keeping AA edges and `n == 0` unchanged (verified by `test_flag_logo_108.c` on D3D12 WARP Debug and `103/103` `test_fp_decompiler.c`).
   - **Render-Target Dump Telemetry (`#96`):** added per-draw `rt_ea=%08X tgt=%u` to F11 `flag_frame_*.txt` dumps in `rsx_live_draw.c` to pinpoint display-buffer / surface aliasing across Results compositing passes.

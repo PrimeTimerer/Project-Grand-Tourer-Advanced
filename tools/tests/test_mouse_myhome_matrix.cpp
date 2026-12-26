@@ -134,6 +134,34 @@ int main() {
             }
         }
 
+        // Both outside. Geometric distance favours the wrong row in the old branch.
+        struct Gap { float x,y,mx,my; int expected; };
+        const Gap cases[] = {
+            {410,362,80,0,1}, {410,140,60,-2,1}, {56,362,-80,0,-1}, {56,140,-60,2,-1},
+            {410,362,0,80,2}, {410,140,2,-80,-2}, {410,362,0,0,2}, {410,362,4,4,2},
+            {410,362,-80,0,2}, {200,250,80,0,0}, {200,362,80,0,2}, {410,250,0,60,1},
+        };
+        for (const Gap& t : cases) {
+            const ClientToUiResult q = gt6_mouse_map_client_to_ui(
+                center.pic_x + t.x / kUiW * center.pic_w,
+                center.pic_y + t.y / kUiH * center.pic_h,
+                m.width, m.height, kUiW, kUiH, m.aspect_milli);
+            const int dir = choose_step_dir(kColX0,kRowY0,kColX1,kRowY1,q.ux,q.uy,kBand,t.mx,t.my,true);
+            ++total_checks;
+            if (!q.inside_picture || dir != t.expected) {
+                ++total_fails;
+                std::fprintf(stderr,"FAIL %s gap %.1f %.1f got %d wanted %d\n",m.label,t.x,t.y,dir,t.expected);
+            }
+        }
+        using gt6_mouse_focus::hold_blocked_horizontal;
+        ++total_checks;
+        if (!hold_blocked_horizontal(true,1,80.f,0.f,false) ||
+            !hold_blocked_horizontal(true,-1,-80.f,1.f,false) ||
+            hold_blocked_horizontal(true,1,0.f,80.f,false) ||
+            hold_blocked_horizontal(true,1,80.f,0.f,true) ||
+            hold_blocked_horizontal(false,1,80.f,0.f,false) ||
+            choose_step_dir(86,200,380,300,410,362,24,80,0,false) != 2) ++total_fails;
+
         // Left-edge vertical sweep (slightly negative drift of -2px while moving down).
         {
             const float left_ux = 48.0f;

@@ -361,6 +361,7 @@ set(_job189_ready FALSE)
 set(_prefix200_ready FALSE)
 set(_lead201_ready FALSE)
 set(SPU_SOURCES "")
+set(GT6_NATIVE_SPU_SOURCES "")
 if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
     include("${PS3RECOMP_DIR}/cmake/PS3RecompSPU.cmake")
     ps3recomp_generate_spu("${CMAKE_CURRENT_BINARY_DIR}/generated_spu" ${PORT_SPU_INPUTS})
@@ -443,19 +444,19 @@ if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
         # [GT6 0168] the car vertex job's cull + pack (module 9039b3cc346b, 0x13D20) as native code; the lifted
         # function calls it first (tools/native_cull_hook.py puts that call in). On by default; GT6_NATIVE_CULL=0 off,
         # GT6_AB=cull for an in-run A/B.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_cull.c")
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_smoothmesh.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_cull.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_smoothmesh.c")
         # [GT6 0171] the job CRT's local-store fill (0x4124 of every module) as one memset; tools/native_fill_hook.py
         # puts the call in. GT6_NATIVE_FILL=1 / GT6_AB=fill.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_fill.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_fill.c")
         # [GT6 0174] / [GT6 0179] module a8dec1's vertex loop (0x6750) fused into one function by tools/native_a8dec1_hook.py
         # (generated into the lifted module from its own code; the live-lane form by tools/spu_lanes.py); gt6_native_a8dec1.c
         # decides when it may run. On by default; GT6_NATIVE_A8DEC1=0 off, GT6_AB=a8dec1.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_a8dec1.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_a8dec1.c")
         # [GT6 0210] the curve step loop of graphics job module eb5784355e56 (0x4958, the largest graphics site of exact
         # float fix-ups, [GT6 0180]) as native code; tools/native_eb57_hook.py puts the call in. On by default;
         # GT6_NATIVE_EB57=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_eb57_4958.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_eb57_4958.c")
     endif()
     # The job manager itself (the WWS job manager policy module all eight PDI workloads run): its body lifted by
     # tools/lift_policy_module.py into spu_policy/ - a directory of its own, so adding or re-lifting it compiles two
@@ -488,34 +489,34 @@ if(PORT_ENABLE_SPU AND PORT_SPU_INPUTS)
             "${CMAKE_CURRENT_SOURCE_DIR}/spu_audio/audio_isa.c")
         # [GT6 0198] the engine-sound biquad (socisynth leaf 0x9318) as native code; tools/native_aud9318_hook.py puts the
         # call at the top of the leaf's dispatcher. On by default; GT6_NATIVE_AUD9318=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud9318.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud9318.c")
         # [GT6 0199] the sound-filter biquad (socefilter leaf 0x12DC0) the same way; tools/native_aud12dc0_hook.py.
         # On by default; GT6_NATIVE_AUD12DC0=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud12dc0.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud12dc0.c")
         # [GT6 0200] the distortion level loop (socepdidist 0x19CE4) the same way; tools/native_aud19ce4_hook.py.
         # On by default; GT6_NATIVE_AUD19CE4=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud19ce4.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud19ce4.c")
         # [GT6 0201] the voice-record packer loop (socisynth 0xB468 / 0xB4D0) as native code; tools/native_audb468_hook.py
         # puts the call at the end of the dispatcher 0xB3E0. On by default; GT6_NATIVE_AUDB468=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_audb468.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_audb468.c")
         # [GT6 0202] the second engine-sound biquad (socisynth leaf 0x9878) the same way as 0x9318; tools/native_aud9878_hook.py.
         # On by default; GT6_NATIVE_AUD9878=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud9878.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud9878.c")
         # [GT6 0203] the equaliser block loop (socepdideq 0x5670 in 04c00, 0x1CE70 in its twin 1c400) as native code;
         # tools/native_audeq5670_hook.py puts the call behind the loop label of both modules. On by default; GT6_NATIVE_AUDEQ5670=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_audeq5670.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_audeq5670.c")
         # [GT6 0204] the engine-sound voice-decode output stage (socisynth leaf 0x6A80) the same way as 0x9878; tools/native_aud6a80_hook.py.
         # On by default; GT6_NATIVE_AUD6A80=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud6a80.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud6a80.c")
         # [GT6 0205] the engine-sound voice decode (socisynth leaf 0x6500), first half of the same loop; tools/native_aud6500_hook.py.
         # On by default; GT6_NATIVE_AUD6500=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud6500.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud6500.c")
         # [GT6 0217] the distortion matrix-vector leaf (socepdidist 0x19598), the tap loop that feeds 0x195CC; tools/native_auddist19598_hook.py.
         # On by default; GT6_NATIVE_AUDDIST=0 off. (gt6_native_audtverb8320.c, the reverb 0x8320, is kept out: about 2x only, [GT6 0216].)
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_auddist19598.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_auddist19598.c")
         # [GT6 0222] the engine-sound resampler (socisynth leaf 0x90C4: interpolating 8-tap, 256 samples) as native code; tools/native_aud90c4_hook.py.
         # On by default; GT6_NATIVE_AUD90C4=0 off.
-        list(APPEND SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud90c4.c")
+        list(APPEND GT6_NATIVE_SPU_SOURCES "${GT6_SRC_DIR}/gt6_native_aud90c4.c")
     endif()
     # The audio JobChain policy is independent of the 33 codec/DSP load variants.
     # GT6_AUDIO_PM_LIFT=0 disables it at runtime for the same-binary control.
@@ -801,6 +802,52 @@ if(_req203_idx GREATER_EQUAL 0)
     endif()
 endif()
 
+set(SPU_LIFTED_CORE_SOURCES ${SPU_SOURCES})
+set(SPU_SOURCES ${SPU_LIFTED_CORE_SOURCES} ${GT6_NATIVE_SPU_SOURCES})
+
+# Fast PGO / edition rebuild controls:
+# - Separate lifted PPU (60% of build CPU) and lifted SPU (27% of build CPU) into
+#   static archives linked with /WHOLEARCHIVE so static constructors are preserved.
+# - Optional prebuilt archive paths let Public or incremental builds skip rebuilding
+#   unchanged lifted TUs completely (ignored when GT6_PGO=GEN for safety).
+set(GT6_PREBUILT_PPU_LIB "" CACHE FILEPATH "Optional prebuilt gt6_lifted_ppu.lib to skip compiling lifted PPU TUs")
+set(GT6_PREBUILT_SPU_LIB "" CACHE FILEPATH "Optional prebuilt gt6_lifted_spu.lib to skip compiling lifted SPU TUs")
+set(GT6_PGO_LIFTED_DATA "" CACHE FILEPATH "Optional separate PGO .profdata for lifted PPU/SPU core libraries (defaults to GT6_PGO_DATA)")
+set(GT6_LINK_THREADS "0" CACHE STRING "Optional lld-link /threads:<N> cap (0 = linker default)")
+
+set(_gt6_use_prebuilt_ppu FALSE)
+set(_gt6_use_prebuilt_spu FALSE)
+if(NOT GT6_PGO STREQUAL "GEN")
+    if(GT6_PREBUILT_PPU_LIB AND EXISTS "${GT6_PREBUILT_PPU_LIB}")
+        set(_gt6_use_prebuilt_ppu TRUE)
+    endif()
+    if(GT6_PREBUILT_SPU_LIB AND EXISTS "${GT6_PREBUILT_SPU_LIB}")
+        set(_gt6_use_prebuilt_spu TRUE)
+    endif()
+endif()
+
+set(_gt6_lifted_targets "")
+if(NOT _gt6_use_prebuilt_ppu)
+    add_library(gt6_lifted_ppu STATIC
+        ${RECOMP_SOURCES}
+        ${PRX_SOURCES}
+    )
+    set_target_properties(gt6_lifted_ppu PROPERTIES LINKER_LANGUAGE CXX)
+    list(APPEND _gt6_lifted_targets gt6_lifted_ppu)
+else()
+    message(STATUS "Lifted PPU core: prebuilt (${GT6_PREBUILT_PPU_LIB})")
+endif()
+
+if(SPU_LIFTED_CORE_SOURCES AND NOT _gt6_use_prebuilt_spu)
+    add_library(gt6_lifted_spu STATIC
+        ${SPU_LIFTED_CORE_SOURCES}
+    )
+    set_target_properties(gt6_lifted_spu PROPERTIES LINKER_LANGUAGE C)
+    list(APPEND _gt6_lifted_targets gt6_lifted_spu)
+elseif(SPU_LIFTED_CORE_SOURCES AND _gt6_use_prebuilt_spu)
+    message(STATUS "Lifted SPU core: prebuilt (${GT6_PREBUILT_SPU_LIB})")
+endif()
+
 add_executable(${PROJECT_NAME}
     "${GT6_SRC_DIR}/gt6_cpu_check.c"
     "${GT6_SRC_DIR}/main.cpp"
@@ -825,10 +872,9 @@ add_executable(${PROJECT_NAME}
     ${GT6_MENU_SOURCES}
     ${PS3RECOMP_SCAFFOLD}
     ${HLE_NID_TABLE}
-    ${RECOMP_SOURCES}
-    ${SPU_SOURCES}
-    ${PRX_SOURCES}
+    ${GT6_NATIVE_SPU_SOURCES}
 )
+
 
 # The lifted SPU sources use bare #include "spu_context.h". Scope that include
 # directory (and their flags) to those TUs alone: adding it to the whole target
@@ -976,24 +1022,72 @@ if(WIN32 AND EXISTS "${GT6_SRC_DIR}/app.manifest")
     target_sources(${PROJECT_NAME} PRIVATE "${GT6_SRC_DIR}/app.manifest")
 endif()
 
-target_include_directories(${PROJECT_NAME} PRIVATE
-    "${RECOMP_DIR}"                            # the generated ppu_recomp.h
-    "${PS3RECOMP_DIR}/include"
-    "${PS3RECOMP_DIR}/runtime/ppu"
-    "${PS3RECOMP_DIR}/runtime/spu"
-    "${PS3RECOMP_DIR}/runtime/memory"
-    "${PS3RECOMP_DIR}/runtime/syscalls"
-    "${PS3RECOMP_DIR}/runtime/platform"        # win32_compat.h and friends
-    "${PS3RECOMP_DIR}/libs/video"
-    "${CMAKE_CURRENT_SOURCE_DIR}"
-)
-if(NOT GT6_SRC_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
-    target_include_directories(${PROJECT_NAME} PRIVATE "${GT6_SRC_DIR}")
+foreach(_gt6_inc_t ${PROJECT_NAME} ${_gt6_lifted_targets})
+    target_include_directories(${_gt6_inc_t} PRIVATE
+        "${RECOMP_DIR}"                            # the generated ppu_recomp.h
+        "${PS3RECOMP_DIR}/include"
+        "${PS3RECOMP_DIR}/runtime/ppu"
+        "${PS3RECOMP_DIR}/runtime/spu"
+        "${PS3RECOMP_DIR}/runtime/memory"
+        "${PS3RECOMP_DIR}/runtime/syscalls"
+        "${PS3RECOMP_DIR}/runtime/platform"        # win32_compat.h and friends
+        "${PS3RECOMP_DIR}/libs/video"
+        "${CMAKE_CURRENT_SOURCE_DIR}"
+    )
+    if(NOT GT6_SRC_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR)
+        target_include_directories(${_gt6_inc_t} PRIVATE "${GT6_SRC_DIR}")
+    endif()
+endforeach()
+
+if(_gt6_use_prebuilt_ppu)
+    target_link_libraries(${PROJECT_NAME} PRIVATE "${GT6_PREBUILT_PPU_LIB}")
+    if(MSVC)
+        target_link_options(${PROJECT_NAME} PRIVATE "/WHOLEARCHIVE:${GT6_PREBUILT_PPU_LIB}")
+    elseif(APPLE)
+        target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-force_load,${GT6_PREBUILT_PPU_LIB}")
+    else()
+        target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--whole-archive" "${GT6_PREBUILT_PPU_LIB}" "-Wl,--no-whole-archive")
+    endif()
+else()
+    target_link_libraries(${PROJECT_NAME} PRIVATE gt6_lifted_ppu)
+    if(MSVC)
+        target_link_options(${PROJECT_NAME} PRIVATE "/WHOLEARCHIVE:$<TARGET_FILE:gt6_lifted_ppu>")
+    elseif(APPLE)
+        target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-force_load,$<TARGET_FILE:gt6_lifted_ppu>")
+    else()
+        target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--whole-archive" "$<TARGET_FILE:gt6_lifted_ppu>" "-Wl,--no-whole-archive")
+    endif()
+endif()
+
+if(SPU_LIFTED_CORE_SOURCES)
+    if(_gt6_use_prebuilt_spu)
+        target_link_libraries(${PROJECT_NAME} PRIVATE "${GT6_PREBUILT_SPU_LIB}")
+        if(MSVC)
+            target_link_options(${PROJECT_NAME} PRIVATE "/WHOLEARCHIVE:${GT6_PREBUILT_SPU_LIB}")
+        elseif(APPLE)
+            target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-force_load,${GT6_PREBUILT_SPU_LIB}")
+        else()
+            target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--whole-archive" "${GT6_PREBUILT_SPU_LIB}" "-Wl,--no-whole-archive")
+        endif()
+    else()
+        target_link_libraries(${PROJECT_NAME} PRIVATE gt6_lifted_spu)
+        if(MSVC)
+            target_link_options(${PROJECT_NAME} PRIVATE "/WHOLEARCHIVE:$<TARGET_FILE:gt6_lifted_spu>")
+        elseif(APPLE)
+            target_link_options(${PROJECT_NAME} PRIVATE "-Wl,-force_load,$<TARGET_FILE:gt6_lifted_spu>")
+        else()
+            target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--whole-archive" "$<TARGET_FILE:gt6_lifted_spu>" "-Wl,--no-whole-archive")
+        endif()
+    endif()
 endif()
 
 target_link_libraries(${PROJECT_NAME} PRIVATE
     ps3recomp_runtime
 )
+
+if(MSVC AND GT6_LINK_THREADS GREATER 0)
+    target_link_options(${PROJECT_NAME} PRIVATE "/threads:${GT6_LINK_THREADS}")
+endif()
 
 # Sakatsuku: GT6_NOICF=ON keeps every lifted function a separate host body.
 # lld-link folds identical functions by default in Release (/OPT:ICF), so all
@@ -1133,35 +1227,39 @@ endif()
 # Compiler-specific flags
 # ---------------------------------------------------------------------------
 if(CMAKE_CXX_COMPILER_ID MATCHES "Clang|GNU")
-    target_compile_options(${PROJECT_NAME} PRIVATE
-        -Wall -Wextra -Wno-unused-parameter
-        -fno-strict-aliasing
-        # The lift spells PPC arithmetic as signed C arithmetic, which must wrap;
-        # without this, clang exploits overflow UB (e.g. folds "x*x < 0" to false).
-        -fwrapv
-        # The target-wide -O1 the SPU note above relies on, for a build whose
-        # configuration sets no optimisation level (no CMAKE_BUILD_TYPE, or one
-        # CMake has no defaults for). Without it every lifted PPU TU compiled at
-        # -O0: each static inline helper (ppc_rlw64, vmx_w, vm_read32_inl) is a
-        # real call that spills to the stack, and those calls were most of the
-        # PPU thread's profile. -O1 keeps the huge TUs' build time sane. Debug
-        # and the optimised configurations keep their own levels.
-        $<$<NOT:$<CONFIG:Debug,Release,RelWithDebInfo,MinSizeRel>>:-O1>
-    )
+    foreach(_gt6_cf_t ${PROJECT_NAME} ${_gt6_lifted_targets})
+        target_compile_options(${_gt6_cf_t} PRIVATE
+            -Wall -Wextra -Wno-unused-parameter
+            -fno-strict-aliasing
+            # The lift spells PPC arithmetic as signed C arithmetic, which must wrap;
+            # without this, clang exploits overflow UB (e.g. folds "x*x < 0" to false).
+            -fwrapv
+            # The target-wide -O1 the SPU note above relies on, for a build whose
+            # configuration sets no optimisation level (no CMAKE_BUILD_TYPE, or one
+            # CMake has no defaults for). Without it every lifted PPU TU compiled at
+            # -O0: each static inline helper (ppc_rlw64, vmx_w, vm_read32_inl) is a
+            # real call that spills to the stack, and those calls were most of the
+            # PPU thread's profile. -O1 keeps the huge TUs' build time sane. Debug
+            # and the optimised configurations keep their own levels.
+            $<$<NOT:$<CONFIG:Debug,Release,RelWithDebInfo,MinSizeRel>>:-O1>
+        )
+    endforeach()
 elseif(MSVC)
-    target_compile_options(${PROJECT_NAME} PRIVATE
-        /W3 /wd4100 /wd4244 /wd4267
-        /Zc:__cplusplus         # report correct __cplusplus value
-        # ppu_recomp.h defines PPU_FENCE, the lowering of the guest's
-        # sync/lwsync/eieio/isync, and in C that is <stdatomic.h>. The lifter
-        # writes C++ by default, but --single-file writes ppu_recomp.c, and a
-        # port that took it would not compile without this. The runtime's own
-        # build already carries the same flag for the same reason.
-        /experimental:c11atomics
-    )
-    target_compile_definitions(${PROJECT_NAME} PRIVATE
-        _CRT_SECURE_NO_WARNINGS
-    )
+    foreach(_gt6_cf_t ${PROJECT_NAME} ${_gt6_lifted_targets})
+        target_compile_options(${_gt6_cf_t} PRIVATE
+            /W3 /wd4100 /wd4244 /wd4267
+            /Zc:__cplusplus         # report correct __cplusplus value
+            # ppu_recomp.h defines PPU_FENCE, the lowering of the guest's
+            # sync/lwsync/eieio/isync, and in C that is <stdatomic.h>. The lifter
+            # writes C++ by default, but --single-file writes ppu_recomp.c, and a
+            # port that took it would not compile without this. The runtime's own
+            # build already carries the same flag for the same reason.
+            /experimental:c11atomics
+        )
+        target_compile_definitions(${_gt6_cf_t} PRIVATE
+            _CRT_SECURE_NO_WARNINGS
+        )
+    endforeach()
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1175,7 +1273,7 @@ endif()
 set(GT6_PPU_ARCH "OFF" CACHE STRING "Instruction set of the lifted PPU code and the port's sources: OFF (baseline x86-64) or V3")
 # (both options go to the engine's runtime library as well - the renderer, the FIFO walker, the SPU channels and
 # interpreter, the system calls: the draw thread and a tenth of the SPU threads' time are in there)
-set(_gt6_tuned_targets ${PROJECT_NAME} ps3recomp_runtime)
+set(_gt6_tuned_targets ${PROJECT_NAME} ps3recomp_runtime ${_gt6_lifted_targets})
 if(GT6_PPU_ARCH STREQUAL "V3" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     foreach(_t ${_gt6_tuned_targets})
         target_compile_options(${_t} PRIVATE -mavx2 -mfma -mbmi -mbmi2 -mlzcnt -mmovbe -mpopcnt -mf16c /clang:-ffp-contract=off)
@@ -1197,7 +1295,7 @@ message(STATUS "PPU / port instruction set: ${GT6_PPU_ARCH}")
 # a custom profile with -DGT6_PGO=USE -DGT6_PGO_DATA=<file.profdata>.
 set(GT6_PGO "AUTO" CACHE STRING "Profile-guided optimisation: AUTO, OFF, GEN or USE")
 set(GT6_PGO_DATA "" CACHE FILEPATH "Override the default release profile (.profdata)")
-set(_gt6_release_profile "${CMAKE_CURRENT_SOURCE_DIR}/pgo/gt6_0223_20261226_143047.profdata")
+set(_gt6_release_profile "${CMAKE_CURRENT_SOURCE_DIR}/pgo/gt6_0225_20261226_221921.profdata")
 if(GT6_PGO STREQUAL "AUTO")
     set(GT6_PGO "OFF")
     if(CMAKE_BUILD_TYPE STREQUAL "Release" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang"
@@ -1218,8 +1316,8 @@ if(GT6_PGO STREQUAL "GEN" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 elseif(GT6_PGO STREQUAL "USE" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     if(NOT GT6_PGO_DATA AND EXISTS "${_gt6_release_profile}")
         file(SHA256 "${_gt6_release_profile}" _gt6_profile_sha256)
-        if(NOT _gt6_profile_sha256 STREQUAL "3040ef2a755b8d4d6291ed3d1e4c85a64b38643796c22392b44be77738b86047")
-            message(FATAL_ERROR "Unexpected 0223 release profile. Restore the measured file or set GT6_PGO_DATA explicitly.")
+        if(NOT _gt6_profile_sha256 STREQUAL "58bee1bc8b573f57acace63594be2cc3aee2ee8b2f1975cc763bcd3b8a867517")
+            message(FATAL_ERROR "Unexpected 0225 release profile. Restore the measured file or set GT6_PGO_DATA explicitly.")
         endif()
         get_filename_component(GT6_PGO_DATA "${_gt6_release_profile}" REALPATH)
     endif()
@@ -1227,7 +1325,7 @@ elseif(GT6_PGO STREQUAL "USE" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
         message(FATAL_ERROR "GT6_PGO=USE needs GT6_PGO_DATA=<file.profdata>")
     endif()
     message(STATUS "PGO profile: ${GT6_PGO_DATA}")
-    set(_gt6_pgo_use_targets ${_gt6_tuned_targets})
+    set(_gt6_pgo_use_targets ${PROJECT_NAME} ps3recomp_runtime)
     if(EXISTS "${PS3RECOMP_DIR}/libs/video/rsx_live_draw.c" AND "${PS3RECOMP_DIR}/libs/video/rsx_live_draw.c" IS_NEWER_THAN "${GT6_PGO_DATA}")
         message(STATUS "PGO: ${GT6_PGO_DATA} is older than rsx_live_draw.c; skipping stale IR-PGO on ps3recomp_runtime (re-run GT6_PGO=GEN to refresh)")
         set(_gt6_pgo_use_targets ${PROJECT_NAME})
@@ -1235,6 +1333,16 @@ elseif(GT6_PGO STREQUAL "USE" AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
     foreach(_t ${_gt6_pgo_use_targets})
         target_compile_options(${_t} PRIVATE "/clang:-fprofile-use=${GT6_PGO_DATA}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
     endforeach()
+    if(_gt6_lifted_targets)
+        set(_gt6_lifted_pgo_data "${GT6_PGO_DATA}")
+        if(GT6_PGO_LIFTED_DATA AND EXISTS "${GT6_PGO_LIFTED_DATA}")
+            get_filename_component(_gt6_lifted_pgo_data "${GT6_PGO_LIFTED_DATA}" REALPATH)
+            message(STATUS "PGO lifted core: ${_gt6_lifted_pgo_data}")
+        endif()
+        foreach(_t ${_gt6_lifted_targets})
+            target_compile_options(${_t} PRIVATE "/clang:-fprofile-use=${_gt6_lifted_pgo_data}" -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date -Wno-backend-plugin)
+        endforeach()
+    endif()
 endif()
 message(STATUS "Profile-guided optimisation: ${GT6_PGO}")
 
