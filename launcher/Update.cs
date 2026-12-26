@@ -24,7 +24,7 @@ namespace GT6Launcher
 {
     public class ReleaseInfo
     {
-        public string Tag, Name, Notes, PageUrl, ZipName, ZipUrl, AssetUrl, Stamp;   // AssetUrl: the asset through the API (a private repository)
+        public string Tag, Name, Notes, PageUrl, ZipName, ZipUrl, AssetUrl, ZipSha256, Stamp;   // AssetUrl: the asset through the API (a private repository)
         public long ZipSize;
         public bool Newer;
         public bool NoRelease;   // the repository is there (and readable) but has no release yet
@@ -368,6 +368,10 @@ namespace GT6Launcher
                     info.ZipName = name;
                     info.ZipUrl = asset["browser_download_url"] as string;
                     info.AssetUrl = asset.ContainsKey("url") ? asset["url"] as string : null;
+                    string digest = asset.ContainsKey("digest") ? asset["digest"] as string : null;
+                    info.ZipSha256 = digest != null && digest.StartsWith("sha256:", StringComparison.OrdinalIgnoreCase)
+                        ? digest.Substring(7).ToLowerInvariant()
+                        : null;
                     info.ZipSize = Convert.ToInt64(asset["size"]);
                     info.Stamp = m.Groups[1].Value;
                 }
@@ -489,6 +493,18 @@ namespace GT6Launcher
                     web.DownloadFile(info.ZipUrl, zip);
             if (new FileInfo(zip).Length != info.ZipSize)
                 throw new InvalidDataException(L.T("받은 파일 크기가 다릅니다. 다시 시도하세요."));
+            if (!string.IsNullOrEmpty(info.ZipSha256))
+            {
+                string actual;
+                using (FileStream fs = File.OpenRead(zip))
+                using (SHA256 sha = SHA256.Create())
+                    actual = BitConverter.ToString(sha.ComputeHash(fs)).Replace("-", "").ToLowerInvariant();
+                if (!string.Equals(actual, info.ZipSha256, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { Directory.Delete(work, true); } catch (Exception) { }
+                    throw new InvalidDataException(L.T("받은 파일의 SHA-256이 GitHub 값과 다릅니다. 다시 시도하세요."));
+                }
+            }
             progress(L.T("압축을 푸는 중..."));
             string unpacked = Path.Combine(work, "new");
             Zip.Extract(zip, unpacked);

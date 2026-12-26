@@ -3,7 +3,9 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.Compression;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 
 namespace GT6Launcher
@@ -38,6 +40,7 @@ namespace GT6Launcher
                 TestAudioBufferFloorInPackageBat();
                 TestSmoothLodMenuSettings(root);
                 TestAaLowEndPercentPathAndReadOnlyMods(root);
+                TestUpdateSha256Digest(root);
                 return 0;
             }
             finally
@@ -597,6 +600,57 @@ namespace GT6Launcher
                 if (File.Exists(m1))
                     File.SetAttributes(m1, FileAttributes.Normal);
             }
+        }
+
+        static void TestUpdateSha256Digest(string root)
+        {
+            string dir = Path.Combine(root, "update_sha256");
+            Directory.CreateDirectory(dir);
+            File.WriteAllText(Path.Combine(dir, "version.txt"), "20261117-0000", new UTF8Encoding(false));
+            string zipPath = Path.Combine(root, "GT6_PC_20261226-1200.zip");
+            using (ZipArchive z = ZipFile.Open(zipPath, ZipArchiveMode.Create))
+            {
+                ZipArchiveEntry entry = z.CreateEntry(Launcher.ExeName);
+                using (StreamWriter w = new StreamWriter(entry.Open()))
+                    w.Write("stub");
+            }
+            byte[] zipBytes = File.ReadAllBytes(zipPath);
+            string goodSha;
+            using (SHA256 sha = SHA256.Create())
+                goodSha = BitConverter.ToString(sha.ComputeHash(zipBytes)).Replace("-", "").ToLowerInvariant();
+            string badSha = new string('0', 64);
+            string feedPath = Path.Combine(root, "latest_sha256.json");
+            string escapedZip = zipPath.Replace("\\", "\\\\");
+            string jsonTemplate = "{{\"tag_name\":\"v20261226-1200\",\"name\":\"GT6 Test\",\"assets\":[{{\"name\":\"GT6_PC_20261226-1200.zip\",\"browser_download_url\":\"{0}\",\"size\":{1},\"digest\":\"sha256:{2}\"}}]}}";
+
+            var launcher = new Launcher(dir);
+            launcher.SetState("UpdateFeed", feedPath);
+
+            // 1. Mismatch must fail and leave no update\ready behind.
+            File.WriteAllText(feedPath, string.Format(jsonTemplate, escapedZip, zipBytes.Length, badSha), new UTF8Encoding(false));
+            ReleaseInfo badInfo = PortUpdate.Check(launcher);
+            Check(badInfo.Error == null && badInfo.Newer && badInfo.ZipSha256 == badSha,
+                  "PortUpdate.Check must parse sha256 digest from UpdateFeed");
+            bool threw = false;
+            try
+            {
+                PortUpdate.Download(launcher, badInfo, delegate(string s) { });
+            }
+            catch (InvalidDataException)
+            {
+                threw = true;
+            }
+            Check(threw, "PortUpdate.Download must reject SHA-256 mismatch");
+            Check(PortUpdate.Ready(launcher) == null, "SHA-256 mismatch must not leave update\\ready behind");
+
+            // 2. Match must succeed and stage update\ready\ready.txt.
+            File.WriteAllText(feedPath, string.Format(jsonTemplate, escapedZip, zipBytes.Length, goodSha), new UTF8Encoding(false));
+            ReleaseInfo goodInfo = PortUpdate.Check(launcher);
+            Check(goodInfo.Error == null && goodInfo.Newer && goodInfo.ZipSha256 == goodSha,
+                  "PortUpdate.Check must parse matching sha256 digest");
+            PortUpdate.Download(launcher, goodInfo, delegate(string s) { });
+            string[] ready = PortUpdate.Ready(launcher);
+            Check(ready != null && ready[0] == "20261226-1200", "SHA-256 match must stage update\\ready");
         }
     }
 }

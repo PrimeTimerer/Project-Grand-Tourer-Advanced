@@ -319,6 +319,7 @@ namespace GT6Launcher
             {"받은 설치 도구 파일이 온전하지 않습니다. 다시 시도해 주세요.", "The downloaded setup tool is damaged. Please try again."},
             {"받은 업데이트 파일이 온전하지 않습니다 (", "A downloaded update file is damaged ("},
             {"받은 파일 크기가 다릅니다. 다시 시도하세요.", "The downloaded file size is different. Please try again."},
+            {"받은 파일의 SHA-256이 GitHub 값과 다릅니다. 다시 시도하세요.", "The downloaded file SHA-256 does not match GitHub. Please try again."},
             {"받은 파일을 검사하는 중", "Checking the downloaded files"},
             {"백업", "Backups"},
             {"백업 폴더 열기", "Open backups folder"},
