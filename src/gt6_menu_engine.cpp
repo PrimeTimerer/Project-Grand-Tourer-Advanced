@@ -134,7 +134,8 @@ std::mutex g_mx, g_stMx, g_cmdMx, g_toastMx, g_catMx;
 Settings g_set;
 Status g_status;
 std::vector<Command> g_cmds;
-std::atomic<bool> g_dirty{false}, g_rulesDirty{true}, g_captured{false}, g_perfPage{false};
+uint64_t g_settingsRevision = 0;   // protected together with g_set by g_mx
+std::atomic<bool> g_rulesDirty{true}, g_captured{false}, g_perfPage{false};
 std::atomic<unsigned> g_padPort[4];
 unsigned g_toastSeq = 0;
 std::atomic<unsigned> g_toastSeqA{0};
@@ -634,17 +635,21 @@ bool readFile(const std::wstring& path, std::string& out)
 }
 bool writeFileAtomic(const std::wstring& path, const std::string& data, bool keepBak)
 {
-    const std::wstring tmp = path + L".tmp";
-    FILE* f = _wfopen(tmp.c_str(), L"wb");
+    static std::atomic<unsigned> serial{0};
+    const std::wstring tmp = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(++serial);
+    FILE* f = _wfopen(tmp.c_str(), L"wbx");   // never truncate or clean up another writer's file
     if (!f)
         return false;
-    const bool ok = std::fwrite(data.data(), 1, data.size(), f) == data.size();
-    std::fclose(f);
-    if (!ok)
-        return false;
-    if (keepBak && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
-        CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);
-    return MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    const bool written = std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    const bool closed = std::fclose(f) == 0;   // a buffered write can fail here
+    if (written && closed) {
+        if (keepBak && GetFileAttributesW(path.c_str()) != INVALID_FILE_ATTRIBUTES)
+            CopyFileW(path.c_str(), (path + L".bak").c_str(), FALSE);
+        if (MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING))
+            return true;
+    }
+    DeleteFileW(tmp.c_str());
+    return false;
 }
 void appendLine(const std::wstring& path, const std::string& line)
 {
@@ -1755,6 +1760,30 @@ struct PublicOwnCar {
     }
 };
 
+// A failed revision stays pending. Retry it once after a second, then wait for an edit or normal exit.
+struct SettingsSave {
+    uint64_t saved = 0, failed = 0, next = 0;
+    bool retried = false;
+
+    constexpr bool due(uint64_t revision, uint64_t now, bool exiting) const
+    {
+        return revision != saved && (exiting || (now >= next && (!retried || revision != failed)));
+    }
+    constexpr void finish(uint64_t revision, uint64_t now, bool ok)
+    {
+        if (ok) {
+            saved = revision;
+            next = now + 300;
+            failed = 0;
+            retried = false;
+        } else {
+            retried = failed == revision;
+            failed = revision;
+            next = now + 1000;
+        }
+    }
+};
+
 struct Engine {
     enum Mode { Idle, Running, Stopping, Yield } mode = Idle;
     uint32_t mine = 0, lastForeign = 0;   // the heartbeat this engine wrote last / the other trainer's
@@ -1763,7 +1792,10 @@ struct Engine {
     int inRace = -1;
     PublicOwnCar pubOwn;
     uint32_t cashObj = 0;
-    uint64_t nextCashSearch = 0, nextNote = 0, lastSave = 0;
+    uint64_t nextCashSearch = 0, nextNote = 0;
+    std::mutex saveMx;
+    SettingsSave save;
+    bool saveStopping = false;
     std::map<int, Recent> recent;
     // SQL
     std::vector<SqlRule> fileRules;
@@ -1774,11 +1806,9 @@ struct Engine {
     template <class F>
     void withSettings(F&& f)
     {
-        {
-            std::lock_guard<std::mutex> lk(g_mx);
-            f(g_set);
-        }
-        g_dirty = true;
+        std::lock_guard<std::mutex> lk(g_mx);
+        f(g_set);
+        markDirty();
     }
 
     void loadSettings()
@@ -1804,20 +1834,31 @@ struct Engine {
         logf("settings: %s, menu %s", have ? "read" : "defaults", s.master ? "on" : "off");
     }
 
-    void saveIfDirty()
+    void saveIfDirty(bool exiting = false)
     {
-        const uint64_t now = GetTickCount64();
-        if (!g_dirty || now - lastSave < 300)
+        // Normal exit joins an in-flight write before checking the *latest* revision.
+        // Only the writer takes saveMx. No disk I/O under the UI's g_mx.
+        std::lock_guard<std::mutex> writer(saveMx);
+        if (saveStopping)
             return;
-        g_dirty = false;
-        lastSave = now;
+        saveStopping = exiting;
+        uint64_t revision;
         std::string text;
         {
             std::lock_guard<std::mutex> lk(g_mx);
+            revision = g_settingsRevision;
+            if (!save.due(revision, GetTickCount64(), exiting))
+                return;
             text = settingsToJson(g_set);
         }
-        if (!writeFileAtomic(settingsPath(), text, true))
-            toast(T_("설정을 저장하지 못했습니다"), true);
+        const bool ok = writeFileAtomic(settingsPath(), text, true);
+        save.finish(revision, GetTickCount64(), ok);
+        if (!ok) {
+            if (exiting)
+                std::fprintf(stderr, "[menu] final settings save failed\n");
+            else if (!save.retried)
+                toast(T_("설정을 저장하지 못했습니다"), true);
+        }
     }
 
 
@@ -2032,7 +2073,7 @@ struct Engine {
             }
         }
         if (changed)
-            g_dirty = true;
+            markDirty();
     }
 
     // ---- 100 ms -----------------------------------------------------------------------------------------------
@@ -2252,7 +2293,7 @@ DWORD WINAPI engineThread(LPVOID)
 // ---- the menu's side ---------------------------------------------------------------------------------------------
 std::mutex& mx() { return g_mx; }
 Settings& settings() { return g_set; }
-void markDirty() { g_dirty = true; }
+void markDirty() { ++g_settingsRevision; }   // caller holds mx()
 void rulesDirty() { g_rulesDirty = true; }
 
 Status status()
@@ -2318,6 +2359,9 @@ void engineStart()
 {
     const char* lg = std::getenv("GT6_MENU_LOG");
     g_log = lg && *lg == '1';
+    // Both the window quit thread and sys_process_exit use the CRT exit path.
+    if (std::atexit([] { engine.saveIfDirty(true); }) != 0)
+        std::fprintf(stderr, "[menu] could not register final settings save\n");
     const HANDLE h = CreateThread(nullptr, 0, engineThread, nullptr, 0, nullptr);
     if (h) {
         SetThreadDescription(h, L"gt6-menu-trainer");

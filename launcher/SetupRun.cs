@@ -668,7 +668,7 @@ namespace GT6Launcher
             }
         }
 
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll", SetLastError = true)]
         static extern bool AllocConsole();
         [DllImport("kernel32.dll")]
         static extern bool FreeConsole();
@@ -684,7 +684,7 @@ namespace GT6Launcher
         static extern bool FlushConsoleInputBuffer(IntPtr input);
         [DllImport("kernel32.dll")]
         static extern bool GetNumberOfConsoleInputEvents(IntPtr input, out uint count);
-        [DllImport("kernel32.dll")]
+        [DllImport("kernel32.dll", SetLastError = true)]
         static extern uint GetConsoleCP();
 
         // #103. Only our temporary console receives ASCII input. With the Windows
@@ -695,23 +695,58 @@ namespace GT6Launcher
             return owned && codePage == 65001;
         }
 
-        static Encoding PrepareSetupInput(bool owned, uint codePage)
+        static uint ReadSetupInputCP(out string observed)
         {
+            uint cp = GetConsoleCP();
+            int error = cp == 0 ? Marshal.GetLastWin32Error() : 0;
+            observed = cp == 0 ? "0(win32=" + error.ToString(CultureInfo.InvariantCulture) + ")"
+                               : cp.ToString(CultureInfo.InvariantCulture);
+            return cp;
+        }
+
+        static Encoding PrepareSetupInput(bool owned, out string before, out string after, out string state)
+        {
+            before = after = "unmeasured";
+            uint codePage = owned ? ReadSetupInputCP(out before) : 0;
             if (!NeedsSetupInputEncoding(owned, codePage))
+            {
+                state = !owned ? "not-owned" : codePage == 0 ? "read-failed" : "not-needed";
                 return null;
+            }
             Encoding previous = null;
             try
             {
                 previous = Console.InputEncoding;
                 Console.InputEncoding = Encoding.GetEncoding(437);
-                Note("setup console input CP " + codePage + " -> " + GetConsoleCP());
+                uint actual = ReadSetupInputCP(out after);
+                state = actual == 437 ? "changed" : actual == 0 ? "read-failed" : "mismatch";
             }
             catch (Exception ex)
             {
                 // Keep the original setup path if this console cannot switch.
-                Note("setup console input CP switch failed: " + ex.GetType().Name);
+                ReadSetupInputCP(out after);
+                state = "switch-failed " + ex.GetType().Name;
             }
             return previous;
+        }
+
+        static void RestoreSetupInput(Encoding previous, string initialCP)
+        {
+            string before, after, state;
+            ReadSetupInputCP(out before);
+            try
+            {
+                Console.InputEncoding = previous;
+                uint actual = ReadSetupInputCP(out after);
+                // Compare native observations. The Framework may have cached a different encoding.
+                state = actual == 0 ? "read-failed" : after == initialCP ? "restored" : "mismatch";
+            }
+            catch (Exception ex)
+            {
+                ReadSetupInputCP(out after);
+                state = "restore-failed " + ex.GetType().Name;
+            }
+            Note("setup console input restore CP " + before + " -> " + after + " state=" + state);
         }
 
         [DllImport("user32.dll")]
@@ -983,7 +1018,8 @@ namespace GT6Launcher
             var output = new DiagnosticTail();
             var error = new DiagnosticTail();
             bool ownConsole = false, queued = false, pipe = false, timeout = false, source = false;
-            uint conModeBefore = 0, conModeAfter = 0, conCp = 0;
+            uint conModeBefore = 0, conModeAfter = 0;
+            string conAlloc = "not-attempted", cpBefore = "unmeasured", cpAfter = "unmeasured", cpState = "not-run";
             Encoding previousInput = null;
             int conLeft = -1;
             long bytes = -1;
@@ -1006,10 +1042,14 @@ namespace GT6Launcher
                     reason = "pre-existing output";
                     return false;
                 }
-                ownConsole = key != null && AllocConsole();
-                if (ownConsole)
-                    conCp = GetConsoleCP();
-                previousInput = PrepareSetupInput(ownConsole, conCp);
+                if (key != null)
+                {
+                    ownConsole = AllocConsole();
+                    int allocationError = ownConsole ? 0 : Marshal.GetLastWin32Error();
+                    conAlloc = ownConsole ? "succeeded" : "failed win32=" + allocationError.ToString(CultureInfo.InvariantCulture);
+                }
+                previousInput = PrepareSetupInput(ownConsole, out cpBefore, out cpAfter, out cpState);
+                Note("setup console input CP " + cpBefore + " -> " + cpAfter + " state=" + cpState + " allocation=" + conAlloc);
                 queued = ownConsole && TypeIntoConsole(key, out conModeBefore, out conModeAfter);
                 var info = new ProcessStartInfo(Path.Combine(tool, "rpcs3.exe"), "--decrypt \"" + file + "\"")
                 {
@@ -1081,7 +1121,8 @@ namespace GT6Launcher
                         Note("decrypt: " + reason + ", exit=" + exit + ", elapsed_s=" + watch.Elapsed.TotalSeconds.ToString("0.000", CultureInfo.InvariantCulture) +
                             ", timeout=" + timeout + ", source=" + source + ", bytes=" + bytes + ", console=" + ownConsole + ", queued=" + queued + ", pipeClosed=" + pipe +
                             ", valid=" + IsValidKlic(key) + ", keyLen=" + (key == null ? -1 : key.Length) +
-                            ", conCP=" + conCp + ", conMode=0x" + conModeBefore.ToString("X") + "->0x" + conModeAfter.ToString("X") + ", conLeft=" + conLeft);
+                            ", conAlloc=" + conAlloc + ", conCPBefore=" + cpBefore + ", conCPAfter=" + cpAfter + ", conCPState=" + cpState +
+                            ", conMode=0x" + conModeBefore.ToString("X") + "->0x" + conModeAfter.ToString("X") + ", conLeft=" + conLeft);
                         if (stdout.Length > 0) Note("decrypt stdout:\r\n" + stdout);
                         if (stderr.Length > 0) Note("decrypt stderr:\r\n" + stderr);
                         if (ownConsole)
@@ -1100,10 +1141,7 @@ namespace GT6Launcher
                 finally
                 {
                     if (previousInput != null)
-                    {
-                        try { Console.InputEncoding = previousInput; }
-                        catch (Exception ex) { Note("setup console input restore: " + ex.GetType().Name); }
-                    }
+                        RestoreSetupInput(previousInput, cpBefore);
                     if (ownConsole)
                         FreeConsole();
                     RemoveToolLogs(tool);

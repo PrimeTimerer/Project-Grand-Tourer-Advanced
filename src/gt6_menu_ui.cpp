@@ -14,7 +14,9 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <imm.h>
 #include <d3d12.h>
+#pragma comment(lib, "imm32.lib")
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -68,6 +70,101 @@ struct Msg {
 };
 std::mutex g_msgMutex;
 std::vector<Msg> g_msgs;
+constexpr size_t kMaxMessages = 512;
+
+// The ANSI window can deliver a single character in several WM_CHAR messages,
+// even across frames. Keep only one incomplete character under g_msgMutex.
+struct MenuTextBytes {
+    char bytes[4]{};
+    int used = 0, need = 0;
+
+    constexpr int push(unsigned char b, bool utf8, bool dbcsLead)
+    {
+        if (b < 0x20 || b == 0x7f) {
+            used = 0;
+            return 0;
+        }
+        if (utf8 && used && (b & 0xc0) != 0x80)
+            used = 0;   // interrupted sequence: reconsider this byte as a start
+        if (!used) {
+            if (!utf8)
+                need = dbcsLead ? 2 : 1;
+            else if (b < 0x80)
+                need = 1;
+            else if (b < 0xc2 || b > 0xf4)
+                return 0;
+            else
+                need = b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4;
+        }
+        bytes[used++] = (char)b;
+        if (used < need)
+            return 0;
+        used = 0;
+        return need;
+    }
+} g_textBytes;
+
+// Only the render thread calls ImGui. Queue an entire UTF-16 result or none of it.
+void queueText(const wchar_t* text, size_t count)
+{
+    if (!g_open || g_msgs.size() + count > kMaxMessages)
+        return;
+    for (size_t i = 0; i < count; ++i)
+        if (text[i] >= 0x20 && text[i] != 0x7f)
+            g_msgs.push_back({WM_CHAR, (uintptr_t)text[i], 0});
+}
+
+bool commitImeText(HWND hwnd)
+{
+    // Read the committed text before DefWindowProcA converts it to the active code page.
+    HIMC imc = ImmGetContext(hwnd);
+    if (!imc)
+        return false;
+    wchar_t text[kMaxMessages];
+    const LONG bytes = ImmGetCompositionStringW(imc, GCS_RESULTSTR, nullptr, 0);
+    const bool valid = bytes > 0 && bytes <= (LONG)sizeof text && bytes % sizeof(wchar_t) == 0 &&
+                       ImmGetCompositionStringW(imc, GCS_RESULTSTR, text, (DWORD)bytes) == bytes;
+    ImmReleaseContext(hwnd, imc);
+    if (!valid)
+        return false;
+    std::lock_guard<std::mutex> lock(g_msgMutex);
+    g_textBytes.used = 0;
+    queueText(text, bytes / sizeof(wchar_t));
+    return true;
+}
+
+void queueWindowChar(HWND hwnd, uintptr_t wp)
+{
+    const bool wide = IsWindowUnicode(hwnd) != FALSE;
+    const UINT cp = GetACP();
+    std::lock_guard<std::mutex> lock(g_msgMutex);
+    if (!g_open)
+        return;
+    if (wide) {
+        g_textBytes.used = 0;
+        const wchar_t ch = (wchar_t)wp;
+        queueText(&ch, 1);
+        return;
+    }
+    auto feed = [cp](unsigned char b) {
+        const int n = g_textBytes.push(b, cp == CP_UTF8, cp != CP_UTF8 && IsDBCSLeadByteEx(cp, b));
+        if (!n)
+            return;
+        wchar_t text[2];
+        const int count = MultiByteToWideChar(cp, MB_ERR_INVALID_CHARS, g_textBytes.bytes, n, text, 2);
+        if (count)
+            queueText(text, count);
+        else if (n == 2 && b < 0x80) {   // invalid DBCS pair followed by plain text
+            const wchar_t ch = b;
+            queueText(&ch, 1);
+        }
+    };
+    if (wp > 0xff) {   // legacy WM_IME_CHAR can pack both DBCS bytes
+        g_textBytes.used = 0;
+        feed((unsigned char)(wp >> 8));
+    }
+    feed((unsigned char)wp);
+}
 
 std::string sfmt(const char* f, ...)
 {
@@ -83,8 +180,12 @@ void setOpen(bool open)
 {
     if (g_open.exchange(open) != open)
         std::fprintf(stderr, "[menu] %s\n", open ? "opened" : "closed");
-    if (!open)
+    if (!open) {
         g_bind = -1;
+        g_typing = false;
+        std::lock_guard<std::mutex> lock(g_msgMutex);
+        g_textBytes.used = 0;
+    }
     menuCaptures(open && g_padBlock);
     gt6_mouse_set_menu_open(open ? 1 : 0);
 }
@@ -108,6 +209,17 @@ int windowHook(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp)
     if (!g_open)
         return 0;
     switch (msg) {
+    case WM_KILLFOCUS: case WM_INPUTLANGCHANGE: case WM_IME_STARTCOMPOSITION: case WM_IME_ENDCOMPOSITION: {
+        std::lock_guard<std::mutex> lock(g_msgMutex);
+        g_textBytes.used = 0;
+        return 0;
+    }
+    case WM_IME_COMPOSITION:
+        // Consume a successful commit once. Leave preedit and failed reads to the default IME path.
+        return (lp & GCS_RESULTSTR) && g_typing && commitImeText((HWND)hwnd) ? 1 : 0;
+    case WM_CHAR: case WM_IME_CHAR:
+        queueWindowChar((HWND)hwnd, wp);
+        return 1;
     case WM_KEYDOWN:
     case WM_SYSKEYDOWN:
         if (wp == VK_ESCAPE) {
@@ -116,7 +228,7 @@ int windowHook(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp)
             return 1;
         }
         break;
-    case WM_KEYUP: case WM_SYSKEYUP: case WM_CHAR: case WM_IME_CHAR:
+    case WM_KEYUP: case WM_SYSKEYUP:
     case WM_MOUSEMOVE: case WM_LBUTTONDOWN: case WM_LBUTTONUP: case WM_LBUTTONDBLCLK:
     case WM_RBUTTONDOWN: case WM_RBUTTONUP: case WM_MBUTTONDOWN: case WM_MBUTTONUP: case WM_MOUSEWHEEL:
         break;
@@ -129,7 +241,7 @@ int windowHook(void* hwnd, unsigned msg, uintptr_t wp, intptr_t lp)
         g_clientH = rc.bottom - rc.top;
     }
     std::lock_guard<std::mutex> lock(g_msgMutex);
-    if (g_msgs.size() < 512)
+    if (g_msgs.size() < kMaxMessages)
         g_msgs.push_back({msg, wp, lp});
     return 1;
 }
@@ -1721,21 +1833,8 @@ void feedInput(unsigned w, unsigned h)
             break;
         }
         case WM_CHAR:
-            if (m.wp >= 0x20 && m.wp < 0x80)
-                io.AddInputCharacter((unsigned)m.wp);
+            io.AddInputCharacterUTF16((ImWchar16)m.wp);
             break;
-        case WM_IME_CHAR: {   // the window is ANSI: a double-byte character of the system code page
-            char mb[2];
-            int n = 0;
-            if (m.wp > 0xFF)
-                mb[n++] = (char)(m.wp >> 8);
-            mb[n++] = (char)(m.wp & 0xFF);
-            wchar_t wc[2];
-            const int k = MultiByteToWideChar(CP_ACP, 0, mb, n, wc, 2);
-            for (int i = 0; i < k; i++)
-                io.AddInputCharacterUTF16(wc[i]);
-            break;
-        }
         }
     }
     // The pad while it is the menu's (CELL_PAD_CTRL_*: UP 0x10, RIGHT 0x20, DOWN 0x40, LEFT 0x80, L1 0x400,
