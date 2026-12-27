@@ -132,6 +132,12 @@ namespace GT6Launcher
             string[] kept = stream.Finish().Split('\n');
             Check(kept.Length == 10 && kept[0].Trim().Length == 260 && !kept[9].Contains(other),
                 "redirected output must retain at most ten clipped, safe lines");
+            Check(SetupAgent.NeedsSetupInputEncoding(true, 65001) &&
+                  !SetupAgent.NeedsSetupInputEncoding(false, 65001) &&
+                  !SetupAgent.NeedsSetupInputEncoding(true, 0) &&
+                  !SetupAgent.NeedsSetupInputEncoding(true, 437) &&
+                  !SetupAgent.NeedsSetupInputEncoding(true, 949),
+                  "only an agent-owned UTF-8 console may change input encoding");
             Check(Marshal.SizeOf(typeof(SetupAgent.KeyRecord)) == 20, "KeyRecord must match 20-byte INPUT_RECORD");
             Check(SetupAgent.KeyVirtualCode('0') == (ushort)'0' && SetupAgent.KeyVirtualCode('9') == (ushort)'9' &&
                   SetupAgent.KeyVirtualCode('a') == (ushort)'A' && SetupAgent.KeyVirtualCode('F') == (ushort)'F' &&

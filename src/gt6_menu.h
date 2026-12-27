@@ -71,6 +71,7 @@ struct Settings {
     double glareLevel = 0.5;
     bool scaleFixes = true;        // the resolution scale fixes (exposure, glare, smoke), automatic with the real resolution; off = never
     bool lanMode = false;          // [GT6 0114] LAN play without PSN (from the next start; main.cpp gt6_menu_setting_lan_mode)
+    std::string offlineDriverName; // Local display only. Empty keeps the game's choice.
     double screenBright = 1.0;     // Brightness (2026-11-24, a player's report: "image is very dim"): the picture goes to the window as
                                    // out = in^(1 / this) - 1 = as the game draws it, live [GT6 0101]
     int menuLang = 0;              // [GT6 0087] 0 = by Windows' display language, 1 = Korean, 2 = English (from the next start)

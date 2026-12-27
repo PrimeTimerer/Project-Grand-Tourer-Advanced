@@ -686,6 +686,34 @@ namespace GT6Launcher
         static extern bool GetNumberOfConsoleInputEvents(IntPtr input, out uint count);
         [DllImport("kernel32.dll")]
         static extern uint GetConsoleCP();
+
+        // #103. Only our temporary console receives ASCII input. With the Windows
+        // UTF-8 beta enabled a fresh console can inherit CP 65001. The managed
+        // setter updates the native CP and Framework's cached input encoding.
+        internal static bool NeedsSetupInputEncoding(bool owned, uint codePage)
+        {
+            return owned && codePage == 65001;
+        }
+
+        static Encoding PrepareSetupInput(bool owned, uint codePage)
+        {
+            if (!NeedsSetupInputEncoding(owned, codePage))
+                return null;
+            Encoding previous = null;
+            try
+            {
+                previous = Console.InputEncoding;
+                Console.InputEncoding = Encoding.GetEncoding(437);
+                Note("setup console input CP " + codePage + " -> " + GetConsoleCP());
+            }
+            catch (Exception ex)
+            {
+                // Keep the original setup path if this console cannot switch.
+                Note("setup console input CP switch failed: " + ex.GetType().Name);
+            }
+            return previous;
+        }
+
         [DllImport("user32.dll")]
         static extern uint MapVirtualKeyW(uint code, uint mapType);
         [DllImport("kernel32.dll")]
@@ -956,6 +984,7 @@ namespace GT6Launcher
             var error = new DiagnosticTail();
             bool ownConsole = false, queued = false, pipe = false, timeout = false, source = false;
             uint conModeBefore = 0, conModeAfter = 0, conCp = 0;
+            Encoding previousInput = null;
             int conLeft = -1;
             long bytes = -1;
             string reason = "start", exit = "unavailable", stdout = "", stderr = "";
@@ -980,6 +1009,7 @@ namespace GT6Launcher
                 ownConsole = key != null && AllocConsole();
                 if (ownConsole)
                     conCp = GetConsoleCP();
+                previousInput = PrepareSetupInput(ownConsole, conCp);
                 queued = ownConsole && TypeIntoConsole(key, out conModeBefore, out conModeAfter);
                 var info = new ProcessStartInfo(Path.Combine(tool, "rpcs3.exe"), "--decrypt \"" + file + "\"")
                 {
@@ -1069,6 +1099,11 @@ namespace GT6Launcher
                 }
                 finally
                 {
+                    if (previousInput != null)
+                    {
+                        try { Console.InputEncoding = previousInput; }
+                        catch (Exception ex) { Note("setup console input restore: " + ex.GetType().Name); }
+                    }
                     if (ownConsole)
                         FreeConsole();
                     RemoveToolLogs(tool);

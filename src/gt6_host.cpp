@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -476,6 +477,40 @@ extern "C" void gt6_scene_copy_done(ppu_context* ctx)
 {
     ctx->gpr[1] += 0x100;
     ctx->lr = vm_read64((uint32_t)ctx->gpr[1] + 0x10);
+}
+
+/* #111. Called only at three display-string copies. Do not edit the driver
+ * record, the game's account name or any of the setter paths. */
+extern "C" const char* gt6_offline_driver_name(void);
+extern "C" bool gt6_begin_driver_name(ppu_context* ctx, bool playerName)
+{
+    const char* name = gt6_offline_driver_name();
+    if (!name || !vm_base) return false;
+    if (!playerName) {
+        // 00301CAC returns record + 12. setPlayer (0038F220) packs the
+        // type and zero-based pad index into the byte at record + 8.
+        const uint32_t text = (uint32_t)ctx->gpr[4];
+        if (text < 0x1000cu || !peek_ok(text - 4, 1) || vm_read8(text - 4) != 0)
+            return false;
+    }
+
+    // A separate PPC frame leaves the caller's r3 destination and r5
+    // allocator intact. Keep 0x70 ABI bytes below the 32-byte local and
+    // check room for the string constructor's own 0xa0-byte frame too.
+    const uint64_t sp = ctx->gpr[1];
+    if (sp < 0x10130u || sp > 0xffffffffu || (sp & 15u)) return false;
+    const uint32_t frame = (uint32_t)sp - 0x90u;
+    MEMORY_BASIC_INFORMATION region;
+    if (!VirtualQuery(vm_base + frame - 0xa0u, &region, sizeof region) ||
+        region.State != MEM_COMMIT || (region.Protect & PAGE_GUARD) ||
+        !(region.Protect & (PAGE_READWRITE | PAGE_EXECUTE_READWRITE)) ||
+        (uint8_t*)region.BaseAddress + region.RegionSize < vm_base + sp)
+        return false;
+    vm_write64(frame, sp);
+    std::memcpy(vm_base + frame + 0x70, name, 32);
+    ctx->gpr[1] = frame;
+    ctx->gpr[4] = frame + 0x70;
+    return true;
 }
 
 /* The race's driver-change step: tools/post_lift.py renames the lifted body to func_00482914_guest, a host hook point. */

@@ -1037,6 +1037,16 @@ void pageSettings(Settings& s)
     // [GT6 0114] LAN play without PSN (the game's hidden "lanmode"; Mabec's GT6 PC build brought it back on RPCS3)
     beginCard("net", T_("네트워크"));
     if (beginRows("n")) {
+        rowLabel(T_("오프라인 드라이버 이름"), T_("다음 실행부터 1P에만 표시합니다. 비우면 원래 이름으로 돌아갑니다. UTF-8 최대 31바이트."));
+        const float width = std::min(px(210), ImGui::GetContentRegionAvail().x);
+        rightAlign(width);
+        ImGui::SetNextItemWidth(width);
+        char name[32] = {};
+        std::snprintf(name, sizeof name, "%s", s.offlineDriverName.c_str());
+        if (ImGui::InputText("##offlineDriverName", name, sizeof name)) {
+            s.offlineDriverName = name;
+            U.dirty = true;
+        }
         U.dirty |= rowToggle(T_("LAN 모드 (같은 네트워크의 PC끼리 대전)"),
                              T_("게임 자체의 숨은 LAN 모드로 켭니다(다음 실행부터). 모든 PC가 같은 버전 · 같은 지역이어야 합니다. 처음 한 번: "
                                 "마이 홈에서 R1을 누른 채 SELECT(키보드: E를 누른 채 Space 1초)로 개발자 설정 → Tutorial → Complete All → "

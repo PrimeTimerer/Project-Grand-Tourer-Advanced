@@ -84,6 +84,8 @@
 {"내 차 외형 무손상: 꺼짐 (충돌 시 차체 찌그러짐·긁힘·범퍼 이탈 정상 작동).", "My Car No Dent: Off (dents, scratches and bumper detachment work normally)."},
 {"내장 트레이너는 쉬는 중", "Built-in trainer is resting"},
 {"네트워크", "Network"},
+{"오프라인 드라이버 이름", "Offline driver name"},
+{"다음 실행부터 1P에만 표시합니다. 비우면 원래 이름으로 돌아갑니다. UTF-8 최대 31바이트.", "Player 1 only, starting next launch. Clear to restore the original name. Up to 31 UTF-8 bytes."},
 {"느슨한 추적 카메라: 스프링 감쇠", "Looser chase camera: spring damper"},
 {"느슨한 추적 카메라: 최대 각도", "Looser chase camera: largest angle"},
 {"다음에 게임을 켤 때부터 적용됩니다.", "Applies the next time the game starts."},

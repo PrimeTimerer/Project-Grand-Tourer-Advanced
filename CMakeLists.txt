@@ -828,6 +828,59 @@ endif()
 
 set(_gt6_lifted_targets "")
 if(NOT _gt6_use_prebuilt_ppu)
+    # BEGIN OFFLINE_DRIVER_NAME_0227
+    # Stage only the three display getters. Keep the lifted originals, all
+    # other users of the string constructor and the network checks intact.
+    function(gt6_stage_driver_name chunk getter lr player)
+        set(input "${RECOMP_DIR}/ppu_recomp_${chunk}.cpp")
+        set(output "${CMAKE_CURRENT_BINARY_DIR}/generated_ppu/driver227_${chunk}.cpp")
+        list(FIND RECOMP_SOURCES "${input}" idx)
+        if(idx LESS 0)
+            message(FATAL_ERROR "Missing driver name source: ${input}")
+        endif()
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${input}")
+        file(READ "${input}" body)
+        set(inc "#include \"ppu_recomp.h\"")
+        set(call "ctx->lr = 0x${lr}; func_00A219C4(ctx); DRAIN_TRAMPOLINE(ctx);")
+        string(FIND "${body}" "${inc}" header)
+        string(FIND "${body}" "void func_${getter}(ppu_context* ctx) {" start)
+        string(FIND "${body}" "${call}" pos)
+        string(FIND "${body}" "${call}" last REVERSE)
+        if(header LESS 0 OR start LESS header OR pos LESS start OR NOT pos EQUAL last)
+            message(FATAL_ERROR "Driver name getter or copy changed in ${input}")
+        endif()
+        math(EXPR span "${pos} - ${start}")
+        string(SUBSTRING "${body}" ${start} ${span} prefix)
+        string(FIND "${prefix}" "\n}" end)
+        if(NOT end EQUAL -1)
+            message(FATAL_ERROR "Copy at ${lr} outside driver getter ${getter}")
+        endif()
+        string(REPLACE "${inc}" "${inc}\nextern \"C\" bool gt6_begin_driver_name(ppu_context*, bool);" body "${body}")
+        string(REPLACE "${call}" "{
+            const uint64_t savedSp = ctx->gpr[1];
+            const bool changed = gt6_begin_driver_name(ctx, ${player});
+            ${call}
+            if (changed) ctx->gpr[1] = savedSp;
+        }" body "${body}")
+        # Write the lifted text verbatim, including its existing final newline.
+        string(SHA256 wanted "${body}")
+        set(old "")
+        if(EXISTS "${output}")
+            file(SHA256 "${output}" old)
+        endif()
+        if(NOT old STREQUAL wanted)
+            file(MAKE_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/generated_ppu")
+            file(WRITE "${output}" "${body}")
+        endif()
+        list(REMOVE_AT RECOMP_SOURCES ${idx})
+        list(INSERT RECOMP_SOURCES ${idx} "${output}")
+        set_property(SOURCE "${output}" APPEND PROPERTY INCLUDE_DIRECTORIES "${RECOMP_DIR}" "${GT6_SRC_DIR}")
+        set(RECOMP_SOURCES "${RECOMP_SOURCES}" PARENT_SCOPE)
+    endfunction()
+    gt6_stage_driver_name(002 000BFEE8 000C0078 false) # getDriverDisplayName
+    gt6_stage_driver_name(004 00198998 00198AD0 false) # MCarDriverParameter.display_name
+    gt6_stage_driver_name(029 00A00250 00A002F0 true)  # getPlayerName
+    # END OFFLINE_DRIVER_NAME_0227
     add_library(gt6_lifted_ppu STATIC
         ${RECOMP_SOURCES}
         ${PRX_SOURCES}

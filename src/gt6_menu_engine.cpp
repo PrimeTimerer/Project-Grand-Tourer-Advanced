@@ -1014,6 +1014,7 @@ std::string settingsToJson(const Settings& s)
     w.kv("PatchGlareLevel", s.glareLevel);
     w.kv("PatchScaleFixes", s.scaleFixes);
     w.kv("NetLanMode", s.lanMode);
+    w.kv("OfflineDriverName", s.offlineDriverName);
     w.kv("MenuLang", s.menuLang);
     w.kv("GameLang", s.gameLang);
     w.kv("MenuLastPage", s.lastPage);
@@ -1037,6 +1038,26 @@ std::string settingsToJson(const Settings& s)
     w.close('}');
     w.o += "\n";
     return w.o;
+}
+
+// GT6's driver field holds 32 bytes including NUL. Reject malformed file edits
+// as a whole so a partial UTF-8 sequence never reaches the guest.
+static std::string offlineDriverName(const J& j)
+{
+    const J* x = j.get("OfflineDriverName");
+    if (!x || x->t != J::Str || x->s.empty() || x->s.size() >= 32)
+        return {};
+    wchar_t chars[32];
+    const int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, x->s.data(), (int)x->s.size(), chars, 32);
+    bool visible = false;
+    for (int i = 0; i < n; ++i) {
+        const wchar_t c = chars[i];
+        if (c < 0x20 || (c >= 0x7f && c <= 0x9f) || c == 0x2028 || c == 0x2029)
+            return {};
+        if (c != L' ' && c != 0x3000)
+            visible = true;
+    }
+    return visible ? x->s : std::string{};
 }
 
 // Keys that are missing keep the value `s` came in with (the defaults, or what the menu has).
@@ -1128,6 +1149,8 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         s.glareLevel = std::clamp(std::isfinite(s.glareLevel) ? s.glareLevel : 0.5, 0.0, 2.0);
         B("PatchScaleFixes", s.scaleFixes);
         B("NetLanMode", s.lanMode);
+        if (j.get("OfflineDriverName"))
+            s.offlineDriverName = offlineDriverName(j);
         I("MenuLang", s.menuLang);
         s.menuLang = std::clamp(s.menuLang, 0, 2);
         S("GameLang", s.gameLang);
@@ -1236,6 +1259,16 @@ extern "C" int gt6_menu_setting_smooth_lod(void)
     }
 }
 
+// Snapshot once before PPU startup, including when the F2 menu is disabled.
+// Never expose partially edited names or mix old and new cached labels in a race.
+static char bootDriverName[32];
+extern "C" const char* gt6_offline_driver_name(void)
+{
+    if (!bootDriverName[0] || gt6_lan_mode() || std::getenv("PS3_NET_ONLINE") || std::getenv("PSNR_SERVER"))
+        return nullptr;
+    return bootDriverName;
+}
+
 // [GT6 0280 / 0281 / 0282] Seed saved shadow scale, render FPS mode, upscale plugin mode/FG and SHDS warmup
 // flag before rsx_live_draw_init() runs (even when GT6_TRAINER_MENU=0).
 extern "C" void gt6_menu_apply_boot_video_settings(void)
@@ -1260,6 +1293,8 @@ extern "C" void gt6_menu_apply_boot_video_settings(void)
         gt6_upscale_host_set_mode(readInt("ScreenUpscaleMode", 0, 5, 0));
         gt6_upscale_host_set_fg(readBool("ScreenUpscaleFg", false) ? 1 : 0);
         gt6_shds_set_enabled(readBool("ScreenShdsPrecompile", true) ? 1 : 0);
+        const std::string name = offlineDriverName(j);
+        std::memcpy(bootDriverName, name.c_str(), name.size() + 1);
     } catch (...) {
     }
 }
