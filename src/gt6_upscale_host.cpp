@@ -126,6 +126,14 @@ float halton_rad_inv(uint32_t index, uint32_t base) {
 extern "C" int gt6_upscale_host_probe(void) {
     std::lock_guard<std::mutex> lk(g_upscale_mtx);
     if (g_probed.load(std::memory_order_acquire)) return g_loaded.load(std::memory_order_acquire) ? 1 : 0;
+    // The user can dedicate a session to native tiled photos. Avoid probing
+    // a temporal bridge or negotiating a smaller input before RT allocation.
+    const char* photo = std::getenv("LD_UPSCALE_PHOTO_0229");
+    if (photo && !std::strcmp(photo, "1")) {
+        g_probed.store(true, std::memory_order_release);
+        std::fprintf(stderr, "[gt6-upscale] native photo session (0229)\n");
+        return 0;
+    }
     if (env_disabled("GT6_UPSCALE_PLUGIN")) {
         g_probed.store(true, std::memory_order_release);
         std::fprintf(stderr, "[gt6-upscale] disabled by GT6_UPSCALE_PLUGIN=0\n");

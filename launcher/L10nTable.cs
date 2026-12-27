@@ -165,7 +165,7 @@ namespace GT6Launcher
             {"게임 디스크(ISO 또는 폴더)를 먼저 골라 주세요.", "Pick the game disc (ISO or folder) first."},
             {"게임 빌드", "Game build"},
             {"게임 실행 파일을 준비하는 중", "Preparing the game's executable"},
-            {"게임 실행 파일을 준비하지 못했습니다 (코드 ", "The game's executable could not be prepared (code "},
+            {"게임 실행 파일을 준비하지 못했습니다 (", "The game's executable could not be prepared ("},
             {"게임 안에서 F2: 트레이너 메뉴  ·  런처는 ", "In the game, F2: trainer menu  ·  The launcher starts the game in the same environment as "},
             {"게임 업데이트를 받는 중", "Downloading the game updates"},
             {"게임 업데이트를 받지 못했습니다: ", "The game updates could not be downloaded: "},

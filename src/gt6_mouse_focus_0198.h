@@ -114,6 +114,41 @@ constexpr float myhome_right226(float x0, float y0, float x1, float y1,
     return enabled && myhome_icon226(x0,y0,x1,y1,w,h) ? 654.f * w / 1920.f - 24.f : x1;
 }
 
+struct FocusBounds0229 {
+    float x0, y0, x1, y1;
+};
+
+// Keep a small movement-axis gutter, then allow the next adjacent step.
+// Across that axis a label can be much wider than the focus icon. No
+// extension is used for click hit testing, controller snap-back or My Home.
+inline FocusBounds0229 general_focus_bounds0229(float x0, float y0, float x1, float y1,
+                                                 float w, float h, float mx, float my, bool enabled) {
+    const FocusBounds0229 raw{x0,y0,x1,y1};
+    if (!enabled || !std::isfinite(w) || !std::isfinite(h) || w < 640.f || w > 3840.f ||
+        h < 360.f || h > 2160.f || !std::isfinite(x0) || !std::isfinite(y0) ||
+        !std::isfinite(x1) || !std::isfinite(y1) || x1 <= x0 + 2.f || y1 <= y0 + 2.f ||
+        !std::isfinite(mx) || !std::isfinite(my) || (mx == 0.f && my == 0.f)) return raw;
+    const float sx = w / 1920.f, sy = h / 1080.f;
+    const float rw = (x1 - x0) / sx, rh = (y1 - y0) / sy;
+    if (rw > 96.f || rh > 96.f || x0 < 0.f || y0 < 0.f || x1 > w || y1 > h) return raw;
+    const float ax = std::fabs(mx), ay = std::fabs(my);
+    const float gutter = std::fmin(18.f, std::fmin(rw,rh) * 0.3f);
+    float left = mx < 0.f ? gutter : 0.f, right = mx > 0.f ? gutter : 0.f;
+    float top = my < 0.f ? gutter : 0.f, bottom = my > 0.f ? gutter : 0.f;
+    if (ax > ay * 1.5f) top = bottom = std::fmin(48.f,rh * 0.75f);
+    if (ay > ax * 1.5f) {
+        left = std::fmin(48.f,rw * 0.75f);
+        right = std::fmin(168.f,rw * 2.5f);
+    }
+    return {std::fmax(0.f,x0-left*sx),std::fmax(0.f,y0-top*sy),
+            std::fmin(w,x1+right*sx),std::fmin(h,y1+bottom*sy)};
+}
+
+inline bool hold_blocked_vertical229(bool enabled, int dir, float mx, float my, bool clicking) {
+    return enabled && !clicking && (dir == 2 || dir == -2) &&
+           my * static_cast<float>(dir) > 0.f && std::fabs(my) > std::fabs(mx);
+}
+
 // Choose the D-pad direction from focused widget rect (x0,y0)-(x1,y1) toward
 // pointer (ux,uy). When outside on both axes, prefer vertical if the user's
 // pointer motion is predominantly vertical so moving up/down along a column

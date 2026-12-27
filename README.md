@@ -75,8 +75,20 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-26, Patches 0212–0225)
+## Recent Updates (2026-12-23 – 2026-12-28, Patches 0212–0229)
 
+- **Patch `0229` — Display Alias, Cube Reflection sRGB, Upscaler Camera Latch & Photo Bypass, General Submenu Mouse, DualSense Edge Curve, UI Stencil & Low-End Sync (`#104`, `#96`, `#30`, `#102`, `#94`, `#107`, `#112`, `#113`):**
+  - **Setup Executable Check Diagnostics (`#104`):** separated Windows helper exit-code retrieval failures from post-exit `EMAIN.ELF` verification failures in `launcher/SetupRun.cs` (distinct `executable:` status reporting; keeps mandatory output validation intact).
+  - **Post-Race Display Alias & F11 Transfer Diagnostics (`#96`):** preserves the latest background when UI blending switches between padded and visible views of the same display address (`LD_DISPLAY_ALIAS_0229=1`, rollback `=0`) and records display transfers + draw-list truncation (`truncated`) in F11 captures (`LD_FLAG_DUMP_HOTKEY=1`, `LD_FLAG_DUMP_LIMIT=2048`). Cross-buffer transfers between separate flip buffers remain under live verification.
+  - **Reflection Cubemap sRGB Filtering (`#30`):** decodes eligible gamma-enabled RGBA8 render-target cubemaps before GPU filtering (`LD_CUBE_SRGB_0229=1`, rollback `=0`). Car-body dark patches beyond 512 draws remain under live verification.
+  - **External Upscaler Camera Latch & Photo Session Bypass (`#102`):** synchronizes competing per-frame camera submissions and latches the matching primary camera pose to its depth pass (`LD_UPSCALE_CAM_LATCH_0229=1`, rollback `=0`), and adds an opt-in full-session external upscaler bypass (`LD_UPSCALE_PHOTO_0229=1`, set before launch; clear or `0` and restart to resume upscaling) for clean tiled Photo Mode shots. Live London jitter and tiled photo quality remain pending hardware confirmation.
+  - **General Submenu Mouse Navigation (`#94`):** extends directional focus handling beyond My Home to compact focus boxes in horizontal lists, vertical lists, and grids (`GT6_MOUSE_GENERAL_0229=1`, rollback `=0`; My Home keeps independent `GT6_MOUSE_MYHOME_0226` handling; `891/891` matrix checks PASS).
+  - **DualSense Edge Rumble Tuning (`#107`):** adds an Edge-only (`0x0DF2`) large-motor dead zone (default `12`, `PAD_PS5_EDGE_LARGE_DEADZONE_0229`) and softer ~1.5-power low-level attenuation (`PAD_PS5_EDGE_RUMBLE_0229=1`, rollback `=0`) while keeping regular DualSense (`0x0CE6`) identical across all 256 levels and optional SDL2 small-channel testing (`PAD_PS5_EDGE_SMALL_LEVEL` / `PAD_PS5_EDGE_SMALL_SCALE_0229`).
+  - **Translucent UI Stencil Partial Refresh (`#112`):** accumulates dirty regions for packed UI depth/stencil updates with fast `AAFF` remapping (`LD_UI_STENCIL_0229=1`, rollback `=0`; synthetic GPU dispatch groups `14,004 -> 510`, mapping cycles `-78.1%`).
+  - **Low-End Mode Sync Policy (`#113`):** stops Low End mode from forcing an unsynchronized present interval when the 30 FPS cap is off (`GT6_LOWEND_SYNC_0229=1`, rollback `=0`; keeps 30 FPS cap, AA off, and 80 ms audio buffer). Main-menu background spheres and track-load audio dropouts remain under investigation.
+- **Patches `0226`–`0228` — My Home Label Hitbox, Offline Player-1 Driver Name & UTF-8 Setup Console Isolation (`#94`, `#111`, `#103`, `#30`, `#96`, `#102`, `#107`):**
+  - Fixed My Home first-column label hit testing and gutter click exclusion (`GT6_MOUSE_MYHOME_0226`), initialized F11 capture from `LD_FLAG_DUMP_HOTKEY=1` alone, and added `present`/`display`/`scanout_ea` frame headers.
+  - Added an **Offline driver name** field (`F2 → Settings → Network`, up to 31 UTF-8 bytes) with multi-byte / IME commit support and pending-save retry (`#111`), plus agent-owned temporary console CP `65001 -> 437` switching and `conAlloc`/`conCPBefore`/`conCPAfter`/`conCPState` diagnostics (`#103`).
 - **Patch `0225` — My Home Horizontal Mouse Navigation Fix (`#94`), Live 24 KB PS Preseed Expansion & Low-CPU PGO Build Pipeline:**
   - Fixed horizontal column-sweep jumps in My Home's first menu column (`choose_step_dir` intentional horizontal sweep preference + `hold_blocked_horizontal`, default ON, rollback `GT6_MOUSE_HORIZ_0225=0`, `407/407` regression matrix PASS).
   - Widened shader preseed buffer (`16 KB -> 24 KB`) and added 4 verified recurring 24 KB race pixel shaders to the O(1) async preseed table (`LD_SHADER_HINTS_0225=1` default ON, rollback `=0`) while keeping `preseed_enabled=1` active in default idle prepare mode.
@@ -273,8 +285,20 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-23 ~ 2026-12-26, 패치 0212~0223)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-28, 패치 0212~0229)
 
+- **패치 `0229` — 표시 앨리어스 · 반사 큐브맵 sRGB · 업스케일러 카메라 래치/사진 우회 · 범용 서브메뉴 마우스 · DualSense Edge 진동 · UI 스텐실 · 저사양 동기화 (`#104`, `#96`, `#30`, `#102`, `#94`, `#107`, `#112`, `#113`):**
+  - **설치 Step 4 실행 파일 준비 진단 (`#104`):** `launcher/SetupRun.cs`에서 Windows 종료 코드 조회 실패와 `exit=0` 이후 `EMAIN.ELF` 검증 실패를 분리해 `executable:` 요약 줄로 구분 보고합니다(출력 파일 필수 검증 유지).
+  - **레이스 후 표시 앨리어스 보정 및 F11 전송 진단 (`#96`):** 동일 표시 주소의 패딩 뷰와 가시 뷰 전환 시 배경 손실을 보정하고(`LD_DISPLAY_ALIAS_0229=1`, `=0` 복귀), F11 덤프(`LD_FLAG_DUMP_HOTKEY=1`, `LD_FLAG_DUMP_LIMIT=2048`) 헤더에 표시 전송 최초 24건과 `truncated` 여부를 기록합니다. 서로 다른 플립 버퍼 간 전송 여부는 실기 확인 대상입니다.
+  - **반사 큐브맵 sRGB 필터링 순서 수정 (`#30`):** 적격 감마 RGBA8 렌더타깃 큐브맵이 필터링 전에 GPU sRGB 디코드를 거치도록 수정했습니다(`LD_CUBE_SRGB_0229=1`, `=0` 복귀). 512 드로우 이후 패스와 차체 암부 전반은 실기 확인 대상입니다.
+  - **외부 업스케일러 카메라 래치 및 사진 세션 우회 (`#102`):** 동시 카메라 제출을 동기화해 깊이 패스에 대응하는 기본 카메라 포즈를 보관하고(`LD_UPSCALE_CAM_LATCH_0229=1`, `=0` 복귀), 타일 포토모드 전용으로 시작 전 설정하는 세션 전체 외부 업스케일러 우회(`LD_UPSCALE_PHOTO_0229=1`, 해제 또는 `0` 후 재시작으로 복귀)를 추가했습니다.
+  - **일반 서브메뉴 범용 마우스 포커스 (`#94`):** My Home 외 가로·세로 리스트 및 그리드의 소형 포커스 박스에 라벨·간격 여유와 차단 방향 홀드를 확대 적용했습니다(`GT6_MOUSE_GENERAL_0229=1`, `=0` 복귀; My Home은 `GT6_MOUSE_MYHOME_0226` 독립 유지; 모의 매트릭스 `891/891` 통과).
+  - **DualSense Edge 진동 감쇠 (`#107`):** Edge(`0x0DF2`) 전용 대형 모터 데드존(기본 `12`, `PAD_PS5_EDGE_LARGE_DEADZONE_0229`)과 약 1.5승 저역 감쇠(`PAD_PS5_EDGE_RUMBLE_0229=1`, `=0` 복귀)를 추가했습니다(일반 DualSense `0x0CE6` 전 구간 불변, 선택적 소형 채널 테스트 `PAD_PS5_EDGE_SMALL_LEVEL` / `PAD_PS5_EDGE_SMALL_SCALE_0229`).
+  - **반투명 UI 스텐실 부분 갱신 (`#112`):** UI 텍스트/오버레이의 패킹된 깊이·스텐실 갱신 영역을 누적해 필요한 영역만 갱신하고 `AAFF` 매핑을 단축했습니다(`LD_UI_STENCIL_0229=1`, `=0` 복귀; 합성 GPU 작업 그룹 `14,004 → 510`, 매핑 CPU 사이클 중앙값 `-78.1%`).
+  - **저사양 모드 동기화 정책 (`#113`):** 30 FPS 제한이 꺼진 상태에서 저사양 PC 모드가 강제로 VSync를 끄지 않도록 수정했습니다(`GT6_LOWEND_SYNC_0229=1`, `=0` 복귀; 30 FPS 제한·AA 끄기·80 ms 오디오 버퍼 유지). 메인 메뉴 배경 구체와 트랙 로딩 오디오 끊김은 추가 확인 중입니다.
+- **패치 `0224`~`0228` — 오프라인 드라이버 이름 · UTF-8 셋업 콘솔 격리 · My Home 마우스 · 24 KB 셰이더 프리시드 · `PS3_QUIET` 수정 (`#111`, `#103`, `#94`):**
+  - `F2 → 설정 → 네트워크`에 오프라인 1P 드라이버 이름(최대 31바이트 UTF-8, 멀티바이트/IME 입력 및 저장 재시도 포함, `#111`)을 추가하고, 런처 자체 임시 콘솔의 CP `65001 → 437` 전환 및 진단 필드(`conAlloc`/`conCPBefore`/`conCPAfter`/`conCPState`, `#103`)를 반영했습니다.
+  - My Home 첫 열 라벨 히트박스와 수평 이동(`GT6_MOUSE_HORIZ_0225`, `GT6_MOUSE_MYHOME_0226`), 24 KB 레이스 픽셀 셰이더 4종 O(1) 프리시드(`LD_SHADER_HINTS_0225`), 리다이렉트 `stderr` `PS3_QUIET=1` 수정 및 F11 `scanout_ea` 진단을 반영했습니다.
 - **패치 `0223` — 깃발 로고 내부 색상 수정, 비인접 SRV 캐시, RT 덤프 텔레메트리 및 인라인 AVX2 컬링 (`#108`, `#96`):**
   - **깃발 로고 내부 바래짐 수정 (`#108`):** `rsx_fp_decompiler.c`의 `_rsx_divsq`가 `FP_OUT_SAT` 없는 `OP_DIVSQ`에서 `ddx/ddy == 0`(`n != 0`)일 때 `0.0` 대신 부호 있는 `±1e18`(±65504 클램프)을 반환하도록 수정해, 안티앨리어싱 경계와 `n == 0` 동작을 유지하면서 로고 내부 선명한 색상을 복원했습니다 (`test_flag_logo_108.c` WARP 디버그 통과, `test_fp_decompiler.c` `103/103`).
   - **렌더 타깃 덤프 텔레메트리 (`#96`):** 결과 화면 합성 패스의 디스플레이 버퍼/서피스 앨리어싱 추적을 위해 `rsx_live_draw.c` F11 `flag_frame_*.txt` 덤프에 드로우별 `rt_ea=%08X tgt=%u`를 추가했습니다.

@@ -24,6 +24,7 @@
  *   GT6_MOUSE_PAD_ARBITRATION=1  yield to real pad buttons before arming mouse navigation
  *   GT6_MOUSE_REPORT_0198=0     restore legacy synthesized pad packets
  *   GT6_MOUSE_MYHOME_0226=0  use the original icon-only bounds for My Home
+ *   GT6_MOUSE_GENERAL_0229=0 restore icon-sized navigation bounds elsewhere
  *   GT6_MOUSE_POINTER_DBG=1  log transitions and taps (2 also traces the first 128 focus rectangles)
  */
 #ifndef _CRT_SECURE_NO_WARNINGS
@@ -147,12 +148,20 @@ Rect read_rect(const uint8_t* p) {
 }
 // Used only for mouse navigation, including tap release and settling.
 // The guest rectangle and the controller's snap-back point stay unchanged.
-Rect navigation_rect(const uint8_t* p, float w, float h, bool* extended = nullptr) {
+bool general_mouse229() {
+    static const bool general = env_int("GT6_MOUSE_GENERAL_0229", 1) != 0;
+    return general;
+}
+Rect navigation_rect(const uint8_t* p, float w, float h, float mx, float my, bool* extended = nullptr) {
     static const bool labels = env_int("GT6_MOUSE_MYHOME_0226", 1) != 0;
     Rect r = read_rect(p);
-    const float original = r.x1;
-    r.x1 = gt6_mouse_focus::myhome_right226(r.x0,r.y0,r.x1,r.y1,w,h,labels);
-    if (extended) *extended = r.x1 != original;
+    const bool home = gt6_mouse_focus::myhome_icon226(r.x0,r.y0,r.x1,r.y1,w,h);
+    if (extended) *extended = home && labels;
+    if (home) r.x1 = gt6_mouse_focus::myhome_right226(r.x0,r.y0,r.x1,r.y1,w,h,labels);
+    else if (general_mouse229()) {
+        const auto b = gt6_mouse_focus::general_focus_bounds0229(r.x0,r.y0,r.x1,r.y1,w,h,mx,my,true);
+        r = {b.x0,b.y0,b.x1,b.y1};
+    }
     return r;
 }
 bool rect_valid(const Rect& r, float ui_w = 3840.f, float ui_h = 2160.f) {
@@ -408,7 +417,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
             s_p.move_dx = step_dx;
             s_p.move_dy = step_dy;
             if (s_p.blocked && !s_p.tap) {
-                const Rect cur = navigation_rect(p, ui_w, ui_h);
+                const Rect cur = navigation_rect(p, ui_w, ui_h, step_dx, step_dy);
                 if (rect_valid(cur, ui_w, ui_h) && want_dir(cur, ux, uy, 0.f) == 0) {
                     s_p.blocked = 0;
                 } else {
@@ -437,7 +446,10 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
     }
 
     bool myhome_label = false;
-    const Rect r = navigation_rect(p, ui_w, ui_h, &myhome_label);
+    const bool clicking = l_down || s_p.click_until != 0;
+    const Rect r = navigation_rect(p, ui_w, ui_h, clicking ? 0.f : s_p.move_dx,
+                                   clicking ? 0.f : s_p.move_dy, &myhome_label);
+    const Rect hit_rect = myhome_label ? r : read_rect(p);
     if (r_down) {
         s_p.click_until = 0;
         if (!s_p.tap) {
@@ -476,7 +488,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
             s_p.settle_y = uy;
             return;
         }
-        const Rect r2 = navigation_rect(p, ui_w, ui_h);
+        const Rect r2 = navigation_rect(p, ui_w, ui_h, clicking ? 0.f : s_p.move_dx, clicking ? 0.f : s_p.move_dy);
         // A transient empty widget has no direction or distance. An invalid
         // box must not turn a completed tap into an opposite pad injection.
         static const bool valid_settle = env_int("GT6_MOUSE_SETTLE_0198", 1) != 0;
@@ -537,7 +549,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         else if (d == 0 || s_p.blocked == 0xFu || (s_p.blocked & dir_bit(d))) {
             s_p.click_until = 0;
             const bool in_gutter = myhome_label && ux > 546.f * ui_w / 1920.f;
-            if (!in_gutter && want_dir(r, ux, uy, 48.f) == 0) {
+            if (!in_gutter && want_dir(hit_rect, ux, uy, 48.f) == 0) {
                 s_p.tap = kCross;
                 s_p.tap_release = now + 60;
                 s_p.tap_settle = now + 140;
@@ -555,6 +567,8 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
     if (s_p.blocked & dir_bit(go)) {
         if (gt6_mouse_focus::hold_blocked_horizontal(horizontal225, go, s_p.move_dx,
                                                     s_p.move_dy, s_p.click_until != 0)) return;
+        if (gt6_mouse_focus::hold_blocked_vertical229(general_mouse229() && !myhome_label, go,
+                                                      s_p.move_dx, s_p.move_dy, clicking)) return;
         go = want_dir_axis(r, ux, uy, 24.f, abs(d) == 1 ? 2 : 1);
         if (!go || (s_p.blocked & dir_bit(go))) return;
     }

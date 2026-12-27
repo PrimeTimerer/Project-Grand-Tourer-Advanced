@@ -32,6 +32,7 @@ namespace GT6Launcher
                 TestSetupLogRotationOnRetry(root);
                 TestFirmwareEvidence217(root);
                 TestPackageEvidence104();
+                TestExecutableResult104(root);
                 TestDecryptDiagnostics();
                 TestMergeErrorFormattingAndRecovery(root);
                 TestMergeRunEnvironment();
@@ -99,6 +100,31 @@ namespace GT6Launcher
             Check(SetupAgent.PackageEvidence("", partial, out failure) == SetupAgent.Failed && failure.Contains("Partially installed"), "partial package failure");
             Check(SetupAgent.PackageEvidence("", aborted, out failure) == SetupAgent.Failed && failure.Contains("Aborted installation"), "aborted package failure");
             Check(SetupAgent.PackageEvidence("", ok1 + "\n" + invalid, out failure) == SetupAgent.Failed, "explicit package failure wins");
+        }
+
+        static void TestExecutableResult104(string root)
+        {
+            string path = Path.Combine(root, "result104.dat");
+            byte[] sample = { 4, 22, 9 };
+            string digest = Hashes.Sha256(sample);
+            Check(Child.CheckedExitCode(true, 0) == 0 && Child.CheckedExitCode(true, 0xC0000409u) == -1073740791,
+                "preserve observed success and signed failure");
+            Check(SetupAgent.ExecutableFailure(Child.CheckedExitCode(false, 0), path, digest) == "agent-exit=unavailable output=unchecked",
+                "unknown child status never counts as success");
+            Check(SetupAgent.ExecutableFailure(SetupAgent.Ok, path, digest) == "agent-exit=0 output=missing",
+                "zero exit with missing executable output is diagnosed separately");
+            File.WriteAllBytes(path, sample);
+            Check(SetupAgent.ExecutableFailure(SetupAgent.Ok, path, digest) == null,
+                "zero exit with matching executable output succeeds");
+            Check(SetupAgent.ExecutableFailure(SetupAgent.Ok, path, "different") == "agent-exit=0 output=hash-mismatch",
+                "zero exit with mismatched executable output is diagnosed separately");
+            using (File.Open(path, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                Check(SetupAgent.ExecutableFailure(7, path, digest) == "agent-exit=7 output=unchecked",
+                    "a locked output does not mask a nonzero process exit");
+                Check(SetupAgent.ExecutableFailure(0, path, digest).StartsWith("agent-exit=0 output=read-failed ", StringComparison.Ordinal),
+                    "a locked output is distinguished from a missing file");
+            }
         }
 
         static void TestDecryptDiagnostics()
@@ -562,9 +588,46 @@ namespace GT6Launcher
             Check(envSpu.ContainsKey("LD_GPU_AA") && envSpu["LD_GPU_AA"] == "0", "AA=spu must emit LD_GPU_AA=0");
             la.SetSetting("AA", "");
             la.SetSetting("LowEnd", "1");
-            Dictionary<string, string> envLow = Settings.Overrides(la, null);
-            Check(envLow.ContainsKey("GT6_AA") && envLow["GT6_AA"] == "off", "LowEnd=1 must emit GT6_AA=off");
-            Check(envLow.ContainsKey("LD_GPU_AA") && envLow["LD_GPU_AA"] == "0", "LowEnd=1 must emit LD_GPU_AA=0");
+            string savedSync = Environment.GetEnvironmentVariable("LD_SYNC_INTERVAL");
+            string savedLowEndSync = Environment.GetEnvironmentVariable("GT6_LOWEND_SYNC_0229");
+            try
+            {
+                Environment.SetEnvironmentVariable("LD_SYNC_INTERVAL", null);
+                Environment.SetEnvironmentVariable("GT6_LOWEND_SYNC_0229", null);
+                Dictionary<string, string> envLow = Settings.Overrides(la, null);
+                Check(envLow.ContainsKey("GT6_AA") && envLow["GT6_AA"] == "off", "LowEnd=1 must emit GT6_AA=off");
+                Check(envLow.ContainsKey("LD_GPU_AA") && envLow["LD_GPU_AA"] == "0", "LowEnd=1 must emit LD_GPU_AA=0");
+                Check(envLow.ContainsKey("PS3_AUDIO_BUF_MS") && envLow["PS3_AUDIO_BUF_MS"] == "80", "LowEnd=1 must keep the 80 ms audio buffer");
+                Check(!envLow.ContainsKey("LD_SYNC_INTERVAL"), "LowEnd must leave the normal presentation pacing unchanged by default");
+
+                foreach (string requested in new[] { "0", "1", "2", "3", "4", "auto" })
+                {
+                    Environment.SetEnvironmentVariable("LD_SYNC_INTERVAL", requested);
+                    Dictionary<string, string> envSync = Settings.Overrides(la, null);
+                    Check(envSync.ContainsKey("LD_SYNC_INTERVAL") && envSync["LD_SYNC_INTERVAL"] == requested,
+                        "LowEnd must preserve supported explicit LD_SYNC_INTERVAL=" + requested);
+                }
+                Environment.SetEnvironmentVariable("LD_SYNC_INTERVAL", "2x");
+                Dictionary<string, string> envInvalidSync = Settings.Overrides(la, null);
+                Check(envInvalidSync.ContainsKey("LD_SYNC_INTERVAL") && envInvalidSync["LD_SYNC_INTERVAL"] == "1",
+                    "invalid LowEnd sync interval must use default interval 1");
+
+                Environment.SetEnvironmentVariable("LD_SYNC_INTERVAL", "3");
+                Environment.SetEnvironmentVariable("GT6_LOWEND_SYNC_0229", "0");
+                Dictionary<string, string> envLegacySync = Settings.Overrides(la, null);
+                Check(envLegacySync.ContainsKey("LD_SYNC_INTERVAL") && envLegacySync["LD_SYNC_INTERVAL"] == "0",
+                    "GT6_LOWEND_SYNC_0229=0 must restore the former LowEnd sync interval");
+
+                la.SetSetting("Cap30", "1");
+                Dictionary<string, string> envLowCap = Settings.Overrides(la, null);
+                Check(!envLowCap.ContainsKey("LD_SYNC_INTERVAL"), "Cap30 must not receive the LowEnd sync override");
+                la.SetSetting("Cap30", "0");
+            }
+            finally
+            {
+                Environment.SetEnvironmentVariable("LD_SYNC_INTERVAL", savedSync);
+                Environment.SetEnvironmentVariable("GT6_LOWEND_SYNC_0229", savedLowEndSync);
+            }
 
             // 2. An install folder containing '%' must not drop %~dp0-expanded bat variables, while %ERRORLEVEL% is still skipped.
             string pctDir = Path.Combine(root, "GT6%20Port");

@@ -15,6 +15,7 @@
 
 using gt6_mouse_focus::ClientToUiResult;
 using gt6_mouse_focus::choose_step_dir;
+using gt6_mouse_focus::general_focus_bounds0229;
 using gt6_mouse_focus::gt6_mouse_map_client_to_ui;
 using gt6_mouse_focus::myhome_right226;
 
@@ -185,6 +186,62 @@ int main() {
                 std::fprintf(stderr,"FAIL %s gap %.1f %.1f got %d wanted %d\n",m.label,t.x,t.y,dir,t.expected);
             }
         }
+
+        // General compact-focus simulation. Each landing lies in the larger
+        // semantic cell, while the outside point must still request one step.
+        struct GeneralCase { const char* label; float dx,dy,inside_x,inside_y,out_x,out_y; int expected; };
+        const GeneralCase general_cases[] = {
+            {"horizontal-list", 20,0,170,150,220,150,1},
+            {"horizontal-return", -20,0,90,150,40,150,-1},
+            {"vertical-list", 0,20,130,194,130,240,2},
+            {"vertical-return", 0,-20,130,110,130,60,-2},
+            {"grid-diagonal", 10,12,170,194,232,252,2},
+            {"icon-label-mixed", 0,20,275,185,275,240,2},
+            {"horizontal-gutter", 20,4,160,216,220,216,1},
+        };
+        for (const GeneralCase& c : general_cases) {
+            const float x0 = 100.f, y0 = 120.f, x1 = 160.f, y1 = 180.f;
+            const float move_x = c.dx / kUiW * center.pic_w;
+            const float move_y = c.dy / kUiH * center.pic_h;
+            const auto bounds = general_focus_bounds0229(
+                x0,y0,x1,y1,kUiW,kUiH,move_x,move_y,true);
+            const ClientToUiResult inside_cell = gt6_mouse_map_client_to_ui(
+                center.pic_x + c.inside_x / kUiW * center.pic_w,
+                center.pic_y + c.inside_y / kUiH * center.pic_h,
+                m.width,m.height,kUiW,kUiH,m.aspect_milli);
+            const ClientToUiResult outside_cell = gt6_mouse_map_client_to_ui(
+                center.pic_x + c.out_x / kUiW * center.pic_w,
+                center.pic_y + c.out_y / kUiH * center.pic_h,
+                m.width,m.height,kUiW,kUiH,m.aspect_milli);
+            const int held = choose_step_dir(bounds.x0,bounds.y0,bounds.x1,bounds.y1,
+                inside_cell.ux,inside_cell.uy,0.f,move_x,move_y,true);
+            const int next = choose_step_dir(bounds.x0,bounds.y0,bounds.x1,bounds.y1,
+                outside_cell.ux,outside_cell.uy,0.f,move_x,move_y,true);
+            const int rollback = choose_step_dir(x0,y0,x1,y1,
+                inside_cell.ux,inside_cell.uy,0.f,move_x,move_y,true);
+            const auto disabled = general_focus_bounds0229(
+                x0,y0,x1,y1,kUiW,kUiH,move_x,move_y,false);
+            const auto wide = general_focus_bounds0229(
+                100.f,100.f,340.f,160.f,kUiW,kUiH,move_x,move_y,true);
+            const int expected = c.expected == 2 && c.dx > 0.f && c.dy > 0.f
+                ? (std::fabs(move_y) > std::fabs(move_x) ? 2 : 1) : c.expected;
+            ++total_checks;
+            if (!inside_cell.inside_picture || !outside_cell.inside_picture || held != 0 ||
+                next != expected || rollback == 0 || disabled.x0 != x0 || disabled.y0 != y0 ||
+                disabled.x1 != x1 || disabled.y1 != y1 || wide.x0 != 100.f || wide.y0 != 100.f ||
+                wide.x1 != 340.f || wide.y1 != 160.f) {
+                ++total_fails;
+                std::fprintf(stderr,"FAIL %s %s: held=%d next=%d rollback=%d\n",
+                             m.label,c.label,held,next,rollback);
+            }
+        }
+        using gt6_mouse_focus::hold_blocked_vertical229;
+        ++total_checks;
+        if (!hold_blocked_vertical229(true,2,5,40,false) ||
+            !hold_blocked_vertical229(true,-2,0,-40,false) ||
+            hold_blocked_vertical229(false,-2,0,-40,false) ||
+            hold_blocked_vertical229(true,2,0,40,true) ||
+            hold_blocked_vertical229(true,2,5,-40,false)) ++total_fails;
         using gt6_mouse_focus::hold_blocked_horizontal;
         ++total_checks;
         if (!hold_blocked_horizontal(true,1,80.f,0.f,false) ||

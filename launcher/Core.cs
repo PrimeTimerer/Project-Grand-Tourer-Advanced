@@ -338,7 +338,21 @@ namespace GT6Launcher
                 env["LD_GPU_AA"] = "0";
                 env["PS3_AUDIO_BUF_MS"] = "80";                      // the default is 60 ms (patch 0136; the bat sets no smaller value): a longer audio buffer rarely runs dry on a busy CPU (public issue #13)
                 if (!launcher.On("Cap30"))
-                    env["LD_SYNC_INTERVAL"] = "0";                   // avoid double-buffered 30fps VSync quantization on 20-25ms iGPU/low-end laptops while Cap30 still applies its 30fps limit
+                {
+                    if (Environment.GetEnvironmentVariable("GT6_LOWEND_SYNC_0229") == "0")
+                        env["LD_SYNC_INTERVAL"] = "0";               // restore the former LowEnd sync policy on request
+                    else
+                    {
+                        string sync = Environment.GetEnvironmentVariable("LD_SYNC_INTERVAL");
+                        if (!string.IsNullOrEmpty(sync))
+                        {
+                            int interval;
+                            env["LD_SYNC_INTERVAL"] = sync == "auto" ? "auto" :
+                                (int.TryParse(sync, out interval) && interval >= 0 && interval <= 4
+                                    ? interval.ToString() : "1");       // accept only supported explicit intervals; invalid input uses default pacing
+                        }
+                    }
+                }
             }
             if (launcher.On("Cap30"))
             {

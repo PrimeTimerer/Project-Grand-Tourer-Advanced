@@ -192,13 +192,20 @@ namespace GT6Launcher
 
         public bool Exited { get { return Wait(0); } }
 
+        internal const int ExitUnavailable = -3;
+        internal static int CheckedExitCode(bool observed, uint code)
+        {
+            // A failed query must never turn the zero-initialized output into a successful exit.
+            return observed ? unchecked((int)code) : ExitUnavailable;
+        }
+
         public int ExitCode
         {
             get
             {
                 uint code;
-                GetExitCodeProcess(process, out code);
-                return (int)code;
+                bool observed = GetExitCodeProcess(process, out code);
+                return CheckedExitCode(observed, code);
             }
         }
 
@@ -288,6 +295,26 @@ namespace GT6Launcher
         public const int Ok = 0, NoDialog = 2, Timeout = 3, Failed = 4, WrongResult = 5, BadCall = 6;
         // ([GT6 0142] the key step: RPCS3 ended by itself - for any reason, for a missing DLL, on a CPU it cannot run on)
         public const int Exited = 7, ExitedNoDll = 8, ExitedCpu = 9, NoBoot = 10;   // (10: RPCS3 refused to boot the loader)
+
+        internal static string ExecutableFailure(int agentExitCode, string path, string expected)
+        {
+            // Keep a nonzero status authoritative even if the child left a locked or stale file.
+            string output = "unchecked";
+            if (agentExitCode == Ok)
+            {
+                try
+                {
+                    if (Hashes.Sha256(path) == expected) return null;
+                    output = "hash-mismatch";
+                }
+                catch (FileNotFoundException) { output = "missing"; }
+                catch (DirectoryNotFoundException) { output = "missing"; }
+                catch (UnauthorizedAccessException) { output = "access-denied"; }
+                catch (IOException ex) { output = "read-failed " + ex.HResult.ToString("X8", CultureInfo.InvariantCulture); }
+            }
+            string status = agentExitCode == Child.ExitUnavailable ? "unavailable" : agentExitCode.ToString(CultureInfo.InvariantCulture);
+            return "agent-exit=" + status + " output=" + output;
+        }
 
         [DllImport("user32.dll", CharSet = CharSet.Unicode)]
         static extern IntPtr FindWindowW(string className, string title);
@@ -2508,15 +2535,17 @@ namespace GT6Launcher
                 PointTool(Path.Combine(launcher.GameDir, "dev_hdd0"));
             }
             string elf = Path.Combine(small, "work", "EMAIN.elf");
-            if (code != SetupAgent.Ok || !File.Exists(elf) || Hashes.Sha256(elf) != SetupFacts.ElfSha256)
+            string executableFailure = SetupAgent.ExecutableFailure(code, elf, SetupFacts.ElfSha256);
+            if (executableFailure != null)
             {
+                Note("executable: " + executableFailure);
                 // ([GT6 0142] what is known of the reason, in words; the rest is in setup.log - see SetupAgent.Key)
                 string why = code == SetupAgent.ExitedNoDll ? L.T(" 설치 도구(RPCS3)가 필요한 DLL이 없어 시작하지 못했습니다. 대개 Microsoft Visual C++ 2015-2022 재배포 패키지(x64)가 없을 때입니다 - 설치한 뒤 다시 해 주세요.")
                            : code == SetupAgent.ExitedCpu ? L.T(" 설치 도구(RPCS3)가 이 PC의 CPU에서 실행되지 않았습니다 (필요한 명령이 없습니다).")
                            : code == SetupAgent.NoBoot ? L.T(" 설치 도구(RPCS3)가 게임 로더의 부팅을 거부했습니다. RPCS3가 댄 이유를 setup.log에 적었습니다.")
                            : code == SetupAgent.Exited ? L.T(" 설치 도구(RPCS3)가 게임 로더를 실행하다가 스스로 종료했습니다. 종료 코드와 그 로그의 끝을 setup.log에 적었습니다.")
                            : code == SetupAgent.Timeout ? L.T(" 설치 도구(RPCS3)가 게임 로더를 제시간에 실행하지 못했습니다. 그때 떠 있던 창과 그 로그의 끝을 setup.log에 적었습니다.") : "";
-                throw new SetupFailed(L.T("게임 실행 파일을 준비하지 못했습니다 (코드 ") + code + L.T("). logs\\launcher\\setup.log를 봐 주세요.") + why);
+                throw new SetupFailed(L.T("게임 실행 파일을 준비하지 못했습니다 (") + executableFailure + L.T("). logs\\launcher\\setup.log를 봐 주세요.") + why);
             }
             Directory.CreateDirectory(launcher.GameDir);
             File.Copy(elf, launcher.Elf, true);
