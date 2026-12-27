@@ -9,12 +9,21 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <initializer_list>
 
 #include "../../src/gt6_mouse_focus_0198.h"
 
 using gt6_mouse_focus::ClientToUiResult;
 using gt6_mouse_focus::choose_step_dir;
 using gt6_mouse_focus::gt6_mouse_map_client_to_ui;
+using gt6_mouse_focus::myhome_right226;
+
+// These checks also run in syntax-only builds, without a window or game.
+static_assert(myhome_right226(158,246,218,306,1920,1080,true) == 630.f, "Garage label");
+static_assert(myhome_right226(158,354,218,414,1920,1080,true) == 630.f, "Gallery label");
+static_assert(myhome_right226(158,462,218,522,1920,1080,true) == 630.f, "Status label");
+static_assert(myhome_right226(158,894,218,954,1920,1080,true) == 218.f, "Unrelated row");
+static_assert(myhome_right226(158,246,218,306,1920,1080,false) == 218.f, "Rollback");
 
 struct ClientMode {
     const char* label;
@@ -75,6 +84,29 @@ int main() {
                          center.pic_x, center.pic_y, center.pic_w, center.pic_h);
             ++total_fails;
             continue;
+        }
+
+        // Issue 94. In the 2560x1440 report the red strip is x=322..850.
+        // Guest traces show the first three icon origins at (158,246/354/462)
+        // on the 1920x1080 canvas. The remaining rows share the 108px pitch.
+        for (int row = 0; row < 6; ++row) {
+            const float y = 246.f + 108.f * row;
+            const float right = myhome_right226(158,y,218,y+60,1920,1080,true);
+            for (float report_x : {324.f, 480.f, 720.f, 850.f, 916.f}) {
+                const auto q = gt6_mouse_map_client_to_ui(
+                    center.pic_x + report_x / 2560.f * center.pic_w,
+                    center.pic_y + (y+30.f) / 1080.f * center.pic_h,
+                    m.width,m.height,1920,1080,m.aspect_milli);
+                ++total_checks;
+                if (!q.inside_picture || choose_step_dir(158,y,right,y+60,q.ux,q.uy,24,10,0,true)
+                    != (report_x < 900.f ? 0 : 1)) ++total_fails;
+            }
+            ++total_checks;
+            if (choose_step_dir(158,y,right,y+60,465,y+138,24,0,12,true)!=2 ||
+                choose_step_dir(158,y,right,y+60,465,y-78,24,0,-12,true)!=-2 ||
+                myhome_right226(158,y,218,y+60,1920,1080,false)!=218.f ||
+                myhome_right226(170,y,230,y+60,1920,1080,true)!=230.f ||
+                myhome_right226(158,y,218,y+90,1920,1080,true)!=218.f) ++total_fails;
         }
 
         // Convert UI gap point (x = 418, just past kColX1 + kBand = 404) back to client pixels.

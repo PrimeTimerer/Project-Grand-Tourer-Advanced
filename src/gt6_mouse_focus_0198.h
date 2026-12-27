@@ -93,6 +93,27 @@ inline bool physical_controls_focus(bool enabled, bool mouse_owns_focus, uint32_
     return (enabled || mouse_owns_focus) && (physical & 0xFFFFu) != 0;
 }
 
+// My Home exposes a 60x60 icon, not the text button. Match only the six
+// icon slots. Coordinates here are in the 1920x1080 menu's design space.
+constexpr bool myhome_icon226(float x0, float y0, float x1, float y1, float w, float h) {
+    if (!(w >= 640.f && w <= 3840.f && h >= 360.f && h <= 2160.f)) return false;
+    const float sx = 1920.f / w, sy = 1080.f / h;
+    if (!(x0*sx >= 156.f && x0*sx <= 160.f && x1*sx >= 216.f && x1*sx <= 220.f &&
+          (y1-y0)*sy >= 58.f && (y1-y0)*sy <= 62.f)) return false;
+    for (int row = 0; row < 6; ++row) {
+        const float top = 246.f + 108.f * row;
+        if (y0*sy >= top-2.f && y0*sy <= top+2.f) return true;
+    }
+    return false;
+}
+
+constexpr float myhome_right226(float x0, float y0, float x1, float y1,
+                             float w, float h, bool enabled) {
+    // Label ends at 546. Hold focus in the gutter until the pointer
+    // approaches the Online column (678), accounting for the 24px band.
+    return enabled && myhome_icon226(x0,y0,x1,y1,w,h) ? 654.f * w / 1920.f - 24.f : x1;
+}
+
 // Choose the D-pad direction from focused widget rect (x0,y0)-(x1,y1) toward
 // pointer (ux,uy). When outside on both axes, prefer vertical if the user's
 // pointer motion is predominantly vertical so moving up/down along a column

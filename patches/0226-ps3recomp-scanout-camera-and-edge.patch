@@ -1,0 +1,344 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -347,6 +347,18 @@
+     return sdl_edge_fixed ? pad_ps5_small_level() : 0u;
+ }
+ 
++/* Edge firmware / SDL combinations can turn even a low continuous large
++ * request into full vibration. Keep the normal curve unless explicitly
++ * calibrated. A floor of 256 mutes only this motor on the Edge. */
++static unsigned pad_ps5_edge_large_min226(void)
++{
++    const char* e = getenv("PAD_PS5_EDGE_LARGE_MIN_0226");
++    if (!e || !*e) return 8u;
++    char* end = NULL;
++    const long v = strtol(e, &end, 10);
++    return end != e && !*end && v >= 8 && v <= 256 ? (unsigned)v : 8u;
++}
++
+ /* The two host motor levels (0-65535) for a PS3 actuator request. */
+ static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
+ {
+@@ -364,7 +376,8 @@
+                                   u16* lo, u16* hi)
+ {
+     if (ps5 && pad_ps5_rumble_on()) {
+-        const u32 scaled = large < 8u ? 0u : (u32)(large - 7u) * 264u;
++        const unsigned floor = ps5_edge ? pad_ps5_edge_large_min226() : 8u;
++        const u32 scaled = large < floor ? 0u : (u32)(large - 7u) * 264u;
+         *lo = (u16)(scaled > 0xFFFFu ? 0xFFFFu : scaled);
+         if (!small_on)
+             *hi = 0u;
+@@ -4016,6 +4029,16 @@
+     pad_rumble_levels_for(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+                           param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE],
+                           ps5, ps5_edge, sdl_edge_fixed, &lo, &hi);
++    if (ps5_edge) {
++        static unsigned logs226;
++        const char* diag = getenv("PAD_PS5_EDGE_DIAG_0226");
++        if (diag && *diag == '1' && logs226 < 16u) {
++            ++logs226;
++            fprintf(stderr,"[pad-edge] port=%u small=%u large=%u lo=%u hi=%u\n",
++                    (unsigned)port_no, (unsigned)param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
++                    (unsigned)param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], (unsigned)lo, (unsigned)hi);
++        }
++    }
+     s_rumble[port_no].lo = lo;
+     s_rumble[port_no].hi = hi;
+ 
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+--- a/libs/input/tests/test_pad_ldd_gt6.c
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -968,6 +968,22 @@
+     CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
+     CHECK(s_rumble_last_lo == 3432u && s_rumble_last_hi == 0u);
+ 
++    /* Issue 107. The Edge can still receive low-frequency requests while
++     * the small actuator is already off. Do not silence ordinary PS5 pads. */
++    (void)_putenv("PAD_PS5_EDGE_LARGE_MIN_0226=32");
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == 0u && s_rumble_last_hi == 0u);
++    u16 lo226, hi226;
++    pad_rumble_levels_for(1u,20u,1,0,0,&lo226,&hi226);
++    CHECK(lo226==3432u && hi226==0x3000u);
++    pad_rumble_levels_for(0u,32u,1,1,0,&lo226,&hi226);
++    CHECK(lo226==6600u && hi226==0u);
++    (void)_putenv("PAD_PS5_EDGE_LARGE_MIN_0226=256");
++    pad_rumble_levels_for(1u,255u,1,1,0,&lo226,&hi226);
++    CHECK(lo226==0u && hi226==0u);
++    (void)_putenv("PAD_PS5_EDGE_LARGE_MIN_0226=32x");
++    CHECK(pad_ps5_edge_large_min226()==8u);
++    (void)_putenv("PAD_PS5_EDGE_LARGE_MIN_0226=");
+     /* Under SDL >= 3.4.0, Edge uses PAD_PS5_SMALL_LEVEL (0x3000) */
+     s_mock_sdl_major = 3; s_mock_sdl_minor = 4; s_mock_sdl_patch = 0;
+     s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -23585,7 +23585,8 @@
+ typedef struct {
+     char dir[MAX_PATH];
+     u32 n, buckets, armed, shots, auto_done, low_streak, seen_menu, limit;
+-    int srgb, hotkey;
++    int srgb, hotkey, f11_down;
++    u32 scanout_id, scanout_ea, scanout_valid;
+     ld_flag_row rows[];
+ } ld_flag_capture;
+ static ld_flag_capture* g_flag_capture;
+@@ -23650,7 +23651,10 @@
+ }
+ static void ld_flag_write(FILE* f, const ld_flag_capture* c, u32 frame)
+ {
+-    fprintf(f,"frame=%u draws=%u vp_ea=VP-bank-bytes unmapped=FFFFFFFF\n",frame,c->n);
++    fprintf(f,"frame=%u draws=%u vp_ea=VP-bank-bytes unmapped=FFFFFFFF "
++            "present=%u display=%u scanout_ea=%08X\n",frame,c->n,c->scanout_valid,
++            c->scanout_valid ? c->scanout_id : UINT32_MAX,
++            c->scanout_valid ? c->scanout_ea : UINT32_MAX);
+     for (u32 i = 0; i < c->n; ++i) {
+         const ld_flag_row* d = c->rows+i;
+         fprintf(f,"idx=%u prim=%u count=%u vp_ea=%08X fp_ea=%08X fp=%u:%08X rt_ea=%08X tgt=%u rt_fmt=%X rt_srgb=%X output=%u "
+@@ -23670,19 +23674,41 @@
+         }
+     }
+ }
++/* Hotkey-only launches have no LD_FLAG_DUMP. Use a fresh child of logs,
++ * never replace an earlier session, and leave explicit directories alone. */
++static int ld_flag_dir226(char* dst, const char* dir, int hotkey)
++{
++    if (dir && *dir) {
++        if (strlen(dir) >= MAX_PATH - 32) return 0;
++        memcpy(dst, dir, strlen(dir)+1);
++        return 1;
++    }
++    if (!hotkey) return 0;
++    if (!CreateDirectoryA("logs", NULL) && GetLastError()!=ERROR_ALREADY_EXISTS) return 0;
++    const DWORD attr = GetFileAttributesA("logs");
++    if (attr==INVALID_FILE_ATTRIBUTES || !(attr&FILE_ATTRIBUTE_DIRECTORY) ||
++        (attr&FILE_ATTRIBUTE_REPARSE_POINT)) return 0;
++    snprintf(dst, MAX_PATH, "logs\\flags_%lu_%llu", (unsigned long)GetCurrentProcessId(),
++             (unsigned long long)GetTickCount64());
++    return CreateDirectoryA(dst, NULL)!=0;
++}
+ static void ld_flag_end(u32 frame)
+ {
+     static int checked;
+     if (!checked && (frame == 299u || (frame == 1u && getenv("LD_FLAG_DUMP_HOTKEY")))) {
+         checked = 1;
+         const char* dir = getenv("LD_FLAG_DUMP");
+-        if (!dir || !*dir || strlen(dir) >= MAX_PATH - 32) return;
+         const char* hk = getenv("LD_FLAG_DUMP_HOTKEY");
+         const int hotkey = (hk && *hk == '1') ? 1 : 0;
++        if (!hotkey && (!dir || !*dir)) return;
+         const u32 limit = hotkey ? ld_flag_dump_limit() : 80u;
+         ld_flag_capture* c = calloc(1, sizeof(*c) + (size_t)limit * sizeof(c->rows[0]));
+         if (!c) return;
+-        memcpy(c->dir,dir,strlen(dir)+1);
++        if (!ld_flag_dir226(c->dir,dir,hotkey)) {
++            if (hotkey || (dir && *dir)) fprintf(stderr,"[flag] dump directory unavailable\n");
++            free(c);
++            return;
++        }
+         const char* env = getenv("LD_FRAMEBUFFER_SRGB");
+         c->srgb = !(env && *env == '0');
+         c->hotkey = hotkey;
+@@ -23722,7 +23748,12 @@
+                 c->low_streak = 0u;
+             }
+         }
+-        if (!c->armed && c->shots < 8u && (GetAsyncKeyState(VK_F11) & 1)) {
++        const SHORT f11 = GetAsyncKeyState(VK_F11);
++        const int down = (f11 & 0x8000) != 0;
++        const int pressed = !c->f11_down && (down || (f11 & 1));
++        c->f11_down = down;
++        c->scanout_valid = 0;
++        if (!c->armed && c->shots < 8u && pressed) {
+             c->armed = 1u;
+             fprintf(stderr,"[flag] F11 armed after frame %u\n",frame);
+         }
+@@ -23744,6 +23775,7 @@
+             if (c->buckets == 7) { free(c); g_flag_capture = NULL; return; }
+         }
+     }
++    c->scanout_valid = 0;
+     c->n = 0;
+ }
+ static int ld_movie_composite_ui_enabled(void)
+@@ -23986,7 +24018,7 @@
+ 
+     /* A guest flip still marks a new texture-generation boundary even though
+      * the guest surface is not sent to the swap chain. */
+-    if (g_flag_capture || g_ld_frames == 299) ld_flag_end(g_ld_frames);
++    if (g_flag_capture || g_ld_frames == 1 || g_ld_frames == 299) ld_flag_end(g_ld_frames);
+     __atomic_add_fetch(&g_ld_frames, 1u, __ATOMIC_RELAXED);
+     if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(present_count);
+     ld_movie_reset_rings();
+@@ -30685,6 +30717,11 @@
+         return;
+     }
+     g_ld_last_present_target = target;
++    if (g_flag_capture && (!g_flag_capture->hotkey || g_flag_capture->armed)) {
++        g_flag_capture->scanout_id = buffer_id;
++        g_flag_capture->scanout_ea = ld_flag_ea(g.surfaces[target].location,g.surfaces[target].offset);
++        g_flag_capture->scanout_valid = 1u;
++    }
+     rsx_live_draw_picture_log("present display buffer %u", buffer_id);
+     ld_surface_take_guest_writes(target);       /* written after the last draw into it (no overlay this frame) */
+     if (dump_now) {
+@@ -31146,7 +31183,7 @@
+                   g_ld_ap.skipped_draws - g_ld_sr.skipped_at, z0 ? z0[0] : 0, z0 ? z0[1] : 0, z0 ? z0[2] : 0, z0 ? z0[3] : 0);
+       }
+       g_ld_sr.n = 0; g_ld_sr.skipped_at = g_ld_ap.skipped_draws; }
+-    if (g_flag_capture || g_ld_frames == 299) ld_flag_end(g_ld_frames);
++    if (g_flag_capture || g_ld_frames == 1 || g_ld_frames == 299) ld_flag_end(g_ld_frames);
+     __atomic_add_fetch(&g_ld_frames, 1u, __ATOMIC_RELAXED);
+     if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(present_count);
+     ld_pso_disk_frame();   /* [GT6 0269, Phase 6A-2] disk-cache tick + library save check, once a frame */
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -55,7 +55,8 @@
+     float jsign218;
+     u32 diag_dw1, diag_dw0;
+     int mv_mode220, have_xf220, have_prev220, logged_mv220;
+-    int cam_prio221;
++    int cam_prio221, cam_exact226;
++    u64 cam_adjacent226, history_resets226;
+     u32 cam_seq220;
+     float xf220[7];
+     double prev_m220[4][4];
+@@ -242,6 +243,8 @@
+     {
+         const char* prio=getenv("LD_UPSCALE_CAM_PRIO_0221");
+         ld_up76.cam_prio221=!(prio && *prio=='0');
++        const char* exact=getenv("LD_UPSCALE_CAM_EXACT_0226");
++        ld_up76.cam_exact226=exact && !strcmp(exact,"1");
+     }
+ }
+ static int ld_up_init214(void)
+@@ -357,7 +360,13 @@
+     if (ld_cam_read_slot220(&ld_cam220.latest, &lseq, out_vp)) {
+         const u32 fwd = lseq - cam_seq;
+         const u32 bwd = cam_seq - lseq;
+-        if (fwd <= 2u || bwd <= 2u) return 1;
++        if (lseq == cam_seq) return 1;
++        /* A neighboring pose is not the pose that wrote this depth buffer.
++         * Never feed a previous/future camera into a moving frame as a hit. */
++        if (fwd <= 2u || bwd <= 2u) {
++            ++ld_up76.cam_adjacent226;
++            return !ld_up76.cam_exact226;
++        }
+     }
+     return 0;
+ }
+@@ -878,6 +887,13 @@
+     if (ld_up76.mv && ld_up76.mv_mode220!=1) {
+         ld_mv_params220_t mv_params;
+         ld_mv_reproj_build220((p.flags&1u)!=0u,&mv_params,curr_m220,&have_curr220);
++        /* Match the plugin's history lifetime to the validity of the motion
++         * vectors, including the first recovered frame after a missed camera. */
++        if (ld_up76.cam_exact226 && ld_up76.mv_mode220==2 && !ld_up76.zero_mv215 &&
++            !ld_up76.stable217 && mv_params.reset) {
++            p.flags |= 1u;
++            ++ld_up76.history_resets226;
++        }
+         if (ld_up76.mv_mode220==2 && !mv_params.reset && !ld_up76.logged_mv220) {
+             ld_up76.logged_mv220=1;
+             fprintf(stderr,"[upscale-hook] mv220 active mode=reproj\n");
+@@ -920,11 +936,13 @@
+         ld_up_transition76(bb,D3D12_RESOURCE_STATE_COPY_DEST,rt);
+     }
+     if (ld_up76.diag218 && (ld_up76.index%120u)==0u) {
+-        fprintf(stderr,"[upscale-hook] diag218 frame=%u index=%llu dw1=%u dw0=%u j=(%.4f,%.4f) sign=%.0f cam_hits=%llu cam_misses=%llu cam_upgrades=%llu\n",
++        fprintf(stderr,"[upscale-hook] diag218 frame=%u index=%llu dw1=%u dw0=%u j=(%.4f,%.4f) sign=%.0f cam_hits=%llu cam_misses=%llu cam_upgrades=%llu cam_adjacent=%llu history_resets=%llu cam_seq=%u\n",
+             g_ld_frames,(unsigned long long)ld_up76.index,ld_up76.diag_dw1,ld_up76.diag_dw0,
+             ld_up76.jx,ld_up76.jy,(double)ld_up76.jsign218,
+             (unsigned long long)ld_up76.cam_hits220,(unsigned long long)ld_up76.cam_misses220,
+-            (unsigned long long)ld_up76.cam_upgrades221);
++            (unsigned long long)ld_up76.cam_upgrades221,
++            (unsigned long long)ld_up76.cam_adjacent226,
++            (unsigned long long)ld_up76.history_resets226,ld_up76.cam_seq220);
+     }
+     ld_up76.evaluated=1;
+     ld_up76.last_time=now;
+diff --git a/tests/test_rsx_0219_resize_overlay_sync.c b/tests/test_rsx_0219_resize_overlay_sync.c
+--- a/tests/test_rsx_0219_resize_overlay_sync.c
++++ b/tests/test_rsx_0219_resize_overlay_sync.c
+@@ -467,6 +467,11 @@
+     CHECK151(_putenv_s("LD_FLAG_DUMP_LIMIT", "0") == 0);
+     CHECK151(ld_flag_dump_limit() == 512u);
+ 
++    char automatic[MAX_PATH] = {0};
++    CHECK151(!ld_flag_dir226(automatic,NULL,0));
++    CHECK151(ld_flag_dir226(automatic,NULL,1));
++    CHECK151(strncmp(automatic,"logs\\flags_",11)==0);
++    CHECK151(RemoveDirectoryA(automatic));
+     char tmpdir[MAX_PATH];
+     snprintf(tmpdir, sizeof tmpdir, "flag_0219_%lu", (unsigned long)GetCurrentProcessId());
+     CHECK151(CreateDirectoryA(tmpdir, NULL) || GetLastError() == ERROR_ALREADY_EXISTS);
+@@ -480,12 +485,20 @@
+     for (u32 i = 0; i < 600u; ++i)
+         ld_flag_record(5u, 3u, 8u, 0u, slots, 0u);
+     CHECK151(g_flag_capture->n == 600u);
++    g_flag_capture->scanout_valid = 1u;
++    g_flag_capture->scanout_id = 2u;
++    g_flag_capture->scanout_ea = 0xc0cc0000u;
+     ld_flag_end(2u);
+     char fpath[MAX_PATH + 32];
+     snprintf(fpath, sizeof fpath, "%s\\flag_frame_2.txt", tmpdir);
+     FILE* f = fopen(fpath, "rb");
+     CHECK151(f != NULL);
+-    if (f) fclose(f);
++    if (f) {
++        char first[256] = {0};
++        CHECK151(fgets(first,sizeof first,f)!=NULL);
++        CHECK151(strstr(first,"present=1 display=2 scanout_ea=C0CC0000")!=NULL);
++        fclose(f);
++    }
+     DeleteFileA(fpath);
+     RemoveDirectoryA(tmpdir);
+     free(g_flag_capture);
+diff --git a/tests/test_upscale_0213.c b/tests/test_upscale_0213.c
+--- a/tests/test_upscale_0213.c
++++ b/tests/test_upscale_0213.c
+@@ -93,6 +93,7 @@
+     ID3D12Resource* src=p->color_in,*dst=p->output_out,*depth=p->depth_in;
+     if (controlled215 || test220) {
+         if (controlled215) sample215(eval_count,p->jitter_x,p->jitter_y);
++        if (reproj_missing220 && ld_up76.cam_exact226) CHECK151((p->flags&1u)!=0u);
+         CHECK151(p->motion_in && p->mv_scale_x==(no_mv215 ? 0.f : 1.f) && p->mv_scale_x==p->mv_scale_y);
+         if (no_mv215 || test220) readback213(p->motion_in,mv_read215,input_w214,input_h214,
+             DXGI_FORMAT_R16G16_FLOAT,D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+@@ -382,6 +383,7 @@
+         ((4*input_w214+255u)&~255u)*input_h214,0,1,0);
+     const rsx_upscale_plugin_v1 api={.abi_version=RSX_UPSCALE_ABI_VERSION,.struct_size=sizeof api,
+         .caps=3,.recommend_render_size=perf214?recommend214:NULL,.init=init213,.configure=config213,.evaluate=evaluate213,.on_present=notify213,.shutdown=shutdown213};
++    if (reproj_missing220 || reproj_prio221) CHECK151(_putenv_s("LD_UPSCALE_CAM_EXACT_0226","1")==0);
+     rsx_live_draw_set_upscale_host(&api,mode213,NULL,(controlled215||reproj_static220)?jitter215:NULL);
+     if (test220) {
+         CHECK151(rsx_live_draw_upscale_wants_camera_0220()==(reproj_block220?0:1));
+@@ -586,7 +588,23 @@
+         else CHECK151(!ld_up76.current && !ld_up76.history && ld_up76.mv);
+         if (reproj_missing220) CHECK151(ld_up76.cam_misses220>=2u);
+         if (reproj_pan220||reproj_prio221) CHECK151(ld_up76.cam_hits220>=2u);
+-        if (reproj_prio221) CHECK151(ld_up76.cam_upgrades221==1u);
++        if (reproj_prio221) {
++            CHECK151(ld_up76.cam_upgrades221==1u);
++            double candidate[16];
++            const u32 seq=ld_cam220.latest.frame_seq;
++            CHECK151(ld_up76.cam_exact226 && ld_cam_fetch220(seq,candidate));
++            /* Simulate two missing slots flanking a valid latest camera. */
++            memset(ld_cam220.slots,0,sizeof ld_cam220.slots);
++            CHECK151(ld_cam_fetch220(seq,candidate));
++            CHECK151(!ld_cam_fetch220(seq-1u,candidate));
++            CHECK151(!ld_cam_fetch220(seq+2u,candidate));
++            CHECK151(ld_up76.cam_adjacent226==2u);
++            ld_up76.cam_exact226=0;
++            CHECK151(ld_cam_fetch220(seq-1u,candidate));
++            CHECK151(ld_cam_fetch220(seq+2u,candidate));
++            CHECK151(!ld_cam_fetch220(seq+3u,candidate));
++            ld_up76.cam_exact226=1;
++        }
+     }
+     ld_flush(LD_FLUSH_READBACK);ld_rec_sync();
+     if (perf214) {

@@ -23,7 +23,8 @@
  *   GT6_MOUSE_FOCUS_0198=0   restore fixed-duration direction taps after focus arrives
  *   GT6_MOUSE_PAD_ARBITRATION=1  yield to real pad buttons before arming mouse navigation
  *   GT6_MOUSE_REPORT_0198=0     restore legacy synthesized pad packets
- *   GT6_MOUSE_POINTER_DBG=1  log state transitions and D-pad taps to stderr
+ *   GT6_MOUSE_MYHOME_0226=0  use the original icon-only bounds for My Home
+ *   GT6_MOUSE_POINTER_DBG=1  log transitions and taps (2 also traces the first 128 focus rectangles)
  */
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS
@@ -143,6 +144,16 @@ struct Rect { float x0, y0, x1, y1; };
 
 Rect read_rect(const uint8_t* p) {
     return { bef(p + kOffRectX0), bef(p + kOffRectY0), bef(p + kOffRectX1), bef(p + kOffRectY1) };
+}
+// Used only for mouse navigation, including tap release and settling.
+// The guest rectangle and the controller's snap-back point stay unchanged.
+Rect navigation_rect(const uint8_t* p, float w, float h, bool* extended = nullptr) {
+    static const bool labels = env_int("GT6_MOUSE_MYHOME_0226", 1) != 0;
+    Rect r = read_rect(p);
+    const float original = r.x1;
+    r.x1 = gt6_mouse_focus::myhome_right226(r.x0,r.y0,r.x1,r.y1,w,h,labels);
+    if (extended) *extended = r.x1 != original;
+    return r;
 }
 bool rect_valid(const Rect& r, float ui_w = 3840.f, float ui_h = 2160.f) {
     return isfinite(r.x0) && isfinite(r.y0) && isfinite(r.x1) && isfinite(r.y1) &&
@@ -311,6 +322,19 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
 
     static int dbg = -1;
     if (dbg < 0) dbg = env_int("GT6_MOUSE_POINTER_DBG", 0);
+    if (dbg >= 2) {
+        static thread_local Rect previous = {};
+        static thread_local unsigned changes = 0;
+        const Rect current = read_rect(p);
+        if (changes < 128 && rect_valid(current) && !rect_same(previous, current)) {
+            float canvas_w, canvas_h;
+            read_ui_canvas(canvas_w, canvas_h);
+            fprintf(stderr, "[gt6-mouse] focus %llu rc=%08X canvas=%.0fx%.0f rect=%.1f,%.1f-%.1f,%.1f\n",
+                    now, rc, canvas_w, canvas_h, current.x0, current.y0, current.x1, current.y1);
+            previous = current;
+            ++changes;
+        }
+    }
 
     HWND game = (HWND)g_hwnd.load(std::memory_order_relaxed);
     if (!game) {
@@ -384,7 +408,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
             s_p.move_dx = step_dx;
             s_p.move_dy = step_dy;
             if (s_p.blocked && !s_p.tap) {
-                const Rect cur = read_rect(p);
+                const Rect cur = navigation_rect(p, ui_w, ui_h);
                 if (rect_valid(cur, ui_w, ui_h) && want_dir(cur, ux, uy, 0.f) == 0) {
                     s_p.blocked = 0;
                 } else {
@@ -412,7 +436,8 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         p[kOffSpring] = 1;
     }
 
-    const Rect r = read_rect(p);
+    bool myhome_label = false;
+    const Rect r = navigation_rect(p, ui_w, ui_h, &myhome_label);
     if (r_down) {
         s_p.click_until = 0;
         if (!s_p.tap) {
@@ -451,7 +476,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
             s_p.settle_y = uy;
             return;
         }
-        const Rect r2 = read_rect(p);
+        const Rect r2 = navigation_rect(p, ui_w, ui_h);
         // A transient empty widget has no direction or distance. An invalid
         // box must not turn a completed tap into an opposite pad injection.
         static const bool valid_settle = env_int("GT6_MOUSE_SETTLE_0198", 1) != 0;
@@ -511,7 +536,8 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         if (now >= s_p.click_until) s_p.click_until = 0;
         else if (d == 0 || s_p.blocked == 0xFu || (s_p.blocked & dir_bit(d))) {
             s_p.click_until = 0;
-            if (want_dir(r, ux, uy, 48.f) == 0) {
+            const bool in_gutter = myhome_label && ux > 546.f * ui_w / 1920.f;
+            if (!in_gutter && want_dir(r, ux, uy, 48.f) == 0) {
                 s_p.tap = kCross;
                 s_p.tap_release = now + 60;
                 s_p.tap_settle = now + 140;
