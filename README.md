@@ -75,8 +75,12 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-28, Patches 0212–0229)
+## Recent Updates (2026-12-23 – 2026-12-28, Patches 0212–0230)
 
+- **Patch `0230` — Display Surface Ownership (`#96`), Pre-HUD Super-Resolution Evaluation, Automatic Photo Tile Bypass & Default Upscaler Motion Vectors (`#102`):**
+  - **Display Surface Ownership for Same-Address Views (`#96`):** selects the latest compatible display surface covering the same display memory before partial clears or UI blending (`LD_POSTRACE_BG_0230=1` default ON, rollback `=0`; `LD_DISPLAY_ALIAS_0229` remains independent) and extends F11 captures (`LD_FLAG_DUMP_HOTKEY=1`, `LD_FLAG_DUMP_LIMIT=2048`) with preceding composite, ownership, and clear-mask diagnostics. Live confirmation of both post-race screens (track title after flag and Results replay background) remains pending hardware verification.
+  - **Pre-HUD Super-Resolution Evaluation (`#102`):** runs external super-resolution evaluation right after recognized 3D tone-mapping passes and composites changed 2D HUD/UI pixels afterwards without feeding HUD pixels into temporal history, including HUD draws one flip later (`LD_UPSCALE_PRE_HUD_0230=1` default ON, rollback `=0`; DLAA, Frame Generation, and unrecognized pass boundaries stay on the existing display path). Live DLSS HUD text quality across presets remains pending hardware confirmation.
+  - **Automatic Photo Tile Bypass & Default Motion Vectors (`#102`):** signals the renderer from PhotoCapture tile blocks to pause jitter and upscaler evaluation for tagged tiles and reset history when racing resumes (`LD_UPSCALE_PHOTO_AUTO_0230=1` default ON, rollback `=0`). Because automatic bypass keeps the session's existing render targets, native 4K equivalence is not guaranteed when started at a reduced resolution — pre-launch `LD_UPSCALE_PHOTO_0229=1` remains available for dedicated full-session photo bypass. Motion vectors now default ON when an external upscaler is active (an explicit `RSX_MV=0` still disables them; no overhead when external upscaling is inactive).
 - **Patch `0229` — Display Alias, Cube Reflection sRGB, Upscaler Camera Latch & Photo Bypass, General Submenu Mouse, DualSense Edge Curve, UI Stencil & Low-End Sync (`#104`, `#96`, `#30`, `#102`, `#94`, `#107`, `#112`, `#113`):**
   - **Setup Executable Check Diagnostics (`#104`):** separated Windows helper exit-code retrieval failures from post-exit `EMAIN.ELF` verification failures in `launcher/SetupRun.cs` (distinct `executable:` status reporting; keeps mandatory output validation intact).
   - **Post-Race Display Alias & F11 Transfer Diagnostics (`#96`):** preserves the latest background when UI blending switches between padded and visible views of the same display address (`LD_DISPLAY_ALIAS_0229=1`, rollback `=0`) and records display transfers + draw-list truncation (`truncated`) in F11 captures (`LD_FLAG_DUMP_HOTKEY=1`, `LD_FLAG_DUMP_LIMIT=2048`). Cross-buffer transfers between separate flip buffers remain under live verification.
@@ -285,8 +289,12 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-23 ~ 2026-12-28, 패치 0212~0229)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-28, 패치 0212~0230)
 
+- **패치 `0230` — 동일 표시 주소 표면 소유권(`#96`) · HUD 이전 업스케일러 평가 · 포토모드 타일 자동 우회 · 기본 모션 벡터(`#102`):**
+  - **동일 표시 주소 최신 표면 선택 (`#96`):** 부분 클리어 또는 UI 블렌딩 직전에 동일 표시 메모리를 덮는 서로 다른 크기의 표면 중 최신 호환 표면을 선택하도록 수정하고(`LD_POSTRACE_BG_0230=1` 기본 켜짐, `=0` 복귀; `LD_DISPLAY_ALIAS_0229` 독립 유지), F11 덤프(`LD_FLAG_DUMP_HOTKEY=1`, `LD_FLAG_DUMP_LIMIT=2048`)에 직전 합성·표면 소유권·클리어 마스크 진단을 추가했습니다. 깃발 뒤 트랙명과 Results 리플레이 배경의 완전 해결 여부는 실기 확인 대상입니다.
+  - **3D 톤맵 직후 Pre-HUD 업스케일러 평가 (`#102`):** 인식된 3D 톤맵 패스 직후에 외부 업스케일러 평가를 실행하고, 이후 변경된 2D HUD/UI 픽셀을 시간 이력에 섞지 않고 합성합니다(1플립 지연 HUD 포함, `LD_UPSCALE_PRE_HUD_0230=1` 기본 켜짐, `=0` 복귀; DLAA·프레임 생성·미인식 경계는 기존 표시 경로 유지). 모든 모드에서의 실기 DLSS 텍스트 무잔상 여부는 실기 확인 대상입니다.
+  - **포토모드 타일 자동 우회 및 모션 벡터 기본 활성화 (`#102`):** PhotoCapture 타일 블록 신호로 태그된 타일의 지터·업스케일러 평가를 일시 중지하고 주행 복귀 시 이력을 리셋합니다(`LD_UPSCALE_PHOTO_AUTO_0230=1` 기본 켜짐, `=0` 복귀). 자동 우회는 실행 중 기존 렌더 타깃을 유지하므로 저해상도로 시작한 세션의 네이티브 4K 일치는 보장하지 않으며, 전용 사진 세션은 시작 전 `LD_UPSCALE_PHOTO_0229=1` 강제 우회를 계속 사용할 수 있습니다. 외부 업스케일러 활성 시 모션 벡터가 기본 켜지며 명시적 `RSX_MV=0`이 우선합니다(외부 업스케일러 미사용 시 비활성).
 - **패치 `0229` — 표시 앨리어스 · 반사 큐브맵 sRGB · 업스케일러 카메라 래치/사진 우회 · 범용 서브메뉴 마우스 · DualSense Edge 진동 · UI 스텐실 · 저사양 동기화 (`#104`, `#96`, `#30`, `#102`, `#94`, `#107`, `#112`, `#113`):**
   - **설치 Step 4 실행 파일 준비 진단 (`#104`):** `launcher/SetupRun.cs`에서 Windows 종료 코드 조회 실패와 `exit=0` 이후 `EMAIN.ELF` 검증 실패를 분리해 `executable:` 요약 줄로 구분 보고합니다(출력 파일 필수 검증 유지).
   - **레이스 후 표시 앨리어스 보정 및 F11 전송 진단 (`#96`):** 동일 표시 주소의 패딩 뷰와 가시 뷰 전환 시 배경 손실을 보정하고(`LD_DISPLAY_ALIAS_0229=1`, `=0` 복귀), F11 덤프(`LD_FLAG_DUMP_HOTKEY=1`, `LD_FLAG_DUMP_LIMIT=2048`) 헤더에 표시 전송 최초 24건과 `truncated` 여부를 기록합니다. 서로 다른 플립 버퍼 간 전송 여부는 실기 확인 대상입니다.

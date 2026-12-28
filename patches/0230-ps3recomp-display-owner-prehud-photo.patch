@@ -1,0 +1,1329 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -318,7 +318,8 @@
+ #define SRV_BLACK_OPAQUE (SRV_VERTEX_PULL + 1)
+ #define SRV_BLACK_CUBE   (SRV_VERTEX_PULL + 2)
+ #define SRV_GAMMA_BASE (SRV_VERTEX_PULL + 3)
+-#define SRV_CPU_HEAP_SLOTS (SRV_GAMMA_BASE + MAX_TEXTURES)
++#define SRV_HUD_BASE230 (SRV_GAMMA_BASE + MAX_TEXTURES)
++#define SRV_CPU_HEAP_SLOTS (SRV_HUD_BASE230 + 16u)
+ #define SRV_TABLE_SIZE   16
+ _Static_assert(SRV_TABLE_SIZE == RSX_SRV_MEMO_WIDTH, "SRV memo width");
+ #define LD_DRAW_SURFACE_CAP (RSX_DSP_NUM_TEXTURES + RSX_DSP_NUM_VERTEX_TEXTURES)
+@@ -402,6 +403,7 @@
+     u32 guard_bytes;
+     u8 *guard_head, *guard_tail;   /* its bytes on a first / last page it shares with a neighbour, as they were then */
+     u32 guard_head_n, guard_tail_n;
++    u64 replaced230;          /* last non-draw change, including guest imports and clears */
+     u64 write_gen;            /* monotonic g_ld_write_gen at last real colour write (non-create) */
+     /* Alias selection, mirrors and cache keys consume these stamps even
+      * when all optional performance diagnostics are compiled out. */
+@@ -1997,6 +1999,7 @@
+     surface->swin_wgen++;
+     if (kind != LD_SURFACE_WRITE_CREATE)
+         surface->write_gen = ++g_ld_write_gen;
++    if (kind != LD_SURFACE_WRITE_DRAW) surface->replaced230 = surface->write_gen;
+     surface->last_write_generation = generation;
+     if (kind == LD_SURFACE_WRITE_CLEAR || kind == LD_SURFACE_WRITE_COPY || kind == LD_SURFACE_WRITE_RESOLVE)
+         ld_flag_transfer229(target, kind, UINT32_MAX);
+@@ -11556,14 +11559,17 @@
+  * rect and sample the source surface with a linear clamp sampler.
+  * One root signature, one PSO per destination format (cached). */
+ static ID3D12RootSignature* g_sblit_rs;
++static ID3D12RootSignature* g_hud_rs230;
+ typedef struct { DXGI_FORMAT fmt; ID3D12PipelineState* pso; } ld_blit_pipeline;
++static ld_blit_pipeline g_hud_pso230[4];
+ static ld_blit_pipeline g_sblit_pso[4], g_aa_blit_pso[4], g_tone_blit_pso[4];
+ 
+ /* aa: 0 the plain scaled blit, 1 the GPU AA filter, 2 the plain blit with the present's brightness [GT6 0101]
+  * (out = in^t.x - root constants 4 .. 7; the root signature carries eight, the others read the first four) */
+ static ID3D12PipelineState* ld_scaled_blit_pso_mode(DXGI_FORMAT fmt, int aa)
+ {
+-    ld_blit_pipeline* cache = aa == 2 ? g_tone_blit_pso : aa ? g_aa_blit_pso : g_sblit_pso;
++    ID3D12RootSignature** root = aa == 3 ? &g_hud_rs230 : &g_sblit_rs;
++    ld_blit_pipeline* cache = aa == 3 ? g_hud_pso230 : aa == 2 ? g_tone_blit_pso : aa ? g_aa_blit_pso : g_sblit_pso;
+     for (int i = 0; i < 4; i++)
+         if (cache[i].pso && cache[i].fmt == fmt) return cache[i].pso;
+     static const char plain_src[] =
+@@ -11587,11 +11593,24 @@
+         "    o.uv = r.xy + (r.zw - r.xy) * q; return o; }\n"
+         "float4 ps(V i) : SV_Target { float4 c = t0.SampleLevel(s0, i.uv, 0);\n"
+         "    c.rgb = pow(saturate(c.rgb), t.x); return c; }\n";
+-    const char* src = aa == 2 ? tone_src : aa ? rsx_gpu_aa_hlsl : plain_src;
+-    if (!g_sblit_rs) {
++    /* Keep the original guest blend and stencil results, including partial
++     * coverage. Changed texels come from exactly one current spatial sample.
++     * Identical texels come from the isolated temporal scene, never UI history.
++     * r = visible source size, output size. Clip padded RTs at the visible edge. */
++    static const char hud_src[] =
++        "cbuffer C:register(b0){uint4 r;};"
++        "Texture2D<float4> post:register(t0),baseScene:register(t1),scene:register(t2);"
++        "float4 vs(uint i:SV_VertexID):SV_Position{"
++        "return float4(i==1?3:-1,i==2?3:-1,0,1);}"
++        "float4 ps(float4 p:SV_Position):SV_Target{"
++        "uint2 o=uint2(p.xy); uint2 q=min(((2*o+1)*r.xy)/(2*r.zw),r.xy-1);"
++        "float4 c=post.Load(int3(q,0));float4 b=baseScene.Load(int3(q,0));"
++        "return any(c.rgb!=b.rgb)?c:scene.Load(int3(o,0));}";
++    const char* src = aa == 3 ? hud_src : aa == 2 ? tone_src : aa ? rsx_gpu_aa_hlsl : plain_src;
++    if (!*root) {
+         D3D12_DESCRIPTOR_RANGE range = {0};
+         range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+-        range.NumDescriptors = 1;
++        range.NumDescriptors = aa == 3 ? 3u : 1u;
+         D3D12_ROOT_PARAMETER p[2] = {0};
+         p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+         p[0].Constants.Num32BitValues = 8;   /* (the rect; [GT6 0101] the tone blit's exponent after it) */
+@@ -11614,9 +11633,9 @@
+             return NULL;
+         }
+         HRESULT hr = g.dev->lpVtbl->CreateRootSignature(g.dev, 0, sig->lpVtbl->GetBufferPointer(sig),
+-                         sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)&g_sblit_rs);
++                         sig->lpVtbl->GetBufferSize(sig), &IID_ID3D12RootSignature, (void**)root);
+         sig->lpVtbl->Release(sig);
+-        if (FAILED(hr)) { g_sblit_rs = NULL; return NULL; }
++        if (FAILED(hr)) { *root = NULL; return NULL; }
+     }
+     ID3DBlob* vs = NULL; ID3DBlob* ps = NULL; ID3DBlob* err = NULL;
+     if (FAILED(D3DCompile(src, strlen(src), "scaled_blit", NULL, NULL, "vs", "vs_5_0", 0, 0, &vs, &err)) ||
+@@ -11628,7 +11647,7 @@
+         return NULL;
+     }
+     D3D12_GRAPHICS_PIPELINE_STATE_DESC pd = {0};
+-    pd.pRootSignature = g_sblit_rs;
++    pd.pRootSignature = *root;
+     pd.VS.pShaderBytecode = vs->lpVtbl->GetBufferPointer(vs); pd.VS.BytecodeLength = vs->lpVtbl->GetBufferSize(vs);
+     pd.PS.pShaderBytecode = ps->lpVtbl->GetBufferPointer(ps); pd.PS.BytecodeLength = ps->lpVtbl->GetBufferSize(ps);
+     pd.BlendState.RenderTarget[0].RenderTargetWriteMask = D3D12_COLOR_WRITE_ENABLE_ALL;
+@@ -12549,6 +12568,52 @@
+     return 0;
+ }
+ 
++/* A display EA has one image even if a padding change created two
++ * allocations. Select its newest compatible owner BEFORE deriving viewport,
++ * depth scale or a partial clear. A late blend-only seed cannot repair an
++ * alias which has already been stamped by a masked clear or an opaque glyph. */
++static int ld_postrace230(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("LD_POSTRACE_BG_0230");
++        on = !e || strcmp(e,"0") != 0;
++    }
++    return on;
++}
++
++static u32 ld_display_owner230(u32 candidate, u32 need_w, u32 need_h)
++{
++    if (candidate >= g.n_surfaces || !ld_postrace230()) return candidate;
++    const surface_t* old = &g.surfaces[candidate];
++    if (!old->tex || old->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !old->pitch ||
++        ld_surface_bpp(old) != 4u) return candidate;
++    for (u32 b = 0; b < 8u; ++b) {
++        const display_buffer_t* d = &g.display_buffers[b];
++        if (!d->valid || !d->width || !d->height || d->location != old->location ||
++            d->offset != old->offset || d->pitch != old->pitch ||
++            need_w > d->width || need_h > d->height ||
++            old->gw < d->width || old->gh < d->height) continue;
++        const int indexed = ld_surface_key_index_on() && !g.surface_key_index_failed;
++        const u32 first = indexed ? rsx_surface_key_first(&g.surface_keys, d->location, d->offset) : 0u;
++        u32 owner = candidate;
++        u64 newest = old->guard_dead ? 0 : old->write_gen;
++        for (u32 k = first; k < g.n_surfaces;
++             k = indexed ? rsx_surface_key_next(&g.surface_keys, k) : k + 1u) {
++            const surface_t* s = &g.surfaces[k];
++            if (!s->tex || s->guard_dead || s->write_gen <= newest ||
++                s->location != d->location || s->offset != d->offset || s->pitch != d->pitch ||
++                s->fmt != old->fmt || ld_surface_bpp(s) != 4u ||
++                s->gw < d->width || s->gh < d->height ||
++                ld_hx(s,d->width) > s->w || ld_hy(s,d->height) > s->h) continue;
++            owner = k;
++            newest = s->write_gen;
++        }
++        return owner;
++    }
++    return candidate;
++}
++
+ static u32 ld_color_surface_get(const rsx_dsp_surface* sf, u32 index)
+ {
+     const DXGI_FORMAT fmt = sf->color_format == RSX_SURFACE_FMT_F_W16Z16Y16X16
+@@ -12567,7 +12632,7 @@
+                 if (s->pitch != pitch || s->guest_bpp != bpp) ++g_ld_surface_table_gen;
+                 g.surfaces[i].pitch = pitch;
+                 g.surfaces[i].guest_bpp = bpp;
+-                return i;
++                return is_db ? ld_display_owner230(i,want_w,want_h) : i;
+             }
+         }
+         /* Pass 2: containing surface match (same pitch & bpp). */
+@@ -12577,7 +12642,7 @@
+             if (pitch && s->pitch == pitch && ld_surface_bpp(s) == bpp &&
+                 s->gw >= want_w && s->gh >= want_h &&
+                 (sf->clip_x > 0u || sf->clip_y > 0u || ld_upscaled(s) || is_db))
+-                return i;
++                return is_db ? ld_display_owner230(i,want_w,want_h) : i;
+         }
+         if (sf->clip_x > 0u || sf->clip_y > 0u) {
+             for (u32 i = 0; i < g.n_surfaces; i++) {
+@@ -17346,7 +17411,7 @@
+             if (!s->tex || s->location != loc || s->offset != off || s->fmt != fmt) continue;
+             if (s->gw == want_w && s->gh == want_h && ld_surface_bpp(s) == bpp &&
+                 (!pitch || !s->pitch || s->pitch == pitch))
+-                return ld_upscaled(s);
++                return ld_upscaled(&g.surfaces[is_db ? ld_display_owner230(i,want_w,want_h) : i]);
+         }
+         /* Pass 2: containing surface match (same nonzero pitch & bpp). */
+         for (u32 i = 0; i < g.n_surfaces; i++) {
+@@ -17355,7 +17420,7 @@
+             if (pitch && s->pitch == pitch && ld_surface_bpp(s) == bpp &&
+                 s->gw >= want_w && s->gh >= want_h &&
+                 (usf.clip_x > 0u || usf.clip_y > 0u || ld_upscaled(s) || is_db))
+-                return ld_upscaled(s);
++                return ld_upscaled(&g.surfaces[is_db ? ld_display_owner230(i,want_w,want_h) : i]);
+         }
+     } else if (ld_zdepth_inherit_upscale(&usf, want_w, want_h, NULL, NULL, NULL, NULL)) {
+         return 1;
+@@ -23753,6 +23818,8 @@
+ typedef struct {
+     u32 prim, count, vp, fp, loc, off, fmt, srgb, output, mask, views;
+     u32 blend, eq, src, dst, bf, bf2, depth, write, func, alpha, compare, ref, color, mrt, rt_ea, tgt;
++    u32 slot230, gw230, gh230, w230, h230, pitch230, dead230;
++    u64 writer230;
+     ld_flag_image tex[16];
+ } ld_flag_row;
+ #define LD_FLAG_DUMP_LIMIT_DEFAULT 512u
+@@ -23762,7 +23829,10 @@
+     u32 n, buckets, armed, shots, auto_done, low_streak, seen_menu, limit;
+     int srgb, hotkey, f11_down;
+     u32 scanout_id, scanout_ea, scanout_valid;
+-    u32 truncated229, transfers229;
++    u32 truncated229, transfers229, target230;
++    u32 upload230, aa230;
++    struct { u32 valid, frame, slot, fp, draw; u64 gen; } tone230[8][2];
++    struct { u32 valid, mask, rgba; D3D12_RECT rect; } clear230[24];
+     struct { u32 draw, kind, buffer, slot, source; } transfer229[24];
+     ld_flag_row rows[];
+ } ld_flag_capture;
+@@ -23780,6 +23850,7 @@
+         if (!d->valid || d->location != s->location || d->offset != s->offset) continue;
+         const u32 k = c->transfers229++;
+         if (k >= 24u) return;
++        c->clear230[k].valid = 0;
+         c->transfer229[k].draw = c->n;
+         c->transfer229[k].kind = kind;
+         c->transfer229[k].buffer = b;
+@@ -23818,6 +23889,12 @@
+     if (c->n == lim) { c->truncated229 = 1; ++c->n; return; }
+     ld_flag_row* d = c->rows + c->n++;
+     d->prim = prim; d->count = count;
++    d->slot230 = c->target230;
++    if (c->target230 < g.n_surfaces) {
++        const surface_t* s = &g.surfaces[c->target230];
++        d->gw230 = s->gw; d->gh230 = s->gh; d->w230 = s->w; d->h230 = s->h;
++        d->pitch230 = s->pitch; d->dead230 = s->guard_dead; d->writer230 = s->write_gen;
++    }
+     d->vp = 16u * g_ld_current_pso.vp_start;
+     d->loc = g_ld_current_pso.fp_location; d->off = g_ld_current_pso.fp_offset;
+     d->fp = ld_flag_ea(d->loc, d->off);
+@@ -23857,14 +23934,27 @@
+     for (u32 j = 0; j < c->transfers229 && j < 24u; ++j)
+         fprintf(f," xfer%u=%u/%u/%u/%u/%08X",j,c->transfer229[j].draw,c->transfer229[j].kind,
+                 c->transfer229[j].buffer,c->transfer229[j].slot,c->transfer229[j].source);
++    for (u32 j = 0; j < c->transfers229 && j < 24u; ++j) if (c->clear230[j].valid) {
++        D3D12_RECT r = c->clear230[j].rect;
++        fprintf(f," clear%u=%X/%08X/%ld/%ld/%ld/%ld",j,c->clear230[j].mask,
++                c->clear230[j].rgba,r.left,r.top,r.right,r.bottom);
++    }
++    fprintf(f," present_upload230=%u present_aa230=%u",c->upload230,c->aa230);
++    for (u32 b = 0; b < 8; ++b) for (u32 k = 0; k < 2; ++k) {
++        const u32 i=(frame-k)&1u;
++        if (c->tone230[b][i].valid && c->tone230[b][i].frame==frame-k)
++            fprintf(f," tone230_%u_%u=%u/%u/%u/%08X/%llu",b,k,frame-k,c->tone230[b][i].draw,
++                    c->tone230[b][i].slot,c->tone230[b][i].fp,(unsigned long long)c->tone230[b][i].gen);
++    }
+     fputc('\n',f);
+     for (u32 i = 0; i < c->n; ++i) {
+         const ld_flag_row* d = c->rows+i;
+         fprintf(f,"idx=%u prim=%u count=%u vp_ea=%08X fp_ea=%08X fp=%u:%08X rt_ea=%08X tgt=%u rt_fmt=%X rt_srgb=%X output=%u "
+             "blend(en=%X eq=%X src=%X dst=%X bf=%08X/%08X mrt=%X) depth=%X/%X/%X "
+-            "alpha_test=%X/%X/%X color_mask=%X\n",i,d->prim,d->count,d->vp,d->fp,d->loc,d->off,
++            "alpha_test=%X/%X/%X color_mask=%X owner230=%u/%ux%u/%ux%u/%u/%llu/%u\n",i,d->prim,d->count,d->vp,d->fp,d->loc,d->off,
+             d->rt_ea,d->tgt,d->fmt,d->srgb,d->output,d->blend,d->eq,d->src,d->dst,d->bf,d->bf2,d->mrt,
+-            d->depth,d->write,d->func,d->alpha,d->compare,d->ref,d->color);
++            d->depth,d->write,d->func,d->alpha,d->compare,d->ref,d->color,d->slot230,
++            d->gw230,d->gh230,d->w230,d->h230,d->pitch230,(unsigned long long)d->writer230,d->dead230);
+         for (u32 u = 0; u < 16; ++u) if (d->mask & (1u<<u)) {
+             const ld_flag_image* a = d->tex+u;
+             const u32 k = a->slot;
+@@ -28492,7 +28582,10 @@
+     /* Descriptor or render-target work may have submitted an intermediate list. */
+     if (delta197.slot) delta197.slot->retire = g.fence_value + 1u;
+     ld_draw_inputs(&packet, ls_ok, vertex_pull, fused);
+-    if (g_flag_capture) ld_flag_record(prim, packet.count, sf.color_format, texture_mask, slots, gamma_views);
++    if (g_flag_capture) {
++        g_flag_capture->target230 = target;
++        ld_flag_record(prim, packet.count, sf.color_format, texture_mask, slots, gamma_views);
++    }
+     g_ls.valid = ld_ls_on();   /* every cached field now holds what the list has */
+     if (record_draw) {
+         const u64 serial = ++g_ld_recent_draw_total;
+@@ -28634,6 +28727,34 @@
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+         bar.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+         LDL_ResourceBarrier(1, &bar);
++    }
++    if (writes_colour && (g_flag_capture || (ld_up76.pre_hud230 && ld_up76.pending)) &&
++        prim == 8u && packet.count == 6u && (texture_mask & 3u) == 3u &&
++        ld_is_display_buffer(g.surfaces[target].location,g.surfaces[target].offset)) {
++        rsx_dsp_texture scene230, glare230;
++        rsx_dsp_get_texture(&g.rsx,0,&scene230);
++        rsx_dsp_get_texture(&g.rsx,1,&glare230);
++        /* Keep the last matching write of N and N-1 even if F11 was
++         * armed between the two frames. No readback and no extra dump. */
++        if (g_flag_capture && scene230.width==sf.clip_w && scene230.height==sf.clip_h &&
++            glare230.width*3u==sf.clip_w && glare230.height*4u==sf.clip_h &&
++            !(rsx_dsp_reg(&g.rsx,M_BLEND_ENABLE)&1u) && rsx_dsp_reg(&g.rsx,0x1FECu)) {
++            ld_flag_capture* c = g_flag_capture;
++            const surface_t* s = &g.surfaces[target];
++            for (u32 b=0;b<8u;++b) {
++                const display_buffer_t* d=&g.display_buffers[b];
++                if (!d->valid || d->location!=s->location || d->offset!=s->offset ||
++                    d->width!=sf.clip_w || d->height!=sf.clip_h) continue;
++                const u32 k=g_ld_frames&1u;
++                c->tone230[b][k].valid=1; c->tone230[b][k].frame=g_ld_frames;
++                c->tone230[b][k].slot=target; c->tone230[b][k].gen=s->write_gen;
++                c->tone230[b][k].draw=c->n && !c->truncated229 ? c->n-1u : UINT32_MAX;
++                c->tone230[b][k].fp=g_ld_current_pso.fp_offset;
++                break;
++            }
++        }
++        const int id = ld_hud_tone230(&sf,target,prim,packet.count,texture_mask,sc,&scene230,&glare230);
++        if (id >= 0) (void)ld_hud_capture230((u32)id,target);
+     }
+     /* A guest-side failure can occur before the next flip even though useful
+      * orphanage draws have already reached internal world targets.  Preserve
+@@ -28953,7 +29074,14 @@
+             else
+                 LDL_ClearRenderTargetView(rtv_handle(LD_SWAP_BUFFERS + slot), col,
+                                           color_partial, color_partial ? &color_rect : NULL);
++            const u32 before230 = g_flag_capture ? g_flag_capture->transfers229 : 24u;
+             ld_surface_note_write(slot, LD_SURFACE_WRITE_CLEAR);
++            if (before230 < 24u && g_flag_capture && g_flag_capture->transfers229 == before230 + 1u) {
++                g_flag_capture->clear230[before230].valid = 1;
++                g_flag_capture->clear230[before230].mask = mask;
++                g_flag_capture->clear230[before230].rgba = c;
++                g_flag_capture->clear230[before230].rect = color_rect;
++            }
+             /* A full clear defines the complete contents: a later draw
+              * must not reload the old guest bytes over it. */
+             if (!color_partial && !masked) color_surface->mirror_stale = 0;
+@@ -30898,7 +31026,9 @@
+         g_flag_capture->scanout_valid = 1u;
+     }
+     rsx_live_draw_picture_log("present display buffer %u", buffer_id);
++    const u64 pre_upload230 = g.surfaces[target].write_gen;
+     ld_surface_take_guest_writes(target);       /* written after the last draw into it (no overlay this frame) */
++    if (g_flag_capture) g_flag_capture->upload230 = pre_upload230 != g.surfaces[target].write_gen;
+     if (dump_now) {
+         const char* dir = getenv("LD_PRE_AA_DUMP");
+         if (dir && *dir) {
+@@ -30911,7 +31041,10 @@
+                     source->pitch, source->gw, source->gh, source->w, source->h);
+         }
+     }
+-    ld_present_aa(target, buffer_id);
++    /* A whole-frame FXAA write would classify even untouched scene edges as UI. */
++    const u64 pre_aa230 = g.surfaces[target].write_gen;
++    if (!ld_hud_ready230(buffer_id,target)) ld_present_aa(target, buffer_id);
++    if (g_flag_capture) g_flag_capture->aa230 = pre_aa230 != g.surfaces[target].write_gen;
+     if (ld_ss_on()) ld_ss_present_note(target, buffer_id);      /* LD_SHOWROOM_STEPS */
+     if (dump_now) {
+         char path[MAX_PATH * 2];
+@@ -31111,8 +31244,11 @@
+               stretch_table = srv_table(slots);
+           if (!stretch_table.ptr) stretch_pso = NULL;
+       } }
+-    const int up_ok=ld_up76.plugin && ld_up_scan76(target,scanout,bb,bb_w,bb_h);
+-    const int native_aa=up_ok && ld_up76.native_blit;
++    const int hud230=ld_hud_present230(buffer_id,target,bb,bbi);
++    const int up_ok=hud230 || (ld_up76.plugin &&
++        !(ld_up76.pre_hud230 && ld_up76.evaluated && ld_up76.last_frame==g_ld_frames) &&
++        ld_up_scan76(target,scanout,bb,bb_w,bb_h));
++    const int native_aa=up_ok && !hud230 && ld_up76.native_blit;
+     if (native_aa && ld_up_blit213(&srcimg,&stretch_pso,&stretch_table,toned)) stretched=1;
+     if (up_ok && !native_aa) {
+         const int overlay = rsx_live_draw_overlay_on && rsx_live_draw_overlay_draw && rsx_live_draw_overlay_on();
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -53,6 +53,8 @@
+     const char* skip_reasons[16];
+     ID3D12DescriptorHeap* native_srv;
+     int size214, closing214;
++    int pre_hud230, photo_auto230, photo230;
++    u32 tile_frame230, photo_edges230, hud_hits230, hud_draws230;
+     u32 rec_mode214, rec_dw214, rec_dh214;
+     int dread218, diag218;
+     float jsign218;
+@@ -69,6 +71,41 @@
+ } ld_up76;
+ static volatile LONG ld_cut76;
+ void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1); }
++
++/* Compact, ordered markers from GTRender::PhotoCapture on the PPU side.
++ * Never publish a guest pointer. Do not treat a clipped HUD, camera cut or
++ * queued frame N+1 as a reason to disable jitter for race frame N. */
++static _Atomic u64 ld_tile_seq230[32];
++static _Atomic int ld_tile_listen230;
++static void ld_hud_reset230(int release);
++void rsx_live_draw_photo_tile230(void)
++{
++    if (!atomic_load_explicit(&ld_tile_listen230,memory_order_relaxed)) return;
++    const u32 seq=cellGcm_fifo_frames_queued220();
++    atomic_store_explicit(&ld_tile_seq230[seq&31u],(1ull<<32)|seq,memory_order_release);
++}
++static int ld_photo230(void)
++{
++    if (!ld_up76.photo_auto230) return 0;
++    const u32 r=cellGcm_fifo_frames_reached220();
++    u64 expected=(1ull<<32)|r;
++    const int hit=atomic_load_explicit(&ld_tile_seq230[r&31u],memory_order_acquire)==expected &&
++        atomic_compare_exchange_strong_explicit(&ld_tile_seq230[r&31u],&expected,0,
++                                                memory_order_acq_rel,memory_order_acquire);
++    if (hit) ld_up76.tile_frame230=g_ld_frames;
++    const int active=hit || (ld_up76.photo230 && ld_up76.tile_frame230==g_ld_frames);
++    if (active!=ld_up76.photo230) {
++        ld_up76.photo230=active;
++        ld_up76.pending=ld_up76.have_xf220=ld_up76.have_prev220=ld_up76.have_pose229=0;
++        ld_up76.jx=ld_up76.jy=0;
++        ld_hud_reset230(0);
++        rsx_live_draw_upscale_camera_cut();
++        if (++ld_up76.photo_edges230<=12u)
++            fprintf(stderr,"[upscale-hook] photo230 %s fifo=%u frame=%u scale=%.4fx%.4f\n",
++                    active?"enter":"leave",r,g_ld_frames,g_up_x,g_up_y);
++    }
++    return active;
++}
+ int rsx_live_draw_upscale_wants_camera_0220(void)
+ {
+     return ld_up76.plugin && ld_up76.use_mv && ld_up76.mv_mode220 == 2 &&
+@@ -154,6 +191,9 @@
+ static void ld_up_close76(void)
+ {
+     if (ld_up76.closing214) return;
++    atomic_store_explicit(&ld_tile_listen230,0,memory_order_release);
++    for (u32 i=0;i<32;++i) atomic_store_explicit(&ld_tile_seq230[i],0,memory_order_relaxed);
++    ld_hud_reset230(1);
+     if (ld_up76.initialized && ld_up76.plugin && ld_up76.plugin->shutdown) {
+         void (*shutdown)(void)=ld_up76.plugin->shutdown;
+         ld_up76.closing214=1;
+@@ -173,7 +213,10 @@
+     int (*mode)(void), int (*fg)(void), void (*jitter)(uint64_t,float*,float*))
+ {
+     if (ld_up76.closing214) return;
+-    if (ld_up76.initialized && g.ready) ld_flush(LD_FLUSH_READBACK);
++    if (ld_up76.initialized && g.ready) {
++        ld_flush(LD_FLUSH_READBACK);
++        ld_rec_sync(); /* the queued Reset must finish before the owner drops resources */
++    }
+     ld_up_close76();
+     const rsx_upscale_plugin_v1* p=(const rsx_upscale_plugin_v1*)plugin_v1;
+     /* Explicit session mode only. A clipped viewport is not unique to
+@@ -198,7 +241,8 @@
+     ld_up76.jitter=sample && !strcmp(sample,"0") ? NULL : jitter;
+     ld_up76.poll=UINT32_MAX;
+     const char* mv=getenv("RSX_MV");
+-    ld_up76.use_mv=mv && *mv=='1';
++    /* The null/disabled bridge returned above. Explicit zero still wins. */
++    ld_up76.use_mv=!mv || !*mv || !strcmp(mv,"1");
+     ld_up76.zero_mv215=ld_up76.use_mv && motion && !strcmp(motion,"0");
+     /* Issue 102: opt-in workaround for Performance SR without frame generation.
+      * Keep the motion texture present and leave all other modes untouched. */
+@@ -211,6 +255,11 @@
+     ld_up76.fix92=!fix || *fix!='0';
+     const char* window=getenv("LD_UPSCALE_FIX102");
+     ld_up76.fix102=ld_up76.fix92 && (!window || *window!='0');
++    const char* hud230=getenv("LD_UPSCALE_PRE_HUD_0230");
++    const char* auto230=getenv("LD_UPSCALE_PHOTO_AUTO_0230");
++    ld_up76.pre_hud230=ld_up76.fix102 && (!hud230 || strcmp(hud230,"0"));
++    ld_up76.photo_auto230=!auto230 || strcmp(auto230,"0");
++    atomic_store_explicit(&ld_tile_listen230,ld_up76.photo_auto230,memory_order_release);
+     const char* size=getenv("LD_UPSCALE_SIZE_0214");
+     ld_up76.size214=ld_up76.fix102 && (!size || *size!='0') &&
+         (p->caps&RSX_UPSCALE_CAP_SR) && p->recommend_render_size;
+@@ -721,7 +770,8 @@
+ }
+ static void ld_up_scene76(const rsx_dsp_surface* sf,u32 target,u32 zslot,float xf[8])
+ {
+-    if (!ld_up76.plugin) return;
++    if (!ld_up76.plugin || ld_photo230() ||
++        (ld_up76.pre_hud230 && ld_up76.evaluated && ld_up76.last_frame==g_ld_frames)) return;
+     /* Only the first eligible scene may latch mode for this frame. */
+     if (!ld_up_main76(sf,target,zslot)) {
+         if (ld_up76.dread218 && ld_up76.pending && ld_up76.scene_frame==g_ld_frames &&
+@@ -832,6 +882,7 @@
+         else ld_up_size214(cfg.mode,width,height,cfg.render_w,cfg.render_h,0);
+         if (ld_up76.output) {
+             ld_flush(LD_FLUSH_READBACK);
++            ld_rec_sync();
+             if (!g.ready) return ld_up_skip76("device unavailable");
+             ld_up_free76();
+         }
+@@ -971,7 +1022,7 @@
+ }
+ static int ld_up_scan76(u32 target,const display_buffer_t* display,ID3D12Resource* bb,u32 w,u32 h)
+ {
+-    if (!ld_up76.plugin) return 0;
++    if (!ld_up76.plugin || ld_photo230()) return 0;
+     if (ld_up76.fix92 && !ld_up_active76())
+         return ld_up76.fix102 && (ld_up76.initialized || ld_up76.failure || ld_up76.skips)
+             ? ld_up_skip76(ld_up76.failure?"bridge failed":"mode inactive") : 0;
+@@ -1034,6 +1085,202 @@
+         return ld_up_skip76("scanout/depth size mismatch");
+     return ld_up_eval76(color->tex,z->snapshot,z->snapshot_state,bb,w,h);
+ }
++/* Freeze both the input and the independently evaluated picture at the
++ * display's tone pass. Slot numbers alone are insufficient across a flip.
++ * Never retain a borrowed RT, DSV or viewport. All work is on the same queue. */
++typedef struct {
++    ID3D12Resource *base, *full;
++    u32 rw, rh, w, h, gw, gh, location, offset, pitch, slot, frame, mode, serial;
++    u64 replaced, generation;
++    int valid;
++} ld_hud_image230;
++static ld_hud_image230 ld_hud230[8];
++
++static void ld_hud_free230(ld_hud_image230* a)
++{
++    if (a->base) a->base->lpVtbl->Release(a->base);
++    if (a->full) a->full->lpVtbl->Release(a->full);
++    memset(a,0,sizeof *a);
++}
++static void ld_hud_reset230(int release)
++{
++    for (u32 i=0;i<8;++i) {
++        ld_hud230[i].valid=0;
++        if (release) ld_hud_free230(&ld_hud230[i]);
++    }
++    if (!release) return;
++    for (u32 k=0;k<4;++k) if (g_hud_pso230[k].pso) {
++        g_hud_pso230[k].pso->lpVtbl->Release(g_hud_pso230[k].pso);
++        g_hud_pso230[k].pso=NULL;
++    }
++    if (g_hud_rs230) {
++        g_hud_rs230->lpVtbl->Release(g_hud_rs230);
++        g_hud_rs230=NULL;
++    }
++}
++static int ld_hud_storage230(ld_hud_image230* a,u32 id,u32 rw,u32 rh,u32 w,u32 h)
++{
++    if (a->base && a->rw==rw && a->rh==rh && a->w==w && a->h==h) return 1;
++    if (a->base || a->full) {
++        ld_flush(LD_FLUSH_RESIZE);
++        ld_rec_sync();
++        if (!g.ready) return 0;
++        ld_hud_free230(a);
++    }
++    const DXGI_FORMAT fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
++    a->base=ld_up_tex76(rw,rh,fmt,D3D12_RESOURCE_FLAG_NONE,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    a->full=ld_up_tex76(w,h,fmt,D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    if (!a->base || !a->full) { ld_hud_free230(a); return 0; }
++    a->rw=rw; a->rh=rh; a->w=w; a->h=h;
++    srv_write(SRV_HUD_BASE230+id*2,a->base);
++    srv_write(SRV_HUD_BASE230+id*2+1,a->full);
++    return 1;
++}
++
++/* Do not key a variable guest FP allocation by address. Require the actual
++ * scene input and downsampled glare pair, a full display, and final sRGB write. */
++static int ld_hud_tone230(const rsx_dsp_surface* sf,u32 target,u32 prim,u32 count,
++                          u32 textures,D3D12_RECT sc,const rsx_dsp_texture* main_tex,
++                          const rsx_dsp_texture* glare)
++{
++    if (!ld_up76.pre_hud230 || !ld_up76.pending || ld_up76.scene_frame!=g_ld_frames ||
++        ld_up76.target>=g.n_surfaces || target>=g.n_surfaces || target==ld_up76.target ||
++        prim!=8u || count!=6u || (textures&3u)!=3u || sf->color_target!=1 ||
++        sf->clip_x || sf->clip_y || !ld_up76.guest_w || !ld_up76.guest_h ||
++        sf->clip_w!=ld_up76.guest_w || sf->clip_h!=ld_up76.guest_h ||
++        (rsx_dsp_reg(&g.rsx,M_BLEND_ENABLE)&1u) ||
++        (rsx_dsp_reg(&g.rsx,M_DEPTH_TEST_ENABLE)&1u) ||
++        (rsx_dsp_reg(&g.rsx,M_DEPTH_WRITE)&1u) ||
++        (rsx_dsp_reg(&g.rsx,M_COLOR_MASK)&0x01010101u)!=0x01010101u ||
++        !rsx_fp_srgb_output_enabled(rsx_dsp_reg(&g.rsx,0x1FECu),
++             rsx_dsp_shader_control(&g.rsx),sf->color_format)) return -1;
++    const surface_t* src=&g.surfaces[ld_up76.target];
++    const surface_t* dst=&g.surfaces[target];
++    if (!src->tex || !dst->tex || dst->guard_dead || dst->fmt!=DXGI_FORMAT_R8G8B8A8_UNORM ||
++        !main_tex->enabled || !glare->enabled || main_tex->cubemap || glare->cubemap ||
++        main_tex->location!=src->location || main_tex->offset!=src->offset ||
++        main_tex->width!=sf->clip_w || main_tex->height!=sf->clip_h ||
++        glare->width*3u!=sf->clip_w || glare->height*4u!=sf->clip_h ||
++        sc.left || sc.top || sc.right<(LONG)ld_up76.render_w || sc.bottom<(LONG)ld_up76.render_h)
++        return -1;
++    for (u32 i=0;i<8;++i) {
++        const display_buffer_t* d=&g.display_buffers[i];
++        if (d->valid && d->width==sf->clip_w && d->height==sf->clip_h &&
++            d->location==dst->location && d->offset==dst->offset && d->pitch && d->pitch==dst->pitch)
++            return (int)i;
++    }
++    return -1;
++}
++static int ld_hud_capture230(u32 id,u32 target)
++{
++    if (id>=8 || target>=g.n_surfaces || !ld_up76.plugin || !ld_up76.pre_hud230 ||
++        !ld_up76.pending || ld_up76.scene_frame!=g_ld_frames || !ld_up76.zslot ||
++        ld_up76.zslot>g.n_zdepths || ld_photo230() || !ld_up_active76() ||
++        ld_up76.enabled<RSX_UPSCALE_QUALITY || !g_bb_w || !g_bb_h ||
++        (ld_up76.fg && (ld_up76.plugin->caps&RSX_UPSCALE_CAP_FG) && ld_up76.fg()>0)) return 0;
++    ld_hud_image230* a=&ld_hud230[id];
++    a->valid=0;
++    const surface_t* s=&g.surfaces[target];
++    const display_buffer_t* d=&g.display_buffers[id];
++    const u32 rw=ld_up76.render_w,rh=ld_up76.render_h;
++    const u32 gw=ld_up76.guest_w,gh=ld_up76.guest_h;
++    zdepth_t* z=&g.zdepths[ld_up76.zslot-1];
++    if (!rw || !rh || !s->tex || !d->valid || d->width!=gw || d->height!=gh ||
++        s->location!=d->location || s->offset!=d->offset || !d->pitch || s->pitch!=d->pitch ||
++        s->fmt!=DXGI_FORMAT_R8G8B8A8_UNORM || s->guard_dead || rw>s->w || rh>s->h ||
++        ld_hx(s,gw)!=rw || ld_hy(s,gh)!=rh || !z->tex || z->offset!=ld_up76.depth_offset ||
++        z->location!=ld_up76.depth_location || !zdepth_snapshot(ld_up76.zslot) || z->had_write ||
++        z->snap_serial==ld_up76.depth_serial || !z->snapshot ||
++        rw>z->snapshot_w || rh>z->snapshot_h || ld_zhx(z,gw)!=rw || ld_zhy(z,gh)!=rh) return 0;
++    ID3D12Resource* depth=z->snapshot;
++    D3D12_RESOURCE_STATES ds=z->snapshot_state;
++    const D3D12_RESOURCE_STATES ps=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    const D3D12_RESOURCE_STATES rt=D3D12_RESOURCE_STATE_RENDER_TARGET;
++    if (rw!=z->snapshot_w || rh!=z->snapshot_h) {
++        rsx_dsp_texture t={0}; t.width=gw; t.height=gh;
++        depth=zdepth_window(ld_up76.zslot-1,&t);
++        if (!depth || depth==z->snapshot) return 0;
++        ds=ps;
++    }
++    if (!ld_scaled_blit_pso_mode(DXGI_FORMAT_R8G8B8A8_UNORM,3) ||
++        !ld_hud_storage230(a,id,rw,rh,g_bb_w,g_bb_h)) return 0;
++    D3D12_TEXTURE_COPY_LOCATION from={0},to={0};
++    from.pResource=s->tex; from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    to.pResource=a->base; to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    const D3D12_BOX box={0,0,0,rw,rh,1};
++    ld_up_transition76(s->tex,rt,D3D12_RESOURCE_STATE_COPY_SOURCE);
++    ld_up_transition76(a->base,ps,D3D12_RESOURCE_STATE_COPY_DEST);
++    LDL_CopyTextureRegion(&to,0,0,0,&from,&box);
++    ld_up_transition76(s->tex,D3D12_RESOURCE_STATE_COPY_SOURCE,rt);
++    ld_up_transition76(a->base,D3D12_RESOURCE_STATE_COPY_DEST,ps);
++    ld_up_transition76(a->full,ps,D3D12_RESOURCE_STATE_PRESENT);
++    const int ok=ld_up_eval_state213(a->base,ps,depth,ds,a->full,a->w,a->h);
++    ld_up_transition76(a->full,ok?rt:D3D12_RESOURCE_STATE_PRESENT,ps);
++    ld_ls_invalidate();
++    if (!ok) return 0;
++    a->valid=1; a->serial=s->resource_serial; a->slot=target; a->location=d->location; a->offset=d->offset; a->pitch=d->pitch;
++    a->gw=gw; a->gh=gh; a->generation=s->write_gen; a->replaced=s->replaced230;
++    a->frame=g_ld_frames; a->mode=(u32)ld_up76.enabled;
++    if (++ld_up76.hud_hits230<=3u)
++        fprintf(stderr,"[upscale-hook] preHUD230 frame=%u display=%u slot=%u scene=%ux%u output=%ux%u\n",
++                a->frame,id,target,rw,rh,a->w,a->h);
++    return 1;
++}
++static int ld_hud_ready230(u32 id,u32 target)
++{
++    if (!ld_up76.pre_hud230 || id>=8 || target>=g.n_surfaces || !ld_hud230[id].valid ||
++        !ld_up76.plugin || ld_photo230() || !ld_up_active76()) return 0;
++    const ld_hud_image230* a=&ld_hud230[id];
++    const surface_t* s=&g.surfaces[target];
++    const display_buffer_t* d=&g.display_buffers[id];
++    return a->valid && a->serial==s->resource_serial && g_ld_frames-a->frame<=1u && a->slot==target && d->valid &&
++        a->mode==(u32)ld_up76.enabled && a->w==g_bb_w && a->h==g_bb_h &&
++        a->gw==d->width && a->gh==d->height && a->location==d->location &&
++        a->offset==d->offset && a->pitch==d->pitch && s->location==a->location &&
++        s->offset==a->offset && s->pitch==a->pitch && s->tex && !s->guard_dead &&
++        s->write_gen>=a->generation && s->replaced230==a->replaced &&
++        ld_hx(s,a->gw)==a->rw && ld_hy(s,a->gh)==a->rh && a->rw<=s->w && a->rh<=s->h;
++}
++static int ld_hud_present230(u32 id,u32 target,ID3D12Resource* bb,u32 bbi)
++{
++    if (!ld_hud_ready230(id,target)) return 0;
++    ld_hud_image230* a=&ld_hud230[id];
++    ID3D12PipelineState* pso=ld_scaled_blit_pso_mode(DXGI_FORMAT_R8G8B8A8_UNORM,3);
++    if (!pso || !ld_ensure_srv_ring(1u)) return 0;
++    u32 slots[SRV_TABLE_SIZE];
++    for (u32 i=0;i<SRV_TABLE_SIZE;++i) slots[i]=SRV_WHITE;
++    slots[0]=SRV_SURFACE_BASE+target;
++    slots[1]=SRV_HUD_BASE230+2*id;
++    slots[2]=slots[1]+1;
++    const D3D12_GPU_DESCRIPTOR_HANDLE table=srv_table(slots);
++    if (!table.ptr) return 0;
++    const D3D12_RESOURCE_STATES ps=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
++    const D3D12_RESOURCE_STATES rt=D3D12_RESOURCE_STATE_RENDER_TARGET;
++    ID3D12Resource* post=g.surfaces[target].tex;
++    ld_ls_invalidate();
++    ld_up_transition76(post,rt,ps);
++    ld_up_transition76(bb,D3D12_RESOURCE_STATE_PRESENT,rt);
++    D3D12_CPU_DESCRIPTOR_HANDLE rtv=rtv_handle(bbi);
++    LDL_OMSetRenderTargets(1,&rtv,FALSE,NULL);
++    ID3D12DescriptorHeap* heaps[]={g.srv_heap,g.smp_heap};
++    LDL_SetDescriptorHeaps(2,heaps);
++    LDL_SetPipelineState(pso);
++    LDL_SetGraphicsRootSignature(g_hud_rs230);
++    const u32 size[4]={a->rw,a->rh,a->w,a->h};
++    LDL_SetGraphicsRoot32BitConstants(0,4,size,0);
++    LDL_SetGraphicsRootDescriptorTable(1,table);
++    D3D12_VIEWPORT vp={0,0,(float)a->w,(float)a->h,0,1};
++    D3D12_RECT sc={0,0,(LONG)a->w,(LONG)a->h};
++    LDL_RSSetViewports(1,&vp);
++    LDL_RSSetScissorRects(1,&sc);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_DrawInstanced(3,1,0,0);
++    ld_up_transition76(post,ps,rt);
++    a->valid=0;
++    ++ld_up76.hud_draws230;
++    return 1;
++}
++
+ static void ld_up_notify76(void)
+ {
+     if (!ld_up76.evaluated || ld_up76.last_frame!=g_ld_frames) return;
+diff --git a/tests/run_upscale_0213.py b/tests/run_upscale_0213.py
+--- a/tests/run_upscale_0213.py
++++ b/tests/run_upscale_0213.py
+@@ -42,11 +42,11 @@
+     run("link", *cc, root / "tests/test_upscale_0213.c", *(s+".obj" for s in deps),
+         *(s+".lib" for s in libs), "/Fe:upscale.exe", "/link", "/WX", "/opt:ref", "/incremental:no")
+     print("STRICT compile+link PASS", flush=True)
+-    cases = [("legacy", "MRT81", dict(EXPECT81="1")),
+-             ("no_bridge", "MRT81", dict(OFF81="2")),
+-             ("off", "MRT81", dict(OFF81="1")),
+-             ("unbound", "MRT81", dict(OFF81="3", LD_UPSCALE_HOOK="0")),
+-             ("old_fix_off", "MRT81", dict(LD_UPSCALE_FIX92="0")),
++    cases = [("legacy", "MRT81", dict(EXPECT81="1", RSX_MV="0")),
++             ("no_bridge", "MRT81", dict(OFF81="2", RSX_MV="0")),
++             ("off", "MRT81", dict(OFF81="1", RSX_MV="0")),
++             ("unbound", "MRT81", dict(OFF81="3", RSX_MV="0", LD_UPSCALE_HOOK="0")),
++             ("old_fix_off", "MRT81", dict(RSX_MV="0", LD_UPSCALE_FIX92="0")),
+              ("rollback", "rollback", dict(LD_UPSCALE_FIX102="0", RSX_MV="1")),
+              ("native", "native", dict(RSX_MV="1")),
+              ("record_gpu_aa", "native", dict(RSX_MV="1", LD_GPU_AA="1", LD_REC_THREAD="1")),
+@@ -61,18 +61,18 @@
+              ("dread218_off", "perf218_off", dict(RSX_MV="1", LD_UPSCALE_JITTER_DREAD_0218="0")),
+              ("jsign218", "perf218_sign", dict(RSX_MV="1", LD_UPSCALE_JITTER_SIGN_0218="-1")),
+              ("diag218", "perf218_diag", dict(RSX_MV="1", LD_UPSCALE_DIAG_0218="1")),
+-             ("perflive", "perflive", {}),
+-             ("perfreject", "perfreject", {}),
+-             ("perfrollback", "perfguard", dict(LD_UPSCALE_SIZE_0214="0")),
+-             ("override", "perfguard", dict(GT6_UPSCALE="3840x2160")),
++             ("perflive", "perflive", dict(RSX_MV="0")),
++             ("perfreject", "perfreject", dict(RSX_MV="0")),
++             ("perfrollback", "perfguard", dict(RSX_MV="0", LD_UPSCALE_SIZE_0214="0")),
++             ("override", "perfguard", dict(RSX_MV="0", GT6_UPSCALE="3840x2160")),
+              ("superres", "sr", dict(RSX_MV="1")),
+              ("padded", "padded", dict(RSX_MV="1")),
+              ("no_mv", "padded", dict(RSX_MV="0")),
+-             ("exact", "exact", {}),
+-             ("small", "small", {}),
+-             ("scale", "scale", {}),
+-             ("stale", "stale", {}),
+-             ("disabled", "disabled", dict(LD_ZDEPTH_WINDOW="0")),
++             ("exact", "exact", dict(RSX_MV="0")),
++             ("small", "small", dict(RSX_MV="0")),
++             ("scale", "scale", dict(RSX_MV="0")),
++             ("stale", "stale", dict(RSX_MV="0")),
++             ("disabled", "disabled", dict(RSX_MV="0", LD_ZDEPTH_WINDOW="0")),
+              ("reproj_static_jitter", "reproj_static", dict(RSX_MV="1")),
+              ("reproj_pan_right", "reproj_pan", dict(RSX_MV="1")),
+              ("reproj_camera_cut", "reproj_cut", dict(RSX_MV="1")),
+@@ -82,6 +82,16 @@
+              ("queue_static229", "queue_static229", dict(RSX_MV="1")),
+              ("queue_pan229", "queue_pan229", dict(RSX_MV="1")),
+              ("latch_off229", "reproj_prio", dict(RSX_MV="1", LD_UPSCALE_CAM_LATCH_0229="0")),
++             ("mv_default", "mv_default", {}),
++             ("mv_explicit_off", "mv_explicit_off", dict(RSX_MV="0")),
++             ("mv_no_bridge", "mv_no_bridge", {}),
++             ("mv_hook_off", "mv_hook_off", dict(LD_UPSCALE_HOOK="0")),
++             ("hud230", "perf_hud230", dict(LD_GPU_AA="1", LD_REC_THREAD="1")),
++             ("hud230_late", "perf_hud230_late", {}),
++             ("hud230_pad", "hud230_pad", {}),
++             ("hud230_off", "perf_hud230_off", dict(LD_UPSCALE_PRE_HUD_0230="0")),
++             ("photo230", "perf_photo230", {}),
++             ("photo230_off", "perf_photo230_off", dict(LD_UPSCALE_PHOTO_AUTO_0230="0")),
+              ("photo229", "photo229", dict(RSX_MV="1", LD_UPSCALE_PHOTO_0229="1"))]
+     for label, mode, flags in cases:
+         raw = run(label, home / "upscale.exe", mode, **flags)
+@@ -108,9 +118,14 @@
+             assert "[upscale-hook] diag218" not in raw, raw
+         if mode in ("reproj_static", "reproj_pan", "reproj_prio"):
+             assert "[upscale-hook] mv220 active mode=reproj" in raw, raw
++        if label in ("mv_default", "mv_explicit_off", "mv_no_bridge", "mv_hook_off"):
++            expected = "1" if label == "mv_default" else "0"
++            assert (f"ISSUE102 mv-control case={label} expected={expected} actual={expected} "
++                    f"camera={expected} DIFFS=0") in raw, raw
+         print(label, next(s for s in raw.splitlines() if s.startswith(("ISSUE102 ", "PLUGIN81 "))), flush=True)
+     # Reuse the strict renderer objects. These binaries have no live host.
+-    extra = (("test_postrace_bg_96", "LD_DISPLAY_ALIAS_0229", "POST96"),
++    extra = (("test_ring_0230", "LD_POSTRACE_BG_0230", "RING230"),
++             ("test_postrace_bg_96", "LD_DISPLAY_ALIAS_0229", "POST96"),
+              ("test_car_reflect_30", "LD_CUBE_SRGB_0229", "CUBE30"),
+              ("test_ui_blend_112", "LD_UI_STENCIL_0229", "UI112"))
+     for name, switch, tag in extra:
+@@ -118,6 +133,8 @@
+             *(s+".lib" for s in libs), "/Fe:"+name+".exe", "/link", "/WX", "/opt:ref", "/incremental:no")
+         for enabled in ("0", "1"):
+             flags = {switch: enabled, "LD_SURFACE_GUARD": "0"}
++            if tag == "RING230":
++                flags["LD_SURFACE_KEY_INDEX"] = enabled
+             raw = run(name + "_" + enabled, home / (name + ".exe"), **flags)
+             if "WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" not in raw or "PIXEL_DIFFS=0" not in raw:
+                 raise RuntimeError(name + " missing WARP checks: " + raw[-600:])
+diff --git a/tests/test_ring_0230.c b/tests/test_ring_0230.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ring_0230.c
+@@ -0,0 +1,222 @@
++/* Multi-frame post-race display alias regression. The runner invokes this
++ * process once enabled and once with LD_POSTRACE_BG_0230=0 for rollback. */
++#define main postrace_bg_96_reference_main
++#include "test_postrace_bg_96.c"
++#undef main
++
++enum { W230=64, H230=32, OWNER_GW230=80, OWNER_GH230=40,
++       OWNER_W230=100, OWNER_H230=60, VISIBLE_W230=80, VISIBLE_H230=48 };
++
++static ID3D12Resource* prepare_srgb230(u32 slot,u32 offset,u32 color)
++{
++    surface_t* s=&g.surfaces[slot];
++    s->location=0; s->offset=offset; s->pitch=320;
++    s->gw=OWNER_GW230; s->gh=OWNER_GH230;
++    s->w=OWNER_W230; s->h=OWNER_H230;
++    s->ux=1.25f; s->uy=1.5f; s->guest_bpp=4;
++    s->fmt=DXGI_FORMAT_R8G8B8A8_UNORM;
++    D3D12_RESOURCE_DESC d={0};
++    d.Dimension=D3D12_RESOURCE_DIMENSION_TEXTURE2D;
++    d.Width=OWNER_W230; d.Height=OWNER_H230; d.DepthOrArraySize=1; d.MipLevels=1;
++    d.Format=DXGI_FORMAT_R8G8B8A8_TYPELESS; d.SampleDesc.Count=1;
++    d.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
++    D3D12_HEAP_PROPERTIES hp={0}; hp.Type=D3D12_HEAP_TYPE_DEFAULT;
++    ID3D12Resource* tex=NULL;
++    OK151(g.dev->lpVtbl->CreateCommittedResource(g.dev,&hp,D3D12_HEAP_FLAG_NONE,&d,
++         D3D12_RESOURCE_STATE_COPY_DEST,NULL,&IID_ID3D12Resource,(void**)&tex));
++    s->tex=tex;
++    u8* bytes=NULL;
++    ID3D12Resource* upload=upload151(512u*OWNER_H230,&bytes);
++    for (u32 y=0;y<OWNER_H230;++y) for (u32 x=0;x<OWNER_W230;++x)
++        memcpy(bytes+y*512u+x*4u,&color,4);
++    upload->lpVtbl->Unmap(upload,0,NULL);
++    D3D12_TEXTURE_COPY_LOCATION from={0},to={0};
++    from.pResource=upload; from.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    from.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){DXGI_FORMAT_R8G8B8A8_UNORM,
++        OWNER_W230,OWNER_H230,1,512};
++    to.pResource=tex; to.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    g.list->lpVtbl->CopyTextureRegion(g.list,&to,0,0,0,&from,NULL);
++    barrier151(tex,D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_RENDER_TARGET);
++    ld_surface_note_write(slot,LD_SURFACE_WRITE_COPY);
++    return upload;
++}
++
++static D3D12_CPU_DESCRIPTOR_HANDLE rtv_at230(ID3D12DescriptorHeap* heap,u32 index)
++{
++    D3D12_CPU_DESCRIPTOR_HANDLE h=cpu151(heap);
++    h.ptr+=(SIZE_T)index*g.dev->lpVtbl->GetDescriptorHandleIncrementSize(
++        g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++    return h;
++}
++
++static void draw230(ID3D12DescriptorHeap* heap,u32 index,ID3D12RootSignature* root,
++                    ID3D12PipelineState* pipe,u32 w,u32 h,D3D12_RECT scissor)
++{
++    const D3D12_CPU_DESCRIPTOR_HANDLE rtv=rtv_at230(heap,index);
++    const D3D12_VIEWPORT vp={0,0,(float)w,(float)h,0,1};
++    LDL_OMSetRenderTargets(1,&rtv,FALSE,NULL);
++    LDL_SetGraphicsRootSignature(root);
++    LDL_SetPipelineState(pipe);
++    LDL_RSSetViewports(1,&vp);
++    LDL_RSSetScissorRects(1,&scissor);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    LDL_DrawInstanced(3,1,0,0);
++}
++
++static void verify_surface230(ID3D12Resource* source,u32 w,u32 h,
++                              int alias,int rollback,int ui,int magenta,u32* diffs)
++{
++    const u32 row=(w*4u+255u)&~255u;
++    ID3D12Resource* read=res151(D3D12_HEAP_TYPE_READBACK,D3D12_RESOURCE_STATE_COPY_DEST,
++                                row*h,0,1,0);
++    barrier151(source,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_COPY_SOURCE);
++    D3D12_TEXTURE_COPY_LOCATION from={0},to={0};
++    from.pResource=source; from.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
++    to.pResource=read; to.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
++    to.PlacedFootprint.Footprint=(D3D12_SUBRESOURCE_FOOTPRINT){DXGI_FORMAT_R8G8B8A8_UNORM,w,h,1,row};
++    const D3D12_BOX box={0,0,0,w,h,1};
++    g.list->lpVtbl->CopyTextureRegion(g.list,&to,0,0,0,&from,&box);
++    barrier151(source,D3D12_RESOURCE_STATE_COPY_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    CHECK151(g.ready && !g_ldr_failures);
++    u8* bytes=NULL;
++    OK151(read->lpVtbl->Map(read,0,NULL,(void**)&bytes));
++    for (u32 y=0;y<h;++y) for (u32 x=0;x<w;++x) {
++        const int probe=ui && x<2u && y==0u;
++        const int inside=ui && (rollback ? (x>=8u && x<48u && y>=4u && y<20u) :
++                                         (x>=10u && x<60u && y>=6u && y<30u));
++        u8 er=magenta?255u:0u, eg=alias?255u:0u, eb=magenta?255u:0u, ea=255u;
++        if (inside) { er=102u; eg=alias?153u:0u; eb=0u; }
++        if (probe) { er=0u; eg=alias?64u:0u; eb=x?0u:255u; ea=x?0u:64u; }
++        const u8* p=bytes+(size_t)y*row+(size_t)x*4u;
++        if (p[0]!=er || p[1]!=eg || p[2]!=eb || p[3]!=ea) {
++            ++*diffs;
++            if (*diffs<=8u)
++                fprintf(stderr,"RING230 mismatch x=%u y=%u got=%u,%u,%u,%u expected=%u,%u,%u,%u\n",
++                        x,y,p[0],p[1],p[2],p[3],er,eg,eb,ea);
++        }
++    }
++    read->lpVtbl->Unmap(read,0,NULL);
++    DROP151(read);
++}
++
++int main(void)
++{
++    init229(OWNER_W230,OWNER_H230);
++    g.n_surfaces=4;
++    const u32 ea0=0u, ea1=0x00660000u, ea2=0x00CC0000u;
++    g.display_buffers[0]=(display_buffer_t){.location=0,.offset=ea0,.pitch=320,
++        .width=W230,.height=H230,.valid=1};
++    g.display_buffers[1]=(display_buffer_t){.location=0,.offset=ea1,.pitch=320,
++        .width=W230,.height=H230,.valid=1};
++    g.display_buffers[2]=(display_buffer_t){.location=0,.offset=ea2,.pitch=320,
++        .width=W230,.height=H230,.valid=1};
++    ID3D12Resource* upload_stale=prepare96(0,ea2,W230,H230,0xFF000000u);
++    ID3D12Resource* upload_owner=prepare_srgb230(1,ea2,0xFF000000u);
++    ID3D12Resource* upload_scanout=prepare96(2,ea1,W230,H230,0xFF2070E0u);
++    ID3D12Resource* upload_next=prepare96(3,ea0,W230,H230,0xFF000000u);
++
++    for (u32 i=0;i<g.n_surfaces;++i)
++        CHECK151(rsx_surface_key_set(&g.surface_keys,i,g.surfaces[i].location,g.surfaces[i].offset));
++    ID3D12DescriptorHeap* rtvs=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,3,0);
++    D3D12_RENDER_TARGET_VIEW_DESC view={0};
++    view.ViewDimension=D3D12_RTV_DIMENSION_TEXTURE2D;
++    view.Format=DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev,g.surfaces[1].tex,&view,rtv_at230(rtvs,0));
++    view.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev,g.surfaces[3].tex,&view,rtv_at230(rtvs,2));
++    ID3D12RootSignature* root=root151(NULL,0);
++    ID3D12PipelineState* green=blend229(root,"float4 main():SV_Target{return float4(0,1,0,1);}",
++        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,0x10001u,0u);
++    ID3D12PipelineState* ui=blend229(root,"float4 main():SV_Target{return float4(1,0,0,0.4);}",
++        DXGI_FORMAT_R8G8B8A8_UNORM,0x10302u,0x3030303u);
++    ID3D12PipelineState* alpha_probe=blend229(root,"float4 main():SV_Target{return float4(0,0,1,0.25);}",
++        DXGI_FORMAT_R8G8B8A8_UNORM,0x03040304u,0x00000302u);
++    ID3D12PipelineState* magenta=blend229(root,"float4 main():SV_Target{return float4(1,0,1,1);}",
++        DXGI_FORMAT_R8G8B8A8_UNORM,0x10001u,0u);
++
++    /* Frame N: padded C0CC is written through an sRGB RTV. C066 is the
++     * presented buffer for this frame, independent of the C0CC owner. */
++    draw230(rtvs,0,root,green,OWNER_W230,OWNER_H230,(D3D12_RECT){0,0,VISIBLE_W230,VISIBLE_H230});
++    ld_surface_note_write(1,LD_SURFACE_WRITE_DRAW);
++    const u32 present1=ld_display_scanout229(1);
++    CHECK151(present1==2u && ld_display_scanout229(2)==1u);
++    CHECK151(g.surfaces[1].ux!=g.surfaces[0].ux && g.surfaces[1].uy!=g.surfaces[0].uy);
++
++    /* Frame N+1: route the exact-size guest bind through the newest valid
++     * display owner. The environment rollback must leave the stale candidate. */
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    ++g_ld_frames;
++    const char* rollback_env=getenv("LD_POSTRACE_BG_0230");
++    const int rollback=rollback_env && *rollback_env=='0';
++    const u32 saved_surface_count=g.n_surfaces;
++    const u32 saved_index_failed=g.surface_key_index_failed;
++    g.surface_key_index_failed=1u;
++    g.n_surfaces=10u;
++    for (u32 i=4u;i<10u;++i) {
++        g.surfaces[i]=g.surfaces[1];
++        g.surfaces[i].write_gen=g.surfaces[1].write_gen+100u+i;
++    }
++    g.surfaces[4].guard_dead=1u;
++    g.surfaces[5].pitch+=4u;
++    g.surfaces[6].location=1u;
++    g.surfaces[7].guest_bpp=2u;
++    g.surfaces[8].fmt=DXGI_FORMAT_R16G16B16A16_FLOAT;
++    g.surfaces[9].gw=W230-1u; g.surfaces[9].gh=H230-1u;
++    const u32 target=ld_display_owner230(0u,W230,H230);
++    g.n_surfaces=saved_surface_count;
++    g.surface_key_index_failed=saved_index_failed;
++    CHECK151(target==(rollback?0u:1u));
++    CHECK151(ld_display_owner230(0u,W230,H230)==target);
++    CHECK151(ld_display_owner230(0u,W230+1u,H230)==0u);
++    rsx_dsp_surface sf={0};
++    sf.clip_w=W230; sf.clip_h=H230; sf.color_target=1; sf.color_format=8;
++    sf.color_offset[0]=ea2; sf.color_pitch[0]=320;
++    CHECK151(ld_color_surface_get(&sf,0)==target);
++    CHECK151(!ld_display_seed229(target));
++    view.Format=DXGI_FORMAT_R8G8B8A8_UNORM;
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev,g.surfaces[target].tex,&view,rtv_at230(rtvs,1));
++    const D3D12_RECT ui_rect=rollback?(D3D12_RECT){8,4,48,20}:(D3D12_RECT){10,6,60,30};
++    const u32 target_w=rollback?W230:VISIBLE_W230, target_h=rollback?H230:VISIBLE_H230;
++    /* Two CLEAR_SURFACE events by themselves do not imply black RGB.
++     * Exercise alpha-only writes on a stale alias before the first blend,
++     * then measure DST_ALPHA at 1 and 0 with SRC_ALPHA fixed at 1/4. */
++    g.rtv_heap=heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV,LD_SWAP_BUFFERS+4u,0);
++    g.rtv_step=g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev,D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev,g.surfaces[target].tex,&view,rtv_handle(LD_SWAP_BUFFERS+target));
++    ID3D12PipelineState* alpha_only=ld_mask_pso198(8u,view.Format);
++    CHECK151(alpha_only);
++    const float ones[4]={1,1,1,1}, zeros[4]={0,0,0,0};
++    ld_mask_draw198(target,alpha_only,(D3D12_RECT){0,0,(LONG)target_w,(LONG)target_h},ones);
++    ld_surface_note_write(target,LD_SURFACE_WRITE_CLEAR);
++    ld_mask_draw198(target,alpha_only,(D3D12_RECT){1,0,2,1},zeros);
++    ld_surface_note_write(target,LD_SURFACE_WRITE_CLEAR);
++    CHECK151(ld_color_surface_get(&sf,0)==target);
++    draw230(rtvs,1,root,ui,target_w,target_h,ui_rect);
++    ld_surface_note_write(target,LD_SURFACE_WRITE_DRAW);
++    draw230(rtvs,1,root,alpha_probe,target_w,target_h,(D3D12_RECT){0,0,2,1});
++    ld_surface_note_write(target,LD_SURFACE_WRITE_DRAW);
++    draw230(rtvs,2,root,magenta,W230,H230,(D3D12_RECT){0,0,W230,H230});
++    ld_surface_note_write(3,LD_SURFACE_WRITE_DRAW);
++    const u32 present2=ld_display_scanout229(2);
++    CHECK151(present2==target && present1==2u);
++    u32 diffs=0;
++    verify_surface230(g.surfaces[present2].tex,target_w,target_h,!rollback,rollback,1,0,&diffs);
++    verify_surface230(g.surfaces[3].tex,W230,H230,0,0,0,1,&diffs);
++    CHECK151(!diffs);
++    ld_rec_sync();
++    CHECK151(!g_ldr_failures);
++    const u32 displayed=target_w*target_h, ui_pixels=rollback?640u:1200u;
++    printf("RING230 rollback=%d owner=%u present1=%u present2=%u displayed=%u bg=%u ui=%u alpha_dst_src=2 masked_clears=2 next_c000=2048 PIXEL_DIFFS=%u\n",
++           rollback,target,present1,present2,displayed,displayed-ui_pixels-2u,ui_pixels,diffs);
++
++    ld_mask_release198(); DROP151(g.rtv_heap);
++    DROP151(upload_stale); DROP151(upload_owner); DROP151(upload_scanout); DROP151(upload_next);
++    DROP151(alpha_probe); DROP151(ui); DROP151(green); DROP151(magenta); DROP151(root); DROP151(rtvs);
++    for (u32 i=0;i<g.n_surfaces;++i) if (g.surfaces[i].tex) DROP151(g.surfaces[i].tex);
++    finish229();
++    printf("RING230 DEBUG_ERRORS=0 WARNINGS=0 COM_FINAL_REFS=0 PIXEL_DIFFS=0\n");
++    return 0;
++}
+diff --git a/tests/test_upscale_0213.c b/tests/test_upscale_0213.c
+--- a/tests/test_upscale_0213.c
++++ b/tests/test_upscale_0213.c
+@@ -23,7 +23,7 @@
+ static u32 mock_frames_queued220,mock_frames_reached220;
+ u32 cellGcm_fifo_frames_queued220(void) { return mock_frames_queued220; }
+ u32 cellGcm_fifo_frames_reached220(void) { return mock_frames_reached220; }
+-static unsigned samples215;
++static unsigned samples215,flags230;
+ static ID3D12Resource* mv_read215;
+ static double mv_max_err220, mv_max_mag220;
+ static void jitter215(uint64_t frame,float* x,float* y)
+@@ -90,6 +90,7 @@
+         p->render_w==input_w214 && p->render_h==input_h214 && p->display_w==(superres?g_bb_w:input_w214) &&
+         p->display_h==(superres?g_bb_h:input_h214) &&
+         !!p->motion_in==use_mv);
++    flags230=p->flags;
+     ID3D12Resource* src=p->color_in,*dst=p->output_out,*depth=p->depth_in;
+     if (controlled215 || test220) {
+         if (controlled215) sample215(eval_count,p->jitter_x,p->jitter_y);
+@@ -148,6 +149,8 @@
+         "return (p.x>=x0&&p.x<x0+2.0)?float4(0,1,0,1):float4(0,0,0,1);}":
+         !output && perf214?
+         "float4 main(float4 p:SV_Position):SV_Target{return p.z<.4?float4(0,1,0,1):float4(0,0,1,1);}":
++        output==2?
++        "float4 main():SV_Target{return float4(1,0,0,1);}":
+         output?
+         "float4 main(float4 p:SV_Position):SV_Target{return p.z<.4?float4(1,1,0,1):float4(1,0,1,1);}":
+         "float4 main(float4 p:SV_Position):SV_Target{"
+@@ -327,20 +330,9 @@
+     CHECK151(!diff);
+ }
+ 
+-static int photo229(void)
++static void tile_pattern230(void)
+ {
+     enum { W=96,H=48 };
+-    init151(W,H);
+-    prepare151();
+-    perf214=1;
+-    g_up_x=3840.f/1440.f; g_up_y=2.f;
+-    const rsx_upscale_plugin_v1 api={.abi_version=RSX_UPSCALE_ABI_VERSION,.struct_size=sizeof api,
+-        .caps=3,.recommend_render_size=recommend214,.init=init213,.configure=config213,
+-        .evaluate=evaluate213,.on_present=notify213,.shutdown=shutdown213};
+-    rsx_live_draw_set_upscale_host(&api,mode213,NULL,jitter215);
+-    ld_up_boot214();
+-    CHECK151(!ld_up76.plugin && !ld_up76.pending && !init_count && !asked214);
+-    CHECK151(g_up_x==3840.f/1440.f && g_up_y==2.f && !rsx_live_draw_upscale_wants_camera_0220());
+     ID3D12RootSignature* root=root151(NULL,0);
+     ID3D12PipelineState* pipe=pipeline76(root,
+         "float4 main(float4 p:SV_Position):SV_Target{uint2 xy=uint2(p.xy);"
+@@ -367,12 +359,30 @@
+         }
+         pixels151(j?tiles:baseline);
+     }
+-    CHECK151(!memcmp(tiles,baseline,sizeof tiles) && !eval_count && !config_count && !notify_count);
++    CHECK151(!memcmp(tiles,baseline,sizeof tiles));
+     for (int y=0;y<H;++y) for (int x=0;x<W;++x) {
+         CHECK151(tiles[y][x][0]==x/128.f && tiles[y][x][1]==y/64.f);
+         CHECK151(tiles[y][x][2]==((x+3*y)&7)/8.f && tiles[y][x][3]==1);
+     }
+-    DROP151(pipe); DROP151(root); ld_up_close76();
++    DROP151(pipe); DROP151(root);
++}
++static int photo229(void)
++{
++    enum { W=96,H=48 };
++    init151(W,H);
++    prepare151();
++    perf214=1;
++    g_up_x=3840.f/1440.f; g_up_y=2.f;
++    const rsx_upscale_plugin_v1 api={.abi_version=RSX_UPSCALE_ABI_VERSION,.struct_size=sizeof api,
++        .caps=3,.recommend_render_size=recommend214,.init=init213,.configure=config213,
++        .evaluate=evaluate213,.on_present=notify213,.shutdown=shutdown213};
++    rsx_live_draw_set_upscale_host(&api,mode213,NULL,jitter215);
++    ld_up_boot214();
++    CHECK151(!ld_up76.plugin && !ld_up76.pending && !init_count && !asked214);
++    CHECK151(g_up_x==3840.f/1440.f && g_up_y==2.f && !rsx_live_draw_upscale_wants_camera_0220());
++    tile_pattern230();
++    CHECK151(!eval_count && !config_count && !notify_count);
++    ld_up_close76();
+     printf("ISSUE102 photo229 tiles=2 seam=0 colour=0 pixels=4608 eval=0 DIFFS=0\n");
+     finish151();
+     return 0;
+@@ -411,18 +421,105 @@
+     mock_frames_reached220=seq;
+ }
+ 
++/* Independent pixel oracle. One-texel glyph edges must not bleed into
++ * neighbouring scene samples at either integer or fractional display ratios. */
++static void hud_pixels230(ID3D12Resource* buf,u32 w,u32 h,u32 base,unsigned frame)
++{
++    const u32* data=NULL;
++    OK151(buf->lpVtbl->Map(buf,0,NULL,(void**)&data));
++    const u32 stride=(w+63u)&~63u, left=frame?403u:199u;
++    u32 errors=0,ink=0;
++    for (u32 y=0;y<h;++y) for (u32 x=0;x<w;++x) {
++        const u32 sx=(u32)floor(((double)x+.5)*input_w214/w);
++        const u32 sy=(u32)floor(((double)y+.5)*input_h214/h);
++        const int ui=(sx==left || (sx>=left && sx<left+51 && sy<101u)) && sy>=100 && sy<913;
++        ink+=(u32)ui;
++        errors+=data[y*stride+x]!=(ui?0xff0000ffu:base);
++    }
++    buf->lpVtbl->Unmap(buf,0,NULL);
++    if (errors) fprintf(stderr,"HUD230 errors=%u foreground=%u frame=%u\n",errors,ink,frame);
++    CHECK151(!errors && ink>0);
++}
++static void overlay230(const rsx_dsp_surface* scene,unsigned frame,int late,int rollback,ID3D12PipelineState* glyph)
++{
++    rsx_dsp_surface sf=*scene;
++    sf.color_offset[0]=g.surfaces[1].offset;
++    rsx_dsp_texture main_tex={0},glare={0};
++    main_tex.enabled=1; main_tex.width=W213; main_tex.height=H213; main_tex.offset=g.surfaces[0].offset;
++    glare.enabled=1; glare.width=480; glare.height=270; glare.offset=0x2560000;
++    const D3D12_RECT sc={0,0,(LONG)input_w214,(LONG)input_h214};
++    g.rsx.regs[0x1FECu>>2]=1;
++    g.rsx.regs[M_COLOR_MASK>>2]=0x01010101u;
++    g.rsx.regs[M_DEPTH_TEST_ENABLE>>2]=g.rsx.regs[M_DEPTH_WRITE>>2]=0;
++    g.rsx.regs[M_BLEND_ENABLE>>2]=0;
++    CHECK151(ld_hud_tone230(&sf,1,8,6,1,sc,&main_tex,&glare)<0);
++    g.rsx.regs[M_BLEND_ENABLE>>2]=1;
++    CHECK151(ld_hud_tone230(&sf,1,8,6,3,sc,&main_tex,&glare)<0);
++    g.rsx.regs[M_BLEND_ENABLE>>2]=0;
++    ++main_tex.offset;
++    CHECK151(ld_hud_tone230(&sf,1,8,6,3,sc,&main_tex,&glare)<0);
++    --main_tex.offset;
++    const int id=ld_hud_tone230(&sf,1,8,6,3,sc,&main_tex,&glare);
++    CHECK151(id==(rollback?-1:0));
++    if (!rollback) {
++        CHECK151(ld_hud_capture230((u32)id,1));
++        CHECK151(!ld_hud_capture230((u32)id,1));
++        CHECK151(eval_count==frame+1 && ld_hud_ready230(0,1));
++        CHECK151(!ld_hud_ready230(1,1) && !ld_hud_ready230(0,0));
++        const u64 old=g.surfaces[1].replaced230;
++        ++g.surfaces[1].replaced230; CHECK151(!ld_hud_ready230(0,1)); g.surfaces[1].replaced230=old;
++        ++g_bb_w; CHECK151(!ld_hud_ready230(0,1)); --g_bb_w;
++        ++g.surfaces[1].resource_serial;
++        CHECK151(!ld_hud_ready230(0,1));
++        --g.surfaces[1].resource_serial;
++        if (late) {
++            /* A different display is scanned while this tone waits one flip. */
++            const display_buffer_t d=g.display_buffers[0];
++            g.display_buffers[1]=d;
++            g.display_buffers[1].offset=g.surfaces[0].offset;
++            rsx_live_draw_present(1);
++            ld_rec_sync();
++            CHECK151(ld_hud_ready230(0,1) && !ld_hud_ready230(1,0));
++            g.display_buffers[1].valid=0;
++        }
++    } else CHECK151(eval_count==frame);
++    const LONG left=frame?403:199;
++    D3D12_RECT ink[2]={{left,100,left+1,913},{left+1,100,left+51,101}};
++    const D3D12_VIEWPORT vp={0,0,(float)input_w214,(float)input_h214,0,1};
++    const D3D12_CPU_DESCRIPTOR_HANDLE rtv=rtv_handle(LD_SWAP_BUFFERS+1);
++    LDL_OMSetRenderTargets(1,&rtv,FALSE,NULL);
++    LDL_SetGraphicsRootSignature(marker_root); LDL_SetPipelineState(glyph);
++    LDL_RSSetViewports(1,&vp);
++    LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++    for (int i=0;i<2;++i) {
++        LDL_RSSetScissorRects(1,&ink[i]);
++        LDL_DrawInstanced(3,1,0,0);
++    }
++    ld_surface_note_write(1,LD_SURFACE_WRITE_DRAW);
++    g.rsx.regs[M_DEPTH_TEST_ENABLE>>2]=g.rsx.regs[M_DEPTH_WRITE>>2]=1;
++}
++
+ int main(int argc,char** argv)
+ {
+     if (argc!=2) return 2;
+     if (!strcmp(argv[1],"MRT81")) return plugin81();
+     if (!strcmp(argv[1],"photo229")) return photo229();
+     const int queued229=!strcmp(argv[1],"queue_static229") || !strcmp(argv[1],"queue_pan229");
+-    const int padded=!strcmp(argv[1],"padded");
++    const int hud230=strstr(argv[1],"hud230")!=NULL;
++    const int late230=!strcmp(argv[1],"perf_hud230_late");
++    const int back230=!strcmp(argv[1],"perf_hud230_off");
++    const int tile230=!strcmp(argv[1],"perf_photo230");
++    const int tile_off230=!strcmp(argv[1],"perf_photo230_off");
++    const int padded=!strcmp(argv[1],"padded") || !strcmp(argv[1],"hud230_pad");
+     const int exact=!strcmp(argv[1],"exact");
+     const int rollback=!strcmp(argv[1],"rollback");
+     const int undersized=!strcmp(argv[1],"small");
+     const int mismatch=!strcmp(argv[1],"scale");
+     const int stale=!strcmp(argv[1],"stale");
++    const int mv_no_bridge=!strcmp(argv[1],"mv_no_bridge");
++    const int mv_hook_off=!strcmp(argv[1],"mv_hook_off");
++    const int mv_controls=mv_no_bridge || mv_hook_off || !strcmp(argv[1],"mv_default") ||
++        !strcmp(argv[1],"mv_explicit_off");
+     perf214=!strncmp(argv[1],"perf",4);
+     test218=!strncmp(argv[1],"perf218",7);
+     reproj_static220=!strcmp(argv[1],"reproj_static") || !strcmp(argv[1],"queue_static229");
+@@ -436,14 +533,15 @@
+     no_jitter215=!strncmp(argv[1],"perf215",7) && argv[1][7]=='0';
+     no_mv215=!strncmp(argv[1],"perf215",7) && strlen(argv[1])==9 && argv[1][8]=='0';
+     const int live214=!strcmp(argv[1],"perflive");
+-    superres=perf214 || !strcmp(argv[1],"sr");
++    superres=perf214 || hud230 || !strcmp(argv[1],"sr");
+     if (perf214 && !live214) {input_w214=1920; input_h214=1080;}
+     const int no_window=!strcmp(argv[1],"disabled");
+-    const int active=!(rollback || undersized || mismatch || no_window || stale);
++    const int active=!(rollback || undersized || mismatch || no_window || stale || mv_no_bridge || mv_hook_off);
+     const int native=!exact && !undersized;
+     const u32 bw=native?3840:W213,bh=native?2160:H213;
+-    use_mv=getenv("RSX_MV") && *getenv("RSX_MV")=='1';
+-    init151(4,4);prepare151();
++    const char* mv_env=getenv("RSX_MV");
++    use_mv=!mv_no_bridge && !mv_hook_off && !(mv_env && *mv_env=='0');
++    init151(tile230?96:4,tile230?48:4);prepare151();
+     g.width=1920;g.height=1080;g_bb_w=bw;g_bb_h=bh;
+     static IDXGISwapChain3Vtbl vt={.GetCurrentBackBufferIndex=index213,.Present=present213};
+     static IDXGISwapChain3 swap={&vt};
+@@ -470,7 +568,13 @@
+     const rsx_upscale_plugin_v1 api={.abi_version=RSX_UPSCALE_ABI_VERSION,.struct_size=sizeof api,
+         .caps=3,.recommend_render_size=perf214?recommend214:NULL,.init=init213,.configure=config213,.evaluate=evaluate213,.on_present=notify213,.shutdown=shutdown213};
+     if (reproj_missing220 || reproj_prio221) CHECK151(_putenv_s("LD_UPSCALE_CAM_EXACT_0226","1")==0);
+-    rsx_live_draw_set_upscale_host(&api,mode213,NULL,(controlled215||reproj_static220)?jitter215:NULL);
++    if (mv_no_bridge) rsx_live_draw_set_upscale_host(NULL,NULL,NULL,NULL);
++    else rsx_live_draw_set_upscale_host(&api,mode213,NULL,(controlled215||reproj_static220||tile230||tile_off230)?jitter215:NULL);
++    if (mv_controls) {
++        CHECK151(ld_up76.use_mv==use_mv);
++        CHECK151(rsx_live_draw_upscale_wants_camera_0220()==use_mv);
++        if (mv_no_bridge || mv_hook_off) CHECK151(!ld_up76.plugin && !ld_up76.mv);
++    }
+     if (test220) {
+         CHECK151(rsx_live_draw_upscale_wants_camera_0220()==(reproj_block220?0:1));
+         if (reproj_block220) CHECK151(ld_up76.mv_mode220==1);
+@@ -553,6 +657,7 @@
+     ID3D12PipelineState* pipe=frame213(root,0);
+     marker_root=root;
+     marker=frame213(root,1);
++    ID3D12PipelineState* glyph=hud230?frame213(root,2):NULL;
+     const D3D12_RECT view={0,0,(LONG)g.surfaces[1].w,(LONG)g.surfaces[1].h};
+     D3D12_VIEWPORT vp={0,0,(float)view.right,(float)view.bottom,0,1};
+     const D3D12_CPU_DESCRIPTOR_HANDLE dsv=dsv_handle(slot);
+@@ -608,6 +713,29 @@
+                 rsx_live_draw_upscale_set_camera_0220(view1_220,proj1_220);
+             }
+         }
++        if (tile230 || tile_off230) {
++            if (!i) {
++                mock_frames_reached220=40; mock_frames_queued220=41;
++                rsx_live_draw_photo_tile230();
++                CHECK151(!ld_photo230());
++            } else if (tile230) {
++                CHECK151(samples215==1 && eval_count==1 && notify_count==1);
++                mock_frames_reached220=41;
++                ld_up_scene76(&sf,0,slot,xf);
++                CHECK151(ld_up76.photo230 && !ld_up76.pending && !xf[4] && !xf[5]);
++                CHECK151(!ld_up_scan76(1,display,g.backbuf[0],bw,bh));
++                tile_pattern230();
++                rsx_live_draw_present(0);
++                ld_rec_sync();
++                CHECK151(eval_count==1 && notify_count==1 && samples215==1);
++                mock_frames_queued220=mock_frames_reached220=42;
++                CHECK151(!ld_photo230() && !ld_up76.have_prev220 && ld_up76.photo_edges230==2);
++                CHECK151(g.surfaces[1].w==1920 && g.surfaces[1].h==1080);
++            } else {
++                mock_frames_reached220=41;
++                CHECK151(!ld_photo230() && !ld_up76.photo_auto230);
++            }
++        }
+         sf.clip_x=1;ld_up_scene76(&sf,0,slot,xf);sf.clip_x=0;
+         CHECK151(!ld_up76.pending || ld_up76.scene_frame!=g_ld_frames);
+         const float xf_unjit220[8]={xf[0],xf[1],xf[2],xf[3],xf[4],xf[5],xf[6],xf[7]};
+@@ -647,7 +775,7 @@
+         } else if (controlled215) {
+             sample215(i,xf[4]*input_w214*.5f,-xf[5]*input_h214*.5f);
+         }
+-        CHECK151(init_count==(unsigned)!(rollback || undersized));
++        CHECK151(init_count==(unsigned)!(rollback || undersized || mv_no_bridge || mv_hook_off));
+         vp.MinDepth=i?.5f:.25f;
+         LDL_OMSetRenderTargets(1,&rtv,FALSE,&dsv);
+         LDL_RSSetViewports(1,&vp);LDL_RSSetScissorRects(1,&view);
+@@ -659,11 +787,14 @@
+         if (mismatch) z->ux=2.f;
+         g.rsx.regs[NV4097_SET_SURFACE_COLOR_AOFFSET>>2]=display->offset;
+         CHECK151(current_surface()==1);
++        if (hud230) overlay230(&sf,i,late230,back230,glyph);
+         rsx_live_draw_present(0);
+         ld_rec_sync();
+         CHECK151(!!g_ld_rec_on==!!atoi(getenv("LD_REC_THREAD")?getenv("LD_REC_THREAD"):"1"));
+-        if (ld_gpu_aa_on()) CHECK151(g.surfaces[1].fb_tex);
+-        CHECK151(flips==i+1 && eval_count==(active?i+1:0) && notify_count==eval_count);
++        if (ld_gpu_aa_on() && !hud230) CHECK151(g.surfaces[1].fb_tex);
++        if (tile230 && i) CHECK151((flags230&3u)==3u && samples215==2);
++        if (hud230 && !back230) CHECK151(ld_up76.hud_draws230==i+1 && !ld_hud230[0].valid);
++        CHECK151(flips==(late230?2*(i+1):i+1+(tile230 && i)) && eval_count==(active?i+1:0) && notify_count==eval_count);
+         if (test218 && !strcmp(argv[1],"perf218_diag"))
+             CHECK151(ld_up76.diag_dw1==i+1 && ld_up76.diag_dw0==i+1);
+         else if (test218)
+@@ -671,9 +802,11 @@
+         readback213(g.backbuf[0],read,bw,bh,fmt,D3D12_RESOURCE_STATE_PRESENT);
+         ld_flush(LD_FLUSH_READBACK);ld_rec_sync();
+         const u32 input=i?0xffff0000u:0xff00ff00u,output=i?0xffff00ffu:0xff00ffffu;
+-        check_pixels213(read,bw,bh,active?output:input);
++        if (hud230 && !back230) hud_pixels230(read,bw,bh,output,i);
++        else check_pixels213(read,bw,bh,active?output:input);
+         if (active) {
+-            if (!reproj_block220) check_pixels213(color_read,input_w214,input_h214,input);
++            if (back230) hud_pixels230(color_read,input_w214,input_h214,input,i);
++            else if (!reproj_block220) check_pixels213(color_read,input_w214,input_h214,input);
+             if (no_mv215) check_pixels213(mv_read215,input_w214,input_h214,0);
+             if (test220) verify_mv220(i,view0_220,proj0_220,view1_220,proj1_220,xf_unjit220);
+             check_pixels213(depth_read,input_w214,input_h214,i?0x3f000000u:0x3e800000u);
+@@ -704,6 +837,15 @@
+         }
+     }
+     ld_flush(LD_FLUSH_READBACK);ld_rec_sync();
++    if (hud230)
++        printf("ISSUE102 HUD230 mode=%s captured=%u composed=%u flips=%u output_pixels=%u PIXEL_DIFFS=0\n",
++               argv[1],ld_up76.hud_hits230,ld_up76.hud_draws230,flips,2*bw*bh);
++    if (tile230 || tile_off230)
++        printf("ISSUE102 PHOTO230 auto=%d edges=%u eval=%u jitter=%u reset=%u tile_pixels=%u PIXEL_DIFFS=0\n",
++               tile230,ld_up76.photo_edges230,eval_count,samples215,flags230,tile230?4608:0);
++    if (mv_controls)
++        printf("ISSUE102 mv-control case=%s expected=%d actual=%d camera=%d DIFFS=0\n",
++            argv[1],use_mv,ld_up76.use_mv,rsx_live_draw_upscale_wants_camera_0220());
+     if (perf214) {
+         CHECK151(asked214==1);
+         rsx_live_draw_set_upscale_host(NULL,NULL,NULL,NULL);
+@@ -718,6 +860,7 @@
+                argv[1],zw,zh,bw,bh,init_count,config_count,eval_count,notify_count,shutdown_count,flips,
+                2*(bw*bh+(active?2u*input_w214*input_h214:0u)));
+     }
++    if (glyph) DROP151(glyph);
+     DROP151(marker);DROP151(pipe);DROP151(root);
+     for(u32 i=0;i<2;i++) {
+         surface_t* s=&g.surfaces[i];
