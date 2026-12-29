@@ -75,8 +75,11 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-29, Patches 0212–0231)
+## Recent Updates (2026-12-23 – 2026-12-29, Patches 0212–0232)
 
+- **Patch `0232` — DualSense Edge Improved Rumble Emulation (`#107`) & Submenu Mouse Navigation Stability (`#94`):**
+  - **DualSense Edge Improved Rumble Emulation (`#107`):** sends the exact 47-byte `DS5EffectsState_t` report (`ucEnableBits3 |= 0x04` improved rumble emulation, `ucEnableBits1 = 0x02` without the legacy `0x01` binary bit) via `SDL_GameControllerSendEffect()` for DualSense Edge (`054C:0DF2`) on bundled SDL2 `2.32.10` (fixing SDL2's `< 0x0224` firmware-version misclassification of DualSense Edge USB FW `0200`/`0217`, upstream `SDL#13771`) and restores proportional high-frequency small-motor output (`0x3000` default) alongside the smooth large-motor curve, with clean stop-on-close, automatic fallback if `SendEffect` is unsupported, and independent rollback `PAD_PS5_EDGE_EFFECT_0232=0` (standard DualSense `054C:0CE6` untouched; offline unit-tested, live Edge hardware confirmation pending).
+  - **Submenu Mouse Focus Stability (`#94`):** compares raw guest focus rectangles (`tap_from_raw`) instead of motion-expanded bounds so changing cursor direction mid-tap never triggers false focus changes or oscillation, smooths pointer motion into a short-window EMA vector so 2 px hand tremors cannot flip vertical sweeps sideways, prevents blocked vertical column edges from silently falling back onto the horizontal axis unless actively moving sideways, preserves compact-tab bounds on left-click within 48 px, and holds cross-axis jumps during active sweeps across differently shaped or vertically offset tiles such as Garage → Car Settings, Car List, and Career → License (`GT6_MOUSE_SUBMENU_0232=1` default ON, rollback `=0`; offline matrix and state-machine verified, live confirmation pending).
 - **Patch `0231` — Upscaler `display=2` Pre-HUD Fix, 3D Garage Quiet Mode, Full PhotoCapture Lifecycle Bypass (`#102`), Setup Step 4 Headless Fallback (`#104`), Surface/Depth VRAM Reclamation (`#115`) & `#30`/`#96` Isolation Diagnostics:**
   - **Pre-HUD Triple-Buffer `display=2` Fix (`#102`):** accepts GT6's padded `1536x1408` clip on `display=2` (`0:0xCC0000`) when matching the `1440x1080` tone-map pass, fixing every-3rd-frame `preHUD230` skips that caused 20 Hz HUD/ReShade flicker and 3rd-frame DLSS history resets (`LD_UPSCALE_PRE_HUD_0230=1` default ON, rollback `=0`; verified 6/6 triple-buffer frames on D3D12 WARP Debug with 0 skips and 0 unexpected cuts).
   - **3D Garage / Showroom Quiet Mode (`#102`):** automatically holds zero jitter and zero motion vectors in 3D Garage/Showroom where race cameras do not run, emitting a single transition cut without wiping history every frame (`LD_UPSCALE_GARAGE_0231=1` default ON, rollback `=0`; racing camera reprojection remains active).
@@ -296,7 +299,11 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-23 ~ 2026-12-29, 패치 0212~0231)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-29, 패치 0212~0232)
+
+- **패치 `0232` — DualSense Edge 개선 진동 에뮬레이션(`#107`) 및 서브메뉴 마우스 포커스 안정화(`#94`):**
+  - **DualSense Edge 개선 진동(`#107`):** 동봉 SDL2 `2.32.10`이 DualSense Edge USB 펌웨어(`0200`/`0217`)를 `0x0224` 미만으로 오판해 이진 ON/OFF 구형 진동(`ucEnableBits1 |= 0x01`)을 보내던 `SDL#13771` 문제를 우회해 `SDL_GameControllerSendEffect()`로 47바이트 `DS5EffectsState_t`(`ucEnableBits3 = 0x04` 개선 진동 에뮬레이션, `ucEnableBits1 = 0x02`)을 직접 전송하고 고주파 소형 모터 출력(`0x3000` 기본)을 복구했습니다(`PAD_PS5_EDGE_EFFECT_0232=1` 기본 ON, 롤백 `=0`; 일반 DualSense `054C:0CE6` 무영향, 오프라인 단위 검증 통과·실기 확인 대기).
+  - **서브메뉴 마우스 포커스 안정화(`#94`):** 탭 중 커서 방향이 바뀌어도 가짜 포커스 이동·진동이 발생하지 않도록 원본 게스트 사각형(`tap_from_raw`)으로 비교하고, 단기 이동 의도 EMA 평활화·세로 막힘 시 무단 가로 점프 차단·클릭 시 48px 이내 포커스 유지·크기/Y축이 다른 타일(차고→차량 설정, 차량 목록, 라이선스 등) 세로/가로 스윕 중 교차축 튐 억제를 추가했습니다(`GT6_MOUSE_SUBMENU_0232=1` 기본 ON, 롤백 `=0`; 오프라인 매트릭스·상태머신 검증 통과·실기 확인 대기).
 
 - **패치 `0231` — 업스케일러 `display=2` Pre-HUD 수정 · 3D 차고 정적 안정화 · 포토모드 전체 생명주기 우회(`#102`) · 설치 4단계 `--headless` 재시도(`#104`) · 표면/깊이 VRAM 회수(`#115`) · `#30`/`#96` 진단 보강:**
   - **Pre-HUD 트리플 버퍼 `display=2` 수정 (`#102`):** `display=2`(`0:0xCC0000`)의 패딩 클립 `1536x1408`을 `1440x1080` 톤맵 패스로 정상 인식하도록 수정해 3프레임마다 발생하던 20 Hz HUD/ReShade 깜빡임과 DLSS 이력 초기화를 제거했습니다(`LD_UPSCALE_PRE_HUD_0230=1` 기본 켜짐, `=0` 복귀; WARP Debug 6/6 프레임 스킵 0·이력 초기화 0 검증).

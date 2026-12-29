@@ -1,0 +1,310 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -166,6 +166,8 @@
+ static SDL_GameController* s_sdl_controllers[PAD_MAX_HOST_PORTS];
+ static u8 s_sdl_ps5[PAD_MAX_HOST_PORTS];
+ static u8 s_sdl_ps5_edge[PAD_MAX_HOST_PORTS];
++static u8 s_sdl_ps5_edge_effect_failed[PAD_MAX_HOST_PORTS];
++static u8 s_sdl_ps5_edge_effect_active[PAD_MAX_HOST_PORTS];
+ #ifdef _WIN32
+ static u8 s_sdl_ds3[PAD_MAX_HOST_PORTS];
+ #endif
+@@ -365,6 +367,34 @@
+     const char* e = getenv("PAD_PS5_EDGE_RUMBLE_0229");
+     return !(e && !strcmp(e, "0"));
+ }
++
++#if PAD_BACKEND_SDL2
++#if SDL_VERSION_ATLEAST(2, 0, 16)
++/* Issue 107 (0232): SDL2 2.32.10 selects legacy vs improved PS5 rumble via
++ * firmware_version < 0x0224, which misclassifies DualSense Edge firmware
++ * (e.g. FW 0200, 0217) into legacy binary ON/OFF rumble (SDL#13771, fixed in
++ * SDL3 commit 25d9096d). Build the 47-byte DS5EffectsState_t payload with
++ * ucEnableBits3 |= 0x04 (improved rumble emulation) and ucEnableBits1 = 0x02
++ * (disable audio haptics, never legacy 0x01) for SDL_GameControllerSendEffect. */
++#define PAD_DS5_EFFECT_SIZE 47u
++static int pad_ps5_edge_effect232_on(void)
++{
++    const char* e = getenv("PAD_PS5_EDGE_EFFECT_0232");
++    return !(e && !strcmp(e, "0"));
++}
++
++static void pad_ps5_edge_build_effect232(u16 lo, u16 hi, u8 out[PAD_DS5_EFFECT_SIZE])
++{
++    memset(out, 0, PAD_DS5_EFFECT_SIZE);
++    if (lo || hi) {
++        out[0]  = 0x02u; /* ucEnableBits1: disable audio haptics (no legacy 0x01) */
++        out[2]  = hi ? (u8)((hi >> 8) ? (hi >> 8) : 1u) : 0u; /* ucRumbleRight (small/HF) */
++        out[3]  = lo ? (u8)((lo >> 8) ? (lo >> 8) : 1u) : 0u; /* ucRumbleLeft (large/LF) */
++        out[38] = 0x04u; /* ucEnableBits3: improved rumble emulation */
++    }
++}
++#endif
++#endif
+ 
+ static unsigned pad_ps5_edge_deadzone229(void)
+ {
+@@ -767,13 +797,42 @@
+     return (u8)val;
+ }
+ 
++static int pad_ps5_sdl_edge_rumble_fixed(void);
++
+ /* Send port i's rumble state to its controller, with a fresh duration. */
+ static void pad_sdl_rumble_send(int i)
+ {
+     SDL_GameController* gc = s_sdl_controllers[i];
+     if (!gc) return;
+     PadRumble* r = &s_rumble[i];
+-    const int on = r->lo || r->hi;
++    int on = r->lo || r->hi;
++#if SDL_VERSION_ATLEAST(2, 0, 16)
++    if (s_sdl_ps5_edge[i] && !pad_ps5_sdl_edge_rumble_fixed() &&
++        pad_ps5_edge_effect232_on() && !s_sdl_ps5_edge_effect_failed[i]) {
++        u8 eff[PAD_DS5_EFFECT_SIZE];
++        if (on && !s_sdl_ps5_edge_effect_active[i]) {
++            /* Match SDL_hidapi_ps5.c k_EDS5EffectRumbleStart on 0 -> active edge. */
++            memset(eff, 0, sizeof eff);
++            eff[0] = 0x02u;
++            if (SDL_GameControllerSendEffect(gc, eff, (int)sizeof eff) < 0) {
++                s_sdl_ps5_edge_effect_failed[i] = 1;
++                goto fallback_rumble;
++            }
++        }
++        pad_ps5_edge_build_effect232(r->lo, r->hi, eff);
++        if (SDL_GameControllerSendEffect(gc, eff, (int)sizeof eff) == 0) {
++            s_sdl_ps5_edge_effect_active[i] = on ? 1u : 0u;
++            r->sent_ms = on ? pad_now_ms() : 0;
++            return;
++        }
++        s_sdl_ps5_edge_effect_failed[i] = 1;
++    fallback_rumble:
++        s_sdl_ps5_edge_effect_active[i] = 0;
++        if (!pad_ps5_sdl_edge_rumble_fixed() && !getenv("PAD_PS5_EDGE_SMALL_LEVEL"))
++            r->hi = 0;
++        on = r->lo || r->hi;
++    }
++#endif
+     SDL_GameControllerRumble(gc, r->lo, r->hi, on ? PAD_RUMBLE_HOLD_MS : 0);
+     r->sent_ms = on ? pad_now_ms() : 0;
+ }
+@@ -2495,11 +2554,22 @@
+     SDL_GameController* gc = s_sdl_controllers[p];
+     if (!gc) return;
+     if (gone) fprintf(stderr, "[cellPad] SDL controller on port %d disconnected (instance %d)\n", p, (int)s_sdl_ids[p]);
+-    else      SDL_GameControllerRumble(gc, 0, 0, 0);
++    else {
++#if SDL_VERSION_ATLEAST(2, 0, 16)
++        if (s_sdl_ps5_edge[p] && s_sdl_ps5_edge_effect_active[p]) {
++            u8 stop_eff[PAD_DS5_EFFECT_SIZE];
++            pad_ps5_edge_build_effect232(0u, 0u, stop_eff);
++            (void)SDL_GameControllerSendEffect(gc, stop_eff, (int)sizeof stop_eff);
++        }
++#endif
++        SDL_GameControllerRumble(gc, 0, 0, 0);
++    }
+     SDL_GameControllerClose(gc);
+     s_sdl_controllers[p] = NULL;
+     s_sdl_ps5[p] = 0;
+     s_sdl_ps5_edge[p] = 0;
++    s_sdl_ps5_edge_effect_failed[p] = 0;
++    s_sdl_ps5_edge_effect_active[p] = 0;
+ #ifdef _WIN32
+     s_sdl_ds3[p] = 0;
+ #endif
+@@ -2561,6 +2631,8 @@
+         s_sdl_controllers[port] = gc;
+         s_sdl_ps5[port] = (u8)pad_sdl_is_ps5(gc);
+         s_sdl_ps5_edge[port] = (u8)pad_sdl_is_dualsense_edge(gc);
++        s_sdl_ps5_edge_effect_failed[port] = 0;
++        s_sdl_ps5_edge_effect_active[port] = 0;
+ #ifdef _WIN32
+         s_sdl_ds3[port] = SDL_GameControllerGetVendor(gc) == 0x054c &&
+                           SDL_GameControllerGetProduct(gc) == 0x0268;
+@@ -2805,6 +2877,8 @@
+     memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
+     memset(s_sdl_ps5, 0, sizeof(s_sdl_ps5));
+     memset(s_sdl_ps5_edge, 0, sizeof(s_sdl_ps5_edge));
++    memset(s_sdl_ps5_edge_effect_failed, 0, sizeof(s_sdl_ps5_edge_effect_failed));
++    memset(s_sdl_ps5_edge_effect_active, 0, sizeof(s_sdl_ps5_edge_effect_active));
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
+     rig_selftest_start();
+ 
+@@ -4068,6 +4142,11 @@
+     ps5 = s_sdl_ps5[port_no] != 0;
+     ps5_edge = s_sdl_ps5_edge[port_no] != 0;
+     sdl_edge_fixed = pad_ps5_sdl_edge_rumble_fixed();
++#if SDL_VERSION_ATLEAST(2, 0, 16)
++    if (ps5_edge && !sdl_edge_fixed && pad_ps5_edge_effect232_on() &&
++        !s_sdl_ps5_edge_effect_failed[port_no])
++        sdl_edge_fixed = 1;
++#endif
+ #endif
+     u16 lo, hi;
+     pad_rumble_levels_for(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+@@ -4078,9 +4157,10 @@
+         const char* diag = getenv("PAD_PS5_EDGE_DIAG_0226");
+         if (diag && *diag == '1' && logs226 < 16u) {
+             ++logs226;
+-            fprintf(stderr,"[pad-edge] port=%u small=%u large=%u lo=%u hi=%u\n",
++            fprintf(stderr,"[pad-edge] port=%u small=%u large=%u lo=%u hi=%u eff232=%d\n",
+                     (unsigned)port_no, (unsigned)param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+-                    (unsigned)param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], (unsigned)lo, (unsigned)hi);
++                    (unsigned)param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], (unsigned)lo, (unsigned)hi,
++                    sdl_edge_fixed);
+         }
+     }
+     s_rumble[port_no].lo = lo;
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+--- a/libs/input/tests/test_pad_ldd_gt6.c
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -80,6 +80,10 @@
+ static Uint16 s_rumble_last_lo = 0, s_rumble_last_hi = 0;
+ static Uint32 s_rumble_last_ms = 0;
+ static unsigned s_rumble_call_count = 0;
++static Uint8 s_effect_last_buf[64];
++static int s_effect_last_size = 0;
++static unsigned s_effect_call_count = 0;
++static int s_effect_mock_rc = 0;
+ 
+ static int s_native_enabled = 1;
+ static int s_num_joysticks = 0;
+@@ -343,6 +347,21 @@
+     ++s_rumble_call_count;
+     return 0;
+ }
++#if SDL_VERSION_ATLEAST(2, 0, 16)
++int SDLCALL SDL_GameControllerSendEffect(SDL_GameController *pad,
++                                         const void *data, int size)
++{
++    (void)pad;
++    ++s_effect_call_count;
++    s_effect_last_size = size;
++    memset(s_effect_last_buf, 0, sizeof(s_effect_last_buf));
++    if (data && size > 0) {
++        const size_t n = (size_t)size < sizeof(s_effect_last_buf) ? (size_t)size : sizeof(s_effect_last_buf);
++        memcpy(s_effect_last_buf, data, n);
++    }
++    return s_effect_mock_rc;
++}
++#endif
+ Uint8 SDLCALL SDL_GameControllerGetButton(SDL_GameController *pad,
+                                           SDL_GameControllerButton b)
+ {
+@@ -413,7 +432,20 @@
+     memset(s_vm_mem, 0, sizeof(s_vm_mem));
+     memset(s_rig, 0, sizeof(s_rig));
+     memset(s_sdl_controllers, 0, sizeof(s_sdl_controllers));
++    memset(s_sdl_ps5, 0, sizeof(s_sdl_ps5));
++    memset(s_sdl_ps5_edge, 0, sizeof(s_sdl_ps5_edge));
++    memset(s_sdl_ps5_edge_effect_failed, 0, sizeof(s_sdl_ps5_edge_effect_failed));
++    memset(s_sdl_ps5_edge_effect_active, 0, sizeof(s_sdl_ps5_edge_effect_active));
+     memset(s_sdl_had, 0, sizeof(s_sdl_had));
++    memset(s_rumble, 0, sizeof(s_rumble));
++    s_rumble_last_lo = 0;
++    s_rumble_last_hi = 0;
++    s_rumble_last_ms = 0;
++    s_rumble_call_count = 0;
++    memset(s_effect_last_buf, 0, sizeof(s_effect_last_buf));
++    s_effect_last_size = 0;
++    s_effect_call_count = 0;
++    s_effect_mock_rc = 0;
+     memset(s_host_state, 0, sizeof(s_host_state));
+     memset(s_ldd, 0, sizeof(s_ldd));
+     memset(s_port_setting, 0, sizeof(s_port_setting));
+@@ -954,13 +986,64 @@
+     (void)_putenv("PAD_PS5_EDGE_RUMBLE_0229=");
+     (void)_putenv("PAD_PS5_EDGE_LARGE_DEADZONE_0229=");
+     (void)_putenv("PAD_PS5_EDGE_SMALL_SCALE_0229=");
++    (void)_putenv("PAD_PS5_EDGE_EFFECT_0232=");
+     configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
+                         6, 20, 1, "DualSense Edge Wireless Controller");
+     s_devs[0].gc_type = SDL_CONTROLLER_TYPE_UNKNOWN; /* test VID:PID fallback too */
+     pad_sdl_scan();
+     CHECK(s_sdl_ps5[0] == 1 && s_sdl_ps5_edge[0] == 1 && pad_sdl_extra_applies(s_fake_pad) == 1);
+ 
+-    /* Existing conservative small default stays intact on this SDL2 version. */
++    /* 0232 default ON: Edge on SDL2 2.32.10 sends 47-byte DS5EffectsState_t
++     * with ucEnableBits3=0x04 (improved rumble emulation) and restored HF motor! */
++    s_rumble_call_count = 0;
++    s_effect_call_count = 0;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_call_count == 0u && s_effect_call_count == 2u); /* start + active */
++    CHECK(s_effect_last_size == 47);
++    CHECK(s_effect_last_buf[0] == 0x02u && s_effect_last_buf[1] == 0x00u);
++    CHECK(s_effect_last_buf[2] == 0x30u && s_effect_last_buf[3] == 0x00u);
++    CHECK(s_effect_last_buf[38] == 0x04u);
++
++    /* Minimum nonzero large (13 -> lo=17 < 256) clamps ucRumbleLeft to 1 (not 0). */
++    s_effect_call_count = 0;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 13u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_call_count == 1u && s_effect_last_size == 47);
++    CHECK(s_effect_last_buf[0] == 0x02u && s_effect_last_buf[2] == 0x00u);
++    CHECK(s_effect_last_buf[3] == 0x01u && s_effect_last_buf[38] == 0x04u);
++
++    /* Mid-level proportional analog large + small together */
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 140u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_last_buf[0] == 0x02u && s_effect_last_buf[2] == 0x30u);
++    CHECK(s_effect_last_buf[3] > 20u && s_effect_last_buf[3] < 200u);
++    CHECK(s_effect_last_buf[38] == 0x04u);
++
++    /* Stop (0, 0) sends all-zero 47-byte report to stop motors & restore audio haptics */
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_last_size == 47 && s_effect_last_buf[0] == 0x00u &&
++          s_effect_last_buf[2] == 0x00u && s_effect_last_buf[3] == 0x00u &&
++          s_effect_last_buf[38] == 0x00u && s_sdl_ps5_edge_effect_active[0] == 0u);
++
++    /* SendEffect failure (< 0) cleanly falls back to SDL_GameControllerRumble with hi=0 */
++    s_effect_mock_rc = -1;
++    s_rumble_call_count = 0;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 40u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_sdl_ps5_edge_effect_failed[0] == 1u && s_rumble_call_count == 1u);
++    CHECK(s_rumble_last_lo > 0u && s_rumble_last_hi == 0u);
++    s_effect_mock_rc = 0;
++    s_sdl_ps5_edge_effect_failed[0] = 0;
++
++    /* Rollback PAD_PS5_EDGE_EFFECT_0232=0 restores exact 0229 SDL2 behavior (hi=0). */
++    (void)_putenv("PAD_PS5_EDGE_EFFECT_0232=0");
+     s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
+     s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
+     CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
+@@ -1010,15 +1093,18 @@
+         CHECK(hi226==0x3000u && lo226==(level<8u?0u:(level-7u)*264u));
+     }
+     CHECK(prev229==65535u);
+-    /* Under SDL >= 3.4.0, Edge uses PAD_PS5_SMALL_LEVEL (0x3000) */
++    /* Under SDL >= 3.4.0, Edge uses SDL3 native fixed rumble (not 0232 effect) */
++    (void)_putenv("PAD_PS5_EDGE_EFFECT_0232=");
++    s_effect_call_count = 0;
+     s_mock_sdl_major = 3; s_mock_sdl_minor = 4; s_mock_sdl_patch = 0;
+     s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
+     s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
+     CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
+-    CHECK(s_rumble_last_lo == 0u && s_rumble_last_hi == 0x3000u);
++    CHECK(s_effect_call_count == 0u && s_rumble_last_lo == 0u && s_rumble_last_hi == 0x3000u);
+ 
+     /* PAD_PS5_EDGE_SMALL_LEVEL overrides both SDL < 3.4.0 and SDL >= 3.4.0 */
+     s_mock_sdl_major = 2; s_mock_sdl_minor = 32; s_mock_sdl_patch = 10;
++    (void)_putenv("PAD_PS5_EDGE_EFFECT_0232=0");
+     (void)_putenv("PAD_PS5_EDGE_SMALL_LEVEL=0x1800");
+     (void)_putenv("PAD_PS5_EDGE_SMALL_SCALE_0229=50");
+     CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
+@@ -1027,6 +1113,7 @@
+     CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
+     CHECK(s_rumble_last_hi == 0x1800u);
+     (void)_putenv("PAD_PS5_EDGE_SMALL_LEVEL=");
++    (void)_putenv("PAD_PS5_EDGE_EFFECT_0232=");
+ 
+     /* Non-PS5 pad (Xbox One) keeps legacy levels even with PAD_PS5_RUMBLE_0219=1 */
+     reset_pad_and_sdl();

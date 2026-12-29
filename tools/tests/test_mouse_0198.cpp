@@ -466,6 +466,143 @@ static int test_vertical_column_move() {
     return 0;
 }
 
+static int test_submenu_0232() {
+    if (_putenv_s("GT6_MOUSE_PAD_ARBITRATION", "0") != 0 ||
+        _putenv_s("GT6_MOUSE_POINTER", "1") != 0 ||
+        _putenv_s("GT6_MOUSE_SUBMENU_0232", "1") != 0)
+        return 50;
+
+    uint8_t* const saved_vm = vm_base;
+    const MouseState saved_sp = s_p;
+    const RECT saved_cr = cr198;
+    const POINT saved_pt = pt198;
+    const int saved_aspect = rsx_live_draw_present_aspect_milli;
+
+    vm_base = guest;
+    cr198 = {0, 0, 1920, 1080};
+    rsx_live_draw_present_aspect_milli = 0;
+
+    // Case 1: Garage -> Car Settings compact category icon [100..160, 220..280].
+    // Tap kDown at bottom of list; pointer twitches +2px horizontally during settle.
+    // Raw tap_from_raw must still detect no widget change and block kDown instead of
+    // clearing/jumping horizontally!
+    s_p = MouseState{};
+    g_inject.store(0);
+    g_release_pulses.store(0);
+    g_phys_btns.store(0);
+    pt198 = {130, 250};
+    tick198 += 500;
+    show_rect198(100.f, 220.f, 160.f, 280.f);
+    pt198 = {130, 340};
+    tick198 += 16;
+    show_rect198(100.f, 220.f, 160.f, 280.f);
+    if (report198(0) != kDown) {
+        fputs("0232 case1 expected kDown\n", stderr);
+        return 51;
+    }
+    // 2px horizontal tremor while waiting for settle on the SAME widget
+    pt198 = {132, 340};
+    tick198 += 130;
+    show_rect198(100.f, 220.f, 160.f, 280.f);
+    if (report198(0) != 0 || (s_p.blocked & dir_bit(2)) == 0u) {
+        fputs("0232 case1 raw tap_from did not block unchanged compact widget\n", stderr);
+        return 52;
+    }
+
+    // Case 2: Blocked vertical edge on Car Settings category [100..280, 220..270]
+    // with pointer slightly right (x=330, y=180) and stopped: MUST NOT jump right!
+    s_p = MouseState{};
+    g_inject.store(0);
+    g_release_pulses.store(0);
+    g_phys_btns.store(0);
+    pt198 = {330, 245};
+    tick198 += 500;
+    show_rect198(100.f, 220.f, 280.f, 270.f);
+    pt198 = {330, 180};
+    tick198 += 16;
+    show_rect198(100.f, 220.f, 280.f, 270.f);
+    if (report198(0) != kUp) {
+        fputs("0232 case2 expected kUp\n", stderr);
+        return 53;
+    }
+    tick198 += 130;
+    show_rect198(100.f, 220.f, 280.f, 270.f); // kUp hits top of category list
+    if (report198(0) != 0 || (s_p.blocked & dir_bit(-2)) == 0u) {
+        fputs("0232 case2 expected kUp blocked\n", stderr);
+        return 54;
+    }
+    // Next frame with no horizontal move: must NOT fall back to kRight!
+    tick198 += 16;
+    show_rect198(100.f, 220.f, 280.f, 270.f);
+    if (report198(0) != 0) {
+        fputs("0232 case2 blocked vertical edge jumped horizontally\n", stderr);
+        return 55;
+    }
+    // Deliberate rightward move (+40px) unlocks horizontal navigation into right panel!
+    pt198 = {370, 180};
+    tick198 += 300;
+    show_rect198(100.f, 220.f, 280.f, 270.f);
+    if (report198(0) != kRight) {
+        fputs("0232 case2 intentional rightward move did not step right\n", stderr);
+        return 56;
+    }
+
+    // Case 3: Differently-sized vertical tiles (Car List / License):
+    // sweeping down across narrow tile [100..280, 260..310] at x=330, y=285 with 2px
+    // horizontal tremor MUST NOT jump kRight during active vertical sweep; pausing >150ms
+    // lets stationary hover step right cleanly.
+    s_p = MouseState{};
+    g_inject.store(0);
+    g_release_pulses.store(0);
+    g_phys_btns.store(0);
+    pt198 = {330, 240};
+    tick198 += 500;
+    show_rect198(100.f, 200.f, 380.f, 250.f);
+    pt198 = {330, 262};
+    tick198 += 16;
+    show_rect198(100.f, 260.f, 280.f, 310.f);
+    pt198 = {332, 285}; // vertical sweep + 2px tremor, now inside Y of narrower tile
+    tick198 += 16;
+    show_rect198(100.f, 260.f, 280.f, 310.f);
+    if (report198(0) != 0) {
+        fputs("0232 case3 active vertical sweep jumped sideways onto adjacent column\n", stderr);
+        return 57;
+    }
+    // Pause > 150ms at (332, 285): now stationary hover may step right
+    tick198 += 200;
+    show_rect198(100.f, 260.f, 280.f, 310.f);
+    if (report198(0) != kRight) {
+        fputs("0232 case3 stationary hover after pause did not step right\n", stderr);
+        return 58;
+    }
+
+    // Rollback check: GT6_MOUSE_SUBMENU_0232=0 restores immediate pre-0232 behavior
+    if (_putenv_s("GT6_MOUSE_SUBMENU_0232", "0") != 0) return 59;
+    s_p = MouseState{};
+    g_inject.store(0);
+    g_release_pulses.store(0);
+    g_phys_btns.store(0);
+    pt198 = {330, 240};
+    tick198 += 500;
+    show_rect198(100.f, 200.f, 380.f, 250.f);
+    pt198 = {330, 285};
+    tick198 += 16;
+    show_rect198(100.f, 260.f, 280.f, 310.f);
+    if (report198(0) != kRight) {
+        fputs("0232 rollback did not restore pre-0232 immediate kRight\n", stderr);
+        return 60;
+    }
+    (void)_putenv_s("GT6_MOUSE_SUBMENU_0232", "1");
+
+    vm_base = saved_vm;
+    s_p = saved_sp;
+    cr198 = saved_cr;
+    pt198 = saved_pt;
+    rsx_live_draw_present_aspect_milli = saved_aspect;
+    puts("SUBMENU_0232 raw_tap=ok blocked_hold=ok cross_axis_hold=ok rollback=ok");
+    return 0;
+}
+
 int main(int argc, char** argv) {
     if (argc > 1 && strcmp(argv[1], "report") == 0) return test_reports(argc == 2);
     vm_base=guest;
@@ -477,6 +614,7 @@ int main(int argc, char** argv) {
     if (argc == 2 && strcmp(argv[1], "coord") == 0) return test_coord_mapping();
     if (argc == 2 && strcmp(argv[1], "gap") == 0) return test_gap_no_ping_pong();
     if (argc == 2 && strcmp(argv[1], "vert") == 0) return test_vertical_column_move();
+    if (argc == 2 && strcmp(argv[1], "sub232") == 0) return test_submenu_0232();
 
     const bool enabled = argc == 1;
     if (_putenv_s("GT6_MOUSE_PAD_ARBITRATION", enabled ? "1" : "0") != 0 ||
@@ -545,6 +683,8 @@ int main(int argc, char** argv) {
         rc = test_gap_no_ping_pong();
         if (rc != 0) return rc;
         rc = test_vertical_column_move();
+        if (rc != 0) return rc;
+        rc = test_submenu_0232();
         if (rc != 0) return rc;
     }
     return 0;

@@ -25,6 +25,7 @@
  *   GT6_MOUSE_REPORT_0198=0     restore legacy synthesized pad packets
  *   GT6_MOUSE_MYHOME_0226=0  use the original icon-only bounds for My Home
  *   GT6_MOUSE_GENERAL_0229=0 restore icon-sized navigation bounds elsewhere
+ *   GT6_MOUSE_SUBMENU_0232=0 disable 0232 raw tap-compare, EMA motion intent & cross-axis hold
  *   GT6_MOUSE_POINTER_DBG=1  log transitions and taps (2 also traces the first 128 focus rectangles)
  */
 #ifndef _CRT_SECURE_NO_WARNINGS
@@ -152,6 +153,9 @@ bool general_mouse229() {
     static const bool general = env_int("GT6_MOUSE_GENERAL_0229", 1) != 0;
     return general;
 }
+bool submenu_mouse232() {
+    return env_int("GT6_MOUSE_SUBMENU_0232", 1) != 0;
+}
 Rect navigation_rect(const uint8_t* p, float w, float h, float mx, float my, bool* extended = nullptr) {
     static const bool labels = env_int("GT6_MOUSE_MYHOME_0226", 1) != 0;
     Rect r = read_rect(p);
@@ -223,9 +227,11 @@ struct MouseState {
     ULONGLONG tap_settle = 0;
     ULONGLONG click_until = 0;
     Rect tap_from = {};
+    Rect tap_from_raw = {};
     unsigned blocked = 0;
     float settle_x = 0.f, settle_y = 0.f;
     float move_dx = 0.f, move_dy = 0.f;
+    float vel_x = 0.f, vel_y = 0.f;
 } s_p;
 
 void cursor_hidden(HWND game, bool hide) {
@@ -274,6 +280,8 @@ void give_back(bool snap_to_focus) {
     s_p.returning = false;
     s_p.click_until = 0;
     s_p.blocked = 0;
+    s_p.vel_x = 0.f;
+    s_p.vel_y = 0.f;
     cursor_hidden((HWND)g_hwnd.load(std::memory_order_relaxed), false);
 }
 
@@ -412,12 +420,20 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
         if (!s_p.mouse && dbg) fprintf(stderr, "[gt6-mouse] %llu mouse owns rc %08X\n", now, rc);
         s_p.mouse = true;
         if (moved) {
+            const uint64_t dt_ms = (s_p.last_move && now >= s_p.last_move)
+                ? static_cast<uint64_t>(now - s_p.last_move) : 1000ull;
             s_p.last_move = now;
             s_p.taps = 0;
             s_p.move_dx = step_dx;
             s_p.move_dy = step_dy;
+            const auto intent = gt6_mouse_focus::update_motion_intent0232(
+                {s_p.vel_x, s_p.vel_y}, step_dx, step_dy, dt_ms, submenu_mouse232());
+            s_p.vel_x = intent.vx;
+            s_p.vel_y = intent.vy;
             if (s_p.blocked && !s_p.tap) {
-                const Rect cur = navigation_rect(p, ui_w, ui_h, step_dx, step_dy);
+                const float check_mx = submenu_mouse232() ? s_p.vel_x : step_dx;
+                const float check_my = submenu_mouse232() ? s_p.vel_y : step_dy;
+                const Rect cur = navigation_rect(p, ui_w, ui_h, check_mx, check_my);
                 if (rect_valid(cur, ui_w, ui_h) && want_dir(cur, ux, uy, 0.f) == 0) {
                     s_p.blocked = 0;
                 } else {
@@ -446,10 +462,17 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
     }
 
     bool myhome_label = false;
+    const bool submenu232 = submenu_mouse232();
     const bool clicking = l_down || s_p.click_until != 0;
-    const Rect r = navigation_rect(p, ui_w, ui_h, clicking ? 0.f : s_p.move_dx,
-                                   clicking ? 0.f : s_p.move_dy, &myhome_label);
-    const Rect hit_rect = myhome_label ? r : read_rect(p);
+    const float mx = submenu232 ? s_p.vel_x : s_p.move_dx;
+    const float my = submenu232 ? s_p.vel_y : s_p.move_dy;
+    const Rect raw = read_rect(p);
+    const bool keep_click_bounds = submenu232 && clicking &&
+        rect_valid(raw, ui_w, ui_h) && want_dir(raw, ux, uy, 48.f) == 0;
+    const float nav_mx = (clicking && !keep_click_bounds) ? 0.f : mx;
+    const float nav_my = (clicking && !keep_click_bounds) ? 0.f : my;
+    const Rect r = navigation_rect(p, ui_w, ui_h, nav_mx, nav_my, &myhome_label);
+    const Rect hit_rect = myhome_label ? r : raw;
     if (r_down) {
         s_p.click_until = 0;
         if (!s_p.tap) {
@@ -457,6 +480,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
             s_p.tap_release = now + 60;
             s_p.tap_settle = now + 140;
             s_p.tap_from = r;
+            s_p.tap_from_raw = raw;
             set_inject_bits(kCircle);
             if (dbg) fprintf(stderr, "[gt6-mouse] %llu right click -> Circle\n", now);
         }
@@ -470,8 +494,11 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
              * second direction report into that widget. Keep the original
              * settle window, click buttons and explicit step-back intact. */
             static const bool stop_at_focus = env_int("GT6_MOUSE_FOCUS_0198", 1) != 0;
+            const bool focus_changed = submenu232
+                ? !rect_same(raw, s_p.tap_from_raw)
+                : !rect_same(r, s_p.tap_from);
             if (stop_at_focus && !s_p.returning && (s_p.tap & (kLeft | kRight | kUp | kDown)) &&
-                rect_valid(r, ui_w, ui_h) && !rect_same(r, s_p.tap_from) && want_dir(r, ux, uy, 0.f) == 0 &&
+                rect_valid(r, ui_w, ui_h) && focus_changed && want_dir(r, ux, uy, 0.f) == 0 &&
                 g_inject.load(std::memory_order_acquire) == s_p.tap) {
                 set_inject_bits(0u);
                 if (dbg) fprintf(stderr, "[gt6-mouse] %llu arrived dir %d -> release\n", now, s_p.last_dir);
@@ -488,7 +515,8 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
             s_p.settle_y = uy;
             return;
         }
-        const Rect r2 = navigation_rect(p, ui_w, ui_h, clicking ? 0.f : s_p.move_dx, clicking ? 0.f : s_p.move_dy);
+        const Rect raw2 = read_rect(p);
+        const Rect r2 = navigation_rect(p, ui_w, ui_h, nav_mx, nav_my);
         // A transient empty widget has no direction or distance. An invalid
         // box must not turn a completed tap into an opposite pad injection.
         static const bool valid_settle = env_int("GT6_MOUSE_SETTLE_0198", 1) != 0;
@@ -498,7 +526,10 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
             return;
         }
         const unsigned axis_bits = abs(s_p.last_dir) == 1 ? 0x3u : 0xCu;
-        if (rect_same(r2, s_p.tap_from)) {
+        const bool same_widget = submenu232
+            ? rect_same(raw2, s_p.tap_from_raw)
+            : rect_same(r2, s_p.tap_from);
+        if (same_widget) {
             s_p.blocked |= s_p.returning ? axis_bits : dir_bit(s_p.last_dir);
             s_p.returning = false;
             s_p.settle_x = ux;
@@ -517,10 +548,13 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
             s_p.blocked |= axis_bits;
             s_p.settle_x = ux;
             s_p.settle_y = uy;
-            if (rect_dist(s_p.tap_from, ux, uy) < rect_dist(r2, ux, uy)) {
+            const Rect cmp_from = submenu232 ? s_p.tap_from_raw : s_p.tap_from;
+            const Rect cmp_now  = submenu232 ? raw2 : r2;
+            if (rect_dist(cmp_from, ux, uy) < rect_dist(cmp_now, ux, uy)) {
                 s_p.returning = true;
                 s_p.tap = dir_button(-s_p.last_dir);
                 s_p.tap_from = r2;
+                s_p.tap_from_raw = raw2;
                 s_p.tap_release = now + 50;
                 s_p.tap_settle = now + 130;
                 set_inject_bits(s_p.tap);
@@ -543,7 +577,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
 
     static const bool horizontal225 = env_int("GT6_MOUSE_HORIZ_0225", 1) != 0;
     const int d = gt6_mouse_focus::choose_step_dir(
-        r.x0, r.y0, r.x1, r.y1, ux, uy, 24.f, s_p.move_dx, s_p.move_dy, horizontal225);
+        r.x0, r.y0, r.x1, r.y1, ux, uy, 24.f, mx, my, horizontal225);
     if (s_p.click_until) {
         if (now >= s_p.click_until) s_p.click_until = 0;
         else if (d == 0 || s_p.blocked == 0xFu || (s_p.blocked & dir_bit(d))) {
@@ -554,6 +588,7 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
                 s_p.tap_release = now + 60;
                 s_p.tap_settle = now + 140;
                 s_p.tap_from = r;
+                s_p.tap_from_raw = raw;
                 set_inject_bits(kCross);
                 if (dbg) fprintf(stderr, "[gt6-mouse] %llu left click -> Cross on %.0f,%.0f-%.0f,%.0f\n",
                                  now, r.x0, r.y0, r.x1, r.y1);
@@ -565,18 +600,27 @@ extern "C" void gt6_mouse_on_rc(uint32_t rc) {
     if (d == 0 || s_p.taps >= 24) return;
     int go = d;
     if (s_p.blocked & dir_bit(go)) {
-        if (gt6_mouse_focus::hold_blocked_horizontal(horizontal225, go, s_p.move_dx,
-                                                    s_p.move_dy, s_p.click_until != 0)) return;
+        if (gt6_mouse_focus::hold_blocked_horizontal(horizontal225, go, mx,
+                                                    my, s_p.click_until != 0)) return;
         if (gt6_mouse_focus::hold_blocked_vertical229(general_mouse229() && !myhome_label, go,
-                                                      s_p.move_dx, s_p.move_dy, clicking)) return;
+                                                      mx, my, clicking)) return;
         go = want_dir_axis(r, ux, uy, 24.f, abs(d) == 1 ? 2 : 1);
         if (!go || (s_p.blocked & dir_bit(go))) return;
+        if (!gt6_mouse_focus::allow_blocked_perp_fallback0232(
+                submenu232 && !myhome_label, d, go, mx, my, clicking)) return;
+    } else {
+        const uint64_t idle_ms = (s_p.last_move && now >= s_p.last_move)
+            ? static_cast<uint64_t>(now - s_p.last_move) : 1000ull;
+        if (gt6_mouse_focus::suppress_cross_axis_sweep0232(
+                submenu232 && !myhome_label, clicking, idle_ms,
+                r.x0, r.y0, r.x1, r.y1, ux, uy, 24.f, go, mx, my)) return;
     }
     if (now - s_p.last_move > 1500 && !s_p.click_until) return;
     s_p.tap = dir_button(go);
     s_p.last_dir = go;
     s_p.taps++;
     s_p.tap_from = r;
+    s_p.tap_from_raw = raw;
     s_p.tap_release = now + 50;
     s_p.tap_settle = now + 130;
     set_inject_bits(s_p.tap);

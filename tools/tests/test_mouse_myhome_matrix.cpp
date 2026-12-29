@@ -266,6 +266,59 @@ int main() {
                 ++total_fails;
             }
         }
+
+        // 0232 submenu stability checks (#94 Car Settings / Car List / License):
+        // 1) Smoothed EMA motion intent absorbs a 2px horizontal tremor after a vertical sweep.
+        // 2) Blocked vertical column edges do not silently jump horizontally unless moving sideways.
+        // 3) Cross-axis sweep hold prevents jumping sideways during a vertical sweep across offset tiles.
+        {
+            using gt6_mouse_focus::MotionIntent0232;
+            using gt6_mouse_focus::allow_blocked_perp_fallback0232;
+            using gt6_mouse_focus::suppress_cross_axis_sweep0232;
+            using gt6_mouse_focus::update_motion_intent0232;
+
+            MotionIntent0232 intent{0.f, 0.f};
+            intent = update_motion_intent0232(intent, 0.f, 20.f, 16u, true);
+            intent = update_motion_intent0232(intent, 0.f, 20.f, 16u, true);
+            intent = update_motion_intent0232(intent, 2.f, 0.f, 16u, true); // 2px hand tremor
+            const auto reset_intent = update_motion_intent0232(intent, 2.f, 0.f, 300u, true);
+            const auto rb_intent = update_motion_intent0232(intent, 2.f, 0.f, 16u, false);
+            ++total_checks;
+            if (!(std::fabs(intent.vy) > std::fabs(intent.vx) * 5.f) ||
+                reset_intent.vx != 2.f || reset_intent.vy != 0.f ||
+                rb_intent.vx != 2.f || rb_intent.vy != 0.f) {
+                std::fprintf(stderr, "FAIL %s motion_intent0232\n", m.label);
+                ++total_fails;
+            }
+
+            ++total_checks;
+            if (allow_blocked_perp_fallback0232(true, -2, 1, 0.f, 0.f, false) ||
+                allow_blocked_perp_fallback0232(true, 2, 1, 2.f, 20.f, false) ||
+                allow_blocked_perp_fallback0232(true, 2, 1, -20.f, 0.f, false) ||
+                !allow_blocked_perp_fallback0232(true, 2, 1, 20.f, 0.f, false) ||
+                !allow_blocked_perp_fallback0232(true, 2, 1, 0.f, 0.f, true) ||
+                !allow_blocked_perp_fallback0232(false, 2, 1, 0.f, 0.f, false) ||
+                !allow_blocked_perp_fallback0232(true, 1, 2, 0.f, 20.f, false)) {
+                std::fprintf(stderr, "FAIL %s allow_blocked_perp_fallback0232\n", m.label);
+                ++total_fails;
+            }
+
+            // Narrow Car Settings category [100..280, 260..310], cursor vertically inside at (330, 285):
+            // during vertical sweep -> suppress horizontal jump; on sideways move, pause>150ms, click,
+            // large X distance (>120px), or rollback -> allow horizontal step.
+            ++total_checks;
+            if (!suppress_cross_axis_sweep0232(true, false, 16u, 100.f, 260.f, 280.f, 310.f, 330.f, 285.f, 24.f, 1, 1.f, 30.f) ||
+                suppress_cross_axis_sweep0232(true, false, 16u, 100.f, 260.f, 280.f, 310.f, 330.f, 285.f, 24.f, 1, 25.f, 2.f) ||
+                suppress_cross_axis_sweep0232(true, false, 200u, 100.f, 260.f, 280.f, 310.f, 330.f, 285.f, 24.f, 1, 1.f, 30.f) ||
+                suppress_cross_axis_sweep0232(true, true, 16u, 100.f, 260.f, 280.f, 310.f, 330.f, 285.f, 24.f, 1, 1.f, 30.f) ||
+                suppress_cross_axis_sweep0232(true, false, 16u, 100.f, 260.f, 280.f, 310.f, 520.f, 285.f, 24.f, 1, 1.f, 30.f) ||
+                suppress_cross_axis_sweep0232(false, false, 16u, 100.f, 260.f, 280.f, 310.f, 330.f, 285.f, 24.f, 1, 1.f, 30.f) ||
+                !suppress_cross_axis_sweep0232(true, false, 16u, 100.f, 220.f, 340.f, 300.f, 240.f, 340.f, 24.f, 2, 40.f, 1.f) ||
+                suppress_cross_axis_sweep0232(true, false, 16u, 100.f, 220.f, 340.f, 300.f, 240.f, 340.f, 24.f, 2, 2.f, 30.f)) {
+                std::fprintf(stderr, "FAIL %s suppress_cross_axis_sweep0232\n", m.label);
+                ++total_fails;
+            }
+        }
     }
 
     if (total_fails != 0) {

@@ -175,4 +175,77 @@ inline bool hold_blocked_horizontal(bool enabled, int dir, float mx, float my, b
            mx * static_cast<float>(dir) > 0.f && std::fabs(mx) > std::fabs(my);
 }
 
+struct MotionIntent0232 {
+    float vx;
+    float vy;
+};
+
+// Smooth recent pointer motion into a short-window intent vector so a
+// single-frame 2px hand tremor cannot flip a vertical sweep into a
+// horizontal column jump or collapse compact-focus bounds mid-motion.
+inline MotionIntent0232 update_motion_intent0232(
+    MotionIntent0232 cur, float step_dx, float step_dy,
+    uint64_t dt_ms, bool enabled) {
+    if (!enabled) return {step_dx, step_dy};
+    if (!std::isfinite(step_dx)) step_dx = 0.f;
+    if (!std::isfinite(step_dy)) step_dy = 0.f;
+    if (!std::isfinite(cur.vx)) cur.vx = 0.f;
+    if (!std::isfinite(cur.vy)) cur.vy = 0.f;
+    if (dt_ms > 250u) return {step_dx, step_dy};
+    constexpr float kDecay = 0.65f;
+    constexpr float kCap = 256.f;
+    float vx = cur.vx * kDecay + step_dx;
+    float vy = cur.vy * kDecay + step_dy;
+    if (vx > kCap) vx = kCap;
+    else if (vx < -kCap) vx = -kCap;
+    if (vy > kCap) vy = kCap;
+    else if (vy < -kCap) vy = -kCap;
+    return {vx, vy};
+}
+
+// When a vertical step is blocked (e.g. top/bottom of a category column or an
+// offset tile boundary), do not silently fall back onto the horizontal axis
+// unless the user is actively moving horizontally in that direction or clicking.
+inline bool allow_blocked_perp_fallback0232(
+    bool enabled, int blocked_dir, int perp_dir,
+    float vx, float vy, bool clicking) {
+    if (!enabled || clicking) return true;
+    if ((blocked_dir == 2 || blocked_dir == -2) &&
+        (perp_dir == 1 || perp_dir == -1)) {
+        return vx * static_cast<float>(perp_dir) > 0.f &&
+               std::fabs(vx) > std::fabs(vy);
+    }
+    return true;
+}
+
+// During an active predominantly single-axis sweep across differently shaped or
+// vertically offset tiles (Car Settings, Car List, License), hold focus instead
+// of firing a cross-axis jump for moderate offsets until the pointer moves
+// toward that axis, pauses briefly, or clicks.
+inline bool suppress_cross_axis_sweep0232(
+    bool enabled, bool clicking, uint64_t idle_ms,
+    float x0, float y0, float x1, float y1,
+    float ux, float uy, float band,
+    int dir, float vx, float vy) {
+    if (!enabled || clicking || idle_ms > 150u || dir == 0) return false;
+    const float ax = std::fabs(vx), ay = std::fabs(vy);
+    if (dir == 1 || dir == -1) {
+        const float dy = uy < y0 - band ? uy - y0 : uy > y1 + band ? uy - y1 : 0.f;
+        if (dy != 0.f) return false;
+        const float dx = ux < x0 ? x0 - ux : ux > x1 ? ux - x1 : 0.f;
+        if (dx <= 0.f || dx > 120.f) return false;
+        const float toward = vx * static_cast<float>(dir);
+        return ay >= 10.f && ay > ax * 2.0f && toward <= 4.f;
+    }
+    if (dir == 2 || dir == -2) {
+        const float dx = ux < x0 - band ? ux - x0 : ux > x1 + band ? ux - x1 : 0.f;
+        if (dx != 0.f) return false;
+        const float dy = uy < y0 ? y0 - uy : uy > y1 ? uy - y1 : 0.f;
+        if (dy <= 0.f || dy > 96.f) return false;
+        const float toward = vy * static_cast<float>(dir / 2);
+        return ax >= 10.f && ax > ay * 2.0f && toward <= 4.f;
+    }
+    return false;
+}
+
 }  // namespace gt6_mouse_focus
