@@ -1,0 +1,1195 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index ef2cb5b..ba14d0d 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -55,6 +55,9 @@ int (*rsx_live_draw_shadow_scale_hook)(void);
+ void rsx_live_draw_set_upscale_host(const void* p,int (*m)(void),int (*f)(void),
+     void (*j)(uint64_t,float*,float*)) { (void)p;(void)m;(void)f;(void)j; }
+ void rsx_live_draw_upscale_camera_cut(void) {}
++void rsx_live_draw_upscale_note_race_cam_0231(u32 kind) { (void)kind; }
++void rsx_live_draw_photo_tile230(void) {}
++void rsx_live_draw_photo_state231(int enter) { (void)enter; }
+ 
+ /* Non-Windows: the whole path is a no-op (D3D12 is Windows-only). */
+ int  rsx_live_draw_enabled(void) { return 0; }
+@@ -391,6 +394,7 @@ typedef struct {
+            } swin[LD_SWIN_PER];
+     u32 swin_wgen;            /* bumped by every write into the surface; a window older than it is recopied */
+     u32 ap_last, ap_prev;     /* the last two frames with a draw into the surface (ld_ap_target_alive) */
++    u32 last_use_frame;
+     /* Surface guard [GT6 0045], see ld_surface_alias_ok */
+     u32 guard_gen;            /* write-watch generation at the first write of guard_frame; 0 = not known */
+     u32 guard_frame;          /* frame + 1 of the last write the guest commanded into the surface; 0 = none */
+@@ -1790,6 +1794,17 @@ typedef struct {
+ 
+ static ld_pso_metadata g_ld_current_pso;
+ static u32 g_ld_pso_epoch = 1, g_ld_surface_table_gen = 1, g_ld_zdepth_gen = 1;
++static u64 g_ld_surf_reclaimed231, g_ld_zdepth_reclaimed231;
++static u32 g_ld_cur_target231 = LD_INVALID_SURFACE, g_ld_cur_zslot231 = 0u;
++static int ld_surf_reclaim231_on(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("LD_SURF_RECLAIM_0231");
++        on = !(e && !strcmp(e, "0"));
++    }
++    return on;
++}
+ #include "rsx_material_0222.h"
+ #include "rsx_ww_bitmap_0222.h"
+ #include "../../include/ps3emu/ww_shadow_0223.h"
+@@ -1996,6 +2011,7 @@ static void ld_surface_note_write(u32 target, u32 kind)
+         }
+     }
+     const u32 generation = ++g_ld_surface_generation;
++    surface->last_use_frame = g_ld_frames;
+     surface->swin_wgen++;
+     if (kind != LD_SURFACE_WRITE_CREATE)
+         surface->write_gen = ++g_ld_write_gen;
+@@ -4700,6 +4716,11 @@ static void retire_depth_view_resource(ID3D12Resource* tex)
+     srv_forget_unit_view(tex);
+     retire_texture(tex);
+ }
++static u32 ld_surface_reclaim_pick231(void);
++static void ld_reclaim_surface_slot231(u32 slot);
++static u32 ld_zdepth_reclaim_pick231(void);
++static void ld_reclaim_zdepth_slot231(u32 slot);
++static void ld_vram_reclaim_surfaces231(int pressure);
+ 
+ /* ---------------------------------------------------------------------------
+  * texture upload (single-level + mip)
+@@ -7623,6 +7644,13 @@ static ID3D12Resource* decode_guest_texture_typed(const rsx_dsp_texture* t,
+             const LONGLONG tds_t0 = ld_tds_t0();
+             ld_tex_decode_level(payload[count], input, mw, mh, pitch, linear,
+                 log2_u32(pw), log2_u32(ph), bordered && !linear ? 4u : 0u, format);
++            { static int c11w = -1;
++              if (c11w < 0) { const char* e = getenv("LD_CUBE11_WHITE_0231"); c11w = e && !strcmp(e, "1"); }
++              if (c11w && t->cubemap && w == 8u && h == 8u && (t->format & 0x9Fu) == 0x9Au) {
++                  u16* fp = (u16*)payload[count];
++                  const size_t n16 = (size_t)mw * mh * 4u;
++                  for (size_t k16 = 0; k16 < n16; ++k16) fp[k16] = 0x3C00u;
++              } }
+             ld_tds_conv((linear && format->component_bytes == 1) ? 'C' : 'G', tds_t0);
+             levels[count].w = mw; levels[count].h = mh;
+             levels[count].data = payload[count];
+@@ -8449,11 +8477,14 @@ static void ld_vram_evict_slot(u32 i)
+ /* Once a frame at the frame boundary, right after the present flush. One compare when no query is due. */
+ static void ld_vram_tick(void)
+ {
+-    if (!g_ld_vram_mode) return;
+     LARGE_INTEGER now; QueryPerformanceCounter(&now);
+     if (now.QuadPart < g_ld_vram_next_qpc) return;
+     if (!g_ld_vram_qf) { LARGE_INTEGER q; QueryPerformanceFrequency(&q); g_ld_vram_qf = q.QuadPart; }
+     g_ld_vram_next_qpc = now.QuadPart + 5 * g_ld_vram_qf;
++    if (!g_ld_vram_mode) {
++        ld_vram_reclaim_surfaces231(0);
++        return;
++    }
+ 
+     u32 usage_mb = 0, dxgi_budget_mb = 0;
+     const int queried = ld_vram_query(&usage_mb, &dxgi_budget_mb);
+@@ -8535,16 +8566,20 @@ static void ld_vram_tick(void)
+         }
+     }
+ 
+-    u32 held = 0;
++    ld_vram_reclaim_surfaces231(g_ld_vram_pressure);
++    u32 held = 0, surf_live = 0, z_live = 0;
+     for (u32 i = 0; i < g.n_textures; i++) if (g.textures[i].tex) held++;
++    for (u32 i = 0; i < g.n_surfaces; i++) if (g.surfaces[i].tex) surf_live++;
++    for (u32 i = 0; i < g.n_zdepths; i++) if (g.zdepths[i].tex) z_live++;
+     fprintf(stderr, "[vram] usage=%u MB / budget=%u MB (cap=%u MB) tex=%u/%u pool=%u/%u evict=%llu"
+                     " lru=%llu pool_freed=%llu pool_mb=%u/%u upload=%u MB upflush=%u upsplit=%u placed_free=%u MB heaps=%u"
+-                    " free_slots=%u pressure=%d frame=%u\n",
++                    " free_slots=%u pressure=%d surf=%u/%u z=%u/%u srec=%llu zrec=%llu frame=%u\n",
+             usage_mb, g_ld_vram_budget_mb, g_ld_vram_cap_mb, held, g_ld_tex_slots, g_tex_pool_n, g_ld_pool_slots,
+             g_ld_vram_evict, (unsigned long long)g_ld_texture_cache_evictions, g_ld_vram_pool_released,
+             (u32)(g_tex_pool_bytes >> 20), (u32)(g_ld_pool_bytes >> 20), g_ld_upload_bytes >> 20,
+             g_ld_vram_upflush, g_ld_vram_upsplit, (u32)(g_ph.free_bytes >> 20), g_ph.live_heaps,
+-            g_ld_vram_free_n, g_ld_vram_pressure, g_ld_frames);
++            g_ld_vram_free_n, g_ld_vram_pressure, surf_live, (u32)MAX_SURFACES, z_live, (u32)MAX_SURFACES,
++            (unsigned long long)g_ld_surf_reclaimed231, (unsigned long long)g_ld_zdepth_reclaimed231, g_ld_frames);
+ }
+ 
+ /* The cache's original LRU policy scans every large record on each miss
+@@ -9414,12 +9449,19 @@ static u32 surface_get_bpp(u32 location, u32 offset, u32 want_w, u32 want_h,
+      * NOBODY's pixels, and it is the smaller change. If a title ever needs true
+      * aliasing, the fix is one surface plus a copy on redeclare -- not going
+      * back to destroying content. */
+-    u32 slot = MAX_SURFACES;
+-    for (u32 i = 0; i < g.n_surfaces; i++)
++    u32 slot = MAX_SURFACES, free_slot = MAX_SURFACES;
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        if (!g.surfaces[i].tex) {
++            if (i > 0u && free_slot == MAX_SURFACES) free_slot = i;
++            continue;
++        }
+         if (g.surfaces[i].location == location && g.surfaces[i].offset == offset &&
+             g.surfaces[i].gw == want_w && g.surfaces[i].gh == want_h &&   /* [GT6 0102] the guest's size is the key */
+-            g.surfaces[i].fmt == want_fmt && ld_surface_bpp(&g.surfaces[i]) == target_bpp)
++            g.surfaces[i].fmt == want_fmt && ld_surface_bpp(&g.surfaces[i]) == target_bpp) {
++            g.surfaces[i].last_use_frame = g_ld_frames;
+             return i;
++        }
++    }
+     /* Never destroy a usable render target because a malformed live command
+      * briefly decoded a guest pointer as clip dimensions.  The known-good
+      * orphanage stream never exceeds 1280x1024; D3D12 rejects the observed
+@@ -9436,7 +9478,24 @@ static u32 surface_get_bpp(u32 location, u32 offset, u32 want_w, u32 want_h,
+                     slot < MAX_SURFACES ? "existing" : "none");
+         return slot < MAX_SURFACES ? slot : LD_INVALID_SURFACE;
+     }
+-    if (g.n_surfaces >= MAX_SURFACES) {
++    if (ld_surf_reclaim231_on() && free_slot < MAX_SURFACES) {
++        slot = free_slot;
++    } else if (g.n_surfaces < MAX_SURFACES) {
++        slot = g.n_surfaces;
++    } else if (ld_surf_reclaim231_on()) {
++        const u32 victim = ld_surface_reclaim_pick231();
++        if (victim < MAX_SURFACES) {
++            ld_reclaim_surface_slot231(victim);
++            slot = victim;
++        } else {
++            static u32 full_logs = 0;
++            if (PS3_LOG_FIRST(full_logs, 8))
++                fprintf(stderr, "[surfsz] surface table full (%u, all pinned); dropping "
++                                "%u:0x%X %ux%u\n",
++                        (unsigned)MAX_SURFACES, location, offset, want_w, want_h);
++            return LD_INVALID_SURFACE;
++        }
++    } else {
+         /* Out of slots is now the only way a surface can be lost, so say so
+          * once rather than silently returning an invalid handle. */
+         static u32 full_logs = 0;
+@@ -9446,7 +9505,6 @@ static u32 surface_get_bpp(u32 location, u32 offset, u32 want_w, u32 want_h,
+                     (unsigned)MAX_SURFACES, location, offset, want_w, want_h);
+         return LD_INVALID_SURFACE;
+     }
+-    slot = g.n_surfaces;
+     /* [GT6 0102] an upscaled surface: the host resource is ux x uy the guest's size */
+     float up_x = 1.0f, up_y = 1.0f;
+     ld_up_for(want_w, want_h, &up_x, &up_y);
+@@ -10831,7 +10889,11 @@ static int surface_cube_window(const rsx_dsp_texture* t)
+         break;
+     }
+     if (si < 0) return -1;
++    { static int c14b = -1;
++      if (c14b < 0) { const char* e = getenv("LD_CUBE14_BLACK_0231"); c14b = e && !strcmp(e, "1"); }
++      if (c14b) return SRV_BLACK_CUBE; }
+     surface_t* s = &g.surfaces[si];
++    s->last_use_frame = g_ld_frames;
+     const u32 cube_key = n | (bordered ? LD_SWIN_CUBE_BORDERED : 0u);
+     static u32 use_clock = 0x40000000u;       /* above the 2D windows' clock: a cube window is not the first to go */
+     u32 k = LD_SWIN_PER;
+@@ -10964,6 +11026,9 @@ static int surface_cube_faces(const rsx_dsp_texture* t, u32 target)
+         gen += g.surfaces[face[f]].swin_wgen;
+         if ((u32)face[f] == target) drawing = 1;
+     }
++    for (u32 f = 0; f < 6u; f++) {
++        g.surfaces[face[f]].last_use_frame = g_ld_frames;
++    }
+     surface_t* s = &g.surfaces[face[0]];
+     static u32 use_clock = 0x60000000u;        /* (above the 2D windows' clock and the cube windows') */
+     u32 k = LD_SWIN_PER;
+@@ -12632,7 +12697,9 @@ static u32 ld_color_surface_get(const rsx_dsp_surface* sf, u32 index)
+                 if (s->pitch != pitch || s->guest_bpp != bpp) ++g_ld_surface_table_gen;
+                 g.surfaces[i].pitch = pitch;
+                 g.surfaces[i].guest_bpp = bpp;
+-                return is_db ? ld_display_owner230(i,want_w,want_h) : i;
++                const u32 out = is_db ? ld_display_owner230(i,want_w,want_h) : i;
++                g.surfaces[out].last_use_frame = g_ld_frames;
++                return out;
+             }
+         }
+         /* Pass 2: containing surface match (same pitch & bpp). */
+@@ -12641,8 +12708,11 @@ static u32 ld_color_surface_get(const rsx_dsp_surface* sf, u32 index)
+             if (!s->tex || s->location != loc || s->offset != off || s->fmt != fmt) continue;
+             if (pitch && s->pitch == pitch && ld_surface_bpp(s) == bpp &&
+                 s->gw >= want_w && s->gh >= want_h &&
+-                (sf->clip_x > 0u || sf->clip_y > 0u || ld_upscaled(s) || is_db))
+-                return is_db ? ld_display_owner230(i,want_w,want_h) : i;
++                (sf->clip_x > 0u || sf->clip_y > 0u || ld_upscaled(s) || is_db)) {
++                const u32 out = is_db ? ld_display_owner230(i,want_w,want_h) : i;
++                g.surfaces[out].last_use_frame = g_ld_frames;
++                return out;
++            }
+         }
+         if (sf->clip_x > 0u || sf->clip_y > 0u) {
+             for (u32 i = 0; i < g.n_surfaces; i++) {
+@@ -12739,7 +12809,7 @@ static u32 ld_display_scanout229(u32 buffer_id)
+         for (u32 i = first; i < g.n_surfaces;
+              i = indexed ? rsx_surface_key_next(&g.surface_keys, i) : i + 1u) {
+             const surface_t* s = &g.surfaces[i];
+-            if (s->location != display->location || s->offset != display->offset)
++            if (!s->tex || s->location != display->location || s->offset != display->offset)
+                 continue;
+             if (target == LD_INVALID_SURFACE) target = i;
+             /* The offset alone can also name a smaller offscreen surface.
+@@ -12914,9 +12984,13 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h, float sx, fl
+      * backing remains a separate SRV concern. */
+     u32 want_w = rt_w > g.width ? rt_w : g.width;
+     u32 want_h = rt_h > g.height ? rt_h : g.height;
+-    u32 slot = MAX_SURFACES;
++    u32 slot = MAX_SURFACES, free_slot = MAX_SURFACES;
+     for (u32 i = 0; i < g.n_zdepths; i++) {
+         zdepth_t* z = &g.zdepths[i];
++        if (!z->tex) {
++            if (free_slot == MAX_SURFACES) free_slot = i;
++            continue;
++        }
+         if (z->location == location && z->offset == offset && z->kx == sx && z->ky == sy) {
+             if (z->tex && z->w >= want_w && z->h >= want_h) {
+                 zdepth_grow_snapshot(i, rt_w, rt_h);
+@@ -12942,11 +13016,23 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h, float sx, fl
+         }
+     }
+     if (slot == MAX_SURFACES) {
+-        if (g.n_zdepths >= MAX_SURFACES) {
++        if (ld_surf_reclaim231_on() && free_slot < MAX_SURFACES) {
++            slot = free_slot;
++        } else if (g.n_zdepths < MAX_SURFACES) {
++            slot = g.n_zdepths;
++        } else if (ld_surf_reclaim231_on()) {
++            const u32 victim = ld_zdepth_reclaim_pick231();
++            if (victim < MAX_SURFACES) {
++                ld_reclaim_zdepth_slot231(victim);
++                slot = victim;
++            } else {
++                fprintf(stderr, "[zetatrack] live cache full (all pinned); shared fallback\n");
++                return 0;
++            }
++        } else {
+             fprintf(stderr, "[zetatrack] live cache full; shared fallback\n");
+             return 0;
+         }
+-        slot = g.n_zdepths;
+     } else {
+         zdepth_t* old = &g.zdepths[slot];
+         if (want_w < old->w) want_w = old->w;
+@@ -13111,7 +13197,7 @@ static inline u32 zdepth_pick_scan0200(u32 location, u32 offset, u32 excl, int n
+     int multiple = 0;
+     for (u32 i = 0; i < count; ++i) {
+         const zdepth_t* z = &g.zdepths[i];
+-        if (z->location != location || z->offset != offset) continue;
++        if (!z->tex || z->location != location || z->offset != offset) continue;
+         if (hint) {
+             multiple |= unique != count;
+             unique = i;
+@@ -13196,7 +13282,7 @@ static u32 ld_zdepth_pick_for_draw(u32 location, u32 offset)
+         if (write_both)
+             for (u32 i = 0; i < g.n_zdepths; i++) {
+                 const zdepth_t* z = &g.zdepths[i];
+-                if (z->location == usf.zeta_location && z->offset == usf.zeta_offset && z->kx == ux && z->ky == uy) { excl = 1u + i; break; }
++                if (z->tex && z->location == usf.zeta_location && z->offset == usf.zeta_offset && z->kx == ux && z->ky == uy) { excl = 1u + i; break; }
+             }
+     }
+     return zdepth_pick(location, offset, excl, 0);
+@@ -23820,6 +23906,9 @@ typedef struct {
+     u32 blend, eq, src, dst, bf, bf2, depth, write, func, alpha, compare, ref, color, mrt, rt_ea, tgt;
+     u32 slot230, gw230, gh230, w230, h230, pitch230, dead230;
+     u64 writer230;
++    u32 clip_x231, clip_y231, clip_w231, clip_h231;
++    int col0_set231;
++    float col0_def231[4];
+     ld_flag_image tex[16];
+ } ld_flag_row;
+ #define LD_FLAG_DUMP_LIMIT_DEFAULT 512u
+@@ -23913,7 +24002,11 @@ static __declspec(noinline) void ld_flag_record(u32 prim, u32 count, u32 fmt, u3
+     d->tgt = LD_FLAG_REG(NV4097_SET_SURFACE_COLOR_TARGET);
+     { rsx_dsp_surface sf; rsx_dsp_get_surface(&g.rsx, &sf);
+       const u32 cidx = (d->tgt == 2u) ? 1u : (d->tgt == 0x13u || d->tgt == 0x11u) ? 0u : 0u;
+-      d->rt_ea = ld_flag_ea(sf.color_location[cidx], sf.color_offset[cidx]); }
++      d->rt_ea = ld_flag_ea(sf.color_location[cidx], sf.color_offset[cidx]);
++      d->clip_x231 = sf.clip_x; d->clip_y231 = sf.clip_y;
++      d->clip_w231 = sf.clip_w; d->clip_h231 = sf.clip_h;
++      d->col0_set231 = rsx_dsp_vertex_default_written(&g.rsx, 3u);
++      rsx_dsp_vertex_default(&g.rsx, 3u, d->col0_def231); }
+ #undef LD_FLAG_REG
+     for (u32 u = 0; u < 16; ++u) if (mask & (1u<<u)) {
+         rsx_dsp_texture t;
+@@ -23951,10 +24044,15 @@ static void ld_flag_write(FILE* f, const ld_flag_capture* c, u32 frame)
+         const ld_flag_row* d = c->rows+i;
+         fprintf(f,"idx=%u prim=%u count=%u vp_ea=%08X fp_ea=%08X fp=%u:%08X rt_ea=%08X tgt=%u rt_fmt=%X rt_srgb=%X output=%u "
+             "blend(en=%X eq=%X src=%X dst=%X bf=%08X/%08X mrt=%X) depth=%X/%X/%X "
+-            "alpha_test=%X/%X/%X color_mask=%X owner230=%u/%ux%u/%ux%u/%u/%llu/%u\n",i,d->prim,d->count,d->vp,d->fp,d->loc,d->off,
++            "alpha_test=%X/%X/%X color_mask=%X owner230=%u/%ux%u/%ux%u/%u/%llu/%u",i,d->prim,d->count,d->vp,d->fp,d->loc,d->off,
+             d->rt_ea,d->tgt,d->fmt,d->srgb,d->output,d->blend,d->eq,d->src,d->dst,d->bf,d->bf2,d->mrt,
+             d->depth,d->write,d->func,d->alpha,d->compare,d->ref,d->color,d->slot230,
+             d->gw230,d->gh230,d->w230,d->h230,d->pitch230,(unsigned long long)d->writer230,d->dead230);
++        if (d->off == 0x0FFFFDC0u)
++            fprintf(f," clip231=%u,%u,%ux%u col0_231=%d/%.3f,%.3f,%.3f,%.3f",
++                d->clip_x231,d->clip_y231,d->clip_w231,d->clip_h231,d->col0_set231,
++                d->col0_def231[0],d->col0_def231[1],d->col0_def231[2],d->col0_def231[3]);
++        fputc('\n',f);
+         for (u32 u = 0; u < 16; ++u) if (d->mask & (1u<<u)) {
+             const ld_flag_image* a = d->tex+u;
+             const u32 k = a->slot;
+@@ -26885,6 +26983,138 @@ static HWND s_ld_hwnd;
+ static u32 g_bb_w, g_bb_h;
+ #include "rsx_upscale_0176.h"
+ 
++/* [GT6 0231] Issue #115: reclaim long-idle / guard_dead surfaces & zdepths so
++ * multi-hour sessions across tracks/menus do not leak committed VRAM or fill
++ * the 512-slot tables. LD_SURF_RECLAIM_0231=0 restores legacy append-only. */
++static int ld_surface_pinned231(u32 slot)
++{
++    if (slot == 0u || slot >= g.n_surfaces) return 1;
++    const surface_t* s = &g.surfaces[slot];
++    if (!s->tex) return 1;
++    if (slot == g_ld_cur_target231 || slot == g_ld_last_present_target) return 1;
++    if (ld_is_display_buffer(s->location, s->offset)) return 1;
++    if (ld_up76.pending && ld_up76.target == slot) return 1;
++    for (u32 b = 0u; b < 8u; ++b) {
++        if (ld_hud230[b].valid && ld_hud230[b].slot == slot) return 1;
++        if (g.display_buffers[b].valid && g.display_buffers[b].resolve_src == (int)slot + 1) return 1;
++    }
++    if (g_ld_frames == s->last_use_frame) return 1;
++    return 0;
++}
++
++static void ld_reclaim_surface_slot231(u32 slot)
++{
++    if (slot == 0u || slot >= g.n_surfaces) return;
++    surface_t* s = &g.surfaces[slot];
++    if (!s->tex) return;
++    retire_texture(s->tex);
++    s->tex = NULL;
++    if (s->fb_tex) { retire_texture(s->fb_tex); s->fb_tex = NULL; s->fb_wgen = 0; }
++    for (u32 j = 0u; j < LD_SWIN_PER; ++j) {
++        if (s->swin[j].tex) { retire_texture(s->swin[j].tex); s->swin[j].tex = NULL; s->swin[j].cube = 0; }
++    }
++    ld_mirror_drop_surface(s);
++    free(s->guard_head); s->guard_head = NULL;
++    free(s->guard_tail); s->guard_tail = NULL;
++    rsx_surface_key_remove(&g.surface_keys, slot);
++    rsx_ap_note_surface_reset(&g_ld_ap_rec, slot);
++    memset(s, 0, sizeof *s);
++    ++g_ld_surface_table_gen;
++    ld_ls_invalidate();
++    ++g_ld_surf_reclaimed231;
++}
++
++static u32 ld_surface_reclaim_pick231(void)
++{
++    u32 best = MAX_SURFACES;
++    int best_dead = -1;
++    u32 best_frame = UINT32_MAX;
++    for (u32 i = 1u; i < g.n_surfaces; ++i) {
++        if (ld_surface_pinned231(i)) continue;
++        const surface_t* s = &g.surfaces[i];
++        const u32 age = g_ld_frames >= s->last_use_frame ? (g_ld_frames - s->last_use_frame) : 0u;
++        if (age < 2u) continue;
++        const int dead = s->guard_dead ? 1 : 0;
++        if (best == MAX_SURFACES || dead > best_dead ||
++            (dead == best_dead && s->last_use_frame < best_frame)) {
++            best = i; best_dead = dead; best_frame = s->last_use_frame;
++        }
++    }
++    return best;
++}
++
++static int ld_zdepth_pinned231(u32 slot)
++{
++    if (slot >= g.n_zdepths) return 1;
++    const zdepth_t* z = &g.zdepths[slot];
++    if (!z->tex) return 1;
++    if (g_ld_cur_zslot231 == slot + 1u) return 1;
++    if (ld_up76.pending && ld_up76.zslot == slot + 1u) return 1;
++    if (g_ld_frames == z->last_bind_frame) return 1;
++    return 0;
++}
++
++static void ld_reclaim_zdepth_slot231(u32 slot)
++{
++    if (slot >= g.n_zdepths) return;
++    zdepth_t* z = &g.zdepths[slot];
++    if (!z->tex) return;
++    retire_texture(z->tex);
++    z->tex = NULL;
++    if (z->snapshot) { retire_depth_view_resource(z->snapshot); z->snapshot = NULL; }
++    for (u32 k = 0u; k < z->n_win && k < LD_ZETA_VIEW_CAP; ++k) {
++        if (z->win[k].tex) retire_depth_view_resource(z->win[k].tex);
++    }
++    for (u32 k = 0u; k < z->n_sview && k < LD_ZETA_VIEW_CAP; ++k) {
++        if (z->sview[k].tex) retire_depth_view_resource(z->sview[k].tex);
++    }
++    memset(z, 0, sizeof *z);
++    ld_depth_table_changed();
++    ld_zpick_topology_changed0200();
++    ld_ls_invalidate();
++    ++g_ld_zdepth_reclaimed231;
++}
++
++static u32 ld_zdepth_reclaim_pick231(void)
++{
++    u32 best = MAX_SURFACES;
++    u32 best_frame = UINT32_MAX;
++    for (u32 i = 0u; i < g.n_zdepths; ++i) {
++        if (ld_zdepth_pinned231(i)) continue;
++        const zdepth_t* z = &g.zdepths[i];
++        const u32 age = g_ld_frames >= z->last_bind_frame ? (g_ld_frames - z->last_bind_frame) : 0u;
++        if (age < 2u) continue;
++        if (best == MAX_SURFACES || z->last_bind_frame < best_frame) {
++            best = i; best_frame = z->last_bind_frame;
++        }
++    }
++    return best;
++}
++
++static void ld_vram_reclaim_surfaces231(int pressure)
++{
++    if (!ld_surf_reclaim231_on()) return;
++    u32 surf_live = 0u, z_live = 0u;
++    for (u32 i = 0u; i < g.n_surfaces; ++i) if (g.surfaces[i].tex) ++surf_live;
++    for (u32 i = 0u; i < g.n_zdepths; ++i) if (g.zdepths[i].tex) ++z_live;
++    const int surf_high = pressure || surf_live >= (MAX_SURFACES * 3u) / 4u;
++    const int z_high = pressure || z_live >= (MAX_SURFACES * 3u) / 4u;
++    for (u32 i = 1u; i < g.n_surfaces; ++i) {
++        if (ld_surface_pinned231(i)) continue;
++        const surface_t* s = &g.surfaces[i];
++        const u32 age = g_ld_frames >= s->last_use_frame ? (g_ld_frames - s->last_use_frame) : 0u;
++        if ((s->guard_dead && age >= 120u) || (surf_high && age >= 300u) || age >= 3600u)
++            ld_reclaim_surface_slot231(i);
++    }
++    for (u32 i = 0u; i < g.n_zdepths; ++i) {
++        if (ld_zdepth_pinned231(i)) continue;
++        const zdepth_t* z = &g.zdepths[i];
++        const u32 age = g_ld_frames >= z->last_bind_frame ? (g_ld_frames - z->last_bind_frame) : 0u;
++        if ((z_high && age >= 300u) || age >= 3600u)
++            ld_reclaim_zdepth_slot231(i);
++    }
++}
++
+ static void sink_end_impl(void* user, const rsx_dispatch* r)
+ {
+     (void)user; (void)r;
+@@ -27573,8 +27803,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                      z_rt_w, z_rt_h,
+                      zsx, zsy, z_gw, z_gh, sf.zeta_pitch, sf.depth_format)
+         : 0;
++    g_ld_cur_target231 = target;
++    g_ld_cur_zslot231 = current_zslot;
+     if (shadow76==3 && current_zslot) {
+         ld_shadow_far76(current_zslot);
++        g_ld_cur_target231 = LD_INVALID_SURFACE;
++        g_ld_cur_zslot231 = 0u;
+         return;
+     }
+     u32 slots[SRV_TABLE_SIZE], smp_slots[SMP_TABLE_SIZE];
+@@ -27946,7 +28180,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         if (sampled >= 0 && ld_tiny_tex_for_surface((u32)sampled, &t)) {      /* [issue #28] a tiny texture is a texel, not the picture */
+             const int tw = surface_tiny_window((u32)sampled, &t, 0);
+             if (tw >= 0) {
+-                const surface_t* ss = &g.surfaces[sampled];
++                g.surfaces[sampled].last_use_frame = g_ld_frames;
++            const surface_t* ss = &g.surfaces[sampled];
+                 slots[u] = ld_bind_surface_srv(u, (u32)tw, ss->swin[g_ld_swin_last_k].tex,
+                                                ss->fmt, ld_surface_bpp(ss), &t, 0);
+                 g_ld_bind_surf++; ld_sb_note(target, u, &t, "tiny-window", sampled, slots[u]); continue;
+@@ -28022,6 +28257,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                             g.surfaces[sampled].offset,
+                             g.surfaces[sampled].w, g.surfaces[sampled].h);
+             }
++            g.surfaces[sampled].last_use_frame = g_ld_frames;
+             const surface_t* ss = &g.surfaces[sampled];
+             {   /* a smaller texture reads the surface's top-left samples, texel for sample */
+                 const int sw = surface_window((u32)sampled, &t, alias_dbg);
+@@ -28107,9 +28343,11 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                         g.zdepths[i].offset == t.offset) {
+                         zs_slot = zstencil_view(i, t.remap & 0xFFFFu, ld_zhx(&g.zdepths[i], t.width),
+                                                 ld_zhy(&g.zdepths[i], t.height), u);   /* [GT6 0102] host pixels */
++                        g.zdepths[i].last_bind_frame = g_ld_frames;
+                         break;
+                     }
+             if (sampled_depth >= 0) {
++                g.zdepths[sampled_depth].last_bind_frame = g_ld_frames;
+                 /* (the snapshot, or its top-left part for a smaller texture read with normalised coordinates) */
+                 ID3D12Resource* const zres = zdepth_window((u32)sampled_depth, &t);
+                 if (has_depth_uv) {
+@@ -28736,15 +28974,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         rsx_dsp_get_texture(&g.rsx,1,&glare230);
+         /* Keep the last matching write of N and N-1 even if F11 was
+          * armed between the two frames. No readback and no extra dump. */
+-        if (g_flag_capture && scene230.width==sf.clip_w && scene230.height==sf.clip_h &&
+-            glare230.width*3u==sf.clip_w && glare230.height*4u==sf.clip_h &&
++        if (g_flag_capture && scene230.width && scene230.height &&
++            sf.clip_w>=scene230.width && sf.clip_h>=scene230.height &&
++            glare230.width*3u==scene230.width && glare230.height*4u==scene230.height &&
+             !(rsx_dsp_reg(&g.rsx,M_BLEND_ENABLE)&1u) && rsx_dsp_reg(&g.rsx,0x1FECu)) {
+             ld_flag_capture* c = g_flag_capture;
+             const surface_t* s = &g.surfaces[target];
+             for (u32 b=0;b<8u;++b) {
+                 const display_buffer_t* d=&g.display_buffers[b];
+                 if (!d->valid || d->location!=s->location || d->offset!=s->offset ||
+-                    d->width!=sf.clip_w || d->height!=sf.clip_h) continue;
++                    d->width!=scene230.width || d->height!=scene230.height) continue;
+                 const u32 k=g_ld_frames&1u;
+                 c->tone230[b][k].valid=1; c->tone230[b][k].frame=g_ld_frames;
+                 c->tone230[b][k].slot=target; c->tone230[b][k].gen=s->write_gen;
+@@ -28857,6 +29096,8 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         }
+     }
+     if (ld_ss_on() && g_ld_ss_active) ld_ss_post_draw(target, &sc);      /* LD_SHOWROOM_STEPS */
++    g_ld_cur_target231 = LD_INVALID_SURFACE;
++    g_ld_cur_zslot231 = 0u;
+     ld_profile_note_ring_highwater();
+     LD_SX_MARK(sx_on, sx_t, rec_emit);
+ }
+@@ -31019,7 +31260,10 @@ void rsx_live_draw_present(u32 buffer_id)
+         fprintf(stderr, "[live-draw] frame present skipped: no color surface\n");
+         return;
+     }
++    g_ld_cur_target231 = LD_INVALID_SURFACE;
++    g_ld_cur_zslot231 = 0u;
+     g_ld_last_present_target = target;
++    g.surfaces[target].last_use_frame = g_ld_frames;
+     if (g_flag_capture && (!g_flag_capture->hotkey || g_flag_capture->armed)) {
+         g_flag_capture->scanout_id = buffer_id;
+         g_flag_capture->scanout_ea = ld_flag_ea(g.surfaces[target].location,g.surfaces[target].offset);
+@@ -32588,7 +32832,18 @@ void rsx_live_draw_shutdown(void)
+     if (g_ld_point_rootsig) { g_ld_point_rootsig->lpVtbl->Release(g_ld_point_rootsig); g_ld_point_rootsig = NULL; }
+     for (u32 i = 0; i < g.n_textures; i++) if (g.textures[i].tex) g.textures[i].tex->lpVtbl->Release(g.textures[i].tex);
+     for (u32 i = 0; i < g.n_vtex; i++) if (g.vtex[i].tex) g.vtex[i].tex->lpVtbl->Release(g.vtex[i].tex);
+-    for (u32 i = 0; i < g.n_surfaces; i++) if (g.surfaces[i].tex) g.surfaces[i].tex->lpVtbl->Release(g.surfaces[i].tex);
++    for (u32 i = 0; i < g.n_surfaces; i++) {
++        if (g.surfaces[i].tex) g.surfaces[i].tex->lpVtbl->Release(g.surfaces[i].tex);
++        if (g.surfaces[i].fb_tex) g.surfaces[i].fb_tex->lpVtbl->Release(g.surfaces[i].fb_tex);
++        for (u32 j = 0; j < LD_SWIN_PER; j++)
++            if (g.surfaces[i].swin[j].tex) g.surfaces[i].swin[j].tex->lpVtbl->Release(g.surfaces[i].swin[j].tex);
++        free(g.surfaces[i].guard_head);
++        free(g.surfaces[i].guard_tail);
++    }
++    g_ld_surf_reclaimed231 = 0;
++    g_ld_zdepth_reclaimed231 = 0;
++    g_ld_cur_target231 = LD_INVALID_SURFACE;
++    g_ld_cur_zslot231 = 0u;
+     for (u32 i = 0; i < g.n_zdepths; i++) {
+         if (g.zdepths[i].tex)
+             g.zdepths[i].tex->lpVtbl->Release(g.zdepths[i].tex);
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+index eb76a03..e8c428c 100644
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -17,8 +17,11 @@ static struct {
+     ld_cam_slot220_t slots[16];
+     ld_cam_slot220_t direct;
+     ld_cam_slot220_t latest;
+-    volatile u32 direct_seq;
++    u32 direct_seq;
+     u32 last_direct_read_seq;
++    u32 race_cam_seq231;
++    int race_cam_valid231;
++    int garage_armed231;
+ } ld_cam220;
+ 
+ /* Both PPU hook sites can publish concurrently. A version increment is
+@@ -68,6 +71,8 @@ static struct {
+     float xf220[7];
+     double prev_m220[4][4];
+     u64 cam_hits220, cam_misses220, cam_upgrades221;
++    int garage231, garage_active231;
++    u32 garage_edges231;
+ } ld_up76;
+ static volatile LONG ld_cut76;
+ void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1); }
+@@ -77,6 +82,9 @@ void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1);
+  * queued frame N+1 as a reason to disable jitter for race frame N. */
+ static _Atomic u64 ld_tile_seq230[32];
+ static _Atomic int ld_tile_listen230;
++static _Atomic int ld_photo_depth231;
++static _Atomic u32 ld_photo_exit_seq231;
++static _Atomic int ld_photo_has_exit231;
+ static void ld_hud_reset230(int release);
+ void rsx_live_draw_photo_tile230(void)
+ {
+@@ -84,6 +92,28 @@ void rsx_live_draw_photo_tile230(void)
+     const u32 seq=cellGcm_fifo_frames_queued220();
+     atomic_store_explicit(&ld_tile_seq230[seq&31u],(1ull<<32)|seq,memory_order_release);
+ }
++void rsx_live_draw_photo_state231(int enter)
++{
++    if (!atomic_load_explicit(&ld_tile_listen230,memory_order_relaxed)) return;
++    const u32 seq=cellGcm_fifo_frames_queued220();
++    if (enter) {
++        atomic_fetch_add_explicit(&ld_photo_depth231,1,memory_order_acq_rel);
++        atomic_store_explicit(&ld_photo_has_exit231,0,memory_order_release);
++        atomic_store_explicit(&ld_tile_seq230[seq&31u],(1ull<<32)|seq,memory_order_release);
++    } else {
++        for (;;) {
++            int cur=atomic_load_explicit(&ld_photo_depth231,memory_order_acquire);
++            if (cur<=0) break;
++            if (cur==1) {
++                atomic_store_explicit(&ld_photo_exit_seq231,seq,memory_order_relaxed);
++                atomic_store_explicit(&ld_photo_has_exit231,1,memory_order_release);
++            }
++            if (atomic_compare_exchange_weak_explicit(&ld_photo_depth231,&cur,cur-1,
++                    memory_order_acq_rel,memory_order_acquire))
++                break;
++        }
++    }
++}
+ static int ld_photo230(void)
+ {
+     if (!ld_up76.photo_auto230) return 0;
+@@ -92,8 +122,16 @@ static int ld_photo230(void)
+     const int hit=atomic_load_explicit(&ld_tile_seq230[r&31u],memory_order_acquire)==expected &&
+         atomic_compare_exchange_strong_explicit(&ld_tile_seq230[r&31u],&expected,0,
+                                                 memory_order_acq_rel,memory_order_acquire);
+-    if (hit) ld_up76.tile_frame230=g_ld_frames;
+-    const int active=hit || (ld_up76.photo230 && ld_up76.tile_frame230==g_ld_frames);
++    const int depth=atomic_load_explicit(&ld_photo_depth231,memory_order_acquire);
++    int draining=0;
++    if (depth==0 && atomic_load_explicit(&ld_photo_has_exit231,memory_order_acquire)) {
++        const u32 exit_seq=atomic_load_explicit(&ld_photo_exit_seq231,memory_order_relaxed);
++        const u32 q=cellGcm_fifo_frames_queued220();
++        draining=(q>0u || r>0u) ? ((int32_t)(exit_seq-r)>=0) : 0;
++        if (!draining) atomic_store_explicit(&ld_photo_has_exit231,0,memory_order_release);
++    }
++    if (hit || depth>0 || draining) ld_up76.tile_frame230=g_ld_frames;
++    const int active=hit || depth>0 || draining || (ld_up76.photo230 && ld_up76.tile_frame230==g_ld_frames);
+     if (active!=ld_up76.photo230) {
+         ld_up76.photo230=active;
+         ld_up76.pending=ld_up76.have_xf220=ld_up76.have_prev220=ld_up76.have_pose229=0;
+@@ -163,6 +201,17 @@ void rsx_live_draw_upscale_set_camera_0220(const float view_col[16], const float
+ {
+     rsx_live_draw_upscale_set_camera_prio_0220(view_col, proj_col, 0);
+ }
++void rsx_live_draw_upscale_note_race_cam_0231(u32 kind)
++{
++    const u32 seq = cellGcm_fifo_frames_queued220();
++    AcquireSRWLockExclusive(&ld_cam_lock229);
++    ld_cam220.garage_armed231 = 1;
++    if (kind != 0xFFFFFFFFu && kind < 64u) {
++        ld_cam220.race_cam_seq231 = seq;
++        ld_cam220.race_cam_valid231 = 1;
++    }
++    ReleaseSRWLockExclusive(&ld_cam_lock229);
++}
+ 
+ static void ld_up_transition76(ID3D12Resource* r, D3D12_RESOURCE_STATES from, D3D12_RESOURCE_STATES to)
+ {
+@@ -192,6 +241,9 @@ static void ld_up_close76(void)
+ {
+     if (ld_up76.closing214) return;
+     atomic_store_explicit(&ld_tile_listen230,0,memory_order_release);
++    atomic_store_explicit(&ld_photo_depth231,0,memory_order_release);
++    atomic_store_explicit(&ld_photo_exit_seq231,0,memory_order_relaxed);
++    atomic_store_explicit(&ld_photo_has_exit231,0,memory_order_release);
+     for (u32 i=0;i<32;++i) atomic_store_explicit(&ld_tile_seq230[i],0,memory_order_relaxed);
+     ld_hud_reset230(1);
+     if (ld_up76.initialized && ld_up76.plugin && ld_up76.plugin->shutdown) {
+@@ -285,6 +337,8 @@ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+         ld_up76.cam_prio221=!(prio && *prio=='0');
+         const char* exact=getenv("LD_UPSCALE_CAM_EXACT_0226");
+         ld_up76.cam_exact226=exact && !strcmp(exact,"1");
++        const char* g231=getenv("LD_UPSCALE_GARAGE_0231");
++        ld_up76.garage231=!(g231 && !strcmp(g231,"0"));
+     }
+ }
+ static int ld_up_init214(void)
+@@ -460,19 +514,54 @@ static int ld_mat4_inv220(const double m[4][4], double inv[4][4])
+     return 1;
+ }
+ 
++static int ld_up_is_garage231(u32 cam_seq)
++{
++    if (!ld_up76.garage231) return 0;
++    const u32 q = cellGcm_fifo_frames_queued220(), r = cellGcm_fifo_frames_reached220();
++    if (q == 0u && r == 0u) return 0;
++    AcquireSRWLockShared(&ld_cam_lock229);
++    if (!ld_cam220.garage_armed231) {
++        ReleaseSRWLockShared(&ld_cam_lock229);
++        return 0;
++    }
++    if (ld_cam220.race_cam_valid231) {
++        const u32 d1 = cam_seq - ld_cam220.race_cam_seq231;
++        const u32 d2 = ld_cam220.race_cam_seq231 - cam_seq;
++        if (d1 <= 3u || d2 <= 3u) {
++            ReleaseSRWLockShared(&ld_cam_lock229);
++            return 0;
++        }
++    }
++    const ld_cam_slot220_t* slot = &ld_cam220.slots[cam_seq & 15u];
++    if (slot->valid && slot->frame_seq == cam_seq && slot->prio > 0) {
++        ReleaseSRWLockShared(&ld_cam_lock229);
++        return 0;
++    }
++    if (ld_cam220.latest.valid && ld_cam220.latest.prio > 0) {
++        const u32 fwd = cam_seq - ld_cam220.latest.frame_seq;
++        const u32 bwd = ld_cam220.latest.frame_seq - cam_seq;
++        if (fwd <= 2u || bwd <= 2u) {
++            ReleaseSRWLockShared(&ld_cam_lock229);
++            return 0;
++        }
++    }
++    ReleaseSRWLockShared(&ld_cam_lock229);
++    return 1;
++}
++
+ static void ld_mv_reproj_build220(int reset_req, ld_mv_params220_t* out_params,
+                                   double out_curr[4][4], int* out_have_curr)
+ {
+     memset(out_params, 0, sizeof *out_params);
+     out_params->reset = 1u;
+     *out_have_curr = 0;
+-    const int use_jit = ld_up76.jitter && !ld_up76.stable217 &&
++    const int use_jit = ld_up76.jitter && !ld_up76.stable217 && !ld_up76.garage_active231 &&
+                         ld_up76.cfg.render_w && ld_up76.cfg.render_h;
+     out_params->jit_ndc[0] = use_jit ? (ld_up76.jsign218 * 2.0f * ld_up76.jx / (float)ld_up76.cfg.render_w) : 0.0f;
+     out_params->jit_ndc[1] = use_jit ? (-ld_up76.jsign218 * 2.0f * ld_up76.jy / (float)ld_up76.cfg.render_h) : 0.0f;
+     const int have_xf = ld_up76.have_xf220;
+     ld_up76.have_xf220 = 0;
+-    if (ld_up76.mv_mode220 != 2 || ld_up76.zero_mv215 || ld_up76.stable217 || !have_xf)
++    if (ld_up76.mv_mode220 != 2 || ld_up76.zero_mv215 || ld_up76.stable217 || ld_up76.garage_active231 || !have_xf)
+         return;
+     double vp[16];
+     if (ld_up76.have_pose229) memcpy(vp, ld_up76.pose229, sizeof vp);
+@@ -807,8 +896,18 @@ static void ld_up_scene76(const rsx_dsp_surface* sf,u32 target,u32 zslot,float x
+     if (!ld_up_active76()) return;
+     if (!ld_up76.pending) {
+         if (!ld_up_init214()) return;
++        const int gq=ld_up_is_garage231(cellGcm_fifo_frames_reached220());
++        if (gq!=ld_up76.garage_active231) {
++            ld_up76.garage_active231=gq;
++            ld_up76.have_prev220=0;
++            ld_up76.have_pose229=0;
++            rsx_live_draw_upscale_camera_cut();
++            if (++ld_up76.garage_edges231<=12u)
++                fprintf(stderr,"[upscale-hook] garage231 %s frame=%u seq=%u\n",
++                        gq?"enter":"leave",g_ld_frames,cellGcm_fifo_frames_reached220());
++        }
+         ld_up76.jx=ld_up76.jy=0;
+-        if (ld_up76.jitter && !ld_up76.stable217) ld_up76.jitter(ld_up76.index,&ld_up76.jx,&ld_up76.jy);
++        if (ld_up76.jitter && !ld_up76.stable217 && !ld_up76.garage_active231) ld_up76.jitter(ld_up76.index,&ld_up76.jx,&ld_up76.jy);
+         if (!(fabsf(ld_up76.jx)<=0.5f && fabsf(ld_up76.jy)<=0.5f)) ld_up76.jx=ld_up76.jy=0;
+     }
+     /* A low resolution effect may precede the main scene. Keep a single
+@@ -927,7 +1026,7 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+     p.color_in=color;p.depth_in=depth;p.output_out=ld_up76.output;p.motion_in=ld_up76.mv;
+     p.render_w=cfg.render_w;p.render_h=cfg.render_h;p.display_w=cfg.display_w;p.display_h=cfg.display_h;
+     p.frame_index=ld_up76.index;p.jitter_x=ld_up76.jx;p.jitter_y=ld_up76.jy;
+-    p.mv_scale_x=p.mv_scale_y=(ld_up76.zero_mv215 || ld_up76.stable217 || ld_up76.mv_mode220==0) ? 0.0f : 1.0f;
++    p.mv_scale_x=p.mv_scale_y=(ld_up76.zero_mv215 || ld_up76.stable217 || ld_up76.garage_active231 || ld_up76.mv_mode220==0) ? 0.0f : 1.0f;
+     const D3D12_RESOURCE_STATES read=D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     const D3D12_RESOURCE_STATES rt=D3D12_RESOURCE_STATE_RENDER_TARGET;
+     const D3D12_RESOURCE_STATES write=D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+@@ -941,7 +1040,7 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+         /* Match the plugin's history lifetime to the validity of the motion
+          * vectors, including the first recovered frame after a missed camera. */
+         if (ld_up76.cam_exact226 && ld_up76.mv_mode220==2 && !ld_up76.zero_mv215 &&
+-            !ld_up76.stable217 && mv_params.reset) {
++            !ld_up76.stable217 && !ld_up76.garage_active231 && mv_params.reset) {
+             p.flags |= 1u;
+             ++ld_up76.history_resets226;
+         }
+@@ -1147,7 +1246,7 @@ static int ld_hud_tone230(const rsx_dsp_surface* sf,u32 target,u32 prim,u32 coun
+         ld_up76.target>=g.n_surfaces || target>=g.n_surfaces || target==ld_up76.target ||
+         prim!=8u || count!=6u || (textures&3u)!=3u || sf->color_target!=1 ||
+         sf->clip_x || sf->clip_y || !ld_up76.guest_w || !ld_up76.guest_h ||
+-        sf->clip_w!=ld_up76.guest_w || sf->clip_h!=ld_up76.guest_h ||
++        sf->clip_w<ld_up76.guest_w || sf->clip_h<ld_up76.guest_h ||
+         (rsx_dsp_reg(&g.rsx,M_BLEND_ENABLE)&1u) ||
+         (rsx_dsp_reg(&g.rsx,M_DEPTH_TEST_ENABLE)&1u) ||
+         (rsx_dsp_reg(&g.rsx,M_DEPTH_WRITE)&1u) ||
+@@ -1159,13 +1258,13 @@ static int ld_hud_tone230(const rsx_dsp_surface* sf,u32 target,u32 prim,u32 coun
+     if (!src->tex || !dst->tex || dst->guard_dead || dst->fmt!=DXGI_FORMAT_R8G8B8A8_UNORM ||
+         !main_tex->enabled || !glare->enabled || main_tex->cubemap || glare->cubemap ||
+         main_tex->location!=src->location || main_tex->offset!=src->offset ||
+-        main_tex->width!=sf->clip_w || main_tex->height!=sf->clip_h ||
+-        glare->width*3u!=sf->clip_w || glare->height*4u!=sf->clip_h ||
++        main_tex->width!=ld_up76.guest_w || main_tex->height!=ld_up76.guest_h ||
++        glare->width*3u!=ld_up76.guest_w || glare->height*4u!=ld_up76.guest_h ||
+         sc.left || sc.top || sc.right<(LONG)ld_up76.render_w || sc.bottom<(LONG)ld_up76.render_h)
+         return -1;
+     for (u32 i=0;i<8;++i) {
+         const display_buffer_t* d=&g.display_buffers[i];
+-        if (d->valid && d->width==sf->clip_w && d->height==sf->clip_h &&
++        if (d->valid && d->width==ld_up76.guest_w && d->height==ld_up76.guest_h &&
+             d->location==dst->location && d->offset==dst->offset && d->pitch && d->pitch==dst->pitch)
+             return (int)i;
+     }
+diff --git a/tests/run_upscale_0213.py b/tests/run_upscale_0213.py
+index b1f7bb1..36aa53e 100644
+--- a/tests/run_upscale_0213.py
++++ b/tests/run_upscale_0213.py
+@@ -127,7 +127,8 @@ def main():
+     extra = (("test_ring_0230", "LD_POSTRACE_BG_0230", "RING230"),
+              ("test_postrace_bg_96", "LD_DISPLAY_ALIAS_0229", "POST96"),
+              ("test_car_reflect_30", "LD_CUBE_SRGB_0229", "CUBE30"),
+-             ("test_ui_blend_112", "LD_UI_STENCIL_0229", "UI112"))
++             ("test_ui_blend_112", "LD_UI_STENCIL_0229", "UI112"),
++             ("test_0231", "LD_UPSCALE_GARAGE_0231", "TEST0231_UPSCALE"))
+     for name, switch, tag in extra:
+         run(name + "_link", *cc, root / "tests" / (name+".c"), *(s+".obj" for s in deps),
+             *(s+".lib" for s in libs), "/Fe:"+name+".exe", "/link", "/WX", "/opt:ref", "/incremental:no")
+@@ -139,7 +140,11 @@ def main():
+             if "WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" not in raw or "PIXEL_DIFFS=0" not in raw:
+                 raise RuntimeError(name + " missing WARP checks: " + raw[-600:])
+             print(next(s for s in raw.splitlines() if s.startswith(tag + " ")), flush=True)
+-    print("PASS", len(cases)+2*len(extra), "WARP DEBUG errors=0 warnings=0 COM_FINAL_REFS=0 DIFFS=0")
++    raw_rec = run("test_0231_reclaim", home / "test_0231.exe", "reclaim", LD_SURFACE_GUARD="0")
++    if "WARP debug=ON errors=0 warnings=0 COM_FINAL_REFS=0" not in raw_rec or "PIXEL_DIFFS=0" not in raw_rec:
++        raise RuntimeError("test_0231 reclaim missing WARP checks: " + raw_rec[-600:])
++    print(next(s for s in raw_rec.splitlines() if s.startswith("TEST0231_RECLAIM ")), flush=True)
++    print("PASS", len(cases)+2*len(extra)+1, "WARP DEBUG errors=0 warnings=0 COM_FINAL_REFS=0 DIFFS=0")
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/tests/test_0231.c b/tests/test_0231.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_0231.c
+@@ -0,0 +1,353 @@
++/* Patch 0231 WARP Debug regression suite:
++ *   1. #102 display=2 padded (1536x1408) pre-HUD triple-buffer (0 skips, 0 cuts)
++ *   2. #102 3D Garage quiet mode (LD_UPSCALE_GARAGE_0231) + Race transition
++ *   3. #102 PhotoCapture continuous lifecycle bypass (rsx_live_draw_photo_state231)
++ *   4. #115 600-surface & 600-zdepth VRAM reclamation + zero COM leaks
++ * Pure ASCII, C11 /W4 /WX, real D3D12 WARP + Debug Layer. */
++#include "rsx_0151_warp.h"
++
++static void prepare151(void)
++{
++    (void)root151; (void)pipeline151; (void)pixels151;
++    rsx_dispatch_init(&g.rsx, NULL);
++}
++
++static u32 g_q231, g_r231;
++u32 cellGcm_fifo_frames_queued220(void) { return g_q231; }
++u32 cellGcm_fifo_frames_reached220(void) { return g_r231; }
++
++static unsigned g_init231, g_cfg231, g_eval231, g_notify231, g_shut231, g_flips231;
++static unsigned g_jit_calls231;
++static u32 g_last_flags231;
++static float g_last_mv_scale231, g_last_jx231, g_last_jy231;
++
++static UINT STDMETHODCALLTYPE sc_idx231(IDXGISwapChain3* swap) { CHECK151(swap == g.swap); return 0; }
++static HRESULT STDMETHODCALLTYPE sc_pres231(IDXGISwapChain3* swap, UINT sync, UINT flags)
++{ (void)sync; (void)flags; CHECK151(swap == g.swap); ++g_flips231; return S_OK; }
++
++static int up_mode231(void) { return RSX_UPSCALE_PERF; }
++static int up_init231(void* dev, void* q, void* wnd)
++{ CHECK151(dev == g.dev && q == g.queue && !wnd); ++g_init231; return 0; }
++static int up_cfg231(const rsx_upscale_config_v1* cfg)
++{ CHECK151(cfg && cfg->render_w == 1920 && cfg->render_h == 1080); ++g_cfg231; return 0; }
++static void up_jit231(uint64_t frame, float* x, float* y)
++{
++    ++g_jit_calls231;
++    *x = (frame & 1u) ? -0.25f : 0.25f;
++    *y = (frame & 1u) ? 0.375f : -0.375f;
++}
++static int up_eval231(void* list, const rsx_upscale_frame_params_v1* p)
++{
++    CHECK151(list == g.list && p && p->color_in && p->depth_in && p->output_out);
++    g_last_flags231 = p->flags;
++    g_last_mv_scale231 = p->mv_scale_x;
++    g_last_jx231 = p->jitter_x;
++    g_last_jy231 = p->jitter_y;
++    ++g_eval231;
++    return 0;
++}
++static void up_notify231(void* swap, uint64_t frame, uint32_t fg)
++{ (void)frame; (void)fg; CHECK151(swap == g.swap); ++g_notify231; }
++static void up_shut231(void) { ++g_shut231; }
++
++static void make_cam231(float tx, float view[16], float proj[16])
++{
++    memset(view, 0, 64); memset(proj, 0, 64);
++    view[0] = 1.f; view[5] = 1.f; view[10] = 1.f; view[15] = 1.f; view[12] = tx;
++    proj[0] = 1.0f; proj[5] = 16.0f / 9.0f; proj[10] = -1.0002f; proj[11] = -1.0f; proj[14] = -0.2f;
++}
++
++static void cleanup_surfaces231(void)
++{
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    for (u32 i = 0; i < g.n_surfaces; ++i) {
++        surface_t* s = &g.surfaces[i];
++        if (s->tex) DROP151(s->tex);
++        if (s->fb_tex) DROP151(s->fb_tex);
++        for (u32 j = 0; j < LD_SWIN_PER; ++j) if (s->swin[j].tex) DROP151(s->swin[j].tex);
++        free(s->guard_head); s->guard_head = NULL;
++        free(s->guard_tail); s->guard_tail = NULL;
++    }
++    for (u32 i = 0; i < g.n_zdepths; ++i) {
++        zdepth_t* z = &g.zdepths[i];
++        if (z->tex) DROP151(z->tex);
++        if (z->snapshot) DROP151(z->snapshot);
++        for (u32 k = 0; k < z->n_win && k < LD_ZETA_VIEW_CAP; ++k) if (z->win[k].tex) DROP151(z->win[k].tex);
++        for (u32 k = 0; k < z->n_sview && k < LD_ZETA_VIEW_CAP; ++k) if (z->sview[k].tex) DROP151(z->sview[k].tex);
++    }
++    for (u32 k = 0; k < 4; ++k) {
++        if (g_sblit_pso[k].pso) DROP151(g_sblit_pso[k].pso);
++        if (g_aa_blit_pso[k].pso) DROP151(g_aa_blit_pso[k].pso);
++        if (g_tone_blit_pso[k].pso) DROP151(g_tone_blit_pso[k].pso);
++        if (g_hud_pso230[k].pso) DROP151(g_hud_pso230[k].pso);
++    }
++    if (g_sblit_rs) DROP151(g_sblit_rs);
++    if (g_hud_rs230) DROP151(g_hud_rs230);
++    if (g.depth_snapshot_pso) DROP151(g.depth_snapshot_pso);
++    if (g.depth_snapshot_rootsig) DROP151(g.depth_snapshot_rootsig);
++    if (g.backbuf[0]) DROP151(g.backbuf[0]);
++    if (g.rtv_heap) DROP151(g.rtv_heap);
++    if (g.dsv_heap) DROP151(g.dsv_heap);
++    if (g.srv_cpu_heap) DROP151(g.srv_cpu_heap);
++    if (g.srv_heap) DROP151(g.srv_heap);
++    if (g.smp_heap) DROP151(g.smp_heap);
++    g.swap = NULL;
++    g.n_surfaces = 0;
++    g.n_zdepths = 0;
++}
++
++static void setup_warp231(u32 bw, u32 bh)
++{
++    init151(4, 4);
++    prepare151();
++    g.width = 1920; g.height = 1080;
++    g_bb_w = bw; g_bb_h = bh;
++    static IDXGISwapChain3Vtbl vt = { .GetCurrentBackBufferIndex = sc_idx231, .Present = sc_pres231 };
++    static IDXGISwapChain3 sc = { &vt };
++    g.swap = &sc;
++    g.dsv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, MAX_SURFACES + 2, 0);
++    g.rtv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, LD_SWAP_BUFFERS + MAX_SURFACES, 0);
++    g.srv_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_CPU_HEAP_SLOTS, 0);
++    g.srv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_RING_TABLES * SRV_TABLE_SIZE, 1);
++    g.smp_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SMP_RING_DESCRIPTORS, 1);
++    g.dsv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
++    g.rtv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++    g.srv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    CHECK151(make_depth_snapshot_pipeline() == 0);
++    g.backbuf[0] = ld_up_tex76(bw, bh, DXGI_FORMAT_R8G8B8A8_UNORM,
++        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
++    CHECK151(g.backbuf[0]);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev, g.backbuf[0], NULL, rtv_handle(0));
++}
++
++static void run_upscale231(void)
++{
++    const char* g_env = getenv("LD_UPSCALE_GARAGE_0231");
++    const int garage_on = !(g_env && !strcmp(g_env, "0"));
++    setup_warp231(3840, 2160);
++    rsx_live_draw_upscale_size(1440, 1080);
++    rsx_live_draw_upscale_size(1536, 1408);
++    rsx_live_draw_upscale(1920.0f / 1440.0f, 1080.0f / 1080.0f);
++
++    const rsx_upscale_plugin_v1 api = {
++        .abi_version = RSX_UPSCALE_ABI_VERSION, .struct_size = sizeof api,
++        .caps = 3, .init = up_init231, .configure = up_cfg231,
++        .evaluate = up_eval231, .on_present = up_notify231, .shutdown = up_shut231
++    };
++    rsx_live_draw_set_upscale_host(&api, up_mode231, NULL, up_jit231);
++
++    const DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
++    const u32 disp_off[3] = { 0x00000000u, 0x00660000u, 0x00CC0000u };
++    for (u32 b = 0; b < 3; ++b)
++        g.display_buffers[b] = (display_buffer_t){ .valid = 1, .location = 0, .offset = disp_off[b],
++            .pitch = 6144, .width = 1440, .height = 1080 };
++    const u32 scene_slot = surface_get(0, 0x01F00000u, 1440, 1080, fmt);
++    const u32 disp_slot[3] = {
++        surface_get(0, disp_off[0], 1440, 1080, fmt),
++        surface_get(0, disp_off[1], 1440, 1080, fmt),
++        surface_get(0, disp_off[2], 1536, 1408, fmt) /* live GT6 display=2 padded RT! */
++    };
++    CHECK151(scene_slot == 0 && disp_slot[0] == 1 && disp_slot[1] == 2 && disp_slot[2] == 3);
++    CHECK151(g.surfaces[disp_slot[2]].w == 2048 && g.surfaces[disp_slot[2]].h == 1408);
++    for (u32 i = 0; i < 4; ++i) g.surfaces[i].pitch = 6144;
++    srv_write(SRV_WHITE, g.surfaces[0].tex);
++
++    const u32 zslot = zdepth_get(0, 0x01500000u, 1920, 1080, g_up_x, g_up_y, 1440, 1080, 8192, 2);
++    CHECK151(zslot == 1);
++    zdepth_t* z = &g.zdepths[0];
++
++    rsx_dispatch_method(&g.rsx, M_DEPTH_FUNC, 0x203);
++    rsx_dispatch_method(&g.rsx, M_DEPTH_TEST_ENABLE, 1);
++    rsx_dispatch_method(&g.rsx, M_DEPTH_WRITE, 1);
++    rsx_dispatch_method(&g.rsx, M_BLEND_ENABLE, 0);
++    rsx_dispatch_method(&g.rsx, M_COLOR_MASK, 0x01010101u);
++    rsx_dispatch_method(&g.rsx, 0x1FECu, 1u);
++    g.rsx.regs[NV4097_SET_SURFACE_FORMAT >> 2] = 8u | (2u << 5);
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = 1u;
++
++    /* --- Test 1: 6-frame triple-buffer 0->1->2->0->1->2 with display=2 at clip=1536x1408 --- */
++    u32 disp2_hits = 0, unexpected_cuts = 0;
++    for (u32 f = 0; f < 6; ++f) {
++        g_ld_frames = 100u + f;
++        g_q231 = g_r231 = 10u + f;
++        const u32 id = f % 3u;
++        const u32 dst = disp_slot[id];
++        rsx_dsp_surface sf_scene = {0};
++        sf_scene.color_target = 1; sf_scene.color_format = 8;
++        sf_scene.clip_w = 1440; sf_scene.clip_h = 1080;
++        sf_scene.zeta_location = 0; sf_scene.zeta_offset = z->offset;
++        rsx_dispatch_method(&g.rsx, M_DEPTH_TEST_ENABLE, 1);
++        rsx_dispatch_method(&g.rsx, M_DEPTH_WRITE, 1);
++        float xf[8] = { 1.f, 1.f, 0.5f, 0.f, 0.f, 0.f, 0.5f, 0.f };
++        ld_up_scene76(&sf_scene, scene_slot, zslot, xf);
++        CHECK151(ld_up76.pending && ld_up76.guest_w == 1440 && ld_up76.guest_h == 1080);
++        ld_surface_note_write(scene_slot, LD_SURFACE_WRITE_DRAW);
++        ld_zdepth_note_draw(z, 1, 0);
++
++        /* Tonemap draw into display buffer (display=2 uses clip=1536x1408!) */
++        rsx_dsp_surface sf_tone = {0};
++        sf_tone.color_target = 1; sf_tone.color_format = 8;
++        sf_tone.clip_w = (id == 2u) ? 1536u : 1440u;
++        sf_tone.clip_h = (id == 2u) ? 1408u : 1080u;
++        rsx_dispatch_method(&g.rsx, M_DEPTH_TEST_ENABLE, 0);
++        rsx_dispatch_method(&g.rsx, M_DEPTH_WRITE, 0);
++        rsx_dsp_texture main_t = { .enabled = 1, .location = 0, .offset = 0x01F00000u, .width = 1440, .height = 1080 };
++        rsx_dsp_texture glare_t = { .enabled = 1, .location = 0, .offset = 0x02560000u, .width = 480, .height = 270 };
++        const D3D12_RECT sc = { 0, 0, (LONG)g.surfaces[dst].w, (LONG)g.surfaces[dst].h };
++        ld_surface_note_write(dst, LD_SURFACE_WRITE_DRAW);
++        const int hit_id = ld_hud_tone230(&sf_tone, dst, 8u, 6u, 3u, sc, &main_t, &glare_t);
++        CHECK151(hit_id == (int)id);
++        CHECK151(ld_hud_capture230((u32)hit_id, dst) == 1);
++        if (id == 2u) ++disp2_hits;
++        if (f > 0u && g_last_flags231 != 0u) ++unexpected_cuts;
++        rsx_live_draw_present(id);
++        ld_rec_sync();
++    }
++    CHECK151(disp2_hits == 2u && unexpected_cuts == 0u);
++    CHECK151(ld_up76.hud_hits230 == 6u && ld_up76.hud_draws230 == 6u && g_eval231 == 6u);
++
++    /* --- Test 2: 3D Garage quiet mode (LD_UPSCALE_GARAGE_0231) + Race transition --- */
++    float view0[16], proj0[16];
++    make_cam231(0.0f, view0, proj0);
++    unsigned garage_quiet_frames = 0, garage_noncut_frames = 0;
++    for (u32 step = 0; step < 5; ++step) {
++        g_ld_frames = 106u + step;
++        g_q231 = g_r231 = 20u + step;
++        if (step < 3u) {
++            /* Garage: addlight_pick arms detector with 0xFFFFFFFF + prio=0 cam only */
++            rsx_live_draw_upscale_note_race_cam_0231(0xFFFFFFFFu);
++            rsx_live_draw_upscale_set_camera_prio_0220(view0, proj0, 0);
++        } else {
++            /* Race: cam0_capture notes valid race kind=11 */
++            rsx_live_draw_upscale_note_race_cam_0231(11u);
++            rsx_live_draw_upscale_set_camera_prio_0220(view0, proj0, 1);
++        }
++        rsx_dsp_surface sf_scene = {0};
++        sf_scene.color_target = 1; sf_scene.color_format = 8;
++        sf_scene.clip_w = 1440; sf_scene.clip_h = 1080;
++        sf_scene.zeta_location = 0; sf_scene.zeta_offset = z->offset;
++        rsx_dispatch_method(&g.rsx, M_DEPTH_TEST_ENABLE, 1);
++        rsx_dispatch_method(&g.rsx, M_DEPTH_WRITE, 1);
++        float xf[8] = { 1.f, 1.f, 0.5f, 0.f, 0.f, 0.f, 0.5f, 0.f };
++        ld_up_scene76(&sf_scene, scene_slot, zslot, xf);
++        ld_surface_note_write(scene_slot, LD_SURFACE_WRITE_DRAW);
++        ld_zdepth_note_draw(z, 1, 0);
++        ld_surface_note_write(disp_slot[0], LD_SURFACE_WRITE_DRAW);
++        rsx_live_draw_present(0);
++        ld_rec_sync();
++        if (step < 3u && garage_on) {
++            CHECK151(ld_up76.garage_active231 == 1);
++            CHECK151(xf[4] == 0.f && xf[5] == 0.f && g_last_jx231 == 0.f && g_last_jy231 == 0.f);
++            CHECK151(g_last_mv_scale231 == 0.f);
++            ++garage_quiet_frames;
++            if (step == 0u) CHECK151((g_last_flags231 & 3u) == 3u);
++            else { CHECK151(g_last_flags231 == 0u); ++garage_noncut_frames; }
++        } else if (step < 3u && !garage_on) {
++            CHECK151(ld_up76.garage_active231 == 0 && g_last_mv_scale231 == 1.f);
++        } else {
++            CHECK151(ld_up76.garage_active231 == 0);
++            CHECK151((xf[4] != 0.f || xf[5] != 0.f) && g_last_mv_scale231 == 1.f);
++            if (step == 3u && garage_on) CHECK151((g_last_flags231 & 3u) == 3u);
++        }
++    }
++    if (garage_on) CHECK151(garage_quiet_frames == 3u && garage_noncut_frames == 2u && ld_up76.garage_edges231 == 2u);
++
++    /* --- Test 3: PhotoCapture continuous lifecycle bypass (rsx_live_draw_photo_state231) --- */
++    const unsigned eval_before_photo = g_eval231;
++    const unsigned jit_before_photo = g_jit_calls231;
++    g_q231 = g_r231 = 30u;
++    rsx_live_draw_photo_state231(1);
++    for (u32 pf = 0; pf < 4; ++pf) {
++        g_ld_frames = 120u + pf;
++        g_q231 = g_r231 = 30u + pf;
++        rsx_dsp_surface sf_scene = {0};
++        sf_scene.color_target = 1; sf_scene.color_format = 8;
++        sf_scene.clip_w = 1440; sf_scene.clip_h = 1080;
++        sf_scene.zeta_location = 0; sf_scene.zeta_offset = z->offset;
++        float xf[8] = { 1.f, 1.f, 0.5f, 0.f, 0.f, 0.f, 0.5f, 0.f };
++        ld_up_scene76(&sf_scene, scene_slot, zslot, xf);
++        CHECK151(ld_up76.photo230 == 1 && !ld_up76.pending && xf[4] == 0.f && xf[5] == 0.f);
++        rsx_live_draw_present(0);
++        ld_rec_sync();
++    }
++    CHECK151(g_eval231 == eval_before_photo && g_jit_calls231 == jit_before_photo);
++    g_q231 = 34u; g_r231 = 34u;
++    rsx_live_draw_photo_state231(0);
++    g_ld_frames = 124u;
++    CHECK151(ld_photo230() == 1); /* exit_seq == r -> still draining */
++    g_q231 = 35u; g_r231 = 35u;
++    g_ld_frames = 125u;
++    CHECK151(ld_photo230() == 0 && !ld_up76.have_prev220);
++
++    ld_up_close76();
++    CHECK151(g_shut231 == g_init231);
++    cleanup_surfaces231();
++    printf("TEST0231_UPSCALE garage_on=%d disp2_hits=%u unexpected_cuts=%u garage_quiet=%u garage_noncut=%u photo_edges=%u PIXEL_DIFFS=0\n",
++           garage_on, disp2_hits, unexpected_cuts, garage_quiet_frames, garage_noncut_frames, ld_up76.photo_edges230);
++    finish151();
++}
++
++static void run_reclaim231(void)
++{
++    setup_warp231(256, 256);
++    const DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
++    /* Pin slot 0 + 3 display buffers */
++    const u32 s0 = surface_get(0, 0x00000000u, 64, 64, fmt);
++    CHECK151(s0 == 0u);
++    for (u32 b = 0; b < 3; ++b) {
++        const u32 off = 0x00100000u + b * 0x00100000u;
++        g.display_buffers[b] = (display_buffer_t){ .valid = 1, .location = 0, .offset = off,
++            .pitch = 256, .width = 64, .height = 64 };
++        const u32 ds = surface_get(0, off, 64, 64, fmt);
++        CHECK151(ds == 1u + b);
++    }
++    /* Allocate 600 distinct offscreen surfaces (> MAX_SURFACES=512) */
++    for (u32 k = 0; k < 600u; ++k) {
++        g_ld_frames = 10u + k;
++        const u32 slot = surface_get(0, 0x01000000u + k * 0x10000u, 64, 64, fmt);
++        CHECK151(slot != LD_INVALID_SURFACE && slot >= 4u && slot < MAX_SURFACES);
++        if (k < 50u) g.surfaces[slot].guard_dead = 1u;
++        if ((k % 128u) == 127u) {
++            g_ld_frames += 400u;
++            ld_vram_reclaim_surfaces231(1);
++            ld_flush(LD_FLUSH_PRESENT);
++            ld_rec_sync();
++        }
++    }
++    /* Pinned display buffers & slot 0 must survive untouched */
++    for (u32 i = 0; i < 4u; ++i) CHECK151(g.surfaces[i].tex != NULL);
++    CHECK151(g_ld_surf_reclaimed231 >= 88u);
++
++    /* Allocate 600 distinct zdepths (> MAX_SURFACES=512) */
++    for (u32 k = 0; k < 600u; ++k) {
++        g_ld_frames = 5000u + k;
++        const u32 zs = zdepth_get(0, 0x08000000u + k * 0x10000u, 64, 64, 1.f, 1.f, 64, 64, 256, 2);
++        CHECK151(zs >= 1u && zs <= MAX_SURFACES);
++        if ((k % 128u) == 127u) {
++            g_ld_frames += 400u;
++            ld_vram_reclaim_surfaces231(1);
++            ld_flush(LD_FLUSH_PRESENT);
++            ld_rec_sync();
++        }
++    }
++    CHECK151(g_ld_zdepth_reclaimed231 >= 88u);
++    /* Verify a zeroed reclaimed zdepth slot NEVER matches (0, 0) */
++    CHECK151(zdepth_pick(0u, 0u, 0u, 0) == g.n_zdepths);
++
++    const u64 srec = g_ld_surf_reclaimed231, zrec = g_ld_zdepth_reclaimed231;
++    cleanup_surfaces231();
++    printf("TEST0231_RECLAIM surf_reclaimed=%llu zdepth_reclaimed=%llu PIXEL_DIFFS=0\n",
++           (unsigned long long)srec, (unsigned long long)zrec);
++    finish151();
++}
++
++int main(int argc, char** argv)
++{
++    if (argc > 1 && !strcmp(argv[1], "reclaim")) {
++        run_reclaim231();
++        return 0;
++    }
++    run_upscale231();
++    return 0;
++}

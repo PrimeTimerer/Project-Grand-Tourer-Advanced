@@ -33,6 +33,7 @@ namespace GT6Launcher
                 TestFirmwareEvidence217(root);
                 TestPackageEvidence104();
                 TestExecutableResult104(root);
+                TestHeadlessFallback104();
                 TestDecryptDiagnostics();
                 TestMergeErrorFormattingAndRecovery(root);
                 TestMergeRunEnvironment();
@@ -125,6 +126,20 @@ namespace GT6Launcher
                 Check(SetupAgent.ExecutableFailure(0, path, digest).StartsWith("agent-exit=0 output=read-failed ", StringComparison.Ordinal),
                     "a locked output is distinguished from a missing file");
             }
+        }
+
+        static void TestHeadlessFallback104()
+        {
+            Check(SetupAgent.ShouldRetryKeyHeadless(SetupAgent.Exited), "key retries headless on early Qt exit");
+            Check(SetupAgent.ShouldRetryKeyHeadless(SetupAgent.Timeout), "key retries headless on hidden-window timeout");
+            Check(!SetupAgent.ShouldRetryKeyHeadless(SetupAgent.Ok), "key does not retry after success");
+            Check(!SetupAgent.ShouldRetryKeyHeadless(SetupAgent.NoBoot), "key does not retry when RPCS3 explicitly refused boot");
+            Check(!SetupAgent.ShouldRetryKeyHeadless(SetupAgent.ExitedNoDll), "key does not retry missing MSVC DLL");
+            Check(!SetupAgent.ShouldRetryKeyHeadless(SetupAgent.ExitedCpu), "key does not retry unsupported CPU");
+            Check(SetupAgent.ShouldRetryDecryptHeadless(false, unchecked((int)0xC0000409u)), "decrypt retries headless on 0xC0000409");
+            Check(!SetupAgent.ShouldRetryDecryptHeadless(true, unchecked((int)0xC0000409u)), "decrypt does not retry headless on timeout");
+            Check(!SetupAgent.ShouldRetryDecryptHeadless(false, 0), "decrypt does not retry headless on zero exit");
+            Check(!SetupAgent.ShouldRetryDecryptHeadless(false, 1), "decrypt does not retry headless on generic error");
         }
 
         static void TestDecryptDiagnostics()

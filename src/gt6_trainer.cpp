@@ -11,6 +11,7 @@ extern "C" int gt6_scene_interval_game(void);
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include "gt6_upscale_cam_0220.h"
+extern "C" void rsx_live_draw_upscale_note_race_cam_0231(uint32_t kind);
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -678,6 +679,7 @@ static void cam0_capture(ppu_context* c) {
             if (n >= 1 && n <= 32 && i >= 0 && i <= 64) { cidx = i; ccnt = n; }
         }
         gt6_perf_ctx_note_camera(r32(d + 0x738C), cidx, ccnt, r32(d + 0x73A0 + 0x38));
+        rsx_live_draw_upscale_note_race_cam_0231(r32(d + 0x738C));
         if (gt6_owner190_is_active()) {
             static uint32_t s_o190_kind = 0xFFFFFFFFu;
             static int s_o190_cidx = -2;
@@ -993,6 +995,7 @@ extern "C" void gt6_trainer_after(ppu_context* c, uint32_t site) {
     if (site == 0x003CB6EC || site == 0x003CBCB8) { gt6_ai_lights_site(site, c->gpr, vm_base, c->lr); return; }   /* [GT6 0208] the AI cars' night lights (the pool is created with four; GT6_AI_LIGHTS=0 off) */
     if (site == 0x008D1278) {
         gt6_upscale_capture_camera_0220(vm_base, ppu_vm_size);
+        rsx_live_draw_upscale_note_race_cam_0231(0xFFFFFFFFu);
         addlight_pick(c);
         return;
     }   /* [GT6 0230] looking back, the light cubes go to the cars behind me (issue #24); [GT6 0220] live camera snapshot (#102) */

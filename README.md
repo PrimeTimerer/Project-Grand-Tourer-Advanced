@@ -75,8 +75,15 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-28, Patches 0212–0230)
+## Recent Updates (2026-12-23 – 2026-12-29, Patches 0212–0231)
 
+- **Patch `0231` — Upscaler `display=2` Pre-HUD Fix, 3D Garage Quiet Mode, Full PhotoCapture Lifecycle Bypass (`#102`), Setup Step 4 Headless Fallback (`#104`), Surface/Depth VRAM Reclamation (`#115`) & `#30`/`#96` Isolation Diagnostics:**
+  - **Pre-HUD Triple-Buffer `display=2` Fix (`#102`):** accepts GT6's padded `1536x1408` clip on `display=2` (`0:0xCC0000`) when matching the `1440x1080` tone-map pass, fixing every-3rd-frame `preHUD230` skips that caused 20 Hz HUD/ReShade flicker and 3rd-frame DLSS history resets (`LD_UPSCALE_PRE_HUD_0230=1` default ON, rollback `=0`; verified 6/6 triple-buffer frames on D3D12 WARP Debug with 0 skips and 0 unexpected cuts).
+  - **3D Garage / Showroom Quiet Mode (`#102`):** automatically holds zero jitter and zero motion vectors in 3D Garage/Showroom where race cameras do not run, emitting a single transition cut without wiping history every frame (`LD_UPSCALE_GARAGE_0231=1` default ON, rollback `=0`; racing camera reprojection remains active).
+  - **Full PhotoCapture Lifecycle Bypass (`#102`):** hooks `GTRender::PhotoCapture` enter, tile/stitch (`this+0x78`), completion, and abort destructors (`photo230_044.cpp`, 6 hooks) so upscaler bypass stays continuous across RSX flushes and stitch passes until photo capture finishes (`LD_UPSCALE_PHOTO_AUTO_0230=1`, rollback `=0`; pre-launch `LD_UPSCALE_PHOTO_0229=1` remains available for native-resolution RT photo sessions).
+  - **Setup Step 4 `--headless` Fallback (`#104`):** adds automatic `--headless` retry to `SetupAgent.Key()` and `SetupAgent.Decrypt()` when RPCS3 `--no-gui` exits early, times out, or crashes with Qt `0xC0000409`, matching the fallback already used by Firmware and Package steps.
+  - **Surface & Depth-Buffer VRAM Reclamation (`#115`):** automatically reclaims long-idle and `guard_dead` offscreen color surfaces and depth buffers (preserving slot 0, display buffers, and active/upscaler-pinned targets) during 5-second VRAM ticks and when the 512-slot tables fill, frees `fb_tex`/`swin[]`/`guard_*` buffers on shutdown, and reports `surf=.../512 z=.../512 srec=... zrec=...` in `[vram]` logs (`LD_SURF_RECLAIM_0231=1` default ON, rollback `=0`; verified 600 surfaces + 600 zdepths with 0 COM leaks on WARP Debug).
+  - **`#30` & `#96` Zero-Overhead Diagnostics:** adds opt-in `#30` cubemap isolation switches (`LD_CUBE11_WHITE_0231=1`, `LD_CUBE14_BLACK_0231=1`, default OFF) and `#96` F11 `clip231`/`col0_231` fields on `0:0FFFFDC0` draws to isolate remaining track-only dark patches and Results-screen background behavior.
 - **Patch `0230` — Display Surface Ownership (`#96`), Pre-HUD Super-Resolution Evaluation, Automatic Photo Tile Bypass & Default Upscaler Motion Vectors (`#102`):**
   - **Display Surface Ownership for Same-Address Views (`#96`):** selects the latest compatible display surface covering the same display memory before partial clears or UI blending (`LD_POSTRACE_BG_0230=1` default ON, rollback `=0`; `LD_DISPLAY_ALIAS_0229` remains independent) and extends F11 captures (`LD_FLAG_DUMP_HOTKEY=1`, `LD_FLAG_DUMP_LIMIT=2048`) with preceding composite, ownership, and clear-mask diagnostics. Live confirmation of both post-race screens (track title after flag and Results replay background) remains pending hardware verification.
   - **Pre-HUD Super-Resolution Evaluation (`#102`):** runs external super-resolution evaluation right after recognized 3D tone-mapping passes and composites changed 2D HUD/UI pixels afterwards without feeding HUD pixels into temporal history, including HUD draws one flip later (`LD_UPSCALE_PRE_HUD_0230=1` default ON, rollback `=0`; DLAA, Frame Generation, and unrecognized pass boundaries stay on the existing display path). Live DLSS HUD text quality across presets remains pending hardware confirmation.
@@ -289,8 +296,15 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-23 ~ 2026-12-28, 패치 0212~0230)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-29, 패치 0212~0231)
 
+- **패치 `0231` — 업스케일러 `display=2` Pre-HUD 수정 · 3D 차고 정적 안정화 · 포토모드 전체 생명주기 우회(`#102`) · 설치 4단계 `--headless` 재시도(`#104`) · 표면/깊이 VRAM 회수(`#115`) · `#30`/`#96` 진단 보강:**
+  - **Pre-HUD 트리플 버퍼 `display=2` 수정 (`#102`):** `display=2`(`0:0xCC0000`)의 패딩 클립 `1536x1408`을 `1440x1080` 톤맵 패스로 정상 인식하도록 수정해 3프레임마다 발생하던 20 Hz HUD/ReShade 깜빡임과 DLSS 이력 초기화를 제거했습니다(`LD_UPSCALE_PRE_HUD_0230=1` 기본 켜짐, `=0` 복귀; WARP Debug 6/6 프레임 스킵 0·이력 초기화 0 검증).
+  - **3D 차고/쇼룸 정적 안정화 (`#102`):** 레이스 카메라가 동작하지 않는 3D 차고/쇼룸에서 지터와 모션 벡터를 자동으로 0으로 고정하고 진입/이탈 경계에만 1회 컷을 발행합니다(`LD_UPSCALE_GARAGE_0231=1` 기본 켜짐, `=0` 복귀; 주행 재투영 모션 벡터 유지).
+  - **포토모드 전체 생명주기 자동 우회 (`#102`):** `GTRender::PhotoCapture` 진입·타일/스티치(`this+0x78`)·완료·중단 소멸자 6곳을 훅킹해 RSX 플러시와 최종 스티치 패스까지 끊김 없이 우회를 유지합니다(`LD_UPSCALE_PHOTO_AUTO_0230=1`, `=0` 복귀; 네이티브 4K RT 사진 세션은 시작 전 `LD_UPSCALE_PHOTO_0229=1` 유지).
+  - **설치 4단계 `--headless` 자동 재시도 (`#104`):** RPCS3 `--no-gui`가 조기 종료·시간 초과하거나 Qt `0xC0000409`로 충돌할 때 `SetupAgent.Key()`와 `Decrypt()`도 자동으로 `--headless`로 재시도하도록 보강했습니다.
+  - **표면 및 깊이 버퍼 VRAM 자동 회수 (`#115`):** 장시간 미사용 및 `guard_dead` 오프스크린 색상/깊이 버퍼를 5초 주기 VRAM 틱과 512 슬롯 포화 시 자동 회수하고(표시 버퍼·활성 타깃 보호), 종료 시 보조 버퍼 누수를 정리하며 `[vram]` 로그에 `surf=.../512 z=.../512 srec=... zrec=...`를 출력합니다(`LD_SURF_RECLAIM_0231=1` 기본 켜짐, `=0` 복귀; WARP Debug 표면 600 + 깊이 600 회수·COM 누수 0 검증).
+  - **`#30`/`#96` 무부하 진단 스위치:** 트랙 전용 암부 격리용 옵트인 스위치(`LD_CUBE11_WHITE_0231=1`, `LD_CUBE14_BLACK_0231=1`)와 Results 배경 `0:0FFFFDC0` 드로우의 F11 `clip231`/`col0_231` 필드를 추가했습니다.
 - **패치 `0230` — 동일 표시 주소 표면 소유권(`#96`) · HUD 이전 업스케일러 평가 · 포토모드 타일 자동 우회 · 기본 모션 벡터(`#102`):**
   - **동일 표시 주소 최신 표면 선택 (`#96`):** 부분 클리어 또는 UI 블렌딩 직전에 동일 표시 메모리를 덮는 서로 다른 크기의 표면 중 최신 호환 표면을 선택하도록 수정하고(`LD_POSTRACE_BG_0230=1` 기본 켜짐, `=0` 복귀; `LD_DISPLAY_ALIAS_0229` 독립 유지), F11 덤프(`LD_FLAG_DUMP_HOTKEY=1`, `LD_FLAG_DUMP_LIMIT=2048`)에 직전 합성·표면 소유권·클리어 마스크 진단을 추가했습니다. 깃발 뒤 트랙명과 Results 리플레이 배경의 완전 해결 여부는 실기 확인 대상입니다.
   - **3D 톤맵 직후 Pre-HUD 업스케일러 평가 (`#102`):** 인식된 3D 톤맵 패스 직후에 외부 업스케일러 평가를 실행하고, 이후 변경된 2D HUD/UI 픽셀을 시간 이력에 섞지 않고 합성합니다(1플립 지연 HUD 포함, `LD_UPSCALE_PRE_HUD_0230=1` 기본 켜짐, `=0` 복귀; DLAA·프레임 생성·미인식 경계는 기존 표시 경로 유지). 모든 모드에서의 실기 DLSS 텍스트 무잔상 여부는 실기 확인 대상입니다.

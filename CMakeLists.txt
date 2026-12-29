@@ -882,8 +882,28 @@ if(NOT _gt6_use_prebuilt_ppu)
     gt6_stage_driver_name(029 00A00250 00A002F0 true)  # getPlayerName
     # END OFFLINE_DRIVER_NAME_0227
     # BEGIN PHOTO_CAPTURE_0230
-    # Stage the lifted copy only. The two guarded basic blocks below belong
-    # to PhotoCapture tile projection and capture, not the camera menu.
+    # Stage the lifted copy only. Hook PhotoCapture tile render, stitch, and
+    # capture lifecycle (enter/leave/abort-dtors), not the camera menu.
+    function(_gt6_photo_hook body_var fn anchor hook)
+        set(_b "${${body_var}}")
+        string(FIND "${_b}" "void func_${fn}(ppu_context* ctx) {" fstart)
+        string(FIND "${_b}" "${anchor}" apos)
+        string(FIND "${_b}" "${anchor}" alast REVERSE)
+        if(fstart LESS 0 OR apos LESS fstart OR NOT alast EQUAL apos)
+            message(FATAL_ERROR "PhotoCapture anchor missing or non-unique in func_${fn}")
+        endif()
+        math(EXPR aspan "${apos} - ${fstart}")
+        if(aspan GREATER 0)
+            string(SUBSTRING "${_b}" ${fstart} ${aspan} fprefix)
+            string(FIND "${fprefix}" "\n}" fend)
+            if(NOT fend EQUAL -1)
+                message(FATAL_ERROR "PhotoCapture anchor escaped func_${fn}")
+            endif()
+        endif()
+        string(REPLACE "${anchor}" "${anchor}\n${hook}" _b "${_b}")
+        set(${body_var} "${_b}" PARENT_SCOPE)
+    endfunction()
+
     function(gt6_stage_photo230 input output)
         file(READ "${input}" body)
         set(inc "#include \"ppu_recomp.h\"")
@@ -891,26 +911,38 @@ if(NOT _gt6_use_prebuilt_ppu)
         if(header LESS 0)
             message(FATAL_ERROR "PhotoCapture header not found in ${input}")
         endif()
-        string(REPLACE "${inc}" "${inc}\nextern \"C\" void rsx_live_draw_photo_tile230(void);" body "${body}")
-        foreach(pair "00EC86D8|00EC874C" "00EC8DF4|00EC8EF8")
-            string(REPLACE "|" ";" both "${pair}")
-            list(GET both 0 entry)
-            list(GET both 1 label)
-            set(site "loc_${label}:")
-            string(FIND "${body}" "void func_${entry}(ppu_context* ctx) {" start)
-            string(FIND "${body}" "${site}" pos)
-            string(FIND "${body}" "${site}" last REVERSE)
-            if(start LESS header OR pos LESS start OR NOT last EQUAL pos)
-                message(FATAL_ERROR "PhotoCapture tile path changed in ${input}")
-            endif()
-            math(EXPR span "${pos} - ${start}")
-            string(SUBSTRING "${body}" ${start} ${span} prefix)
-            string(FIND "${prefix}" "\n}" end)
-            if(NOT end EQUAL -1 OR NOT prefix MATCHES "goto loc_${label}")
-                message(FATAL_ERROR "PhotoCapture guard missing in ${entry}")
-            endif()
-            string(REPLACE "${site}" "${site}\n        rsx_live_draw_photo_tile230();" body "${body}")
-        endforeach()
+        string(REPLACE "${inc}" "${inc}\nextern \"C\" void rsx_live_draw_photo_tile230(void);\nextern \"C\" void rsx_live_draw_photo_state231(int enter);" body "${body}")
+        set(site86 "loc_00EC874C:")
+        string(FIND "${body}" "void func_00EC86D8(ppu_context* ctx) {" start86)
+        string(FIND "${body}" "${site86}" pos86)
+        string(FIND "${body}" "${site86}" last86 REVERSE)
+        if(start86 LESS header OR pos86 LESS start86 OR NOT last86 EQUAL pos86)
+            message(FATAL_ERROR "PhotoCapture tile path changed in ${input}")
+        endif()
+        math(EXPR span86 "${pos86} - ${start86}")
+        string(SUBSTRING "${body}" ${start86} ${span86} prefix86)
+        string(FIND "${prefix86}" "\n}" end86)
+        if(NOT end86 EQUAL -1 OR NOT prefix86 MATCHES "goto loc_00EC874C")
+            message(FATAL_ERROR "PhotoCapture guard missing in 00EC86D8")
+        endif()
+        string(REPLACE "${site86}" "${site86}\n        rsx_live_draw_photo_tile230();" body "${body}")
+
+        _gt6_photo_hook(body "00EC8DF4"
+            "ctx->lr = 0x00EC8EA0; func_008E836C(ctx); DRAIN_TRAMPOLINE(ctx);\n        { int64_t a = (int32_t)ctx->gpr[3]; int64_t b = (int64_t)0; uint32_t cr_val = ((a < b) ? 8 : (a > b) ? 4 : 2) | ((ctx->xer >> 31) & 1u); ctx->cr = (ctx->cr & ~(0xFu << 0)) | (cr_val << 0); }\n        if (((ctx->cr >> 1) & 1)) goto loc_00EC93C4;"
+            "        rsx_live_draw_photo_tile230();")
+        _gt6_photo_hook(body "00ECC0D0"
+            "vm_write8(ctx->gpr[30] + 0x194, ctx->gpr[31]);"
+            "        rsx_live_draw_photo_state231(1);")
+        _gt6_photo_hook(body "00EC8420"
+            "vm_write8(ctx->gpr[31] + 0x194, ctx->gpr[0]);"
+            "        rsx_live_draw_photo_state231(0);")
+        _gt6_photo_hook(body "00EC956C"
+            "void func_00EC956C(ppu_context* ctx) {\n    PPU_MM_SNAP"
+            "    if (vm_read8(ctx->gpr[3] + 0x194) == 0) rsx_live_draw_photo_state231(0);")
+        _gt6_photo_hook(body "00EC97C0"
+            "void func_00EC97C0(ppu_context* ctx) {\n    PPU_MM_SNAP"
+            "    if (vm_read8(ctx->gpr[3] + 0x194) == 0) rsx_live_draw_photo_state231(0);")
+
         string(SHA256 wanted "${body}")
         set(old "")
         if(EXISTS "${output}")

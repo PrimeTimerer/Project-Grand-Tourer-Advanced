@@ -1037,10 +1037,36 @@ namespace GT6Launcher
                 }
         }
 
+        internal static bool ShouldRetryKeyHeadless(int attemptCode)
+        {
+            return attemptCode == Exited || attemptCode == Timeout;
+        }
+
+        internal static bool ShouldRetryDecryptHeadless(bool timeout, int exitCode)
+        {
+            return !timeout && unchecked((uint)exitCode) == 0xC0000409u;
+        }
+
         // The pinned GUI tool reopens CONIN$ after attaching. Keep the redirected pipe for
         // startup paths that use it. Only type into a console allocated by this agent.
         static bool Decrypt(string tool, string file, string key, int timeoutMs = 180000)
         {
+            bool timeout;
+            int exitCode;
+            if (DecryptAttempt(tool, file, key, false, timeoutMs, out timeout, out exitCode))
+                return true;
+            if (ShouldRetryDecryptHeadless(timeout, exitCode))
+            {
+                Note("decrypt: retrying headless after exit 0x" + unchecked((uint)exitCode).ToString("X8"));
+                return DecryptAttempt(tool, file, key, true, timeoutMs, out timeout, out exitCode);
+            }
+            return false;
+        }
+
+        static bool DecryptAttempt(string tool, string file, string key, bool headless, int timeoutMs, out bool timedOut, out int lastExitCode)
+        {
+            timedOut = false;
+            lastExitCode = 0;
             var watch = Stopwatch.StartNew();
             var output = new DiagnosticTail();
             var error = new DiagnosticTail();
@@ -1078,7 +1104,8 @@ namespace GT6Launcher
                 previousInput = PrepareSetupInput(ownConsole, out cpBefore, out cpAfter, out cpState);
                 Note("setup console input CP " + cpBefore + " -> " + cpAfter + " state=" + cpState + " allocation=" + conAlloc);
                 queued = ownConsole && TypeIntoConsole(key, out conModeBefore, out conModeAfter);
-                var info = new ProcessStartInfo(Path.Combine(tool, "rpcs3.exe"), "--decrypt \"" + file + "\"")
+                string args = (headless ? "--headless " : "") + "--decrypt \"" + file + "\"";
+                var info = new ProcessStartInfo(Path.Combine(tool, "rpcs3.exe"), args)
                 {
                     WorkingDirectory = tool, UseShellExecute = false, CreateNoWindow = true,
                     RedirectStandardInput = true, RedirectStandardOutput = true, RedirectStandardError = true,
@@ -1110,9 +1137,11 @@ namespace GT6Launcher
                         if (!process.HasExited)
                             End(process);
                         watch.Stop();
+                        timedOut = timeout;
                         if (process.HasExited)
                         {
                             int code = process.ExitCode;
+                            lastExitCode = code;
                             exit = code.ToString(CultureInfo.InvariantCulture) + " (0x" + unchecked((uint)code).ToString("X8") + ")";
                         }
                         stdout = output.Finish();
@@ -1270,16 +1299,19 @@ namespace GT6Launcher
         // When RPCS3 refuses to boot the loader it says so in its log and then shows a "fatal error" box (rpcs3.cpp,
         // --no-gui: report_fatal_error) - on this desktop nobody sees or answers it, which was the four minutes'
         // wait; the wait ends at that line now (code 10).
-        static int Key(string tool, string loader, string self, string wantedSha256)
+        static int KeyAttempt(string tool, string args, out string key, out bool ended, out bool refused, out int exitCode, out double seconds, out string windows, out string tail)
         {
-            string key = null, windows = "", tail = "";
-            bool ended = false, refused = false;
-            int exitCode = 0;
-            double seconds = 0;
+            key = null;
+            ended = false;
+            refused = false;
+            exitCode = 0;
+            seconds = 0;
+            windows = "";
+            tail = "";
             Process process = null;
             try
             {
-                process = Start(tool, "--no-gui \"" + loader + "\"");
+                process = Start(tool, args);
                 var watch = Stopwatch.StartNew();
                 long size = -1;
                 double grew = 0;
@@ -1351,6 +1383,28 @@ namespace GT6Launcher
                     RemoveToolLogs(tool);
                 }
             }
+            if (key != null)
+                return Ok;
+            if (refused)
+                return NoBoot;
+            if (!ended)
+                return Timeout;
+            return (uint)exitCode == 0xC0000135u ? ExitedNoDll : (uint)exitCode == 0xC000001Du ? ExitedCpu : Exited;
+        }
+
+        static int Key(string tool, string loader, string self, string wantedSha256)
+        {
+            string key, windows, tail;
+            bool ended, refused;
+            int exitCode;
+            double seconds;
+            int rc = KeyAttempt(tool, "--no-gui \"" + loader + "\"", out key, out ended, out refused, out exitCode, out seconds, out windows, out tail);
+            if (key == null && ShouldRetryKeyHeadless(rc))
+            {
+                Note("key: --no-gui did not yield a key (rc=" + rc + ", exit=0x" + unchecked((uint)exitCode).ToString("X8") +
+                     ", elapsed_s=" + seconds.ToString("0.0", CultureInfo.InvariantCulture) + "); retrying --headless");
+                rc = KeyAttempt(tool, "--headless \"" + loader + "\"", out key, out ended, out refused, out exitCode, out seconds, out windows, out tail);
+            }
             if (key == null)
             {
                 Note(refused ? "key: RPCS3 refused to boot the loader (after " + seconds.ToString("0.0", CultureInfo.InvariantCulture) + " s)"
@@ -1360,11 +1414,7 @@ namespace GT6Launcher
                     Note("key: RPCS3's windows: " + windows);
                 if (tail != "")
                     Note("key: the end of RPCS3's log (lines with identifiers left out):\r\n" + tail);
-                if (refused)
-                    return NoBoot;
-                if (!ended)
-                    return Timeout;
-                return (uint)exitCode == 0xC0000135u ? ExitedNoDll : (uint)exitCode == 0xC000001Du ? ExitedCpu : Exited;
+                return rc;
             }
             bool made = Decrypt(tool, self, key);
             key = null;
