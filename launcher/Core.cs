@@ -293,6 +293,7 @@ namespace GT6Launcher
             { "Build", "" },            // "release" / "test"; empty = the test build when there is one
             { "Mute", "0" },            // PS3_MUTE=1
             { "Keyboard", "1" },        // off: PAD_NO_KEYBOARD=1 (the keyboard no longer acts as a pad)
+            { "RumbleSyncRight", "0" }, // PAD_RUMBLE_SYNC_RIGHT_0245=1: mirror left motor rumble to right motor when right=0
             { "AutoBackup", "1" },      // save data backup before each run
             { "BackupsToKeep", "10" },
             { "UpdateCheck", "1" },     // the launcher looks for a new release once a day (needs a repository address)
@@ -326,6 +327,8 @@ namespace GT6Launcher
                 env["PS3_MUTE"] = "1";
             if (!launcher.On("Keyboard"))
                 env["PAD_NO_KEYBOARD"] = "1";                        // any value turns it off, so it is set only then
+            if (launcher.On("RumbleSyncRight"))
+                env["PAD_RUMBLE_SYNC_RIGHT_0245"] = "1";
             string aa = launcher.Setting("AA");
             if (aa == "off" || aa == "spu")
             {

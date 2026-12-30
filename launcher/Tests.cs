@@ -27,6 +27,7 @@ namespace GT6Launcher
                 TestBatSetParsing(root);
                 TestWheelOverrides(root);
                 TestWheelL10n();
+                TestRumbleSyncRight(root);
                 TestBakedPdipfsDetection(root);
                 TestDiagnosis0xC0000409();
                 TestSetupLogRotationOnRetry(root);
@@ -339,6 +340,45 @@ namespace GT6Launcher
             finally
             {
                 L.English = saved;
+            }
+        }
+
+        static void TestRumbleSyncRight(string root)
+        {
+            Check(Settings.Default("RumbleSyncRight") == "0", "RumbleSyncRight default must be 0");
+            string dir = Path.Combine(root, "rumble_sync_right");
+            Directory.CreateDirectory(dir);
+            var lDefault = new Launcher(dir);
+            Check(!lDefault.On("RumbleSyncRight"), "fresh Launcher must leave RumbleSyncRight off");
+            Dictionary<string, string> envDefault = Settings.Overrides(lDefault, null);
+            Check(!envDefault.ContainsKey("PAD_RUMBLE_SYNC_RIGHT_0245"),
+                "default RumbleSyncRight=0 must omit PAD_RUMBLE_SYNC_RIGHT_0245");
+
+            lDefault.SetSetting("RumbleSyncRight", "1");
+            var lReloaded = new Launcher(dir);
+            Check(lReloaded.On("RumbleSyncRight"), "RumbleSyncRight=1 must persist across launcher.ini reload");
+            Dictionary<string, string> envOn = Settings.Overrides(lReloaded, null);
+            Check(envOn.ContainsKey("PAD_RUMBLE_SYNC_RIGHT_0245") && envOn["PAD_RUMBLE_SYNC_RIGHT_0245"] == "1",
+                "RumbleSyncRight=1 must emit PAD_RUMBLE_SYNC_RIGHT_0245=1");
+
+            lReloaded.SetSetting("RumbleSyncRight", "0");
+            var lCleared = new Launcher(dir);
+            Check(!lCleared.On("RumbleSyncRight"), "RumbleSyncRight=0 must persist across launcher.ini reload");
+            Dictionary<string, string> envOff = Settings.Overrides(lCleared, null);
+            Check(!envOff.ContainsKey("PAD_RUMBLE_SYNC_RIGHT_0245"),
+                "RumbleSyncRight reset to 0 must omit PAD_RUMBLE_SYNC_RIGHT_0245");
+
+            bool savedLang = L.English;
+            try
+            {
+                L.English = true;
+                const string koTitle = "\uC624\uB978\uCABD \uC9C4\uB3D9 \uBAA8\uD130 \uC88C\uC6B0 \uB3D9\uAE30\uD654";
+                Check(L.T(koTitle) == "Sync right rumble motor to left motor",
+                    "English translation missing for RumbleSyncRight toggle");
+            }
+            finally
+            {
+                L.English = savedLang;
             }
         }
 

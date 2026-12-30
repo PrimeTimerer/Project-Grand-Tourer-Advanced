@@ -596,6 +596,8 @@ namespace GT6Launcher
             {"항상 최고 (무거움)", "Always Full (heavy)"},
             {"게임이 켜져 있는 동안에는 게임 안 메뉴(F2 → 설정 → 화면)에서 바로 바꿀 수 있습니다.", "While the game is running, change this live in the in-game menu (F2 -> Settings -> Display)."},
             {"'최대 프레임 (각진 차체)'는 휠 아치·차체 곡면이 다소 각져 보일 수 있는 대신 이슈 #73 이전 고속 설정으로 SmoothMesh(SPU/드로우) 부하를 크게 줄여 혼잡 구간 프레임을 최우선으로 확보합니다. 게임 안 F2 → 설정 → 화면과 같은 값입니다.", "'Max FPS (Coarse / Angular)' may make wheel arches and car body curves look angular/faceted, but restores the pre-#73 fast SmoothMesh curve to greatly cut SPU/draw load in heavy 16-car traffic. Synced with in-game F2 -> Settings -> Display."},
+            {"오른쪽 진동 모터 좌우 동기화", "Sync right rumble motor to left motor"},
+            {"오른쪽(약) 모터가 울리지 않는 패드에서 왼쪽(강) 모터의 진동을 오른쪽에도 함께 보냅니다. 기본은 꺼짐이며, 게임을 시작할 때 적용됩니다.", "Mirrors left (strong) motor rumble to the right (light) motor on controllers where only one side rumbles. Off by default; applied when the game starts."},
         };
     }
 }
