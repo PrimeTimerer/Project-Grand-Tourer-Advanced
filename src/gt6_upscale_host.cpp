@@ -424,8 +424,30 @@ extern "C" void gt6_upscale_host_recommend_size(int mode, uint32_t display_w, ui
     *out_h = rh;
 }
 
+extern "C" uint32_t gt6_upscale_host_halton_phases_for_mode(int mode) {
+    if (env_disabled("GT6_UPSCALE_HALTON_SCALE_0244")) {
+        return 16u;
+    }
+    switch (mode) {
+    case RSX_UPSCALE_DLAA:       return 8u;
+    case RSX_UPSCALE_QUALITY:    return 16u;
+    case RSX_UPSCALE_BALANCED:
+    case RSX_UPSCALE_PERF:       return 32u;
+    case RSX_UPSCALE_ULTRA_PERF: return 64u;
+    default:                     return 16u;
+    }
+}
+
+extern "C" uint32_t gt6_upscale_host_halton_phase_count(void) {
+    const int mode = g_loaded.load(std::memory_order_acquire)
+        ? gt6_upscale_host_effective_mode()
+        : gt6_upscale_host_get_mode();
+    return gt6_upscale_host_halton_phases_for_mode(mode);
+}
+
 extern "C" void gt6_upscale_host_halton_jitter(uint64_t frame_index, float* out_jx, float* out_jy) {
-    const uint32_t phase = (uint32_t)(frame_index % 16ull) + 1u;
+    const uint32_t phases = gt6_upscale_host_halton_phase_count();
+    const uint32_t phase = (uint32_t)(frame_index % (uint64_t)phases) + 1u;
     if (out_jx) *out_jx = halton_rad_inv(phase, 2u) - 0.5f;
     if (out_jy) *out_jy = halton_rad_inv(phase, 3u) - 0.5f;
 }

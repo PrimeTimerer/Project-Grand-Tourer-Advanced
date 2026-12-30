@@ -1,0 +1,1014 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -316,10 +316,13 @@ static u32 pad_status_take(u32 port)
+ 
+ typedef struct {
+     u16 lo, hi;                 /* what the host motors were last asked for */
++    u16 target_lo;              /* static target lo before ERM inertia */
+     u8  raw_small, raw_large;   /* raw PS3 actuator request for diag logs */
+     unsigned long long sent_ms; /* when (pad_now_ms), 0 = nothing to renew */
+ } PadRumble;
+ static PadRumble s_rumble[PAD_MAX_HOST_PORTS];
++static float s_edge_erm_env[PAD_MAX_HOST_PORTS];
++static unsigned long long s_edge_erm_ms[PAD_MAX_HOST_PORTS];
+ static u8 s_rumble_diag_small[PAD_MAX_HOST_PORTS];
+ static u8 s_rumble_diag_large[PAD_MAX_HOST_PORTS];
+ static unsigned long long s_rumble_diag_ms[PAD_MAX_HOST_PORTS];
+@@ -353,13 +356,33 @@ static int pad_ps5_edge_rumble241_on(void)
+     return !(e && !strcmp(e, "0"));
+ }
+ 
++/* Issue 107 (0244): Physical DS3 ERM spin-up inertia + cubic curb-preserving
++ * curve for DualSense Edge. Roll back to 0241/0243 with PAD_PS5_EDGE_ERM_0244=0. */
++static int pad_ps5_edge_erm244_on(void)
++{
++    const char* e = getenv("PAD_PS5_EDGE_ERM_0244");
++    return !(e && !strcmp(e, "0"));
++}
++
++static unsigned pad_ps5_edge_erm_attack_ms244(void)
++{
++    const char* e = getenv("PAD_PS5_EDGE_ERM_ATTACK_MS_0244");
++    if (!e || !*e) return 90u;
++    char* end = NULL;
++    const long v = strtol(e, &end, 10);
++    return end != e && !*end && v >= 0 && v <= 500 ? (unsigned)v : 90u;
++}
++
+ static unsigned pad_ps5_edge_large_scale241(void)
+ {
++    const unsigned def = pad_ps5_edge_rumble241_on()
++        ? (pad_ps5_edge_erm244_on() ? 90u : 65u)
++        : 100u;
+     const char* e = getenv("PAD_PS5_EDGE_LARGE_SCALE_0241");
+-    if (!e || !*e) return pad_ps5_edge_rumble241_on() ? 65u : 100u;
++    if (!e || !*e) return def;
+     char* end = NULL;
+     const long v = strtol(e, &end, 10);
+-    return end != e && !*end && v >= 0 && v <= 100 ? (unsigned)v : (pad_ps5_edge_rumble241_on() ? 65u : 100u);
++    return end != e && !*end && v >= 0 && v <= 100 ? (unsigned)v : def;
+ }
+ 
+ static u16 pad_ps5_edge_small_level(int sdl_edge_fixed)
+@@ -470,11 +493,14 @@ static void pad_ps5_edge_build_effect232(u16 lo, u16 hi, u8 out[PAD_DS5_EFFECT_S
+ 
+ static unsigned pad_ps5_edge_deadzone229(void)
+ {
++    const unsigned def = pad_ps5_edge_rumble241_on()
++        ? (pad_ps5_edge_erm244_on() ? 48u : 32u)
++        : 12u;
+     const char* e = getenv("PAD_PS5_EDGE_LARGE_DEADZONE_0229");
+-    if (!e || !*e) return pad_ps5_edge_rumble241_on() ? 32u : 12u;
++    if (!e || !*e) return def;
+     char* end = NULL;
+     const long v = strtol(e, &end, 10);
+-    return end != e && !*end && v >= 0 && v <= 255 ? (unsigned)v : (pad_ps5_edge_rumble241_on() ? 32u : 12u);
++    return end != e && !*end && v >= 0 && v <= 255 ? (unsigned)v : def;
+ }
+ 
+ static u16 pad_ps5_edge_small_level229(int sdl_edge_fixed)
+@@ -497,10 +523,15 @@ static u16 pad_ps5_edge_large_level229(u8 large, unsigned floor)
+     const u32 span = (u32)(255u - deadzone);
+     const u32 linear = (x * 65535u) / span;
+     if (pad_ps5_edge_rumble241_on()) {
+-        /* Quadratic ease-in with ceiling scale matches PS3 DS3 ERM roll-off
+-         * so weak trailing throttle/braking cuts off earlier and stays below curbs. */
+         const unsigned scale = pad_ps5_edge_large_scale241();
+         const u32 quad = (u32)(((unsigned long long)linear * linear) / 65535u);
++        if (pad_ps5_edge_erm244_on()) {
++            /* Cubic (x^3) ease-in with higher ceiling preserves heavy curbs
++             * while suppressing light/mid throttle buzz before ERM inertia. */
++            const u32 cubic = (u32)(((unsigned long long)quad * linear) / 65535u);
++            return (u16)(((unsigned long long)cubic * scale) / 100u);
++        }
++        /* Quadratic ease-in (0241) retained for rollback. */
+         return (u16)(((unsigned long long)quad * scale) / 100u);
+     }
+     /* Prior 0229 gentle ease-in (x^1.5) retained for rollback. */
+@@ -509,6 +540,56 @@ static u16 pad_ps5_edge_large_level229(u8 large, unsigned floor)
+     return (u16)(((unsigned long long)linear * root) / 65535u);
+ }
+ 
++static u16 pad_ps5_edge_erm_step(unsigned port, u8 raw_small, u8 raw_large,
++                                 u16 target_lo, unsigned long long now)
++{
++    if (port >= PAD_MAX_HOST_PORTS)
++        return target_lo;
++    const unsigned attack_ms = pad_ps5_edge_erm_attack_ms244();
++    if (!pad_ps5_edge_erm244_on() || !pad_ps5_edge_rumble241_on() ||
++        !pad_ps5_edge_rumble229_on() || !pad_ps5_rumble_on() ||
++        attack_ms == 0u) {
++        s_edge_erm_env[port] = 0.0f;
++        s_edge_erm_ms[port] = 0ull;
++        return target_lo;
++    }
++    const unsigned long long prev = s_edge_erm_ms[port];
++    if (raw_small == 0u && raw_large == 0u &&
++        prev != 0ull && now >= prev && (now - prev) >= 100ull) {
++        s_edge_erm_env[port] = 0.0f;
++        s_edge_erm_ms[port] = 0ull;
++        return 0u;
++    }
++    float dt;
++    if (prev == 0ull || now < prev || (now - prev) > 500ull) {
++        dt = 16.0f;
++    } else {
++        unsigned long long raw_dt = now - prev;
++        if (raw_dt < 1ull) raw_dt = 1ull;
++        if (raw_dt > 200ull) raw_dt = 200ull;
++        dt = (float)raw_dt;
++    }
++    float env = s_edge_erm_env[port];
++    const float target = (float)target_lo;
++    if (target > env) {
++        const float alpha = dt / ((float)attack_ms + dt);
++        env += alpha * (target - env);
++        if (target - env < 1.0f) env = target;
++    } else if (target < env) {
++        const float alpha = dt / (25.0f + dt);
++        env += alpha * (target - env);
++        if (target_lo == 0u && env < 256.0f)
++            env = 0.0f;
++        else if (env - target < 1.0f)
++            env = target;
++    }
++    if (env < 0.0f) env = 0.0f;
++    if (env > 65535.0f) env = 65535.0f;
++    s_edge_erm_env[port] = env;
++    s_edge_erm_ms[port] = (target_lo == 0u && env == 0.0f) ? 0ull : (now ? now : 1ull);
++    return (u16)env;
++}
++
+ /* The two host motor levels (0-65535) for a PS3 actuator request. */
+ static void pad_rumble_levels(u8 small_on, u8 large, u16* lo, u16* hi)
+ {
+@@ -2674,6 +2755,8 @@ static void pad_sdl_close(int p, int gone)
+ #endif
+     s_sdl_ids[p] = -1;
+     memset(&s_rumble[p], 0, sizeof s_rumble[p]);
++    s_edge_erm_env[p] = 0.0f;
++    s_edge_erm_ms[p] = 0ull;
+     pad_host_release(&pad_working()[p]);
+     latch_lock();
+     memset(&s_latch[p], 0, sizeof s_latch[p]);
+@@ -2741,6 +2824,8 @@ static void pad_sdl_scan(void)
+         s_sdl_last_guid[port] = guid;
+         s_sdl_had[port] = 1;
+         memset(&s_rumble[port], 0, sizeof s_rumble[port]);   /* nothing left over from before */
++        s_edge_erm_env[port] = 0.0f;
++        s_edge_erm_ms[port] = 0ull;
+         SDL_GameControllerRumble(gc, 0, 0, 0);
+         const char* name = SDL_GameControllerName(gc);
+         fprintf(stderr, "[cellPad] SDL controller %s on port %d: %s (instance %d, %04x:%04x)%s\n",
+@@ -2755,9 +2840,10 @@ static void pad_sdl_scan(void)
+                 "SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"
+ #endif
+             );
+-            fprintf(stderr, "[cellPad] DualSense Edge on port %d: effect232=%d rumble241=%d fix243=%d large_scale=%u ps5_rumble_env=%s\n",
++            fprintf(stderr, "[cellPad] DualSense Edge on port %d: effect232=%d rumble241=%d fix243=%d erm244=%d attack_ms=%u large_scale=%u ps5_rumble_env=%s\n",
+                     port, pad_ps5_edge_effect232_on(), pad_ps5_edge_rumble241_on(),
+-                    pad_ps5_edge_fix243_on(), pad_ps5_edge_large_scale241(),
++                    pad_ps5_edge_fix243_on(), pad_ps5_edge_erm244_on(),
++                    pad_ps5_edge_erm_attack_ms244(), pad_ps5_edge_large_scale241(),
+                     ps5_rumble_env ? ps5_rumble_env : "unset");
+         }
+         if (pad_sdl_is_steam_controller(gc))
+@@ -2844,14 +2930,34 @@ static void pad_poll_sdl2(void)
+         if (!gc) {
+             pad_host_release(&pad_working()[i]);
+             memset(&s_rumble[i], 0, sizeof s_rumble[i]);
++            s_edge_erm_env[i] = 0.0f;
++            s_edge_erm_ms[i] = 0ull;
+             continue;
+         }
+ 
+         pad_working()[i].connected = 1;
+ 
+-        /* Keep a rumble the title set going (see PAD_RUMBLE_HOLD_MS). */
+-        if (s_rumble[i].sent_ms && pad_now_ms() - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS)
+-            pad_sdl_rumble_send(i);
++        /* Advance ERM rotor envelope and keep active rumble renewed (PAD_RUMBLE_HOLD_MS). */
++        {
++            const unsigned long long now = pad_now_ms();
++            int need_send = s_rumble[i].sent_ms && (now - s_rumble[i].sent_ms >= PAD_RUMBLE_RENEW_MS);
++            if (s_sdl_ps5[i] && s_sdl_ps5_edge[i] &&
++                pad_ps5_rumble_on() && pad_ps5_edge_rumble229_on() &&
++                pad_ps5_edge_rumble241_on() && pad_ps5_edge_erm244_on() &&
++                pad_ps5_edge_erm_attack_ms244() > 0u &&
++                s_rumble[i].lo != s_rumble[i].target_lo &&
++                (s_edge_erm_ms[i] == 0ull || (now >= s_edge_erm_ms[i] && (now - s_edge_erm_ms[i]) >= 16ull))) {
++                const u16 prev_lo = s_rumble[i].lo;
++                const u16 next_lo = pad_ps5_edge_erm_step((unsigned)i, s_rumble[i].raw_small,
++                                                          s_rumble[i].raw_large,
++                                                          s_rumble[i].target_lo, now);
++                s_rumble[i].lo = next_lo;
++                if (next_lo != prev_lo)
++                    need_send = 1;
++            }
++            if (need_send)
++                pad_sdl_rumble_send(i);
++        }
+ 
+         u16 btns = 0;
+         if (SDL_GameControllerGetButton(gc, SDL_CONTROLLER_BUTTON_BACK))          btns |= CELL_PAD_CTRL_SELECT;
+@@ -3004,6 +3110,8 @@ static void pad_init_backend(void)
+     memset(s_sdl_ps5_edge_effect_failed, 0, sizeof(s_sdl_ps5_edge_effect_failed));
+     memset(s_sdl_ps5_edge_effect_active, 0, sizeof(s_sdl_ps5_edge_effect_active));
+     memset(s_sdl_ps5_edge_send_logged, 0, sizeof(s_sdl_ps5_edge_send_logged));
++    memset(s_edge_erm_env, 0, sizeof(s_edge_erm_env));
++    memset(s_edge_erm_ms, 0, sizeof(s_edge_erm_ms));
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
+     rig_selftest_start();
+ 
+@@ -3016,6 +3124,8 @@ static void pad_shutdown_backend(void)
+     for (int i = 0; i < PAD_MAX_HOST_PORTS; i++) pad_sdl_close(i, 0);
+     pad_rig_close_all();
+     memset(s_rumble, 0, sizeof s_rumble);
++    memset(s_edge_erm_env, 0, sizeof(s_edge_erm_env));
++    memset(s_edge_erm_ms, 0, sizeof(s_edge_erm_ms));
+ }
+ 
+ #endif /* PAD_BACKEND_SDL2 */
+@@ -3041,7 +3151,9 @@ static void pad_shutdown_backend(void)
+ 
+ static unsigned long long pad_now_ms(void)
+ {
+-#ifdef _WIN32
++#ifdef PAD_TEST_NOW_MS
++    return PAD_TEST_NOW_MS();
++#elif defined(_WIN32)
+     return (unsigned long long)GetTickCount64();
+ #else
+     struct timespec ts;
+@@ -4274,24 +4386,29 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+ #endif
+ #endif
+     u16 lo, hi;
+-    pad_rumble_levels_for(param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+-                          param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE],
++    const u8 raw_small = param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL];
++    const u8 raw_large = param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE];
++    pad_rumble_levels_for(raw_small, raw_large,
+                           ps5, ps5_edge, sdl_edge_fixed, &lo, &hi);
++    const u16 target_lo = lo;
++    if (ps5 && ps5_edge)
++        lo = pad_ps5_edge_erm_step(port_no, raw_small, raw_large, target_lo, pad_now_ms());
+     if (ps5_edge) {
+         static unsigned logs226;
+         const char* diag = getenv("PAD_PS5_EDGE_DIAG_0226");
+         if (diag && *diag == '1' && logs226 < 16u) {
+             ++logs226;
+             fprintf(stderr,"[pad-edge] port=%u small=%u large=%u lo=%u hi=%u eff232=%d\n",
+-                    (unsigned)port_no, (unsigned)param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL],
+-                    (unsigned)param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE], (unsigned)lo, (unsigned)hi,
++                    (unsigned)port_no, (unsigned)raw_small,
++                    (unsigned)raw_large, (unsigned)lo, (unsigned)hi,
+                     sdl_edge_fixed);
+         }
+     }
+     s_rumble[port_no].lo = lo;
+     s_rumble[port_no].hi = hi;
+-    s_rumble[port_no].raw_small = param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL];
+-    s_rumble[port_no].raw_large = param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE];
++    s_rumble[port_no].target_lo = target_lo;
++    s_rumble[port_no].raw_small = raw_small;
++    s_rumble[port_no].raw_large = raw_large;
+ 
+ #if PAD_BACKEND_XINPUT
+     /* XInput keeps the motors at what they were last set to: no renewal. */
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+--- a/libs/input/tests/test_pad_ldd_gt6.c
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -20,6 +20,10 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
++static uint64_t s_mock_clock_ms = 1000u;
++static unsigned long long test_pad_now_ms(void) { return (unsigned long long)s_mock_clock_ms; }
++#define PAD_TEST_NOW_MS test_pad_now_ms
++
+ #ifdef GT6_PAD_SOURCE
+ #include GT6_PAD_SOURCE
+ #else
+@@ -56,7 +60,6 @@ void gt6_perf_record(Gt6PerfMetric metric, uint64_t begin, uint64_t end)
+ void gt6_perf_event(Gt6PerfMetric metric) { (void)metric; }
+ #endif
+ #if defined(GT6_PERF) || defined(GT6_USB_QPC_CLOCK)
+-static uint64_t s_mock_clock_ms = 1000u;
+ uint64_t gt6_perf_ms_clock(void) { return s_mock_clock_ms; }
+ #endif
+ 
+@@ -449,6 +452,8 @@ static void reset_pad_and_sdl(void)
+     memset(s_sdl_ps5_edge_send_logged, 0, sizeof(s_sdl_ps5_edge_send_logged));
+     memset(s_sdl_had, 0, sizeof(s_sdl_had));
+     memset(s_rumble, 0, sizeof(s_rumble));
++    memset(s_edge_erm_env, 0, sizeof(s_edge_erm_env));
++    memset(s_edge_erm_ms, 0, sizeof(s_edge_erm_ms));
+     memset(s_rumble_diag_small, 0, sizeof(s_rumble_diag_small));
+     memset(s_rumble_diag_large, 0, sizeof(s_rumble_diag_large));
+     memset(s_rumble_diag_ms, 0, sizeof(s_rumble_diag_ms));
+@@ -1011,9 +1016,10 @@ static void test_0219_dualsense_and_simagic(void)
+     pad_sdl_scan();
+     CHECK(s_sdl_ps5[0] == 1 && s_sdl_ps5_edge[0] == 1 && pad_sdl_extra_applies(s_fake_pad) == 1);
+ 
+-    /* 0241 default ON: Edge on SDL2 2.32.10 sends 47-byte DS5EffectsState_t
+-     * with ucEnableBits3=0x04, raised curb rumble (0x60 = 96/255), quadratic
+-     * large curve scaled to 65%, and deadzone=32 (no forced :1u floor). */
++    /* 0241 rollback (PAD_PS5_EDGE_ERM_0244=0): Edge on SDL2 2.32.10 sends 47-byte
++     * DS5EffectsState_t with ucEnableBits3=0x04, raised curb rumble (0x60),
++     * quadratic large curve scaled to 65%, and deadzone=32 (no ERM inertia). */
++    (void)_putenv("PAD_PS5_EDGE_ERM_0244=0");
+     s_rumble_call_count = 0;
+     s_effect_call_count = 0;
+     s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
+@@ -1079,6 +1085,7 @@ static void test_0219_dualsense_and_simagic(void)
+     CHECK(s_rumble_last_lo > 0u && s_rumble_last_hi == 0u);
+     s_effect_mock_rc = 0;
+     s_sdl_ps5_edge_effect_failed[0] = 0;
++    (void)_putenv("PAD_PS5_EDGE_ERM_0244=");
+ 
+     /* Rollback PAD_PS5_EDGE_EFFECT_0232=0 restores exact 0229 SDL2 behavior (hi=0). */
+     (void)_putenv("PAD_PS5_EDGE_EFFECT_0232=0");
+@@ -1336,6 +1343,163 @@ static void test_0243_dualsense_edge_fixes(void)
+     (void)_putenv("PAD_RUMBLE_DIAG_0243=");
+ }
+ 
++/* ---- Test 10 (0244): DualSense Edge DS3 ERM inertia & cubic curb curve ---- */
++static void test_0244_dualsense_edge_erm(void)
++{
++    const u32 act_ea = 0x1500u;
++
++    /* 1. Static cubic curve values (deadzone=48, scale=90, cubic ease-in) */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    s_mock_sdl_major = 2; s_mock_sdl_minor = 32; s_mock_sdl_patch = 10;
++    (void)_putenv("PAD_PS5_RUMBLE_0219=");
++    (void)_putenv("PAD_PS5_EDGE_RUMBLE_0229=");
++    (void)_putenv("PAD_PS5_EDGE_RUMBLE_0241=");
++    (void)_putenv("PAD_PS5_EDGE_ERM_0244=");
++    (void)_putenv("PAD_PS5_EDGE_ERM_ATTACK_MS_0244=");
++    (void)_putenv("PAD_PS5_EDGE_LARGE_DEADZONE_0229=");
++    (void)_putenv("PAD_PS5_EDGE_LARGE_SCALE_0241=");
++    (void)_putenv("PAD_PS5_EDGE_LARGE_MIN_0226=");
++    configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Edge Wireless Controller");
++    pad_sdl_scan();
++
++    static const u8 k_levels[]  = { 48u, 88u, 135u, 160u, 200u, 230u, 255u };
++    static const u8 k_eff_exp[] = {  0u,  1u,  17u,  36u,  91u, 156u, 230u };
++    (void)_putenv("PAD_PS5_EDGE_ERM_ATTACK_MS_0244=0");
++    for (size_t i = 0; i < sizeof(k_levels) / sizeof(k_levels[0]); ++i) {
++        u16 lo = 0, hi = 0;
++        pad_rumble_levels_for(0u, k_levels[i], 1, 1, 1, &lo, &hi);
++        CHECK((u8)(lo >> 8) == k_eff_exp[i] && hi == 0u);
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = k_levels[i];
++        CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++        CHECK(s_effect_last_buf[3] == k_eff_exp[i]);
++    }
++    (void)_putenv("PAD_PS5_EDGE_ERM_ATTACK_MS_0244=");
++
++    /* 2. Idle-to-repress (2000 ms idle): first 16ms throttle repress at large=160
++     *    must stay strongly damped (eff_l == 5, NOT jumping to full target 36). */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    s_mock_clock_ms = 50000u;
++    configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Edge Wireless Controller");
++    pad_sdl_scan();
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    s_mock_clock_ms += 2000u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 160u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_last_buf[3] == 5u && s_rumble[0].lo < 2000u);
++
++    /* Non-zero idle > 500 ms also uses 16ms dt so ERM inertia still damps jumps. */
++    s_mock_clock_ms += 2000u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 200u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_last_buf[3] < 25u);
++
++    /* 3. Full @RobertHammer1 log replay: 6-frame throttle burst + trailing decay
++     *    must peak well below 45 (peak == 29 vs 94 in 0241). */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    s_mock_clock_ms = 60000u;
++    configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Edge Wireless Controller");
++    pad_sdl_scan();
++    static const u8 k_burst[] = { 88u, 154u, 180u, 200u, 175u, 114u, 87u, 78u, 76u, 75u, 56u, 46u };
++    u8 peak_burst = 0u;
++    for (size_t i = 0; i < sizeof(k_burst) / sizeof(k_burst[0]); ++i) {
++        s_mock_clock_ms += 16u;
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = k_burst[i];
++        CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++        if (s_effect_last_buf[3] > peak_burst)
++            peak_burst = s_effect_last_buf[3];
++    }
++    CHECK(peak_burst > 0u && peak_burst < 45u);
++    CHECK(s_effect_last_buf[3] <= 2u);
++
++    /* Sustained 15-frame heavy curb (235..255) ramps up above 165+ (> 0241 max). */
++    s_mock_clock_ms += 1000u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    for (unsigned f = 0; f < 15u; ++f) {
++        s_mock_clock_ms += 16u;
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = (u8)(235u + (f * 20u) / 14u);
++        CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    }
++    CHECK(s_effect_last_buf[2] == 0x60u && s_effect_last_buf[3] >= 165u);
++
++    /* 4. Fast 25ms release to 0 on large=0 (snaps cleanly to 0, no stuck buzz). */
++    for (unsigned f = 0; f < 12u; ++f) {
++        s_mock_clock_ms += 16u;
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
++        CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    }
++    CHECK(s_effect_last_buf[3] == 0u && s_rumble[0].lo == 0u &&
++          s_edge_erm_env[0] == 0.0f && s_edge_erm_ms[0] == 0ull &&
++          s_sdl_ps5_edge_effect_active[0] == 0u);
++
++    /* Immediate snap to 0 when small==0 && large==0 && dt >= 100. */
++    s_mock_clock_ms += 16u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 255u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_last_buf[3] > 20u);
++    s_mock_clock_ms += 100u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 0u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_last_buf[3] == 0u && s_edge_erm_env[0] == 0.0f &&
++          s_sdl_ps5_edge_effect_active[0] == 0u);
++
++    /* Steady curb held without repeated cellPadSetActDirect advances via pad_poll_sdl2(). */
++    s_mock_clock_ms += 16u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 255u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    const u8 first_eff_l = s_effect_last_buf[3];
++    for (unsigned f = 0; f < 15u; ++f) {
++        s_mock_clock_ms += 16u;
++        pad_poll_sdl2();
++    }
++    CHECK(first_eff_l < 50u && s_effect_last_buf[3] >= 165u);
++
++    /* 5. Rollback PAD_PS5_EDGE_ERM_0244=0 restores exact 0241 curve & zero inertia. */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    s_mock_clock_ms = 70000u;
++    configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Edge Wireless Controller");
++    pad_sdl_scan();
++    (void)_putenv("PAD_PS5_EDGE_ERM_0244=0");
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 200u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_last_buf[3] == 94u);
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 255u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_last_buf[3] == 166u);
++    (void)_putenv("PAD_PS5_EDGE_ERM_0244=");
++
++    /* 6. Non-Edge PS5 (054c:0ce6) remains 100% unaffected. */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    s_mock_clock_ms = 80000u;
++    configure_device_at(0, 0x054cu, 0x0ce6u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Wireless Controller");
++    pad_sdl_scan();
++    CHECK(s_sdl_ps5[0] == 1u && s_sdl_ps5_edge[0] == 0u);
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 200u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_rumble_last_lo == (200u - 7u) * 264u && s_rumble_last_hi == 0x3000u);
++}
++
+ int main(void)
+ {
+ #ifdef _WIN32
+@@ -1352,6 +1516,7 @@ int main(void)
+     test_perf_sdl_skip_and_lock_independence();
+     test_0219_dualsense_and_simagic();
+     test_0243_dualsense_edge_fixes();
++    test_0244_dualsense_edge_erm();
+ 
+     if (g_failed != 0) {
+         fprintf(stderr, "FAIL: test_pad_ldd_gt6 (%d passed, %d failed)\n",
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -12474,6 +12474,9 @@ static ID3D12PipelineState* ld_scaled_blit_pso_mode(DXGI_FORMAT fmt, int aa)
+     /* Keep the original guest blend and stencil results, including partial
+      * coverage. Changed texels come from exactly one current spatial sample.
+      * Identical texels come from the isolated temporal scene, never UI history.
++     * When s.z != 0 (LD_HUD_TRANSLUCENT_0244=1), pure darkening or softly tinted
++     * translucent panels modulate the upscaled scene instead of exposing raw
++     * guest pixels, while bright/colored/opaque HUD stays exact guest output.
+      * r = visible source size, output size. Clip padded RTs at the visible edge. */
+     static const char hud_src[] =
+         "cbuffer C:register(b0){uint4 r;uint4 s;};"
+@@ -12484,9 +12487,21 @@ static ID3D12PipelineState* ld_scaled_blit_pso_mode(DXGI_FORMAT fmt, int aa)
+         "float4 ps(float4 p:SV_Position):SV_Target{"
+         "uint2 o=uint2(p.xy); uint2 q=min(((2*o+1)*r.xy)/(2*r.zw),r.xy-1);"
+         "float4 c=post.Load(int3(q,0));float4 b=baseScene.Load(int3(q,0));"
+-        "if(any(c.rgb!=b.rgb)) return c;"
++        "if(all(c.rgb==b.rgb)){"
+         "if(s.x==r.z && s.y==r.w) return scene.Load(int3(o,0));"
+-        "return scene.SampleLevel(s0,p.xy/float2(r.zw),0);}";
++        "return scene.SampleLevel(s0,p.xy/float2(r.zw),0);}"
++        "if(s.z==0u) return c;"
++        "float maxb=max(b.r,max(b.g,b.b));"
++        "if(maxb<=0.06 || any(c.rgb>b.rgb+0.025)) return c;"
++        "float k=clamp(dot(c.rgb,b.rgb)/max(dot(b.rgb,b.rgb),1e-6),0.0,1.0);"
++        "if(k<0.08) return c;"
++        "float3 d=abs(c.rgb-k*b.rgb);"
++        "float res=max(d.r,max(d.g,d.b));"
++        "if(res>=0.08) return c;"
++        "float w=1.0-smoothstep(0.02,0.08,res);"
++        "float4 u=(s.x==r.z && s.y==r.w)?scene.Load(int3(o,0)):scene.SampleLevel(s0,p.xy/float2(r.zw),0);"
++        "float3 t=saturate(k*u.rgb+(c.rgb-k*b.rgb));"
++        "return float4(lerp(c.rgb,t,w),c.a);}";
+     const char* src = aa == 3 ? hud_src : aa == 2 ? tone_src : aa ? rsx_gpu_aa_hlsl : plain_src;
+     if (!*root) {
+         D3D12_DESCRIPTOR_RANGE range = {0};
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -75,7 +75,7 @@ static struct {
+     u64 cam_hits220, cam_misses220, cam_upgrades221;
+     int garage231, garage_active231;
+     u32 garage_edges231;
+-    int pre_hud_dlaa233, pre_hud_pipe233, photo_aa233;
++    int pre_hud_dlaa233, pre_hud_pipe233, photo_aa233, hud_translucent_0244;
+     int hud_eval_owned233, hud_notify_ready233;
+     u64 hud_notify_idx233;
+     u32 present_no_up233;
+@@ -522,6 +522,7 @@ void rsx_live_draw_set_upscale_host(const void* plugin_v1,
+         ld_up76.pre_hud_dlaa233=ld_up76.pre_hud230 && (!dlaa233 || strcmp(dlaa233,"0"));
+         ld_up76.pre_hud_pipe233=ld_up76.pre_hud230 && (!pipe233 || strcmp(pipe233,"0"));
+         ld_up76.photo_aa233=!paa233 || strcmp(paa233,"0");
++        ld_up76.hud_translucent_0244=ld_up76.pre_hud230 && rsx_pf_read_env_bool_0239("LD_HUD_TRANSLUCENT_0244",1);
+         ld_up76.pause_fix_0239=rsx_pf_read_env_bool_0239("LD_PAUSE_JITTER_FIX_0239",1);
+     }
+ }
+@@ -1703,7 +1704,7 @@ static int ld_hud_present230(u32 id,u32 target,ID3D12Resource* bb,u32 bbi,u32 bb
+     LDL_SetDescriptorHeaps(2,heaps);
+     LDL_SetPipelineState(pso);
+     LDL_SetGraphicsRootSignature(g_hud_rs230);
+-    const u32 size[8]={a->rw,a->rh,bb_w,bb_h,a->w,a->h,0u,0u};
++    const u32 size[8]={a->rw,a->rh,bb_w,bb_h,a->w,a->h,ld_up76.hud_translucent_0244?1u:0u,0u};
+     LDL_SetGraphicsRoot32BitConstants(0,8,size,0);
+     LDL_SetGraphicsRootDescriptorTable(1,table);
+     D3D12_VIEWPORT vp={0,0,(float)bb_w,(float)bb_h,0,1};
+diff --git a/tests/test_upscale_0244.c b/tests/test_upscale_0244.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_upscale_0244.c
+@@ -0,0 +1,439 @@
++/* Patch 0244 WARP Debug + Unit Regression Suite (#102):
++ *   1. Halton(2, 3) ratio-scaled phase counts (`GT6_UPSCALE_HALTON_SCALE_0244=1`):
++ *      DLAA=8, Quality=16, Balanced=32, Perf=32, UltraPerf=64, fallback=16,
++ *      exact [-0.5, +0.5) bounds, exact cycle periodicity, and =0 rollback -> 16.
++ *   2. Real D3D12 WARP Debug `preHUD230` translucent panel preservation (`LD_HUD_TRANSLUCENT_0244=1` vs `=0`):
++ *      - Pure 3D scene (`A == B`) -> sharp 2x upscaled `U`
++ *      - Dark translucent panel (`A = 0.5 * B`) -> sharp `0.5 * U` (0 raw low-res `A` bleed!)
++ *      - Opaque white text over translucent box -> exact opaque `A`
++ *      - Colored opaque icons (both bright `c > b` and dark `c <= b`) -> exact opaque `A`
++ *      - Opaque black / near-black drop shadow (`k < 0.08`) -> exact opaque `A`
++ *      - `LD_HUD_TRANSLUCENT_0244=0` rollback -> exact legacy 0230/0233 behavior
++ *      - `errors=0 warnings=0 COM_FINAL_REFS=0`.
++ * Pure ASCII, LF-only, C11 /W4 /WX. */
++#include "rsx_0151_warp.h"
++#include "gt6_upscale_host.h"
++
++static void prepare151(void)
++{
++    (void)root151; (void)pipeline151; (void)pixels151;
++    rsx_dispatch_init(&g.rsx, NULL);
++}
++
++static u32 g_q244, g_r244;
++u32 cellGcm_fifo_frames_queued220(void) { return g_q244; }
++u32 cellGcm_fifo_frames_reached220(void) { return g_r244; }
++
++static int g_mode244 = RSX_UPSCALE_PERF;
++static unsigned g_init244, g_cfg244, g_eval244, g_notify244, g_shut244, g_flips244;
++static ID3D12Resource* g_fill_src244;
++static u32 g_fill_w244, g_fill_h244;
++
++static UINT STDMETHODCALLTYPE sc_idx244(IDXGISwapChain3* swap) { CHECK151(swap == g.swap); return 0; }
++static HRESULT STDMETHODCALLTYPE sc_pres244(IDXGISwapChain3* swap, UINT sync, UINT flags)
++{ (void)sync; (void)flags; CHECK151(swap == g.swap); ++g_flips244; return S_OK; }
++
++static int up_mode244(void) { return g_mode244; }
++static int up_init244(void* dev, void* q, void* wnd)
++{ CHECK151(dev == g.dev && q == g.queue && !wnd); ++g_init244; return 0; }
++static int up_cfg244(const rsx_upscale_config_v1* cfg)
++{ CHECK151(cfg != NULL); ++g_cfg244; return 0; }
++static void up_jit244(uint64_t frame, float* x, float* y)
++{ gt6_upscale_host_halton_jitter(frame, x, y); }
++static int up_eval244(void* list, const rsx_upscale_frame_params_v1* p)
++{
++    CHECK151(list == g.list && p && p->color_in && p->depth_in && p->output_out);
++    if (g_fill_src244 && p->display_w == g_fill_w244 && p->display_h == g_fill_h244) {
++        ID3D12Resource* out = (ID3D12Resource*)p->output_out;
++        D3D12_RESOURCE_BARRIER b = { .Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION };
++        b.Transition.pResource = out;
++        b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++        b.Transition.StateBefore = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++        b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_DEST;
++        g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++        g.list->lpVtbl->CopyResource(g.list, out, g_fill_src244);
++        b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++        b.Transition.StateAfter = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
++        g.list->lpVtbl->ResourceBarrier(g.list, 1, &b);
++    }
++    ++g_eval244;
++    return 0;
++}
++static void up_notify244(void* swap, uint64_t frame, uint32_t fg)
++{ (void)frame; (void)fg; CHECK151(swap == g.swap); ++g_notify244; }
++static void up_shut244(void) { ++g_shut244; }
++
++static void verify_halton_period(int mode, uint32_t want_phases)
++{
++    gt6_upscale_host_set_mode(mode);
++    CHECK151(gt6_upscale_host_halton_phases_for_mode(mode) == want_phases);
++    CHECK151(gt6_upscale_host_halton_phase_count() == want_phases);
++    float jx0[64], jy0[64];
++    for (uint32_t i = 0; i < want_phases; ++i) {
++        float x = 9.0f, y = 9.0f;
++        gt6_upscale_host_halton_jitter((uint64_t)i, &x, &y);
++        CHECK151(x >= -0.5f && x < 0.5f);
++        CHECK151(y >= -0.5f && y < 0.5f);
++        jx0[i] = x;
++        jy0[i] = y;
++        for (uint32_t k = 0; k < i; ++k) {
++            CHECK151(jx0[k] != x || jy0[k] != y);
++        }
++    }
++    for (uint32_t i = 0; i < want_phases; ++i) {
++        float x = 9.0f, y = 9.0f;
++        gt6_upscale_host_halton_jitter((uint64_t)i + (uint64_t)want_phases, &x, &y);
++        CHECK151(x == jx0[i] && y == jy0[i]);
++    }
++}
++
++static int run_halton_tests(void)
++{
++    CHECK151(_putenv_s("GT6_UPSCALE_HALTON_SCALE_0244", "1") == 0);
++    verify_halton_period(RSX_UPSCALE_DLAA, 8u);
++    verify_halton_period(RSX_UPSCALE_QUALITY, 16u);
++    verify_halton_period(RSX_UPSCALE_BALANCED, 32u);
++    verify_halton_period(RSX_UPSCALE_PERF, 32u);
++    verify_halton_period(RSX_UPSCALE_ULTRA_PERF, 64u);
++    verify_halton_period(RSX_UPSCALE_OFF, 16u);
++    CHECK151(gt6_upscale_host_halton_phases_for_mode(99) == 16u);
++
++    CHECK151(_putenv_s("GT6_UPSCALE_HALTON_SCALE_0244", "0") == 0);
++    verify_halton_period(RSX_UPSCALE_DLAA, 16u);
++    verify_halton_period(RSX_UPSCALE_QUALITY, 16u);
++    verify_halton_period(RSX_UPSCALE_BALANCED, 16u);
++    verify_halton_period(RSX_UPSCALE_PERF, 16u);
++    verify_halton_period(RSX_UPSCALE_ULTRA_PERF, 16u);
++
++    CHECK151(_putenv_s("GT6_UPSCALE_HALTON_SCALE_0244", "1") == 0);
++    gt6_upscale_host_set_mode(RSX_UPSCALE_OFF);
++    printf("TEST0244_HALTON scaled=(8,16,32,32,64) rollback=(16) PASS\n");
++    return 0;
++}
++
++static void cleanup244(void)
++{
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    if (g_fill_src244) DROP151(g_fill_src244);
++    for (u32 i = 0; i < g.n_surfaces; ++i) {
++        surface_t* s = &g.surfaces[i];
++        if (s->tex) DROP151(s->tex);
++        if (s->fb_tex) DROP151(s->fb_tex);
++        for (u32 j = 0; j < LD_SWIN_PER; ++j) if (s->swin[j].tex) DROP151(s->swin[j].tex);
++        free(s->guard_head); s->guard_head = NULL;
++        free(s->guard_tail); s->guard_tail = NULL;
++    }
++    for (u32 i = 0; i < g.n_zdepths; ++i) {
++        zdepth_t* z = &g.zdepths[i];
++        if (z->tex) DROP151(z->tex);
++        if (z->snapshot) DROP151(z->snapshot);
++        for (u32 k = 0; k < z->n_win && k < LD_ZETA_VIEW_CAP; ++k) if (z->win[k].tex) DROP151(z->win[k].tex);
++        for (u32 k = 0; k < z->n_sview && k < LD_ZETA_VIEW_CAP; ++k) if (z->sview[k].tex) DROP151(z->sview[k].tex);
++    }
++    for (u32 k = 0; k < 4; ++k) {
++        if (g_sblit_pso[k].pso) DROP151(g_sblit_pso[k].pso);
++        if (g_aa_blit_pso[k].pso) DROP151(g_aa_blit_pso[k].pso);
++        if (g_tone_blit_pso[k].pso) DROP151(g_tone_blit_pso[k].pso);
++        if (g_hud_pso230[k].pso) DROP151(g_hud_pso230[k].pso);
++    }
++    if (g_sblit_rs) DROP151(g_sblit_rs);
++    if (g_hud_rs230) DROP151(g_hud_rs230);
++    if (g.depth_snapshot_pso) DROP151(g.depth_snapshot_pso);
++    if (g.depth_snapshot_rootsig) DROP151(g.depth_snapshot_rootsig);
++    if (g.backbuf[0]) DROP151(g.backbuf[0]);
++    if (g.rtv_heap) DROP151(g.rtv_heap);
++    if (g.dsv_heap) DROP151(g.dsv_heap);
++    if (g.srv_cpu_heap) DROP151(g.srv_cpu_heap);
++    if (g.srv_heap) DROP151(g.srv_heap);
++    if (g.smp_heap) DROP151(g.smp_heap);
++    g.swap = NULL;
++    g.n_surfaces = 0;
++    g.n_zdepths = 0;
++}
++
++static void setup244(u32 bw, u32 bh)
++{
++    init151(4, 4);
++    prepare151();
++    g.width = 640; g.height = 360;
++    g_bb_w = bw; g_bb_h = bh;
++    static IDXGISwapChain3Vtbl vt = { .GetCurrentBackBufferIndex = sc_idx244, .Present = sc_pres244 };
++    static IDXGISwapChain3 sc = { &vt };
++    g.swap = &sc;
++    g.dsv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, MAX_SURFACES + 2, 0);
++    g.rtv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, LD_SWAP_BUFFERS + MAX_SURFACES, 0);
++    g.srv_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_CPU_HEAP_SLOTS, 0);
++    g.srv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_RING_TABLES * SRV_TABLE_SIZE, 1);
++    g.smp_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SMP_RING_DESCRIPTORS, 1);
++    g.dsv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
++    g.rtv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++    g.srv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    CHECK151(make_depth_snapshot_pipeline() == 0);
++    g.backbuf[0] = ld_up_tex76(bw, bh, DXGI_FORMAT_R8G8B8A8_UNORM,
++        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
++    CHECK151(g.backbuf[0]);
++    g.dev->lpVtbl->CreateRenderTargetView(g.dev, g.backbuf[0], NULL, rtv_handle(0));
++}
++
++static u32 pack_rgba8(u32 r, u32 gr, u32 b, u32 a)
++{
++    return (a << 24) | (b << 16) | (gr << 8) | r;
++}
++
++static void upload_pattern(ID3D12Resource* tex, D3D12_RESOURCE_STATES st, u32 w, u32 h, const u32* src)
++{
++    const u32 stride = (w * 4u + 255u) & ~255u;
++    const u64 bytes = (u64)stride * h;
++    D3D12_HEAP_PROPERTIES hp = { .Type = D3D12_HEAP_TYPE_UPLOAD };
++    D3D12_RESOURCE_DESC bd = {
++        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
++        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
++        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR
++    };
++    ID3D12Resource* up = NULL;
++    OK151(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
++        D3D12_RESOURCE_STATE_GENERIC_READ, NULL, &IID_ID3D12Resource, (void**)&up));
++    u8* p = NULL;
++    OK151(up->lpVtbl->Map(up, 0, NULL, (void**)&p));
++    for (u32 y = 0; y < h; ++y) memcpy(p + (size_t)y * stride, src + (size_t)y * w, (size_t)w * 4u);
++    up->lpVtbl->Unmap(up, 0, NULL);
++
++    ld_up_transition76(tex, st, D3D12_RESOURCE_STATE_COPY_DEST);
++    D3D12_TEXTURE_COPY_LOCATION dst_loc = { .pResource = tex, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
++    D3D12_TEXTURE_COPY_LOCATION src_loc = { .pResource = up, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
++    src_loc.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){
++        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .Width = w, .Height = h, .Depth = 1, .RowPitch = stride
++    };
++    g.list->lpVtbl->CopyTextureRegion(g.list, &dst_loc, 0, 0, 0, &src_loc, NULL);
++    ld_up_transition76(tex, D3D12_RESOURCE_STATE_COPY_DEST, st);
++    ld_rec_sync();
++    ld_flush(LD_FLUSH_READBACK);
++    DROP151(up);
++}
++
++static void readback_tex244(ID3D12Resource* tex, u32* out, u32 w, u32 h, D3D12_RESOURCE_STATES st)
++{
++    const u32 stride = (w * 4u + 255u) & ~255u;
++    const u64 bytes = (u64)stride * h;
++    D3D12_HEAP_PROPERTIES hp = { .Type = D3D12_HEAP_TYPE_READBACK };
++    D3D12_RESOURCE_DESC bd = {
++        .Dimension = D3D12_RESOURCE_DIMENSION_BUFFER, .Width = bytes, .Height = 1,
++        .DepthOrArraySize = 1, .MipLevels = 1, .SampleDesc = {1, 0},
++        .Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR
++    };
++    ID3D12Resource* rb = NULL;
++    OK151(g.dev->lpVtbl->CreateCommittedResource(g.dev, &hp, D3D12_HEAP_FLAG_NONE, &bd,
++        D3D12_RESOURCE_STATE_COPY_DEST, NULL, &IID_ID3D12Resource, (void**)&rb));
++    ld_up_transition76(tex, st, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    D3D12_TEXTURE_COPY_LOCATION src_loc = { .pResource = tex, .Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX };
++    D3D12_TEXTURE_COPY_LOCATION dst_loc = { .pResource = rb, .Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT };
++    dst_loc.PlacedFootprint.Footprint = (D3D12_SUBRESOURCE_FOOTPRINT){
++        .Format = DXGI_FORMAT_R8G8B8A8_UNORM, .Width = w, .Height = h, .Depth = 1, .RowPitch = stride
++    };
++    g.list->lpVtbl->CopyTextureRegion(g.list, &dst_loc, 0, 0, 0, &src_loc, NULL);
++    ld_up_transition76(tex, D3D12_RESOURCE_STATE_COPY_SOURCE, st);
++    ld_rec_sync();
++    ld_flush(LD_FLUSH_READBACK);
++    const u8* p = NULL;
++    OK151(rb->lpVtbl->Map(rb, 0, NULL, (void**)&p));
++    for (u32 y = 0; y < h; ++y) memcpy(out + (size_t)y * w, p + (size_t)y * stride, (size_t)w * 4u);
++    rb->lpVtbl->Unmap(rb, 0, NULL);
++    DROP151(rb);
++}
++
++static u32 guest_scene_px(u32 qx)
++{
++    /* Exact alternating vertical stripes in low-res 480x270 guest target */
++    return (qx & 1u) ? pack_rgba8(120u, 100u, 80u, 255u) : pack_rgba8(200u, 160u, 120u, 255u);
++}
++
++static u32 upscaled_scene_px(u32 ox)
++{
++    /* Sharp 2x subpixel stripes in 960x540 upscaled output (even integers for exact 0.5x) */
++    return (ox & 1u) ? pack_rgba8(100u, 80u, 60u, 255u) : pack_rgba8(240u, 200u, 160u, 255u);
++}
++
++static int px_zone(u32 qx, u32 qy)
++{
++    /* Zone 2: opaque white text inside translucent panel */
++    if (qx >= 60u && qx < 120u && qy >= 50u && qy < 70u) return 2;
++    /* Zone 1: dark translucent UI panel (A = 0.5 * B) */
++    if (qx >= 40u && qx < 160u && qy >= 30u && qy < 120u) return 1;
++    /* Zone 3: bright opaque colored HUD icon */
++    if (qx >= 200u && qx < 240u && qy >= 40u && qy < 100u) return 3;
++    /* Zone 4: darker colored HUD icon (c <= b, high chromatic residual) */
++    if (qx >= 250u && qx < 290u && qy >= 40u && qy < 100u) return 4;
++    /* Zone 5: opaque black shadow / dark border (k < 0.08) */
++    if (qx >= 320u && qx < 360u && qy >= 40u && qy < 100u) return 5;
++    /* Zone 0: pure 3D scene */
++    return 0;
++}
++
++static void run_translucent_warp(int translucent_on)
++{
++    const u32 gw = 640u, gh = 360u;
++    const u32 dw = 1280u, dh = 720u;
++    CHECK151(_putenv_s("LD_HUD_TRANSLUCENT_0244", translucent_on ? "1" : "0") == 0);
++    g_init244 = g_cfg244 = g_eval244 = g_notify244 = g_shut244 = g_flips244 = 0;
++    g_mode244 = RSX_UPSCALE_PERF;
++    setup244(dw, dh);
++    rsx_live_draw_upscale_size(gw, gh);
++    rsx_live_draw_upscale(1.0f, 1.0f);
++
++    /* Build high-res upscaled U texture (960x540) */
++    g_fill_w244 = dw; g_fill_h244 = dh;
++    g_fill_src244 = ld_up_tex76(dw, dh, DXGI_FORMAT_R8G8B8A8_UNORM,
++        D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_SOURCE);
++    CHECK151(g_fill_src244 != NULL);
++    u32* up_buf = (u32*)malloc((size_t)dw * dh * sizeof(u32));
++    CHECK151(up_buf != NULL);
++    for (u32 y = 0; y < dh; ++y)
++        for (u32 x = 0; x < dw; ++x)
++            up_buf[y * dw + x] = upscaled_scene_px(x);
++    upload_pattern(g_fill_src244, D3D12_RESOURCE_STATE_COPY_SOURCE, dw, dh, up_buf);
++    free(up_buf);
++
++    const rsx_upscale_plugin_v1 api = {
++        .abi_version = RSX_UPSCALE_ABI_VERSION, .struct_size = sizeof api,
++        .caps = 3, .init = up_init244, .configure = up_cfg244,
++        .evaluate = up_eval244, .on_present = up_notify244, .shutdown = up_shut244
++    };
++    rsx_live_draw_set_upscale_host(&api, up_mode244, NULL, up_jit244);
++    CHECK151(ld_up76.hud_translucent_0244 == translucent_on);
++
++    const DXGI_FORMAT fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
++    g.display_buffers[0] = (display_buffer_t){
++        .valid = 1, .location = 0, .offset = 0x00000000u, .pitch = gw * 4u, .width = gw, .height = gh
++    };
++    const u32 scene_slot = surface_get(0, 0x01F00000u, gw, gh, fmt);
++    const u32 disp_slot  = surface_get(0, 0x00000000u, gw, gh, fmt);
++    g.surfaces[scene_slot].pitch = g.surfaces[disp_slot].pitch = gw * 4u;
++    srv_write(SRV_WHITE, g.surfaces[scene_slot].tex);
++
++    const u32 zslot = zdepth_get(0, 0x01500000u, gw, gh, 1.0f, 1.0f, gw, gh, gw * 4u, 2);
++    CHECK151(zslot == 1u);
++    zdepth_t* z = &g.zdepths[0];
++
++    rsx_dispatch_method(&g.rsx, M_DEPTH_FUNC, 0x203);
++    rsx_dispatch_method(&g.rsx, M_DEPTH_TEST_ENABLE, 1);
++    rsx_dispatch_method(&g.rsx, M_DEPTH_WRITE, 1);
++    rsx_dispatch_method(&g.rsx, M_BLEND_ENABLE, 0);
++    rsx_dispatch_method(&g.rsx, M_COLOR_MASK, 0x01010101u);
++    rsx_dispatch_method(&g.rsx, 0x1FECu, 1u);
++    g.rsx.regs[NV4097_SET_SURFACE_FORMAT >> 2] = 8u | (2u << 5);
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = 1u;
++    g.rsx.regs[NV4097_SET_SURFACE_PITCH_A >> 2] = gw * 4u;
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_HORIZONTAL >> 2] = gw << 16;
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_VERTICAL >> 2] = gh << 16;
++
++    g_ld_frames = 800u; g_q244 = g_r244 = 800u;
++    rsx_dsp_surface sf_scene = {0};
++    sf_scene.color_target = 1; sf_scene.color_format = 8;
++    sf_scene.clip_w = gw; sf_scene.clip_h = gh;
++    sf_scene.zeta_location = 0; sf_scene.zeta_offset = z->offset;
++    float xf[8] = { 1.f, 1.f, 0.5f, 0.f, 0.f, 0.f, 0.5f, 0.f };
++    ld_up_scene76(&sf_scene, scene_slot, zslot, xf);
++
++    u32* guest_buf = (u32*)malloc((size_t)gw * gh * sizeof(u32));
++    CHECK151(guest_buf != NULL);
++    for (u32 y = 0; y < gh; ++y)
++        for (u32 x = 0; x < gw; ++x)
++            guest_buf[y * gw + x] = guest_scene_px(x);
++    upload_pattern(g.surfaces[scene_slot].tex, D3D12_RESOURCE_STATE_RENDER_TARGET, gw, gh, guest_buf);
++    ld_surface_note_write(scene_slot, LD_SURFACE_WRITE_DRAW);
++    ld_zdepth_note_draw(z, 1, 0);
++
++    /* Tone-map clean 3D scene to display=0 and capture baseScene */
++    upload_pattern(g.surfaces[disp_slot].tex, D3D12_RESOURCE_STATE_RENDER_TARGET, gw, gh, guest_buf);
++    ld_surface_note_write(disp_slot, LD_SURFACE_WRITE_DRAW);
++    rsx_dispatch_method(&g.rsx, M_DEPTH_TEST_ENABLE, 0);
++    rsx_dispatch_method(&g.rsx, M_DEPTH_WRITE, 0);
++    rsx_dsp_texture main_t = { .enabled = 1, .location = 0, .offset = 0x01F00000u, .width = gw, .height = gh };
++    rsx_dsp_texture glare_t = { .enabled = 1, .location = 0, .offset = 0x02560000u, .width = gw / 4u, .height = gh / 4u };
++    const D3D12_RECT sc = { 0, 0, (LONG)gw, (LONG)gh };
++    CHECK151(ld_hud_tone230(&sf_scene, disp_slot, 8u, 6u, 3u, sc, &main_t, &glare_t) == 0);
++    CHECK151(ld_hud_capture230(0u, disp_slot) == 1);
++
++    /* Draw post-tonemap HUD onto display=0 across all 5 test zones */
++    for (u32 y = 0; y < gh; ++y) {
++        for (u32 x = 0; x < gw; ++x) {
++            const int zone = px_zone(x, y);
++            if (zone == 1) {
++                /* Translucent dark panel: exact 0.5 * B */
++                guest_buf[y * gw + x] = (x & 1u)
++                    ? pack_rgba8(60u, 50u, 40u, 255u)
++                    : pack_rgba8(100u, 80u, 60u, 255u);
++            } else if (zone == 2) {
++                guest_buf[y * gw + x] = pack_rgba8(255u, 255u, 255u, 255u);
++            } else if (zone == 3) {
++                guest_buf[y * gw + x] = pack_rgba8(220u, 40u, 40u, 255u);
++            } else if (zone == 4) {
++                guest_buf[y * gw + x] = pack_rgba8(90u, 10u, 10u, 255u);
++            } else if (zone == 5) {
++                guest_buf[y * gw + x] = pack_rgba8(8u, 8u, 8u, 255u);
++            }
++        }
++    }
++    upload_pattern(g.surfaces[disp_slot].tex, D3D12_RESOURCE_STATE_RENDER_TARGET, gw, gh, guest_buf);
++    ld_surface_note_write(disp_slot, LD_SURFACE_WRITE_DRAW);
++
++    rsx_live_draw_present(0);
++    ld_rec_sync();
++
++    u32* out = (u32*)malloc((size_t)dw * dh * sizeof(u32));
++    CHECK151(out != NULL);
++    readback_tex244(g.backbuf[0], out, dw, dh, D3D12_RESOURCE_STATE_PRESENT);
++
++    u32 diffs = 0u, counts[6] = {0};
++    for (u32 y = 0; y < dh; ++y) {
++        for (u32 x = 0; x < dw; ++x) {
++            const u32 qx = ((2u * x + 1u) * gw) / (2u * dw);
++            const u32 qy = ((2u * y + 1u) * gh) / (2u * dh);
++            const int zone = px_zone(qx, qy);
++            u32 want = 0u;
++            if (zone == 0) {
++                want = upscaled_scene_px(x);
++            } else if (zone == 1) {
++                if (translucent_on) {
++                    /* Exact 0.5 * U(x) -- crisp 2x subpixel stripes, 0 low-res A bleed! */
++                    want = (x & 1u)
++                        ? pack_rgba8(50u, 40u, 30u, 255u)
++                        : pack_rgba8(120u, 100u, 80u, 255u);
++                } else {
++                    want = guest_buf[qy * gw + qx];
++                }
++            } else {
++                want = guest_buf[qy * gw + qx];
++            }
++            ++counts[zone];
++            if (out[y * dw + x] != want) {
++                if (diffs < 4u) {
++                    fprintf(stderr, "DIFF zone=%d (%u,%u q=%u,%u) got=0x%08X want=0x%08X\n",
++                            zone, x, y, qx, qy, out[y * dw + x], want);
++                }
++                ++diffs;
++            }
++        }
++    }
++    CHECK151(diffs == 0u);
++    for (int z_i = 0; z_i < 6; ++z_i) CHECK151(counts[z_i] > 0u);
++
++    free(guest_buf);
++    free(out);
++    ld_up_close76();
++    CHECK151(g_shut244 == g_init244);
++    cleanup244();
++    printf("TEST0244_TRANSLUCENT on=%d zones=(%u,%u,%u,%u,%u,%u) PIXEL_DIFFS=%u PASS\n",
++           translucent_on, counts[0], counts[1], counts[2], counts[3], counts[4], counts[5], diffs);
++    finish151();
++}
++
++int main(int argc, char** argv)
++{
++    if (argc != 2) return 2;
++    if (!strcmp(argv[1], "halton")) return run_halton_tests();
++    if (!strcmp(argv[1], "translucent_on")) { run_translucent_warp(1); return 0; }
++    if (!strcmp(argv[1], "translucent_off")) { run_translucent_warp(0); return 0; }
++    return 2;
++}

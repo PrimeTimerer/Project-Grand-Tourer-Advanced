@@ -54,8 +54,12 @@ double gt6_upscale_host_scale_pixels_0242(int drop);
 void gt6_upscale_host_recommend_size(int mode, uint32_t display_w, uint32_t display_h,
                                      uint32_t* out_w, uint32_t* out_h);
 
-/* Deterministic 16-phase Halton(2, 3) subpixel jitter in [-0.5, +0.5] pixels for TAA/DLSS. */
-void gt6_upscale_host_halton_jitter(uint64_t frame_index, float* out_jx, float* out_jy);
+/* Deterministic ratio-scaled Halton(2, 3) subpixel jitter in [-0.5, +0.5) pixels for TAA/DLSS.
+ * NVIDIA DLSS Guide (8 * ceil(scale^2)): DLAA=8, Quality=16, Balanced=32, Perf=32, UltraPerf=64.
+ * Rollback: GT6_UPSCALE_HALTON_SCALE_0244=0 restores fixed 16-phase cycle. */
+uint32_t gt6_upscale_host_halton_phases_for_mode(int mode);
+uint32_t gt6_upscale_host_halton_phase_count(void);
+void     gt6_upscale_host_halton_jitter(uint64_t frame_index, float* out_jx, float* out_jy);
 
 /* ---- Live F2 Detail Controls ([GT6 0280], GT5 F1 > DETAIL inspired) ----
  * Shadow map quality scale:
