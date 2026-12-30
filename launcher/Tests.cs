@@ -205,6 +205,17 @@ namespace GT6Launcher
             Check(!SetupAgent.IsValidKlic(null) && !SetupAgent.IsValidKlic("") && !SetupAgent.IsValidKlic(sample.Substring(1)), "wrong length must fail IsValidKlic");
             Check(!SetupAgent.IsValidKlic(new string('0', 32)), "all-zero key must fail IsValidKlic");
             Check(!SetupAgent.IsValidKlic("g" + sample.Substring(1)), "non-hex char must fail IsValidKlic");
+            Check(SetupAgent.FormatAgentEntry(new[] { "key", "a", "b", "c", "d" }) == "entry: mode=key argc=5",
+                "FormatAgentEntry must log known mode and arg count");
+            Check(SetupAgent.FormatAgentEntry(new[] { "X:\\path\\secret\\" + sample, "x" }) == "entry: mode=unknown argc=2",
+                "FormatAgentEntry must sanitize unknown modes and never echo paths or keys");
+            Check(SetupAgent.FormatAgentEntry(null) == "entry: mode=missing argc=0",
+                "FormatAgentEntry must handle null args");
+            string probeLine = SetupAgent.FormatKeyProbeSummary(true, SetupAgent.Ok, 0, 5.74);
+            Check(probeLine == "key: probe klic=found rc=0 exit=0x00000000 elapsed_s=5.7",
+                "FormatKeyProbeSummary must report klic status, rc, hex exit, and elapsed seconds");
+            Check(SetupAgent.FormatKeyProbeSummary(false, SetupAgent.Exited, -1, 1.2).IndexOf(sample, StringComparison.OrdinalIgnoreCase) < 0,
+                "FormatKeyProbeSummary must never contain key bytes");
             SetupAgent.KeyRecord[] recs = SetupAgent.BuildKeyRecords(sample);
             Check(recs.Length == (sample.Length + 1) * 2 && recs[0].eventType == 1 && recs[0].keyDown == 1 && recs[1].keyDown == 0 &&
                   recs[recs.Length - 2].character == '\r' && recs[recs.Length - 2].virtualKey == 0x0D,

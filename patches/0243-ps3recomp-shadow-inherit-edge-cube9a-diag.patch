@@ -1,0 +1,1261 @@
+diff --git a/libs/input/cellPad.c b/libs/input/cellPad.c
+--- a/libs/input/cellPad.c
++++ b/libs/input/cellPad.c
+@@ -168,6 +168,7 @@ static u8 s_sdl_ps5[PAD_MAX_HOST_PORTS];
+ static u8 s_sdl_ps5_edge[PAD_MAX_HOST_PORTS];
+ static u8 s_sdl_ps5_edge_effect_failed[PAD_MAX_HOST_PORTS];
+ static u8 s_sdl_ps5_edge_effect_active[PAD_MAX_HOST_PORTS];
++static u8 s_sdl_ps5_edge_send_logged[PAD_MAX_HOST_PORTS];
+ #ifdef _WIN32
+ static u8 s_sdl_ds3[PAD_MAX_HOST_PORTS];
+ #endif
+@@ -315,9 +316,14 @@ static u32 pad_status_take(u32 port)
+ 
+ typedef struct {
+     u16 lo, hi;                 /* what the host motors were last asked for */
++    u8  raw_small, raw_large;   /* raw PS3 actuator request for diag logs */
+     unsigned long long sent_ms; /* when (pad_now_ms), 0 = nothing to renew */
+ } PadRumble;
+ static PadRumble s_rumble[PAD_MAX_HOST_PORTS];
++static u8 s_rumble_diag_small[PAD_MAX_HOST_PORTS];
++static u8 s_rumble_diag_large[PAD_MAX_HOST_PORTS];
++static unsigned long long s_rumble_diag_ms[PAD_MAX_HOST_PORTS];
++static unsigned s_rumble_diag_count;
+ 
+ static unsigned long long pad_now_ms(void);
+ 
+@@ -390,6 +396,44 @@ static int pad_ps5_edge_rumble229_on(void)
+     return !(e && !strcmp(e, "0"));
+ }
+ 
++static int pad_ps5_edge_fix243_on(void)
++{
++    const char* e = getenv("PAD_PS5_EDGE_FIX_0243");
++    return !(e && !strcmp(e, "0"));
++}
++
++static int pad_rumble_diag243_on(void)
++{
++    const char* e = getenv("PAD_RUMBLE_DIAG_0243");
++    return e && !strcmp(e, "1");
++}
++
++static void pad_rumble_diag_log(unsigned port, u8 small_raw, u8 large_raw,
++                                u16 lo, u16 hi, u8 eff_l, u8 eff_r,
++                                const char* path)
++{
++    if (!pad_rumble_diag243_on() || s_rumble_diag_count >= 64u)
++        return;
++    const unsigned long long now = pad_now_ms();
++    if (port < PAD_MAX_HOST_PORTS) {
++        const int changed = small_raw != s_rumble_diag_small[port] ||
++                            large_raw != s_rumble_diag_large[port];
++        const int was_on = s_rumble_diag_small[port] != 0 || s_rumble_diag_large[port] != 0;
++        const int is_on = small_raw != 0 || large_raw != 0;
++        const int zero_edge = was_on != is_on;
++        if (s_rumble_diag_ms[port] && !zero_edge &&
++            (!changed || (now >= s_rumble_diag_ms[port] && (now - s_rumble_diag_ms[port]) < 50ull)))
++            return;
++        s_rumble_diag_small[port] = small_raw;
++        s_rumble_diag_large[port] = large_raw;
++        s_rumble_diag_ms[port] = now ? now : 1ull;
++    }
++    ++s_rumble_diag_count;
++    fprintf(stderr, "[cellPad-rumble] port=%u small=%u large=%u -> lo=%u hi=%u eff_l=%u eff_r=%u path=%s\n",
++            port, (unsigned)small_raw, (unsigned)large_raw,
++            (unsigned)lo, (unsigned)hi, (unsigned)eff_l, (unsigned)eff_r, path);
++}
++
+ #if PAD_BACKEND_SDL2
+ #if SDL_VERSION_ATLEAST(2, 0, 16)
+ /* Issue 107 (0232): SDL2 2.32.10 selects legacy vs improved PS5 rumble via
+@@ -841,28 +885,44 @@ static void pad_sdl_rumble_send(int i)
+     if (!gc) return;
+     PadRumble* r = &s_rumble[i];
+     int on = r->lo || r->hi;
++    const int fix243 = pad_ps5_edge_fix243_on();
+ #if SDL_VERSION_ATLEAST(2, 0, 16)
+     if (s_sdl_ps5_edge[i] && !pad_ps5_sdl_edge_rumble_fixed() &&
+         pad_ps5_edge_effect232_on() && !s_sdl_ps5_edge_effect_failed[i]) {
+         u8 eff[PAD_DS5_EFFECT_SIZE];
+-        if (on && !s_sdl_ps5_edge_effect_active[i]) {
++        pad_ps5_edge_build_effect232(r->lo, r->hi, eff);
++        const int eff_on = fix243 ? (eff[2] != 0 || eff[3] != 0) : on;
++        if (eff_on && !s_sdl_ps5_edge_effect_active[i]) {
+             /* Match SDL_hidapi_ps5.c k_EDS5EffectRumbleStart on 0 -> active edge. */
+-            memset(eff, 0, sizeof eff);
+-            eff[0] = 0x02u;
+-            if (SDL_GameControllerSendEffect(gc, eff, (int)sizeof eff) < 0) {
++            u8 start_eff[PAD_DS5_EFFECT_SIZE];
++            memset(start_eff, 0, sizeof start_eff);
++            start_eff[0] = 0x02u;
++            if (SDL_GameControllerSendEffect(gc, start_eff, (int)sizeof start_eff) < 0) {
+                 s_sdl_ps5_edge_effect_failed[i] = 1;
+                 goto fallback_rumble;
+             }
+         }
+-        pad_ps5_edge_build_effect232(r->lo, r->hi, eff);
+         if (SDL_GameControllerSendEffect(gc, eff, (int)sizeof eff) == 0) {
+-            s_sdl_ps5_edge_effect_active[i] = on ? 1u : 0u;
+-            r->sent_ms = on ? pad_now_ms() : 0;
++            if (!s_sdl_ps5_edge_send_logged[i] && eff_on) {
++                s_sdl_ps5_edge_send_logged[i] = 1;
++                fprintf(stderr, "[cellPad] DualSense Edge port %d: SendEffect active (lo=%u hi=%u eff_l=%u eff_r=%u)\n",
++                        i, (unsigned)r->lo, (unsigned)r->hi, (unsigned)eff[3], (unsigned)eff[2]);
++            }
++            s_sdl_ps5_edge_effect_active[i] = eff_on ? 1u : 0u;
++            r->sent_ms = eff_on ? pad_now_ms() : 0;
++            pad_rumble_diag_log((unsigned)i, r->raw_small, r->raw_large,
++                                r->lo, r->hi, eff[3], eff[2], "edge-effect");
+             return;
+         }
+         s_sdl_ps5_edge_effect_failed[i] = 1;
+     fallback_rumble:
+         s_sdl_ps5_edge_effect_active[i] = 0;
++        if (!s_sdl_ps5_edge_send_logged[i]) {
++            s_sdl_ps5_edge_send_logged[i] = 1;
++            const char* err = SDL_GetError();
++            fprintf(stderr, "[cellPad] DualSense Edge port %d: SendEffect failed (%s), falling back to SDL_GameControllerRumble\n",
++                    i, (err && *err) ? err : "unknown");
++        }
+         if (!pad_ps5_sdl_edge_rumble_fixed() && !getenv("PAD_PS5_EDGE_SMALL_LEVEL"))
+             r->hi = 0;
+         on = r->lo || r->hi;
+@@ -870,6 +930,9 @@ static void pad_sdl_rumble_send(int i)
+ #endif
+     SDL_GameControllerRumble(gc, r->lo, r->hi, on ? PAD_RUMBLE_HOLD_MS : 0);
+     r->sent_ms = on ? pad_now_ms() : 0;
++    pad_rumble_diag_log((unsigned)i, r->raw_small, r->raw_large,
++                        r->lo, r->hi, (u8)(r->lo >> 8), (u8)(r->hi >> 8),
++                        s_sdl_ps5_edge[i] ? "edge-fallback" : "sdl-rumble");
+ }
+ 
+ /* ---- Steam Controller and other extra buttons ------------------------------
+@@ -2605,6 +2668,7 @@ static void pad_sdl_close(int p, int gone)
+     s_sdl_ps5_edge[p] = 0;
+     s_sdl_ps5_edge_effect_failed[p] = 0;
+     s_sdl_ps5_edge_effect_active[p] = 0;
++    s_sdl_ps5_edge_send_logged[p] = 0;
+ #ifdef _WIN32
+     s_sdl_ds3[p] = 0;
+ #endif
+@@ -2668,6 +2732,7 @@ static void pad_sdl_scan(void)
+         s_sdl_ps5_edge[port] = (u8)pad_sdl_is_dualsense_edge(gc);
+         s_sdl_ps5_edge_effect_failed[port] = 0;
+         s_sdl_ps5_edge_effect_active[port] = 0;
++        s_sdl_ps5_edge_send_logged[port] = 0;
+ #ifdef _WIN32
+         s_sdl_ds3[port] = SDL_GameControllerGetVendor(gc) == 0x054c &&
+                           SDL_GameControllerGetProduct(gc) == 0x0268;
+@@ -2682,6 +2747,19 @@ static void pad_sdl_scan(void)
+                 back ? "reconnected" : "connected", port, name ? name : "?", (int)id,
+                 SDL_GameControllerGetVendor(gc), SDL_GameControllerGetProduct(gc),
+                 SDL_GameControllerHasRumble(gc) ? "" : " (no rumble)");
++        if (s_sdl_ps5_edge[port]) {
++            const char* ps5_rumble_env = getenv(
++#ifdef SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE
++                SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE
++#else
++                "SDL_JOYSTICK_HIDAPI_PS5_RUMBLE"
++#endif
++            );
++            fprintf(stderr, "[cellPad] DualSense Edge on port %d: effect232=%d rumble241=%d fix243=%d large_scale=%u ps5_rumble_env=%s\n",
++                    port, pad_ps5_edge_effect232_on(), pad_ps5_edge_rumble241_on(),
++                    pad_ps5_edge_fix243_on(), pad_ps5_edge_large_scale241(),
++                    ps5_rumble_env ? ps5_rumble_env : "unset");
++        }
+         if (pad_sdl_is_steam_controller(gc))
+             fprintf(stderr, "[cellPad] Steam Controller: back buttons and Steam button per PAD_EXTRA_BUTTONS "
+                             "(default R4=R1 L4=L1 R5=R3 L5=L3, Steam=L3+R3 opens the menu)\n");
+@@ -2872,6 +2950,17 @@ static void pad_init_backend(void)
+              * hides the real device, so it is not read twice, and
+              * SDL_JOYSTICK_HIDAPI_STEAM=0 in the environment still wins. */
+             SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_STEAM, "1");
++            /* Enable extended Bluetooth input/rumble reports for DualSense and
++             * DualSense Edge before SDL_InitSubSystem so SendEffect works over BT
++             * as well as USB, while still honoring any explicit env override. */
++#ifdef SDL_HINT_JOYSTICK_HIDAPI_PS5
++            if (pad_ps5_edge_fix243_on() && !getenv(SDL_HINT_JOYSTICK_HIDAPI_PS5))
++                SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5, "1");
++#endif
++#ifdef SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE
++            if (pad_ps5_edge_fix243_on() && !getenv(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE))
++                SDL_SetHint(SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE, "1");
++#endif
+             SDL_InitSubSystem(SDL_INIT_GAMECONTROLLER | SDL_INIT_JOYSTICK);
+         }
+ #if defined(GT6_NATIVE_G27_INTEGRATION)
+@@ -2914,6 +3003,7 @@ static void pad_init_backend(void)
+     memset(s_sdl_ps5_edge, 0, sizeof(s_sdl_ps5_edge));
+     memset(s_sdl_ps5_edge_effect_failed, 0, sizeof(s_sdl_ps5_edge_effect_failed));
+     memset(s_sdl_ps5_edge_effect_active, 0, sizeof(s_sdl_ps5_edge_effect_active));
++    memset(s_sdl_ps5_edge_send_logged, 0, sizeof(s_sdl_ps5_edge_send_logged));
+     for (int p = 0; p < PAD_MAX_HOST_PORTS; p++) s_sdl_ids[p] = -1;
+     rig_selftest_start();
+ 
+@@ -4200,6 +4290,8 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+     }
+     s_rumble[port_no].lo = lo;
+     s_rumble[port_no].hi = hi;
++    s_rumble[port_no].raw_small = param->motor[CELL_PAD_ACTUATOR_PARAM_SMALL];
++    s_rumble[port_no].raw_large = param->motor[CELL_PAD_ACTUATOR_PARAM_LARGE];
+ 
+ #if PAD_BACKEND_XINPUT
+     /* XInput keeps the motors at what they were last set to: no renewal. */
+@@ -4208,6 +4300,9 @@ s32 cellPadSetActDirect(u32 port_no, CellPadActParam* param)
+         vib.wLeftMotorSpeed  = (WORD)lo;
+         vib.wRightMotorSpeed = (WORD)hi;
+         if (p_xi_set_state) p_xi_set_state((DWORD)port_no, &vib);
++        pad_rumble_diag_log(port_no, s_rumble[port_no].raw_small,
++                            s_rumble[port_no].raw_large, lo, hi,
++                            (u8)(lo >> 8), (u8)(hi >> 8), "xinput");
+     }
+ #endif
+ 
+diff --git a/libs/input/tests/test_pad_ldd_gt6.c b/libs/input/tests/test_pad_ldd_gt6.c
+--- a/libs/input/tests/test_pad_ldd_gt6.c
++++ b/libs/input/tests/test_pad_ldd_gt6.c
+@@ -84,6 +84,9 @@ static Uint8 s_effect_last_buf[64];
+ static int s_effect_last_size = 0;
+ static unsigned s_effect_call_count = 0;
+ static int s_effect_mock_rc = 0;
++static Uint32 s_mock_was_init = 1;
++static unsigned s_hint_ps5_rumble_calls = 0;
++static char s_hint_ps5_rumble_val[16];
+ 
+ static int s_native_enabled = 1;
+ static int s_num_joysticks = 0;
+@@ -387,13 +390,20 @@ int SDLCALL SDL_PeepEvents(SDL_Event *ev, int num, SDL_eventaction act,
+     (void)max_type;
+     return 0;
+ }
+-Uint32 SDLCALL SDL_WasInit(Uint32 flags) { return flags; }
++Uint32 SDLCALL SDL_WasInit(Uint32 flags) { return s_mock_was_init ? flags : 0u; }
+ int SDLCALL SDL_InitSubSystem(Uint32 flags) { (void)flags; return 0; }
+ void SDLCALL SDL_QuitSubSystem(Uint32 flags) { (void)flags; }
+ SDL_bool SDLCALL SDL_SetHint(const char *name, const char *value)
+ {
++#ifdef SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE
++    if (name && value && !strcmp(name, SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE)) {
++        ++s_hint_ps5_rumble_calls;
++        snprintf(s_hint_ps5_rumble_val, sizeof(s_hint_ps5_rumble_val), "%s", value);
++    }
++#else
+     (void)name;
+     (void)value;
++#endif
+     return SDL_TRUE;
+ }
+ static Uint8 s_mock_sdl_major = 2, s_mock_sdl_minor = 32, s_mock_sdl_patch = 10;
+@@ -436,8 +446,16 @@ static void reset_pad_and_sdl(void)
+     memset(s_sdl_ps5_edge, 0, sizeof(s_sdl_ps5_edge));
+     memset(s_sdl_ps5_edge_effect_failed, 0, sizeof(s_sdl_ps5_edge_effect_failed));
+     memset(s_sdl_ps5_edge_effect_active, 0, sizeof(s_sdl_ps5_edge_effect_active));
++    memset(s_sdl_ps5_edge_send_logged, 0, sizeof(s_sdl_ps5_edge_send_logged));
+     memset(s_sdl_had, 0, sizeof(s_sdl_had));
+     memset(s_rumble, 0, sizeof(s_rumble));
++    memset(s_rumble_diag_small, 0, sizeof(s_rumble_diag_small));
++    memset(s_rumble_diag_large, 0, sizeof(s_rumble_diag_large));
++    memset(s_rumble_diag_ms, 0, sizeof(s_rumble_diag_ms));
++    s_rumble_diag_count = 0;
++    s_mock_was_init = 1;
++    s_hint_ps5_rumble_calls = 0;
++    s_hint_ps5_rumble_val[0] = '\0';
+     s_rumble_last_lo = 0;
+     s_rumble_last_hi = 0;
+     s_rumble_last_ms = 0;
+@@ -1218,6 +1236,106 @@ static void test_0219_dualsense_and_simagic(void)
+     }
+ }
+ 
++/* ---- Test 9 (0243): DualSense Edge BT hint, SendEffect state & diag cap ---- */
++static void test_0243_dualsense_edge_fixes(void)
++{
++    /* 1. pad_init_backend() sets SDL_HINT_JOYSTICK_HIDAPI_PS5_RUMBLE="1" if unset */
++    reset_pad_and_sdl();
++    s_sdl_inited = 0;
++    s_mock_was_init = 0;
++    (void)_putenv("PAD_PS5_EDGE_FIX_0243=");
++    (void)_putenv("SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=");
++    pad_init_backend();
++    CHECK(s_hint_ps5_rumble_calls == 1u && !strcmp(s_hint_ps5_rumble_val, "1"));
++
++    /* Explicit env override must prevent overwriting PS5_RUMBLE hint */
++    reset_pad_and_sdl();
++    s_sdl_inited = 0;
++    s_mock_was_init = 0;
++    (void)_putenv("SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=0");
++    pad_init_backend();
++    CHECK(s_hint_ps5_rumble_calls == 0u);
++    (void)_putenv("SDL_JOYSTICK_HIDAPI_PS5_RUMBLE=");
++
++    /* Rollback PAD_PS5_EDGE_FIX_0243=0 skips setting the BT hint */
++    reset_pad_and_sdl();
++    s_sdl_inited = 0;
++    s_mock_was_init = 0;
++    (void)_putenv("PAD_PS5_EDGE_FIX_0243=0");
++    pad_init_backend();
++    CHECK(s_hint_ps5_rumble_calls == 0u);
++    (void)_putenv("PAD_PS5_EDGE_FIX_0243=");
++
++    /* 2. PAD_PS5_EDGE_LARGE_SCALE_0241=0 keeps small motor active via SendEffect */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    s_mock_sdl_major = 2; s_mock_sdl_minor = 32; s_mock_sdl_patch = 10;
++    configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Edge Wireless Controller");
++    pad_sdl_scan();
++
++    const u32 act_ea = 0x1400u;
++    memset(s_vm_mem + act_ea, 0, sizeof(CellPadActParam));
++    (void)_putenv("PAD_PS5_EDGE_LARGE_SCALE_0241=0");
++    s_effect_call_count = 0;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 200u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_call_count == 2u);
++    CHECK(s_effect_last_buf[0] == 0x02u && s_effect_last_buf[2] == 0x60u &&
++          s_effect_last_buf[3] == 0x00u && s_effect_last_buf[38] == 0x04u);
++    CHECK(s_sdl_ps5_edge_send_logged[0] == 1u);
++    (void)_putenv("PAD_PS5_EDGE_LARGE_SCALE_0241=");
++
++    /* 3. Sub-256 lo (large=35 -> lo > 0 but eff_l == 0) must NOT mark effect_active=1
++     *    or skip k_EDS5EffectRumbleStart when real rumble starts afterwards. */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Edge Wireless Controller");
++    pad_sdl_scan();
++    s_effect_call_count = 0;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 0u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 35u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_call_count == 1u && s_sdl_ps5_edge_effect_active[0] == 0u);
++    s_effect_call_count = 0;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 140u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_effect_call_count == 2u && s_sdl_ps5_edge_effect_active[0] == 1u);
++
++    /* 4. SendEffect failure sets s_sdl_ps5_edge_send_logged and falls back cleanly */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Edge Wireless Controller");
++    pad_sdl_scan();
++    s_effect_mock_rc = -1;
++    s_rumble_call_count = 0;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = 1u;
++    s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = 100u;
++    CHECK(cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea) == CELL_OK);
++    CHECK(s_sdl_ps5_edge_effect_failed[0] == 1u && s_sdl_ps5_edge_send_logged[0] == 1u);
++    CHECK(s_rumble_call_count == 1u && s_rumble_last_hi == 0u);
++    s_effect_mock_rc = 0;
++
++    /* 5. PAD_RUMBLE_DIAG_0243=1 respects the 64-line cap */
++    reset_pad_and_sdl();
++    s_pad_initialized = 1;
++    configure_device_at(0, 0x054cu, 0x0df2u, SDL_JOYSTICK_TYPE_GAMECONTROLLER, SDL_TRUE,
++                        6, 20, 1, "DualSense Edge Wireless Controller");
++    pad_sdl_scan();
++    (void)_putenv("PAD_RUMBLE_DIAG_0243=1");
++    for (unsigned k = 0; k < 80u; ++k) {
++        const int on_edge = (k & 1u) == 0u;
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_SMALL] = on_edge ? 1u : 0u;
++        s_vm_mem[act_ea + CELL_PAD_ACTUATOR_PARAM_LARGE] = on_edge ? (u8)(40u + k) : 0u;
++        (void)cellPadSetActDirect(0u, (CellPadActParam *)(uintptr_t)act_ea);
++    }
++    CHECK(s_rumble_diag_count == 64u);
++    (void)_putenv("PAD_RUMBLE_DIAG_0243=");
++}
++
+ int main(void)
+ {
+ #ifdef _WIN32
+@@ -1233,6 +1351,7 @@ int main(void)
+     test_fanatec_pedals_do_not_hijack_wheelbase();
+     test_perf_sdl_skip_and_lock_independence();
+     test_0219_dualsense_and_simagic();
++    test_0243_dualsense_edge_fixes();
+ 
+     if (g_failed != 0) {
+         fprintf(stderr, "FAIL: test_pad_ldd_gt6 (%d passed, %d failed)\n",
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -8098,6 +8098,162 @@ static void ld_tex_decode_level(u8* dst, const u8* src, u32 w, u32 h, u32 pitch,
+     rsx_typed_texture_decode(dst, src, w, h, pitch, linear, lw, lh, border, fmt);
+     if (argb) rsx_color_argb_to_rgba(dst, (size_t)w*h);
+ }
++static int ld_cube9a_dump_on_0243(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("LD_CUBE9A_DUMP_0243");
++        on = (e && !strcmp(e, "1"));
++    }
++    return on;
++}
++
++typedef struct ld_cube9a_stats_0243 {
++    u32 zero_rgb;
++    u32 zero_a;
++    u32 zero_ch;
++    u32 subnorm;
++    u32 nan_cnt;
++    u32 neg_cnt;
++    u32 inf_cnt;
++    float min_rgb;
++    float max_rgb;
++    float min_a;
++    float max_a;
++    u32 border_zero_ch;
++    u32 border_nan;
++    u32 border_neg;
++    u32 border_inf;
++    u32 origin8_zero_ch;
++    u32 origin8_neg;
++} ld_cube9a_stats_0243;
++
++static float ld_cube9a_h2f_0243(u16 h)
++{
++    const u32 s = (u32)(h >> 15) << 31;
++    const u32 e = (u32)(h >> 10) & 0x1Fu;
++    const u32 m = (u32)(h & 0x3FFu);
++    u32 f = 0u;
++    if (e == 0u) {
++        if (m != 0u) {
++            float v = (float)m * (1.0f / 16777216.0f);
++            return s ? -v : v;
++        }
++        f = s;
++    } else if (e == 31u) {
++        f = s | 0x7F800000u | (m << 13);
++    } else {
++        f = s | ((e + 112u) << 23) | (m << 13);
++    }
++    float out = 0.0f;
++    memcpy(&out, &f, sizeof(out));
++    return out;
++}
++
++static void ld_cube9a_analyze_face_0243(const u16* decoded_8x8, const u8* raw_face,
++                                        int bordered_swizzled, ld_cube9a_stats_0243* out)
++{
++    memset(out, 0, sizeof(*out));
++    out->min_rgb = 1e30f;
++    out->max_rgb = -1e30f;
++    out->min_a = 1e30f;
++    out->max_a = -1e30f;
++    for (u32 i = 0u; i < 64u; ++i) {
++        const u16* px = decoded_8x8 + (size_t)i * 4u;
++        int rgb_zero = 1;
++        for (u32 c = 0u; c < 4u; ++c) {
++            const u16 hv = px[c];
++            if ((hv & 0x7FFFu) == 0u) out->zero_ch++;
++            if ((hv & 0x7C00u) == 0u && (hv & 0x03FFu) != 0u) out->subnorm++;
++            if ((hv & 0x7FFFu) > 0x7C00u) {
++                out->nan_cnt++;
++            } else if (hv == 0x7C00u) {
++                out->inf_cnt++;
++            } else if (hv & 0x8000u) {
++                out->neg_cnt++;
++            }
++            const float fv = ld_cube9a_h2f_0243(hv);
++            if (isfinite(fv)) {
++                if (c < 3u) {
++                    if (fv < out->min_rgb) out->min_rgb = fv;
++                    if (fv > out->max_rgb) out->max_rgb = fv;
++                } else {
++                    if (fv < out->min_a) out->min_a = fv;
++                    if (fv > out->max_a) out->max_a = fv;
++                }
++            }
++            if (c < 3u && (hv & 0x7FFFu) != 0u) rgb_zero = 0;
++        }
++        if (rgb_zero) out->zero_rgb++;
++        if ((px[3] & 0x7FFFu) == 0u) out->zero_a++;
++    }
++    if (bordered_swizzled && raw_face) {
++        for (u32 y = 0u; y < 16u; ++y) {
++            for (u32 x = 0u; x < 16u; ++x) {
++                const u32 off = morton_index(x, y, 4u, 4u);
++                const u8* p = raw_face + (size_t)off * 8u;
++                const int in_inner4 = (x >= 4u && x < 12u && y >= 4u && y < 12u);
++                const int in_origin8 = (x < 8u && y < 8u);
++                for (u32 c = 0u; c < 4u; ++c) {
++                    const u16 hv = (u16)(((u16)p[c * 2u] << 8) | p[c * 2u + 1u]);
++                    if (!in_inner4) {
++                        if ((hv & 0x7FFFu) == 0u) out->border_zero_ch++;
++                        if ((hv & 0x7FFFu) > 0x7C00u) out->border_nan++;
++                        else if (hv == 0x7C00u) out->border_inf++;
++                        else if (hv & 0x8000u) out->border_neg++;
++                    }
++                    if (in_origin8) {
++                        if ((hv & 0x7FFFu) == 0u) out->origin8_zero_ch++;
++                        if ((hv & 0x8000u) && (hv & 0x7FFFu) <= 0x7C00u) out->origin8_neg++;
++                    }
++                }
++            }
++        }
++    }
++}
++
++static void ld_cube9a_dump_0243(const rsx_dsp_texture* t, const u8* src, u8* const* payload,
++                                u32 faces, u32 mips, u32 span, u32 face_span,
++                                int bordered, int linear)
++{
++    static struct { u32 loc, off; } seen[8];
++    static u32 n_seen = 0u;
++    for (u32 i = 0u; i < n_seen; ++i) {
++        if (seen[i].loc == t->location && seen[i].off == t->offset) return;
++    }
++    if (n_seen >= 8u) return;
++    seen[n_seen].loc = t->location;
++    seen[n_seen].off = t->offset;
++    ++n_seen;
++    fprintf(stderr,
++            "[cube9a-dump-0243] src=%u:%08X fmt=0x%02X %ux%u cube=%u btype=%u bordered=%d "
++            "dim=%u mips=%u pitch=%u remap=0x%08X wrap=0x%08X filter=0x%08X ctl0=0x%08X "
++            "span=%u fspan=%u\n",
++            t->location, t->offset, t->format, t->width, t->height, t->cubemap, t->border_type,
++            bordered, t->dimension, mips, t->pitch, t->remap, t->wrap, t->filter, t->control0,
++            span, face_span);
++    const u32 fcount = faces < 6u ? faces : 6u;
++    for (u32 f = 0u; f < fcount; ++f) {
++        const u16* fp = (const u16*)payload[f * mips];
++        const u8* rf = src + (size_t)f * face_span;
++        ld_cube9a_stats_0243 st;
++        ld_cube9a_analyze_face_0243(fp, rf, bordered && !linear && face_span >= 2048u, &st);
++        fprintf(stderr,
++                "[cube9a-dump-0243]   f=%u zrgb=%u/64 za=%u/64 zch=%u/256 sub=%u nan=%u neg=%u "
++                "inf=%u rgb=[%.4g..%.4g] a=[%.4g..%.4g] bord(z=%u nan=%u neg=%u inf=%u) "
++                "orig8(z=%u neg=%u) t0=%04X,%04X,%04X,%04X(%.3g,%.3g,%.3g,%.3g) "
++                "t63=%04X,%04X,%04X,%04X\n",
++                f, st.zero_rgb, st.zero_a, st.zero_ch, st.subnorm, st.nan_cnt, st.neg_cnt,
++                st.inf_cnt, st.min_rgb, st.max_rgb, st.min_a, st.max_a,
++                st.border_zero_ch, st.border_nan, st.border_neg, st.border_inf,
++                st.origin8_zero_ch, st.origin8_neg,
++                fp[0], fp[1], fp[2], fp[3],
++                ld_cube9a_h2f_0243(fp[0]), ld_cube9a_h2f_0243(fp[1]),
++                ld_cube9a_h2f_0243(fp[2]), ld_cube9a_h2f_0243(fp[3]),
++                fp[252], fp[253], fp[254], fp[255]);
++    }
++}
++
+ /* Preserve guest component precision and let the GPU's typed SRV interpret
+  * channels. This replaces float-to-RGBA8 clamping and avoids expanding the
+  * 8/16-bit font/mask planes to four CPU-generated bytes per pixel. */
+@@ -8192,6 +8348,11 @@ static ID3D12Resource* decode_guest_texture_typed(const rsx_dsp_texture* t,
+             mh = mh > 1u ? mh >> 1 : 1u;
+         }
+     }
++    if (__builtin_expect(ld_cube9a_dump_on_0243(), 0) &&
++        !failed && count == faces * mips &&
++        t->cubemap && w == 8u && h == 8u && (t->format & 0x9Fu) == 0x9Au) {
++        ld_cube9a_dump_0243(t, src, payload, faces, mips, span, face_span, bordered, linear);
++    }
+     ID3D12Resource* result = NULL;
+     if (!failed && count == faces * mips)
+         result = t->cubemap ? create_texture_cube(format->dxgi, levels, mips)
+@@ -13255,6 +13416,16 @@ result:
+     *out_w = need_w; *out_h = need_h;
+ }
+ 
++static int ld_shadow_inherit_fix_0243(void)
++{
++    static int on = -1;
++    if (on < 0) {
++        const char* e = getenv("LD_SHADOW_INHERIT_FIX_0243");
++        on = !(e && !strcmp(e, "0"));
++    }
++    return on;
++}
++
+ /* When a depth/stencil-only pass (color_target == 0) binds a sub-rect (such as
+  * 1440x540 in 2P split-screen) whose dimensions are not registered for upscale
+  * on their own, inherit the host scale of an existing upscaled zeta at the same
+@@ -13263,12 +13434,17 @@ static int ld_zdepth_inherit_upscale(const rsx_dsp_surface* sf, u32 want_w, u32
+                                      float* out_sx, float* out_sy, u32* out_gw, u32* out_gh)
+ {
+     if (g_up_x == 1.0f && g_up_y == 1.0f) return 0;
++    const int fix_0243 = ld_shadow_inherit_fix_0243();
+     const u32 gbpp = (sf->depth_format == 1u) ? 2u : 4u;
+     u32 best = g.n_zdepths;
+     for (u32 i = 0; i < g.n_zdepths; i++) {
+         const zdepth_t* z = &g.zdepths[i];
+         if (!z->tex || z->location != sf->zeta_location || z->offset != sf->zeta_offset) continue;
+-        if ((z->kx <= 0.0f || z->kx == 1.0f) && (z->ky <= 0.0f || z->ky == 1.0f)) continue;
++        if (fix_0243) {
++            if (z->kx <= 0.0f || z->ky <= 0.0f || !(z->kx > 1.0f || z->ky > 1.0f)) continue;
++        } else {
++            if ((z->kx <= 0.0f || z->kx == 1.0f) && (z->ky <= 0.0f || z->ky == 1.0f)) continue;
++        }
+         if (z->gbpp && z->gbpp != gbpp) continue;
+         if (sf->zeta_pitch && z->gpitch && sf->zeta_pitch != z->gpitch) continue;
+         if (want_w <= z->gw && want_h <= z->gh &&
+diff --git a/tests/test_shadow_cube_0243.c b/tests/test_shadow_cube_0243.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_shadow_cube_0243.c
+@@ -0,0 +1,661 @@
++/* Patch 0243 WARP Debug & Unit Test Suite:
++ *   1. Dynamic Shadow Scaling (1.0x -> 0.5x -> 0.5x -> 1.0x -> 0.25x) with Real-Resolution
++ *      Upscaling (4/3 x 1.0):
++ *      - Verifies ld_zdepth_inherit_upscale() inherits ONLY upscaled zetas (> 1.0x), never
++ *        downscaled 0.5x/0.25x shadow maps, keeping shadow76 active and viewport/scissor scaled.
++ *      - Verifies clean return to 1.0x on Frame 3 (not stuck at 0.5x) and transition to 0.25x
++ *        on Frame 4, plus zdepth_pick_scanned0200 topology invalidation, zdepth_window(),
++ *        ld_shadow_bound_scale(), ld_depth_bound_uv(), tex_carry_0235, and osort_0235.
++ *      - Verifies LD_SHADOW_INHERIT_FIX_0243=0 rollback restores legacy behavior.
++ *   2. fmt=0x9A 8x8 Bordered Swizzled Cubemap Decode + LD_CUBE9A_DUMP_0243 Diagnostic:
++ *      - Verifies 0x3000 (12,288B) span, border=4 Morton (4..11,4..11) extraction,
++ *        R16G16B16A16_FLOAT decode + TextureCube SRV sampling on D3D12 WARP across all 6 faces.
++ *      - Verifies ld_cube9a_analyze_face_0243() stats and LD_CUBE9A_DUMP_0243=1 bounded dump.
++ * Pure ASCII, LF-only, C11 /W4 /WX, real D3D12 WARP + Debug Layer, zero COM leaks. */
++#include "rsx_0151_warp.h"
++
++static void prepare151(void)
++{
++    (void)pixels151;
++    rsx_dispatch_init(&g.rsx, NULL);
++}
++
++u32 cellGcm_fifo_frames_queued220(void) { return 0u; }
++u32 cellGcm_fifo_frames_reached220(void) { return 0u; }
++
++static int g_ad_shadow_0243 = 0;
++
++static u16 f32_to_f16_0243(float x)
++{
++    u32 bits = 0u;
++    memcpy(&bits, &x, sizeof(bits));
++    const u32 sign = (bits >> 16) & 0x8000u;
++    const int exp = (int)((bits >> 23) & 0xFFu) - 127 + 15;
++    const u32 mant = bits & 0x007FFFFFu;
++    if ((bits & 0x7FFFFFFFu) == 0u) return (u16)sign;
++    if (exp <= 0) return (u16)sign;
++    if (exp >= 31) return (u16)(sign | 0x7C00u);
++    return (u16)(sign | ((u32)exp << 10) | (mant >> 13));
++}
++
++static void write_be16_0243(u8* p, u16 v)
++{
++    p[0] = (u8)(v >> 8);
++    p[1] = (u8)(v & 0xFFu);
++}
++
++static void setup_shadow_regs_0243(u32 zeta_off, u32 edge)
++{
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = 0u;
++    g.rsx.regs[NV4097_SET_SURFACE_FORMAT >> 2] = (1u << 5) | 8u; /* Z16 */
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_HORIZONTAL >> 2] = (edge << 16) | 0u;
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_VERTICAL >> 2] = (edge << 16) | 0u;
++    g.rsx.regs[NV4097_SET_CONTEXT_DMA_ZETA >> 2] = 0xFEED0000u;
++    g.rsx.regs[NV4097_SET_SURFACE_ZETA_OFFSET >> 2] = zeta_off;
++    g.rsx.regs[NV4097_SET_SURFACE_PITCH_Z >> 2] = edge * 2u;
++    g.rsx.regs[M_SCISSOR_HORIZONTAL >> 2] = (edge << 16) | 0u;
++    g.rsx.regs[M_SCISSOR_VERTICAL >> 2] = (edge << 16) | 0u;
++    g.rsx.regs[M_ZSTENCIL_CLEAR >> 2] = 0xFFFFu;
++    g.rsx.regs[M_DEPTH_TEST_ENABLE >> 2] = 1u;
++    g.rsx.regs[M_DEPTH_WRITE >> 2] = 1u;
++}
++
++static void cleanup_ld_state_0243(void)
++{
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    for (u32 i = 0; i < g.n_surfaces; ++i) {
++        surface_t* s = &g.surfaces[i];
++        if (s->tex) DROP151(s->tex);
++        if (s->fb_tex) DROP151(s->fb_tex);
++        for (u32 j = 0; j < LD_SWIN_PER; ++j) if (s->swin[j].tex) DROP151(s->swin[j].tex);
++        free(s->guard_head); s->guard_head = NULL;
++        free(s->guard_tail); s->guard_tail = NULL;
++    }
++    for (u32 i = 0; i < g.n_zdepths; ++i) {
++        zdepth_t* z = &g.zdepths[i];
++        if (z->tex) DROP151(z->tex);
++        if (z->snapshot) DROP151(z->snapshot);
++        for (u32 k = 0; k < z->n_win && k < LD_ZETA_VIEW_CAP; ++k) if (z->win[k].tex) DROP151(z->win[k].tex);
++        for (u32 k = 0; k < z->n_sview && k < LD_ZETA_VIEW_CAP; ++k) if (z->sview[k].tex) DROP151(z->sview[k].tex);
++    }
++    for (u32 i = 0; i < g.n_textures; ++i) {
++        if (g.textures[i].tex) {
++            srv_forget_unit_view(g.textures[i].tex);
++            DROP151(g.textures[i].tex);
++        }
++    }
++    for (u32 i = 0; i < g.n_retired_textures; ++i) {
++        if (g.retired_textures[i]) {
++            g.retired_textures[i]->lpVtbl->Release(g.retired_textures[i]);
++            g.retired_textures[i] = NULL;
++        }
++    }
++    g.n_retired_textures = 0;
++    if (g.upload) {
++        g.upload->lpVtbl->Unmap(g.upload, 0, NULL);
++        DROP151(g.upload);
++        g.upload_mapped = NULL;
++        g.upload_used = 0;
++    }
++    if (g.depth_snapshot_pso) DROP151(g.depth_snapshot_pso);
++    if (g.depth_snapshot_rootsig) DROP151(g.depth_snapshot_rootsig);
++    if (g.rtv_heap) DROP151(g.rtv_heap);
++    if (g.dsv_heap) DROP151(g.dsv_heap);
++    if (g.srv_cpu_heap) DROP151(g.srv_cpu_heap);
++    if (g.srv_heap) DROP151(g.srv_heap);
++    if (g.smp_heap) DROP151(g.smp_heap);
++    if (g.smp_cpu_heap) DROP151(g.smp_cpu_heap);
++    for (u32 i = 0; i < g_ph.n_heaps; ++i) {
++        if (g_ph.heaps[i]) DROP151(g_ph.heaps[i]);
++    }
++    for (u32 c = 0; c < LD_PH_CLASSES; ++c) {
++        free(g_ph.free_list[c]);
++    }
++    free(g_ph.keys);
++    free(g_ph.vals);
++    memset(&g_ph, 0, sizeof(g_ph));
++    memset(g.surfaces, 0, sizeof(g.surfaces));
++    memset(g.zdepths, 0, sizeof(g.zdepths));
++    memset(g.textures, 0, sizeof(g.textures));
++    g.n_surfaces = 0;
++    g.n_zdepths = 0;
++    g.n_textures = 0;
++    g.depth = NULL;
++}
++
++static void init_heaps_0243(void)
++{
++    g.dsv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, MAX_SURFACES + 2, 0);
++    g.rtv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, LD_SWAP_BUFFERS + MAX_SURFACES, 0);
++    g.srv_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_CPU_HEAP_SLOTS, 0);
++    g.srv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_RING_TABLES * SRV_TABLE_SIZE, 1);
++    g.smp_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SMP_RING_DESCRIPTORS, 1);
++    g.smp_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SMP_TRANSIENT_BASE + SMP_TABLE_SIZE, 0);
++    g.dsv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
++    g.rtv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++    g.srv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    g.smp_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER);
++    g.srv_ring_used = 0;
++    g.smp_ring_used = 0;
++}
++
++static ID3D12PipelineState* make_depth_quad_pso_0243(ID3D12RootSignature* root)
++{
++    /* Bottom-right quadrant in screen space: NDC x in [0, 1], y in [-1, 0]. */
++    const char* vs =
++        "cbuffer C : register(b0) { float zval; };\n"
++        "float4 main(uint i : SV_VertexID) : SV_Position {\n"
++        "  float2 p = float2((i == 1 || i == 4 || i == 5) ? 1.0 : 0.0,\n"
++        "                    (i == 2 || i == 3 || i == 5) ? -1.0 : 0.0);\n"
++        "  return float4(p, zval, 1.0);\n"
++        "}\n";
++    ID3DBlob* vb = shader151(vs, "vs_5_0");
++    D3D12_GRAPHICS_PIPELINE_STATE_DESC d = {0};
++    d.pRootSignature = root;
++    d.VS.pShaderBytecode = vb->lpVtbl->GetBufferPointer(vb);
++    d.VS.BytecodeLength = vb->lpVtbl->GetBufferSize(vb);
++    d.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
++    d.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
++    d.RasterizerState.DepthClipEnable = TRUE;
++    d.DepthStencilState.DepthEnable = TRUE;
++    d.DepthStencilState.DepthWriteMask = D3D12_DEPTH_WRITE_MASK_ALL;
++    d.DepthStencilState.DepthFunc = D3D12_COMPARISON_FUNC_ALWAYS;
++    d.SampleMask = UINT_MAX;
++    d.SampleDesc.Count = 1;
++    d.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
++    d.NumRenderTargets = 0;
++    d.DSVFormat = DXGI_FORMAT_D32_FLOAT_S8X24_UINT;
++    ID3D12PipelineState* pso = NULL;
++    OK151(g.dev->lpVtbl->CreateGraphicsPipelineState(g.dev, &d, &IID_ID3D12PipelineState, (void**)&pso));
++    DROP151(vb);
++    return pso;
++}
++
++static void check_f32_0243(float got, float expected, float tol, const char* label)
++{
++    if (!(fabsf(got - expected) <= tol)) {
++        fprintf(stderr, "FAIL %s: got=%.6f expected=%.6f tol=%.6f\n", label, got, expected, tol);
++        exit(1);
++    }
++}
++
++static void test_shadow_scaling_warp_0243(int rollback_old)
++{
++    init151(4, 1);
++    prepare151();
++    init_heaps_0243();
++    CHECK151(make_depth_snapshot_pipeline() == 0);
++
++    g.width = 1440u;
++    g.height = 1080u;
++    g_up_n = 0u;
++    rsx_live_draw_upscale(4.0f / 3.0f, 1.0f);
++    rsx_live_draw_upscale_size(1440u, 1080u);
++
++    g.surfaces[0].tex = ld_up_tex76(64u, 64u, DXGI_FORMAT_R8G8B8A8_UNORM,
++        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
++    CHECK151(g.surfaces[0].tex != NULL);
++    g.surfaces[0].w = 64u;
++    g.surfaces[0].h = 64u;
++    g.surfaces[0].fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
++    g.n_surfaces = 1u;
++    g.depth = g.surfaces[0].tex;
++
++    /* Create an upscaled scene zeta at a different offset (0x01000000) to verify
++     * legitimate >1.0x inheritance (e.g. 2P split-screen) still works. */
++    const u32 scene_off = 0x01000000u;
++    const u32 scene_zslot = zdepth_get(0u, scene_off, 1920u, 1080u,
++                                       4.0f / 3.0f, 1.0f, 1440u, 1080u, 1440u * 4u, 2u);
++    CHECK151(scene_zslot == 1u);
++    {
++        rsx_dsp_surface split_sf = {0};
++        split_sf.color_target = 0u;
++        split_sf.depth_format = 2u;
++        split_sf.zeta_location = 0u;
++        split_sf.zeta_offset = scene_off;
++        split_sf.zeta_pitch = 1440u * 4u;
++        float isx = 1.0f, isy = 1.0f;
++        u32 igw = 0u, igh = 0u;
++        CHECK151(ld_zdepth_inherit_upscale(&split_sf, 1440u, 540u, &isx, &isy, &igw, &igh) == 1);
++        check_f32_0243(isx, 4.0f / 3.0f, 1e-4f, "upscale inherit sx");
++        check_f32_0243(isy, 1.0f, 1e-4f, "upscale inherit sy");
++        CHECK151(igw == 1440u && igh == 1080u);
++    }
++
++    /* Also populate two extra dummy zetas so g.n_zdepths >= 4 exercises zdepth_pick_scanned0200
++     * hint buckets & ld_zpick_topology_changed0200 invalidation. */
++    g_ld_zpick0200 = 1;
++    CHECK151(zdepth_get(0u, 0x02000000u, 1440u, 1080u, 1.0f, 1.0f, 512u, 512u, 1024u, 1u) == 2u);
++    CHECK151(zdepth_get(0u, 0x03000000u, 1440u, 1080u, 1.0f, 1.0f, 512u, 512u, 1024u, 1u) == 3u);
++
++    /* Root signature + PSO for depth quad write (1 root constant b0). */
++    D3D12_ROOT_PARAMETER depth_rp = {0};
++    depth_rp.ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    depth_rp.ShaderVisibility = D3D12_SHADER_VISIBILITY_VERTEX;
++    depth_rp.Constants.Num32BitValues = 1;
++    ID3D12RootSignature* depth_rs = root151(&depth_rp, 1);
++    ID3D12PipelineState* depth_pso = make_depth_quad_pso_0243(depth_rs);
++
++    /* Root signature + PSO for depth snapshot sampling verification (t0 + 4 float constants). */
++    D3D12_DESCRIPTOR_RANGE samp_rng = {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0};
++    D3D12_DESCRIPTOR_RANGE smp_rng = {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, 0};
++    D3D12_ROOT_PARAMETER samp_rps[3] = {0};
++    samp_rps[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    samp_rps[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    samp_rps[0].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE){1, &samp_rng};
++    samp_rps[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++    samp_rps[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    samp_rps[1].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE){1, &smp_rng};
++    samp_rps[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
++    samp_rps[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++    samp_rps[2].Constants.Num32BitValues = 4;
++    ID3D12RootSignature* samp_rs = root151(samp_rps, 3);
++    const char* vs_fs =
++        "float4 main(uint i : SV_VertexID) : SV_Position {\n"
++        "  return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1);\n"
++        "}\n";
++    const char* ps_fs =
++        "Texture2D<float> dtex : register(t0);\n"
++        "SamplerState smp : register(s0);\n"
++        "cbuffer C : register(b0) { float2 sh_scale; float2 d_uv; };\n"
++        "float4 main(float4 p : SV_Position) : SV_Target {\n"
++        "  uint x = (uint)p.x;\n"
++        "  uint2 sz; dtex.GetDimensions(sz.x, sz.y);\n"
++        "  float2 uv = float2(0.75, 0.75);\n"
++        "  if (x == 0) uv = float2(0.25, 0.25);\n"
++        "  else if (x == 2) uv = float2(768.0, 768.0) * sh_scale / (float2)sz;\n"
++        "  else if (x == 3) uv = float2(768.0, 768.0) * d_uv;\n"
++        "  float v = dtex.SampleLevel(smp, uv, 0);\n"
++        "  return float4(v, (float)sz.x, (float)sz.y, 1.0);\n"
++        "}\n";
++    ID3D12PipelineState* samp_pso = pipeline151(samp_rs, vs_fs, ps_fs,
++                                              D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++    ID3D12DescriptorHeap* vis_srv = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, 1);
++    ID3D12DescriptorHeap* vis_smp = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1, 1);
++    D3D12_SAMPLER_DESC sd = {0};
++    sd.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
++    sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++    sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
++    g.dev->lpVtbl->CreateSampler(g.dev, &sd, cpu151(vis_smp));
++
++    const u32 shadow_off = 0x048C0000u;
++    const u32 shadow_edge = 1024u;
++    setup_shadow_regs_0243(shadow_off, shadow_edge);
++
++    const int frame_scales[5] = { 0, 1, 1, 0, 2 };
++    const float frame_depths[5] = { 0.25f, 0.25f, 0.375f, 0.5f, 0.625f };
++    const u32 expected_snap[5] = { 1024u, 512u, 512u, 1024u, 256u };
++
++    u32 slot_1x = 0u, slot_half = 0u, slot_qtr = 0u;
++    ld_tex_carry_init_0235(&g_ld_tex_carry_0235);
++    u32 carry_prev_zgen = g_ld_zdepth_gen;
++
++    for (u32 f = 0u; f < 5u; ++f) {
++        g_ld_frames = f;
++        g_ad_shadow_0243 = frame_scales[f];
++        rsx_live_draw_set_auto_detail_caps_0242(g_ad_shadow_0243, 0, 0);
++
++        rsx_dsp_surface sf;
++        rsx_dsp_get_surface(&g.rsx, &sf);
++        const u32 z_gw = sf.clip_w, z_gh = sf.clip_h;
++        float zsx = 1.0f, zsy = 1.0f;
++        const int inherited = ld_zdepth_inherit_upscale(&sf, z_gw, z_gh, &zsx, &zsy, NULL, NULL);
++        if (rollback_old && f == 2u) {
++            /* Legacy bug reproduction when LD_SHADOW_INHERIT_FIX_0243=0 */
++            CHECK151(inherited == 1);
++            check_f32_0243(zsx, 0.5f, 1e-4f, "rollback_old frame2 inherits 0.5x");
++            const int shadow76_old = (zsx == 1.0f && zsy == 1.0f) ? ld_shadow_mode76(&sf) : 0;
++            CHECK151(shadow76_old == 0);
++            printf("[SHADOW-ROLLBACK-0243] PASS legacy bug reproduced when LD_SHADOW_INHERIT_FIX_0243=0\n");
++            break;
++        }
++        CHECK151(inherited == 0);
++        check_f32_0243(zsx, 1.0f, 1e-4f, "shadow pass must not inherit scale");
++        CHECK151(ld_draw_target_upscaled_uncached() == 0);
++
++        const int shadow76 = ld_shadow_mode76(&sf);
++        CHECK151(shadow76 == frame_scales[f]);
++        if (shadow76 == 1 || shadow76 == 2) {
++            zsx = zsy = 1.0f / (float)(1u << shadow76);
++        }
++        const u32 z_rt_w = (u32)((float)shadow_edge * zsx + 0.5f);
++        const u32 z_rt_h = (u32)((float)shadow_edge * zsy + 0.5f);
++        CHECK151(z_rt_w == expected_snap[f] && z_rt_h == expected_snap[f]);
++
++        /* Clear via real sink_clear (verifies ld_shadow_rect76 + zdepth_get + topology invalidation). */
++        sink_clear(NULL, &g.rsx, RSX_CLEAR_DEPTH);
++
++        const u32 zslot = zdepth_get(sf.zeta_location, sf.zeta_offset,
++                                     z_rt_w, z_rt_h, zsx, zsy,
++                                     z_gw, z_gh, sf.zeta_pitch, sf.depth_format);
++        CHECK151(zslot >= 1u);
++        if (f == 0u) slot_1x = zslot;
++        else if (f == 1u) { slot_half = zslot; CHECK151(slot_half != slot_1x); }
++        else if (f == 2u) CHECK151(zslot == slot_half);
++        else if (f == 3u) CHECK151(zslot == slot_1x);
++        else if (f == 4u) { slot_qtr = zslot; CHECK151(slot_qtr != slot_1x && slot_qtr != slot_half); }
++
++        zdepth_t* const z = &g.zdepths[zslot - 1u];
++        CHECK151(z->snapshot_w == expected_snap[f] && z->snapshot_h == expected_snap[f]);
++
++        /* Compute scaled viewport & scissor exactly as sink_end_impl does. */
++        D3D12_VIEWPORT dvp = {0.0f, 0.0f, (float)sf.clip_w, (float)sf.clip_h, 0.0f, 1.0f};
++        D3D12_RECT sc = {0, 0, (LONG)sf.clip_w, (LONG)sf.clip_h};
++        if (shadow76) ld_shadow_view76(&dvp, &sc, shadow76, sf.clip_w);
++        CHECK151((u32)dvp.Width == expected_snap[f] && (u32)dvp.Height == expected_snap[f]);
++        CHECK151((u32)sc.right == expected_snap[f] && (u32)sc.bottom == expected_snap[f]);
++
++        /* Verify LD_OPAQUE_SORT_0235 keeps scaled vp/sc intact on depth-only shadow draws. */
++        if (f == 2u) {
++            CHECK151(ld_osort_eligible_0235(1, 1, 0, 0, 0, 0, 0, 1, 1, 0x0201u, 0, 0, 0, 0, 0, 0, 0) == 1);
++            ld_osort_item_0235 oi = {0};
++            oi.orig_order = 1u; oi.count = 6u; oi.vp = dvp; oi.sc = sc;
++            ld_osort_queue_0235 oq;
++            ld_osort_init_0235(&oq);
++            ld_osort_push_0235(&oq, 0u, 1u, zslot, &oi, ld_osort_emit_0235, NULL);
++            CHECK151(oq.count == 1u && (u32)oq.items[0].vp.Width == 512u && oq.items[0].sc.right == 512);
++        }
++
++        /* Execute real D3D12 WARP depth pass into DSV (bottom-right quadrant -> frame_depths[f]). */
++        const D3D12_CPU_DESCRIPTOR_HANDLE dsv = dsv_handle(zslot);
++        g.list->lpVtbl->OMSetRenderTargets(g.list, 0, NULL, FALSE, &dsv);
++        g.list->lpVtbl->RSSetViewports(g.list, 1, &dvp);
++        g.list->lpVtbl->RSSetScissorRects(g.list, 1, &sc);
++        g.list->lpVtbl->SetGraphicsRootSignature(g.list, depth_rs);
++        g.list->lpVtbl->SetPipelineState(g.list, depth_pso);
++        g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        g.list->lpVtbl->SetGraphicsRoot32BitConstants(g.list, 0, 1, &frame_depths[f], 0);
++        g.list->lpVtbl->DrawInstanced(g.list, 6, 1, 0, 0);
++        ld_zdepth_note_draw(z, 1, 0);
++        z->ux = zsx;
++        z->uy = zsy;
++
++        /* Verify zdepth_pick picks this frame's exact resolution slot (highest wseq). */
++        const u32 picked = zdepth_pick(0u, shadow_off, 0u, 1);
++        CHECK151(picked == zslot - 1u);
++        CHECK151(zdepth_snapshot(zslot) == 1);
++        CHECK151(z->snapshot_valid == 1);
++
++        /* Verify tex_carry_0235 invalidates whenever zdepth_gen changes on transitions. */
++        if (f > 0u && frame_scales[f] != frame_scales[f - 1u]) {
++            CHECK151(g_ld_zdepth_gen != carry_prev_zgen);
++            CHECK151(!ld_tex_carry_env_compatible_0235(&g_ld_tex_carry_0235,
++                0u, 1u, 0u, g_ld_surface_table_gen, g_ld_zdepth_gen,
++                g_ld_tex_cache_gen, g_ld_smp_cache_gen,
++                g.n_textures, g.n_surfaces, g.n_zdepths, 0u, 1u, 1u));
++        }
++        ld_tex_carry_set_env_0235(&g_ld_tex_carry_0235,
++            0u, 1u, 0u, g_ld_surface_table_gen, g_ld_zdepth_gen,
++            g_ld_tex_cache_gen, g_ld_smp_cache_gen,
++            g.n_textures, g.n_surfaces, g.n_zdepths, 0u, 1u, 1u, 0u, 0u);
++        {
++            ld_tex_carry_unit_0235 cu = {0};
++            cu.slot = SRV_ZDEPTH_BASE + picked; cu.kind = LD_TC235_ZDEPTH;
++            cu.obj_idx = picked; cu.obj_wgen = z->last_write_gen;
++            ld_tex_carry_save_unit_0235(&g_ld_tex_carry_0235, 0u, &cu);
++        }
++        carry_prev_zgen = g_ld_zdepth_gen;
++
++        /* Verify zdepth_window(), ld_shadow_bound_scale(), and ld_depth_bound_uv() on 1024x1024 tex. */
++        rsx_dsp_texture stex = {0};
++        stex.enabled = 1u;
++        stex.location = 0u;
++        stex.offset = shadow_off;
++        stex.dimension = 2u;
++        stex.format = 0x92u; /* DEPTH16 normalized */
++        stex.width = 1024u;
++        stex.height = 1024u;
++        ID3D12Resource* const zres = zdepth_window(picked, &stex);
++        CHECK151(zres == z->snapshot);
++        float sh_scale[2] = {0.0f, 0.0f};
++        float d_uv[2] = {0.0f, 0.0f};
++        ld_shadow_bound_scale(z, zres, sh_scale);
++        ld_depth_bound_uv(&stex, z, zres, d_uv);
++        check_f32_0243(sh_scale[0], zsx, 1e-5f, "shadow_bound_scale.x");
++        check_f32_0243(sh_scale[1], zsy, 1e-5f, "shadow_bound_scale.y");
++        check_f32_0243(d_uv[0], 1.0f / 1024.0f, 1e-6f, "depth_bound_uv.x");
++        check_f32_0243(d_uv[1], 1.0f / 1024.0f, 1e-6f, "depth_bound_uv.y");
++
++        /* Sample zres in real D3D12 WARP pixel shader and read back pixel values! */
++        g.dev->lpVtbl->CopyDescriptorsSimple(g.dev, 1, cpu151(vis_srv),
++            srv_cpu(SRV_ZDEPTH_BASE + picked), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++        attach151();
++        {
++            ID3D12DescriptorHeap* heaps[] = {vis_srv, vis_smp};
++            float cb4[4] = {sh_scale[0], sh_scale[1], d_uv[0], d_uv[1]};
++            g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
++            g.list->lpVtbl->SetGraphicsRootSignature(g.list, samp_rs);
++            g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 0, gpu151(vis_srv));
++            g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 1, gpu151(vis_smp));
++            g.list->lpVtbl->SetGraphicsRoot32BitConstants(g.list, 2, 4, cb4, 0);
++            g.list->lpVtbl->SetPipelineState(g.list, samp_pso);
++            g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++            g.list->lpVtbl->DrawInstanced(g.list, 3, 1, 0, 0);
++        }
++        float px[4][4];
++        pixels151(px);
++        check_f32_0243(px[0][0], 1.0f, 1e-3f, "top-left cleared depth");
++        check_f32_0243(px[1][0], frame_depths[f], 1e-3f, "norm bottom-right depth");
++        check_f32_0243(px[2][0], frame_depths[f], 1e-3f, "unnorm shadow-scaled bottom-right depth");
++        check_f32_0243(px[3][0], frame_depths[f], 1e-3f, "unnorm depth-uv bottom-right depth");
++        check_f32_0243(px[1][1], (float)expected_snap[f], 1e-3f, "snapshot width");
++        check_f32_0243(px[1][2], (float)expected_snap[f], 1e-3f, "snapshot height");
++        printf("[SHADOW-0243] frame=%u scale=%d snap=%ux%u pick=%u z_br=%.3f PASS\n",
++               f, frame_scales[f], expected_snap[f], expected_snap[f], picked, px[2][0]);
++    }
++
++    rsx_live_draw_set_auto_detail_caps_0242(0, 0, 0);
++    g_up_x = g_up_y = 1.0f;
++    g_up_n = 0u;
++    DROP151(depth_pso);
++    DROP151(depth_rs);
++    DROP151(samp_pso);
++    DROP151(samp_rs);
++    DROP151(vis_srv);
++    DROP151(vis_smp);
++    cleanup_ld_state_0243();
++    finish151();
++}
++
++static const u8* g_cube_guest_mem_0243 = NULL;
++static u32 g_cube_guest_bytes_0243 = 0u;
++static const u8* cube_guest_ptr_0243(void* user, u32 location, u32 offset, u32 min_bytes)
++{
++    (void)user;
++    if (!g_cube_guest_mem_0243 || location != 1u || offset != 0x0FF68000u ||
++        min_bytes > g_cube_guest_bytes_0243)
++        return NULL;
++    return g_cube_guest_mem_0243;
++}
++
++static void build_test_cube9a_0243(u8* buf, int include_zero_face)
++{
++    /* 6 faces * 16x16 * 8 bytes = 12288 bytes (0x3000).
++     * Fill outer border with negative sentinel -2.29 (0xC093) to verify border=4
++     * extraction never leaks border texels into the 8x8 cube faces. */
++    const u16 neg_sentinel = f32_to_f16_0243(-2.29f);
++    for (u32 f = 0u; f < 6u; ++f) {
++        u8* face = buf + (size_t)f * 2048u;
++        for (u32 y = 0u; y < 16u; ++y) {
++            for (u32 x = 0u; x < 16u; ++x) {
++                const u32 idx = morton_index(x, y, 4u, 4u);
++                u8* p = face + (size_t)idx * 8u;
++                const int inside = (x >= 4u && x < 12u && y >= 4u && y < 12u);
++                if (!inside) {
++                    write_be16_0243(p + 0, neg_sentinel);
++                    write_be16_0243(p + 2, neg_sentinel);
++                    write_be16_0243(p + 4, neg_sentinel);
++                    write_be16_0243(p + 6, neg_sentinel);
++                } else if (include_zero_face && f == 2u) {
++                    memset(p, 0, 8u);
++                } else {
++                    const float r = 0.125f * (float)(f + 1u);
++                    const float g_c = 0.25f + 0.0625f * (float)(x - 4u);
++                    const float b = 0.25f + 0.0625f * (float)(y - 4u);
++                    const float a = 1.0f;
++                    write_be16_0243(p + 0, f32_to_f16_0243(r));
++                    write_be16_0243(p + 2, f32_to_f16_0243(g_c));
++                    write_be16_0243(p + 4, f32_to_f16_0243(b));
++                    write_be16_0243(p + 6, f32_to_f16_0243(a));
++                }
++            }
++        }
++    }
++}
++
++static void test_cube9a_warp_0243(int dump_mode)
++{
++    init151(6, 1);
++    prepare151();
++    init_heaps_0243();
++    g_ld_upload_bytes = 256u * 1024u;
++    g.upload = upload151(g_ld_upload_bytes, &g.upload_mapped);
++
++    u8* raw = (u8*)malloc(12288u);
++    CHECK151(raw != NULL);
++    build_test_cube9a_0243(raw, dump_mode ? 1 : 0);
++    g_cube_guest_mem_0243 = raw;
++    g_cube_guest_bytes_0243 = 12288u;
++    g.guest_ptr = cube_guest_ptr_0243;
++
++    rsx_dsp_texture t = {0};
++    t.enabled = 1u;
++    t.location = 1u;
++    t.offset = 0x0FF68000u;
++    t.format = 0x9Au;
++    t.dimension = 2u;
++    t.cubemap = 1u;
++    t.border_type = 0u;
++    t.mipmaps = 1u;
++    t.width = 8u;
++    t.height = 8u;
++    t.remap = 0x0000AAE4u;
++
++    CHECK151(ld_cube_border_texels(&t) == 1);
++    CHECK151(texture_source_span(&t) == 12288u);
++
++    rsx_typed_texture typed;
++    CHECK151(rsx_typed_texture_format(t.format, &typed) == 1);
++    CHECK151(typed.dxgi == DXGI_FORMAT_R16G16B16A16_FLOAT && typed.bytes == 8u);
++
++    g_ld_last_tex_fmt_0237 = DXGI_FORMAT_UNKNOWN;
++    ID3D12Resource* cube_tex = decode_guest_texture_typed(&t, &typed);
++    CHECK151(cube_tex != NULL);
++    CHECK151(g_ld_last_tex_fmt_0237 == DXGI_FORMAT_R16G16B16A16_FLOAT);
++
++    /* Verify ld_cube9a_analyze_face_0243 counts on decoded payload & raw border. */
++    {
++        u16 dec_face[64 * 4];
++        rsx_typed_texture_decode((u8*)dec_face, raw + 2u * 2048u, 8u, 8u, 64u, 0,
++                                 4u, 4u, 4u, &typed);
++        ld_cube9a_stats_0243 st;
++        ld_cube9a_analyze_face_0243(dec_face, raw + 2u * 2048u, 1, &st);
++        CHECK151(st.border_neg == 192u * 4u); /* all 192 border texels are -2.29 */
++        CHECK151(st.neg_cnt == 0u && st.nan_cnt == 0u && st.inf_cnt == 0u);
++        if (dump_mode) {
++            CHECK151(st.zero_rgb == 64u && st.zero_a == 64u && st.zero_ch == 256u);
++            printf("[CUBE9A-DUMP-0243] PASS zero_rgb=64/64 border_neg=%u\n", st.border_neg);
++        } else {
++            CHECK151(st.zero_rgb == 0u && st.zero_a == 0u);
++            check_f32_0243(st.min_rgb, 0.25f, 1e-3f, "cube9a f2 min_rgb");
++            check_f32_0243(st.max_rgb, 0.6875f, 1e-3f, "cube9a f2 max_rgb");
++        }
++    }
++
++    if (!dump_mode) {
++        texcache_t entry = {0};
++        entry.tex = cube_tex;
++        entry.dxgi_fmt = DXGI_FORMAT_R16G16B16A16_FLOAT;
++        entry.format = t.format;
++        entry.remap = t.remap;
++        entry.cubemap = 1u;
++        write_texture_srv(0u, &entry);
++
++        ID3D12DescriptorHeap* vis_srv = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 1, 1);
++        ID3D12DescriptorHeap* vis_smp = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, 1, 1);
++        g.dev->lpVtbl->CopyDescriptorsSimple(g.dev, 1, cpu151(vis_srv),
++            srv_cpu(SRV_TEXTURE_BASE + 0u), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++        D3D12_SAMPLER_DESC sd = {0};
++        sd.Filter = D3D12_FILTER_MIN_MAG_MIP_POINT;
++        sd.AddressU = sd.AddressV = sd.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
++        sd.ComparisonFunc = D3D12_COMPARISON_FUNC_NEVER;
++        g.dev->lpVtbl->CreateSampler(g.dev, &sd, cpu151(vis_smp));
++
++        D3D12_DESCRIPTOR_RANGE rng[2] = {
++            {D3D12_DESCRIPTOR_RANGE_TYPE_SRV, 1, 0, 0, 0},
++            {D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, 1, 0, 0, 0}
++        };
++        D3D12_ROOT_PARAMETER rps[2] = {0};
++        for (u32 i = 0u; i < 2u; ++i) {
++            rps[i].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
++            rps[i].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
++            rps[i].DescriptorTable = (D3D12_ROOT_DESCRIPTOR_TABLE){1, &rng[i]};
++        }
++        ID3D12RootSignature* rs = root151(rps, 2);
++        const char* vs =
++            "float4 main(uint i : SV_VertexID) : SV_Position {\n"
++            "  return float4(i == 1 ? 3 : -1, i == 2 ? 3 : -1, 0, 1);\n"
++            "}\n";
++        const char* ps =
++            "TextureCube<float4> cb : register(t0);\n"
++            "SamplerState smp : register(s0);\n"
++            "float4 main(float4 p : SV_Position) : SV_Target {\n"
++            "  uint i = (uint)p.x;\n"
++            "  float3 v = (i < 2 ? float3(1,0,0) : i < 4 ? float3(0,1,0) : float3(0,0,1)) * ((i & 1) ? -1 : 1);\n"
++            "  return cb.SampleLevel(smp, v, 0);\n"
++            "}\n";
++        ID3D12PipelineState* pso = pipeline151(rs, vs, ps, D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE);
++        ID3D12DescriptorHeap* heaps[] = {vis_srv, vis_smp};
++        g.list->lpVtbl->SetDescriptorHeaps(g.list, 2, heaps);
++        g.list->lpVtbl->SetGraphicsRootSignature(g.list, rs);
++        g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 0, gpu151(vis_srv));
++        g.list->lpVtbl->SetGraphicsRootDescriptorTable(g.list, 1, gpu151(vis_smp));
++        g.list->lpVtbl->SetPipelineState(g.list, pso);
++        g.list->lpVtbl->IASetPrimitiveTopology(g.list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
++        g.list->lpVtbl->DrawInstanced(g.list, 3, 1, 0, 0);
++
++        float out[6][4];
++        pixels151(out);
++        for (u32 f = 0u; f < 6u; ++f) {
++            const float exp_r = 0.125f * (float)(f + 1u);
++            check_f32_0243(out[f][0], exp_r, 1e-3f, "cube9a face R");
++            CHECK151(out[f][1] >= 0.25f && out[f][1] <= 0.75f);
++            CHECK151(out[f][2] >= 0.25f && out[f][2] <= 0.75f);
++            check_f32_0243(out[f][3], 1.0f, 1e-3f, "cube9a face A");
++        }
++        printf("[CUBE9A-0243] PASS 6/6 faces verified on D3D12 WARP (no border leak)\n");
++        DROP151(pso);
++        DROP151(rs);
++        DROP151(vis_srv);
++        DROP151(vis_smp);
++    }
++
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    srv_forget_unit_view(cube_tex);
++    ld_ph_release(cube_tex);
++    cube_tex = NULL;
++    g.guest_ptr = NULL;
++    g_cube_guest_mem_0243 = NULL;
++    free(raw);
++    cleanup_ld_state_0243();
++    finish151();
++}
++
++int main(void)
++{
++    const char* sub = getenv("LD_TEST_0243_SUB");
++    if (sub && !strcmp(sub, "rollback_old")) {
++        test_shadow_scaling_warp_0243(1);
++        return 0;
++    }
++    if (sub && !strcmp(sub, "cube_dump")) {
++        test_cube9a_warp_0243(1);
++        return 0;
++    }
++    test_shadow_scaling_warp_0243(0);
++    test_cube9a_warp_0243(0);
++    fprintf(stderr, "[test-0243-warp] PASS shadow_scale_transitions+cube9a_warp debug_errors=0 com_leaks=0\n");
++    return 0;
++}

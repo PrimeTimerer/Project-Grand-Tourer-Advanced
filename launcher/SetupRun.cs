@@ -337,12 +337,33 @@ namespace GT6Launcher
             }
         }
 
+        internal static string FormatAgentEntry(string[] args)
+        {
+            string mode = "missing";
+            if (args != null && args.Length > 0 && !string.IsNullOrEmpty(args[0]))
+            {
+                string raw = args[0];
+                mode = (raw == "fw" || raw == "pkg" || raw == "dec" || raw == "key") ? raw : "unknown";
+            }
+            int count = args == null ? 0 : args.Length;
+            return "entry: mode=" + mode + " argc=" + count.ToString(CultureInfo.InvariantCulture);
+        }
+
+        internal static string FormatKeyProbeSummary(bool hasKey, int rc, int exitCode, double seconds)
+        {
+            return "key: probe klic=" + (hasKey ? "found" : "missing") +
+                   " rc=" + rc.ToString(CultureInfo.InvariantCulture) +
+                   " exit=0x" + unchecked((uint)exitCode).ToString("X8", CultureInfo.InvariantCulture) +
+                   " elapsed_s=" + seconds.ToString("0.0", CultureInfo.InvariantCulture);
+        }
+
         public static int Run(Launcher launcher, string[] args)
         {
             try
             {
                 Directory.CreateDirectory(launcher.LauncherLogsDir);
                 logFile = Path.Combine(launcher.LauncherLogsDir, "setup.log");
+                Note(FormatAgentEntry(args));
                 if (args.Length >= 3 && args[0] == "fw")
                     return Firmware(args[1], args[2]);
                 if (args.Length >= 3 && args[0] == "pkg")
@@ -1398,12 +1419,15 @@ namespace GT6Launcher
             bool ended, refused;
             int exitCode;
             double seconds;
+            Note("key: starting --no-gui");
             int rc = KeyAttempt(tool, "--no-gui \"" + loader + "\"", out key, out ended, out refused, out exitCode, out seconds, out windows, out tail);
+            Note(FormatKeyProbeSummary(key != null, rc, exitCode, seconds));
             if (key == null && ShouldRetryKeyHeadless(rc))
             {
                 Note("key: --no-gui did not yield a key (rc=" + rc + ", exit=0x" + unchecked((uint)exitCode).ToString("X8") +
                      ", elapsed_s=" + seconds.ToString("0.0", CultureInfo.InvariantCulture) + "); retrying --headless");
                 rc = KeyAttempt(tool, "--headless \"" + loader + "\"", out key, out ended, out refused, out exitCode, out seconds, out windows, out tail);
+                Note(FormatKeyProbeSummary(key != null, rc, exitCode, seconds));
             }
             if (key == null)
             {
@@ -1416,6 +1440,7 @@ namespace GT6Launcher
                     Note("key: the end of RPCS3's log (lines with identifiers left out):\r\n" + tail);
                 return rc;
             }
+            Note("key: starting decrypt");
             bool made = Decrypt(tool, self, key);
             key = null;
             string elf = Path.ChangeExtension(self, ".elf");
