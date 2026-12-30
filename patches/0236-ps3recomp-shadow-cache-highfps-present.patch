@@ -1,0 +1,1421 @@
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -48,6 +48,8 @@
+     uint32_t* out_skipped_cached, uint32_t* out_active);
+ 
+ extern int (*rsx_live_draw_shadow_scale_hook)(void);
++extern int (*rsx_live_draw_shadow_cache_hook)(void);
++extern int (*rsx_live_draw_fps_mode_hook)(void);
+ /* The ABI object must remain valid until unregistered. Register on the
+  * renderer owner at init or between frames. Camera cuts may be signaled
+  * from another thread; the renderer consumes them on the next evaluation. */
+diff --git a/libs/video/rsx_shadow_cache_0236.h b/libs/video/rsx_shadow_cache_0236.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_shadow_cache_0236.h
+@@ -0,0 +1,406 @@
++/* Patch 0236 Track D2: Temporal shadow-map cascade cache for depth-only RSX passes.
++ * Inspired by infamous2-port temporal shadow caching.
++ * Pure C11, header-only, zero heap allocations, /W4 /WX clean. */
++#ifndef RSX_SHADOW_CACHE_0236_H
++#define RSX_SHADOW_CACHE_0236_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_SC_MAX_SLOTS     16u
++#define RSX_SC_WARMUP_FRAMES 4u
++
++enum {
++    RSX_SC_MODE_OFF  = 0,
++    RSX_SC_MODE_SAFE = 1,
++    RSX_SC_MODE_PERF = 2
++};
++
++typedef struct rsx_sc_slot_0236 {
++    uint8_t valid;
++    uint8_t skip_this_frame;
++    uint8_t depth_format;
++    uint8_t location;
++    uint32_t offset;
++    uint32_t w;
++    uint32_t h;
++    uint32_t last_seen_frame;
++    uint32_t last_render_frame;
++    uint32_t prev_draw_count;
++    uint32_t cur_draw_count;
++    uint32_t same_frame_clears;
++    float last_clear_depth;
++    uint64_t renders;
++    uint64_t skips;
++    uint64_t draws_skipped;
++    uint64_t invalidations;
++    uint8_t multi_clear_sticky;
++    uint8_t pad_[7];
++} rsx_sc_slot_0236;
++
++typedef struct rsx_sc_state_0236 {
++    rsx_sc_slot_0236 slots[RSX_SC_MAX_SLOTS];
++    uint32_t cur_frame;
++    uint32_t last_topo_gen;
++    uint8_t frame_started;
++    uint8_t cut_this_frame;
++    uint8_t pending_cut;
++    uint8_t pad_;
++    uint64_t total_clears_seen;
++    uint64_t total_clears_skipped;
++    uint64_t total_draws_seen;
++    uint64_t total_draws_skipped;
++    uint64_t total_invalidations;
++} rsx_sc_state_0236;
++
++static inline int rsx_sc_strieq_0236(const char* a, const char* b)
++{
++    if (!a || !b) {
++        return 0;
++    }
++    while (*a != '\0' && *b != '\0') {
++        unsigned char ca = (unsigned char)*a++;
++        unsigned char cb = (unsigned char)*b++;
++        if (ca >= 'A' && ca <= 'Z') {
++            ca = (unsigned char)(ca - 'A' + 'a');
++        }
++        if (cb >= 'A' && cb <= 'Z') {
++            cb = (unsigned char)(cb - 'A' + 'a');
++        }
++        if (ca != cb) {
++            return 0;
++        }
++    }
++    return *a == '\0' && *b == '\0';
++}
++
++static inline int rsx_sc_is_shadow_surface_0236(
++    uint32_t color_target,
++    uint32_t clip_x,
++    uint32_t clip_y,
++    uint32_t clip_w,
++    uint32_t clip_h,
++    uint32_t main_w,
++    uint32_t main_h,
++    uint32_t aa_sx,
++    uint32_t aa_sy,
++    uint32_t depth_format,
++    uint32_t zeta_offset)
++{
++    return color_target == 0u &&
++           clip_x == 0u &&
++           clip_y == 0u &&
++           clip_w == clip_h &&
++           clip_w >= 512u &&
++           clip_w <= 4096u &&
++           (clip_w & (clip_w - 1u)) == 0u &&
++           !(clip_w == main_w && clip_h == main_h) &&
++           aa_sx <= 1u &&
++           aa_sy <= 1u &&
++           (depth_format == 1u || depth_format == 2u) &&
++           zeta_offset != 0u;
++}
++
++static inline int rsx_sc_parse_env_0236(const char* env_val)
++{
++    if (!env_val || env_val[0] == '\0') {
++        return -1;
++    }
++    if (rsx_sc_strieq_0236(env_val, "0") || rsx_sc_strieq_0236(env_val, "off")) {
++        return RSX_SC_MODE_OFF;
++    }
++    if (rsx_sc_strieq_0236(env_val, "1") ||
++        rsx_sc_strieq_0236(env_val, "on") ||
++        rsx_sc_strieq_0236(env_val, "safe")) {
++        return RSX_SC_MODE_SAFE;
++    }
++    if (rsx_sc_strieq_0236(env_val, "2") ||
++        rsx_sc_strieq_0236(env_val, "perf") ||
++        rsx_sc_strieq_0236(env_val, "fast")) {
++        return RSX_SC_MODE_PERF;
++    }
++    return -1;
++}
++
++static inline void rsx_sc_init_0236(rsx_sc_state_0236* st)
++{
++    if (st) {
++        memset(st, 0, sizeof(*st));
++    }
++}
++
++static inline void rsx_sc_reset_0236(rsx_sc_state_0236* st)
++{
++    if (st) {
++        memset(st->slots, 0, sizeof(st->slots));
++        st->cur_frame = 0u;
++        st->last_topo_gen = 0u;
++        st->frame_started = 0u;
++        st->cut_this_frame = 0u;
++        st->pending_cut = 0u;
++    }
++}
++
++static inline void rsx_sc_note_camera_cut_0236(rsx_sc_state_0236* st)
++{
++    if (st) {
++        st->pending_cut = 1u;
++    }
++}
++
++static inline void rsx_sc_note_zdepth_reclaim_0236(
++    rsx_sc_state_0236* st,
++    uint32_t location,
++    uint32_t offset)
++{
++    if (!st) {
++        return;
++    }
++    for (uint32_t i = 0u; i < RSX_SC_MAX_SLOTS; ++i) {
++        rsx_sc_slot_0236* const s = &st->slots[i];
++        if (s->valid && s->location == (uint8_t)location && s->offset == offset) {
++            memset(s, 0, sizeof(*s));
++        }
++    }
++}
++
++static inline void rsx_sc_advance_frame_0236(
++    rsx_sc_state_0236* st,
++    uint32_t frame,
++    uint32_t topo_gen,
++    int camera_cut)
++{
++    if (!st) {
++        return;
++    }
++    if (!st->frame_started || frame != st->cur_frame) {
++        if (st->frame_started && frame < st->cur_frame) {
++            memset(st->slots, 0, sizeof(st->slots));
++        } else {
++            for (uint32_t i = 0u; i < RSX_SC_MAX_SLOTS; ++i) {
++                rsx_sc_slot_0236* const s = &st->slots[i];
++                if (s->valid) {
++                    s->prev_draw_count = s->cur_draw_count;
++                    s->cur_draw_count = 0u;
++                    s->skip_this_frame = 0u;
++                    s->same_frame_clears = 0u;
++                }
++            }
++        }
++        st->cur_frame = frame;
++        st->frame_started = 1u;
++        st->cut_this_frame = (uint8_t)((camera_cut != 0) || (st->pending_cut != 0u));
++        st->pending_cut = 0u;
++    } else if (camera_cut != 0 || st->pending_cut != 0u) {
++        st->cut_this_frame = 1u;
++        st->pending_cut = 0u;
++    }
++    if (topo_gen != st->last_topo_gen) {
++        st->last_topo_gen = topo_gen;
++        st->cut_this_frame = 1u;
++    }
++}
++
++static inline int rsx_sc_on_shadow_clear_0236(
++    rsx_sc_state_0236* st,
++    int mode,
++    uint32_t frame,
++    uint32_t topo_gen,
++    int camera_cut,
++    uint32_t loc,
++    uint32_t offset,
++    uint32_t w,
++    uint32_t h,
++    uint32_t dfmt,
++    int partial,
++    float clear_depth,
++    int snapshot_valid,
++    int had_write)
++{
++    if (!st) {
++        return 0;
++    }
++    rsx_sc_advance_frame_0236(st, frame, topo_gen, camera_cut);
++
++    uint32_t slot_idx = RSX_SC_MAX_SLOTS;
++    uint32_t free_idx = RSX_SC_MAX_SLOTS;
++    for (uint32_t i = 0u; i < RSX_SC_MAX_SLOTS; ++i) {
++        const rsx_sc_slot_0236* const s = &st->slots[i];
++        if (!s->valid) {
++            if (free_idx == RSX_SC_MAX_SLOTS) {
++                free_idx = i;
++            }
++            continue;
++        }
++        if (s->location == (uint8_t)loc && s->offset == offset) {
++            slot_idx = i;
++            break;
++        }
++    }
++
++    int is_existing_slot = 0;
++    if (slot_idx < RSX_SC_MAX_SLOTS) {
++        rsx_sc_slot_0236* const s = &st->slots[slot_idx];
++        if (s->w == w && s->h == h && s->depth_format == (uint8_t)dfmt) {
++            is_existing_slot = 1;
++        } else {
++            memset(s, 0, sizeof(*s));
++            s->valid = 1u;
++            s->location = (uint8_t)loc;
++            s->offset = offset;
++            s->w = w;
++            s->h = h;
++            s->depth_format = (uint8_t)dfmt;
++        }
++    } else {
++        if (free_idx < RSX_SC_MAX_SLOTS) {
++            slot_idx = free_idx;
++        } else {
++            uint32_t lru_idx = 0u;
++            for (uint32_t i = 1u; i < RSX_SC_MAX_SLOTS; ++i) {
++                if (st->slots[i].last_seen_frame < st->slots[lru_idx].last_seen_frame) {
++                    lru_idx = i;
++                }
++            }
++            slot_idx = lru_idx;
++        }
++        memset(&st->slots[slot_idx], 0, sizeof(st->slots[slot_idx]));
++        st->slots[slot_idx].valid = 1u;
++        st->slots[slot_idx].location = (uint8_t)loc;
++        st->slots[slot_idx].offset = offset;
++        st->slots[slot_idx].w = w;
++        st->slots[slot_idx].h = h;
++        st->slots[slot_idx].depth_format = (uint8_t)dfmt;
++    }
++
++    rsx_sc_slot_0236* const slot = &st->slots[slot_idx];
++    const uint32_t prev_last_seen = slot->last_seen_frame;
++    const uint32_t prev_same_clears = slot->same_frame_clears;
++    const uint8_t prev_sticky = slot->multi_clear_sticky;
++    const int depth_changed = (is_existing_slot && clear_depth != slot->last_clear_depth);
++
++    st->total_clears_seen++;
++    slot->same_frame_clears++;
++    slot->last_seen_frame = frame;
++
++    uint32_t recent_active = 0u;
++    uint32_t primary_idx = RSX_SC_MAX_SLOTS;
++    for (uint32_t i = 0u; i < RSX_SC_MAX_SLOTS; ++i) {
++        const rsx_sc_slot_0236* const s = &st->slots[i];
++        if (!s->valid) {
++            continue;
++        }
++        if (frame >= s->last_seen_frame && (frame - s->last_seen_frame) <= 2u) {
++            recent_active++;
++            if (primary_idx == RSX_SC_MAX_SLOTS) {
++                primary_idx = i;
++            } else {
++                const rsx_sc_slot_0236* const p = &st->slots[primary_idx];
++                const uint64_t s_area = (uint64_t)s->w * (uint64_t)s->h;
++                const uint64_t p_area = (uint64_t)p->w * (uint64_t)p->h;
++                if (s->prev_draw_count > p->prev_draw_count ||
++                    (s->prev_draw_count == p->prev_draw_count && s_area > p_area)) {
++                    primary_idx = i;
++                }
++            }
++        }
++    }
++
++    uint32_t interval = 2u;
++    if (recent_active >= 2u) {
++        const int is_primary = (slot_idx == primary_idx);
++        if (mode >= RSX_SC_MODE_PERF) {
++            interval = is_primary ? 2u : 3u;
++        } else {
++            interval = is_primary ? 1u : 2u;
++        }
++    }
++
++    const int frame_consecutive =
++        is_existing_slot && (frame > 0u) && (prev_last_seen == (frame - 1u));
++
++    const int fail_closed =
++        (mode <= RSX_SC_MODE_OFF) ||
++        (frame < RSX_SC_WARMUP_FRAMES) ||
++        (!snapshot_valid) ||
++        (!had_write) ||
++        (partial != 0) ||
++        (st->cut_this_frame != 0u) ||
++        (prev_same_clears > 0u) ||
++        (prev_sticky != 0u) ||
++        (!frame_consecutive) ||
++        (slot->prev_draw_count == 0u) ||
++        depth_changed;
++
++    const int cadence_skip =
++        (!fail_closed) &&
++        (frame >= slot->last_render_frame) &&
++        ((frame - slot->last_render_frame) < interval);
++
++    if (cadence_skip) {
++        slot->skip_this_frame = 1u;
++        slot->skips++;
++        st->total_clears_skipped++;
++        /* Preserve prev_draw_count across skipped frames for stable cascade ranking. */
++        slot->cur_draw_count = slot->prev_draw_count;
++        return 1;
++    }
++
++    if (mode > RSX_SC_MODE_OFF && is_existing_slot &&
++        (st->cut_this_frame != 0u || partial != 0 || depth_changed ||
++         !snapshot_valid || !had_write || prev_same_clears > 0u)) {
++        slot->invalidations++;
++        st->total_invalidations++;
++    }
++    slot->multi_clear_sticky = (prev_same_clears > 0u) ? 1u : 0u;
++    slot->skip_this_frame = 0u;
++    slot->last_render_frame = frame;
++    slot->last_clear_depth = clear_depth;
++    slot->cur_draw_count = 0u;
++    slot->renders++;
++    return 0;
++}
++
++static inline int rsx_sc_should_skip_draw_0236(
++    rsx_sc_state_0236* st,
++    uint32_t frame,
++    uint32_t loc,
++    uint32_t offset,
++    uint32_t w,
++    uint32_t h,
++    uint32_t dfmt)
++{
++    if (!st) {
++        return 0;
++    }
++    for (uint32_t i = 0u; i < RSX_SC_MAX_SLOTS; ++i) {
++        rsx_sc_slot_0236* const s = &st->slots[i];
++        if (!s->valid || s->offset != offset || s->location != (uint8_t)loc ||
++            s->w != w || s->h != h || s->depth_format != (uint8_t)dfmt) {
++            continue;
++        }
++        if (s->last_seen_frame != frame) {
++            return 0;
++        }
++        st->total_draws_seen++;
++        if (s->skip_this_frame) {
++            s->draws_skipped++;
++            st->total_draws_skipped++;
++            return 1;
++        }
++        s->cur_draw_count++;
++        return 0;
++    }
++    return 0;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* RSX_SHADOW_CACHE_0236_H */
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -79,7 +79,7 @@
+     u32 present_no_up233;
+ } ld_up76;
+ static volatile LONG ld_cut76;
+-void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1); }
++void rsx_live_draw_upscale_camera_cut(void) { InterlockedExchange(&ld_cut76,1); InterlockedExchange(&g_ld_sc_cut_0236,1); }
+ 
+ /* Compact, ordered markers from GTRender::PhotoCapture on the PPU side.
+  * Never publish a guest pointer. Do not treat a clipped HUD, camera cut or
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -52,6 +52,8 @@
+ }
+ 
+ int (*rsx_live_draw_shadow_scale_hook)(void);
++int (*rsx_live_draw_shadow_cache_hook)(void);
++int (*rsx_live_draw_fps_mode_hook)(void);
+ void rsx_live_draw_set_upscale_host(const void* p,int (*m)(void),int (*f)(void),
+     void (*j)(uint64_t,float*,float*)) { (void)p;(void)m;(void)f;(void)j; }
+ void rsx_live_draw_upscale_camera_cut(void) {}
+@@ -1999,6 +2001,7 @@
+         InitOnceExecuteOnce(&once, ld_ww_init223, NULL, NULL);
+ }
+ static u32 g_ld_smp_cache_gen = 1, g_ld_tex_cache_gen = 1;
++static u32 g_ld_sc_topo_gen_0236 = 1u;
+ static void ld_depth_table_changed(void)
+ {
+     ++g_ld_surface_table_gen;
+@@ -13366,6 +13369,7 @@
+     }
+     z->tex = replacement;
+     ld_depth_table_changed();
++    ++g_ld_sc_topo_gen_0236;
+     z->location = location;
+     z->offset = offset;
+     z->gw = guest_w;
+@@ -27354,6 +27358,39 @@
+ 
+ static HWND s_ld_hwnd;
+ static u32 g_bb_w, g_bb_h;
++#include "rsx_shadow_cache_0236.h"
++int (*rsx_live_draw_shadow_cache_hook)(void);
++int (*rsx_live_draw_fps_mode_hook)(void);
++static rsx_sc_state_0236 g_ld_sc_0236;
++static volatile LONG g_ld_sc_cut_0236 = 0;
++
++static int ld_sc_mode_0236(void)
++{
++    static int forced = -2;
++    if (forced == -2) {
++        const char* e = getenv("LD_SHADOW_CACHE_0236");
++        forced = rsx_sc_parse_env_0236(e);
++    }
++    int m = forced >= 0 ? forced
++        : (rsx_live_draw_shadow_cache_hook ? rsx_live_draw_shadow_cache_hook() : RSX_SC_MODE_SAFE);
++    if (m < RSX_SC_MODE_OFF) m = RSX_SC_MODE_OFF;
++    if (m > RSX_SC_MODE_PERF) m = RSX_SC_MODE_PERF;
++    return (m > RSX_SC_MODE_OFF && ld_zps_on() && honor_zeta_track()) ? m : RSX_SC_MODE_OFF;
++}
++
++static int ld_sc_draw_check_0236(void)
++{
++    if (rsx_dsp_reg(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET) != 0u) return 0;
++    rsx_dsp_surface ssf;
++    rsx_dsp_get_surface(&g.rsx, &ssf);
++    if (!rsx_sc_is_shadow_surface_0236(ssf.color_target, ssf.clip_x, ssf.clip_y,
++                                       ssf.clip_w, ssf.clip_h, g.width, g.height,
++                                       ssf.aa_sx, ssf.aa_sy, ssf.depth_format, ssf.zeta_offset))
++        return 0;
++    return rsx_sc_should_skip_draw_0236(&g_ld_sc_0236, g_ld_frames,
++                                        ssf.zeta_location, ssf.zeta_offset,
++                                        ssf.clip_w, ssf.clip_h, ssf.depth_format);
++}
+ #include "rsx_upscale_0176.h"
+ 
+ /* [GT6 0231] Issue #115: reclaim long-idle / guard_dead surfaces & zdepths so
+@@ -27441,6 +27478,8 @@
+     for (u32 k = 0u; k < z->n_sview && k < LD_ZETA_VIEW_CAP; ++k) {
+         if (z->sview[k].tex) retire_depth_view_resource(z->sview[k].tex);
+     }
++    rsx_sc_note_zdepth_reclaim_0236(&g_ld_sc_0236, z->location, z->offset);
++    ++g_ld_sc_topo_gen_0236;
+     memset(z, 0, sizeof *z);
+     ld_depth_table_changed();
+     ld_zpick_topology_changed0200();
+@@ -27501,6 +27540,7 @@
+     /* [GT6 0265] a draw of a rear-view mirror pass that is left out this frame goes here, before any vertex, constant,
+      * texture or pipeline work; with the switch and the census off this is the one branch */
+     if (ld_mh_watch() && ld_mh_draw()) return;
++    if (ld_sc_mode_0236() && ld_sc_draw_check_0236()) return;
+     ld_w2_draw* job = g_ld_w2_draw;
+     if (job && !(job->disabled & 2u) && (!g_w2.eligible || g_w2.eligible(W2_TEX, 16u)) &&
+         (job->texture_ready != 0xffff || !ld_w2_tsame_all(&job->tinput, &g.rsx))) {
+@@ -29902,6 +29942,27 @@
+             ld_shadow_far76(zslot);
+             return;
+         }
++        {
++            const int sc_mode = ld_sc_mode_0236();
++            if (sc_mode > RSX_SC_MODE_OFF && z && !z_off_x && !z_off_y &&
++                zsx == 1.0f && zsy == 1.0f &&
++                rsx_sc_is_shadow_surface_0236(sf.color_target, sf.clip_x, sf.clip_y,
++                                              sf.clip_w, sf.clip_h, g.width, g.height,
++                                              sf.aa_sx, sf.aa_sy, sf.depth_format, sf.zeta_offset)) {
++                const u32 zs_sc = rsx_dsp_reg(&g.rsx, M_ZSTENCIL_CLEAR);
++                const float cd_sc = rsx_dsp_depth_clear_value(zs_sc, sf.depth_format);
++                const int cut_sc = InterlockedExchange(&g_ld_sc_cut_0236, 0) != 0;
++                const int snap_ok = (z->snapshot != NULL && z->snapshot_valid != 0);
++                const int has_content = (z->snapshot_valid != 0 || z->had_write != 0);
++                if (rsx_sc_on_shadow_clear_0236(&g_ld_sc_0236, sc_mode, g_ld_frames,
++                                                g_ld_sc_topo_gen_0236, cut_sc,
++                                                sf.zeta_location, sf.zeta_offset,
++                                                sf.clip_w, sf.clip_h, sf.depth_format,
++                                                (int)partial, cd_sc, snap_ok, has_content)) {
++                    return;
++                }
++            }
++        }
+         D3D12_RECT depth_rect = rect;
+         if (shadow76 && zslot) ld_shadow_rect76(&depth_rect,shadow76,(LONG)sf.clip_w);
+         if (partial) {
+@@ -30155,7 +30216,7 @@
+     if (value < 0) {
+         const char* e = getenv("LD_PRESENT_MAX_FPS");
+         int requested = e ? atoi(e) : 0;
+-        value = requested >= 30 ? (requested > 120 ? 120 : requested) : 0;
++        value = requested >= 30 ? (requested > 360 ? 360 : requested) : 0;
+         if (value) fprintf(stderr, "[live-draw] host present limit=%d Hz (guest clock unchanged)\n", value);
+     }
+     return (UINT)value;
+@@ -30191,9 +30252,33 @@
+ }
+ static int g_ld_allow_tearing = 0;
+ 
++static int ld_high_fps_present_0236_on(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) {
++        const char* e = getenv("LD_HIGH_FPS_PRESENT_0236");
++        enabled = !(e && e[0] == '0' && e[1] == '\0');
++    }
++    return enabled;
++}
++
+ static UINT ld_sync_interval(void)
+ {
+     if (ld_present_max_fps()) return 0;
++    {
++        const char* env_sync = getenv("LD_SYNC_INTERVAL");
++        const int explicit_num = (env_sync && *env_sync && strcmp(env_sync, "auto") != 0);
++        if (!explicit_num && ld_high_fps_present_0236_on() &&
++            rsx_live_draw_fps_mode_hook && rsx_live_draw_fps_mode_hook() >= 2) {
++            static int logged_unlock236 = 0;
++            if (!logged_unlock236) {
++                logged_unlock236 = 1;
++                fprintf(stderr, "[live-draw] high-FPS mode active -> present sync interval 0 (tearing=%d)\n",
++                        g_ld_allow_tearing);
++            }
++            return 0u;
++        }
++    }
+     static int cached = -1;
+     static ULONGLONG next = 0;
+     const ULONGLONG now = GetTickCount64();
+@@ -30383,6 +30468,9 @@
+     if (!rsx_live_draw_enabled()) return 0;
+     if (g.ready) return 0;
+     s_ld_hwnd = (HWND)hwnd;
++    rsx_sc_init_0236(&g_ld_sc_0236);
++    g_ld_sc_topo_gen_0236 = 1u;
++    InterlockedExchange(&g_ld_sc_cut_0236, 0);
+     ld_present_measure_init();
+     ld_sx_init_check();
+ #if defined(YZ_PERF_PROFILE)
+@@ -33117,6 +33205,7 @@
+     }
+     free(g_flag_capture); g_flag_capture = NULL;
+     if (!g.ready) {
++        rsx_sc_reset_0236(&g_ld_sc_0236);
+         ld_mask_release198();
+         ld_surface_upload_close198();
+         ld_delta_release197();
+@@ -33168,6 +33257,15 @@
+             (unsigned long long)g_ld_osort_0235.tbl_switches_before,
+             (unsigned long long)g_ld_osort_0235.tbl_switches_after,
+             (unsigned long long)g_ld_rec_fast_hits235);
++    fprintf(stderr,
++            "[shadow-cache-0236] mode=%d clears{seen=%llu skip=%llu} draws{seen=%llu skip=%llu} inv=%llu\n",
++            ld_sc_mode_0236(),
++            (unsigned long long)g_ld_sc_0236.total_clears_seen,
++            (unsigned long long)g_ld_sc_0236.total_clears_skipped,
++            (unsigned long long)g_ld_sc_0236.total_draws_seen,
++            (unsigned long long)g_ld_sc_0236.total_draws_skipped,
++            (unsigned long long)g_ld_sc_0236.total_invalidations);
++    rsx_sc_reset_0236(&g_ld_sc_0236);
+     ld_mask_release198();
+     ld_surface_upload_close198();
+     if (ld_perf190_on()) ld_delta_log197(g_ld_frames);
+diff --git a/tests/test_shadow_cache_0236.c b/tests/test_shadow_cache_0236.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_shadow_cache_0236.c
+@@ -0,0 +1,517 @@
++/* Standalone validation & QueryThreadCycleTime benchmark for Patch 0236 Track D2.
++ * Pure ASCII, LF-only, C11 /O2 /W4 /WX /arch:AVX2 clean. */
++#define WIN32_LEAN_AND_MEAN
++#include <windows.h>
++
++#include "rsx_shadow_cache_0236.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static int g_pass_count = 0;
++static int g_fail_count = 0;
++static volatile uint64_t g_bench_sink = 0;
++
++#define CHECK(cond) do { \
++    if (!(cond)) { \
++        fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #cond); \
++        g_fail_count++; \
++        return 1; \
++    } \
++} while (0)
++
++static void run_shadow_pass(
++    rsx_sc_state_0236* st,
++    int mode,
++    uint32_t frame,
++    uint32_t topo_gen,
++    int camera_cut,
++    uint32_t loc,
++    uint32_t offset,
++    uint32_t w,
++    uint32_t h,
++    uint32_t dfmt,
++    int partial,
++    float clear_depth,
++    int snapshot_valid,
++    int had_write,
++    uint32_t draw_count,
++    int* out_clear_skipped,
++    uint32_t* out_draws_skipped)
++{
++    const int skip = rsx_sc_on_shadow_clear_0236(
++        st, mode, frame, topo_gen, camera_cut,
++        loc, offset, w, h, dfmt,
++        partial, clear_depth, snapshot_valid, had_write);
++    uint32_t skipped_draws = 0u;
++    for (uint32_t d = 0u; d < draw_count; ++d) {
++        if (rsx_sc_should_skip_draw_0236(st, frame, loc, offset, w, h, dfmt)) {
++            skipped_draws++;
++        }
++    }
++    if (out_clear_skipped) {
++        *out_clear_skipped = skip;
++    }
++    if (out_draws_skipped) {
++        *out_draws_skipped = skipped_draws;
++    }
++}
++
++/* 1. Shadow surface predicate tests */
++static int test_predicate(void)
++{
++    /* Valid shadow maps: 512, 1024, 2048, 4096, dfmt 1 or 2, aa 0 or 1 */
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 512u, 512u, 1280u, 720u, 0u, 0u, 1u, 0x100000u) == 1);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 1024u, 1024u, 1280u, 720u, 1u, 1u, 2u, 0x200000u) == 1);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 2048u, 2048u, 1920u, 1080u, 0u, 1u, 1u, 0x300000u) == 1);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 4096u, 4096u, 1920u, 1080u, 1u, 0u, 2u, 0x400000u) == 1);
++    /* Square 1024x1024 when main is 1024x720 (only clip_w == main_w, not clip_h == main_h) */
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 1024u, 1024u, 1024u, 720u, 0u, 0u, 1u, 0x100000u) == 1);
++
++    /* Rejections */
++    CHECK(rsx_sc_is_shadow_surface_0236(1u, 0u, 0u, 1024u, 1024u, 1280u, 720u, 0u, 0u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 1u, 0u, 1024u, 1024u, 1280u, 720u, 0u, 0u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 1u, 1024u, 1024u, 1280u, 720u, 0u, 0u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 1024u, 512u, 1280u, 720u, 0u, 0u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 256u, 256u, 1280u, 720u, 0u, 0u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 8192u, 8192u, 1280u, 720u, 0u, 0u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 768u, 768u, 1280u, 720u, 0u, 0u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 1024u, 1024u, 1024u, 1024u, 0u, 0u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 1024u, 1024u, 1280u, 720u, 2u, 0u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 1024u, 1024u, 1280u, 720u, 0u, 2u, 1u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 1024u, 1024u, 1280u, 720u, 0u, 0u, 0u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 1024u, 1024u, 1280u, 720u, 0u, 0u, 3u, 0x100000u) == 0);
++    CHECK(rsx_sc_is_shadow_surface_0236(0u, 0u, 0u, 1024u, 1024u, 1280u, 720u, 0u, 0u, 1u, 0u) == 0);
++
++    g_pass_count++;
++    return 0;
++}
++
++/* 2. Env parser tests */
++static int test_env_parser(void)
++{
++    CHECK(rsx_sc_parse_env_0236(NULL) == -1);
++    CHECK(rsx_sc_parse_env_0236("") == -1);
++    CHECK(rsx_sc_parse_env_0236("0") == 0);
++    CHECK(rsx_sc_parse_env_0236("off") == 0);
++    CHECK(rsx_sc_parse_env_0236("OFF") == 0);
++    CHECK(rsx_sc_parse_env_0236("1") == 1);
++    CHECK(rsx_sc_parse_env_0236("on") == 1);
++    CHECK(rsx_sc_parse_env_0236("ON") == 1);
++    CHECK(rsx_sc_parse_env_0236("safe") == 1);
++    CHECK(rsx_sc_parse_env_0236("SAFE") == 1);
++    CHECK(rsx_sc_parse_env_0236("2") == 2);
++    CHECK(rsx_sc_parse_env_0236("perf") == 2);
++    CHECK(rsx_sc_parse_env_0236("PERF") == 2);
++    CHECK(rsx_sc_parse_env_0236("fast") == 2);
++    CHECK(rsx_sc_parse_env_0236("FAST") == 2);
++    CHECK(rsx_sc_parse_env_0236("3") == -1);
++    CHECK(rsx_sc_parse_env_0236("true") == -1);
++    CHECK(rsx_sc_parse_env_0236("off2") == -1);
++
++    g_pass_count++;
++    return 0;
++}
++
++/* 3. Warmup frames 0..3 never skip & single monolithic shadow map cadence */
++static int test_warmup_and_single_slot(void)
++{
++    rsx_sc_state_0236 st;
++    rsx_sc_init_0236(&st);
++
++    /* Mode 1: frames 0..3 never skip; steady frames 4..103 skip exactly 50% */
++    for (uint32_t f = 0u; f < 104u; ++f) {
++        int clear_skip = -1;
++        uint32_t draws_skip = 999u;
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x100000u, 1024u, 1024u, 1u,
++                        0, 1.0f, 1, 1, 100u,
++                        &clear_skip, &draws_skip);
++        if (f < RSX_SC_WARMUP_FRAMES) {
++            CHECK(clear_skip == 0);
++            CHECK(draws_skip == 0u);
++        } else if ((f & 1u) == 0u) {
++            CHECK(clear_skip == 1);
++            CHECK(draws_skip == 100u);
++        } else {
++            CHECK(clear_skip == 0);
++            CHECK(draws_skip == 0u);
++        }
++    }
++    CHECK(st.total_clears_seen == 104u);
++    CHECK(st.total_clears_skipped == 50u);
++    CHECK(st.total_draws_seen == 10400u);
++    CHECK(st.total_draws_skipped == 5000u);
++    CHECK(st.slots[0].renders == 54u);
++    CHECK(st.slots[0].skips == 50u);
++
++    /* Mode 0 (OFF): 0% skipped */
++    rsx_sc_init_0236(&st);
++    for (uint32_t f = 0u; f < 40u; ++f) {
++        int clear_skip = -1;
++        uint32_t draws_skip = 999u;
++        run_shadow_pass(&st, RSX_SC_MODE_OFF, f, 1u, 0,
++                        0u, 0x100000u, 1024u, 1024u, 1u,
++                        0, 1.0f, 1, 1, 50u,
++                        &clear_skip, &draws_skip);
++        CHECK(clear_skip == 0);
++        CHECK(draws_skip == 0u);
++    }
++    CHECK(st.total_clears_skipped == 0u);
++    CHECK(st.total_draws_skipped == 0u);
++
++    /* Mode 2 single-slot: interval=2 -> 50% steady skips */
++    rsx_sc_init_0236(&st);
++    for (uint32_t f = 0u; f < 24u; ++f) {
++        int clear_skip = -1;
++        uint32_t draws_skip = 999u;
++        run_shadow_pass(&st, RSX_SC_MODE_PERF, f, 1u, 0,
++                        0u, 0x100000u, 1024u, 1024u, 1u,
++                        0, 1.0f, 1, 1, 60u,
++                        &clear_skip, &draws_skip);
++        if (f < RSX_SC_WARMUP_FRAMES) {
++            CHECK(clear_skip == 0);
++        } else if ((f & 1u) == 0u) {
++            CHECK(clear_skip == 1);
++            CHECK(draws_skip == 60u);
++        } else {
++            CHECK(clear_skip == 0);
++            CHECK(draws_skip == 0u);
++        }
++    }
++    CHECK(st.total_clears_skipped == 10u);
++
++    g_pass_count++;
++    return 0;
++}
++
++/* 4. Multi-cascade 2-slot and 3-slot (Mode 1 & Mode 2) + primary tie-breakers */
++static int test_multi_cascade(void)
++{
++    /* 3-slot Mode 1: near=2048/400, mid=1024/200, far=1024/150 */
++    rsx_sc_state_0236 st;
++    rsx_sc_init_0236(&st);
++
++    for (uint32_t f = 0u; f < 64u; ++f) {
++        int s_near = -1, s_mid = -1, s_far = -1;
++        uint32_t d_near = 0u, d_mid = 0u, d_far = 0u;
++
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x100000u, 2048u, 2048u, 1u, 0, 1.0f, 1, 1, 400u,
++                        &s_near, &d_near);
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x200000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 200u,
++                        &s_mid, &d_mid);
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x300000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 150u,
++                        &s_far, &d_far);
++
++        /* Near cascade NEVER skips in Mode 1 */
++        CHECK(s_near == 0);
++        CHECK(d_near == 0u);
++
++        if (f < RSX_SC_WARMUP_FRAMES) {
++            CHECK(s_mid == 0 && s_far == 0);
++            CHECK(d_mid == 0u && d_far == 0u);
++        } else if ((f & 1u) == 0u) {
++            CHECK(s_mid == 1 && s_far == 1);
++            CHECK(d_mid == 200u && d_far == 150u);
++        } else {
++            CHECK(s_mid == 0 && s_far == 0);
++            CHECK(d_mid == 0u && d_far == 0u);
++        }
++    }
++    CHECK(st.slots[0].skips == 0u);
++    CHECK(st.slots[0].renders == 64u);
++    CHECK(st.slots[1].skips == 30u);
++    CHECK(st.slots[2].skips == 30u);
++
++    /* 3-slot Mode 2: near interval=2 (50% steady skip), mid & far interval=3 (66.7% steady skip) */
++    rsx_sc_init_0236(&st);
++    for (uint32_t f = 0u; f < 64u; ++f) {
++        int s_near = -1, s_mid = -1, s_far = -1;
++        uint32_t d_near = 0u, d_mid = 0u, d_far = 0u;
++
++        run_shadow_pass(&st, RSX_SC_MODE_PERF, f, 1u, 0,
++                        0u, 0x100000u, 2048u, 2048u, 1u, 0, 1.0f, 1, 1, 400u,
++                        &s_near, &d_near);
++        run_shadow_pass(&st, RSX_SC_MODE_PERF, f, 1u, 0,
++                        0u, 0x200000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 200u,
++                        &s_mid, &d_mid);
++        run_shadow_pass(&st, RSX_SC_MODE_PERF, f, 1u, 0,
++                        0u, 0x300000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 150u,
++                        &s_far, &d_far);
++
++        if (f < RSX_SC_WARMUP_FRAMES) {
++            CHECK(s_near == 0 && s_mid == 0 && s_far == 0);
++        } else {
++            CHECK(s_near == (((f & 1u) == 0u) ? 1 : 0));
++            const int expect_sec = (((f - 3u) % 3u) != 0u) ? 1 : 0;
++            CHECK(s_mid == expect_sec);
++            CHECK(s_far == expect_sec);
++        }
++    }
++    CHECK(st.slots[0].skips == 30u);
++    CHECK(st.slots[1].skips == 40u);
++    CHECK(st.slots[2].skips == 40u);
++
++    /* 2-slot tie-break by resolution when draw_count is equal (slot 1 is 2048 vs slot 0 1024) */
++    rsx_sc_init_0236(&st);
++    for (uint32_t f = 0u; f < 10u; ++f) {
++        int s0 = -1, s1 = -1;
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 200u,
++                        &s0, NULL);
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x200000u, 2048u, 2048u, 1u, 0, 1.0f, 1, 1, 200u,
++                        &s1, NULL);
++        /* Slot 1 (2048x2048) wins primary tie-break, so slot 1 never skips, slot 0 skips even steady frames */
++        CHECK(s1 == 0);
++        if (f >= RSX_SC_WARMUP_FRAMES) {
++            CHECK(s0 == (((f & 1u) == 0u) ? 1 : 0));
++        }
++    }
++
++    /* 2-slot tie-break by lowest index when draw_count and resolution are equal */
++    rsx_sc_init_0236(&st);
++    for (uint32_t f = 0u; f < 10u; ++f) {
++        int s0 = -1, s1 = -1;
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 200u,
++                        &s0, NULL);
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x200000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 200u,
++                        &s1, NULL);
++        CHECK(s0 == 0);
++        if (f >= RSX_SC_WARMUP_FRAMES) {
++            CHECK(s1 == (((f & 1u) == 0u) ? 1 : 0));
++        }
++    }
++
++    g_pass_count++;
++    return 0;
++}
++
++/* 5. All fail-closed invalidations, edge cases, reclaim, wrap, LRU */
++static int test_fail_closed_invalidations(void)
++{
++    rsx_sc_state_0236 st;
++    int s = -1;
++    uint32_t d = 0u;
++
++    /* Helper sequence: warm up frames 0..3 cleanly, verify frame 4 skips, then test invalidation */
++    #define WARMUP_4(state_ptr) do { \
++        rsx_sc_init_0236(state_ptr); \
++        for (uint32_t wf = 0u; wf < 4u; ++wf) { \
++            run_shadow_pass((state_ptr), RSX_SC_MODE_SAFE, wf, 1u, 0, \
++                            0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d); \
++            CHECK(s == 0); \
++        } \
++    } while (0)
++
++    /* (a) snapshot_valid=0 on frame 4 forces render */
++    WARMUP_4(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 0, 1, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u && st.total_invalidations == 1u);
++
++    /* (b) had_write=0 on frame 4 forces render */
++    WARMUP_4(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 0, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u && st.total_invalidations == 1u);
++
++    /* (c) partial=1 on frame 4 forces render */
++    WARMUP_4(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 1, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u && st.total_invalidations == 1u);
++
++    /* (d) clear_depth change (1.0f -> 0.0f) forces render */
++    WARMUP_4(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 0.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u && st.total_invalidations == 1u);
++
++    /* (e) camera_cut=1 on frame 4 forces render */
++    WARMUP_4(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 1,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u && st.total_invalidations == 1u);
++
++    /* (f) pending_cut via rsx_sc_note_camera_cut_0236 forces render on next frame */
++    WARMUP_4(&st);
++    rsx_sc_note_camera_cut_0236(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u && st.total_invalidations == 1u);
++    /* Frame 5 should now skip cleanly (5 - 4 = 1 < 2) */
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 5u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 1 && d == 100u);
++
++    /* (g) topo_gen bump forces render */
++    WARMUP_4(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 2u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u && st.total_invalidations == 1u);
++
++    /* (h) frame gap (+5 frames: 3 -> 8) forces render, then frame 9 skips */
++    WARMUP_4(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 8u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 9u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 1 && d == 100u);
++
++    /* (i) empty shadow map (prev_draw_count == 0) never skips */
++    rsx_sc_init_0236(&st);
++    for (uint32_t wf = 0u; wf < 6u; ++wf) {
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, wf, 1u, 0,
++                        0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 0u, &s, &d);
++        CHECK(s == 0);
++    }
++    CHECK(st.total_clears_skipped == 0u);
++
++    /* (j) same-frame double clear (1st skipped, 2nd in same frame cancels skip + sets multi_clear_sticky) */
++    WARMUP_4(&st);
++    /* Frame 4, clear #1 -> skips */
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 10u, &s, &d);
++    CHECK(s == 1 && d == 10u);
++    /* Frame 4, clear #2 -> MUST NOT skip; draws after clear #2 MUST render */
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 80u, &s, &d);
++    CHECK(s == 0 && d == 0u);
++    CHECK(st.slots[0].skip_this_frame == 0u);
++    CHECK(st.slots[0].multi_clear_sticky == 1u);
++    CHECK(st.slots[0].cur_draw_count == 80u);
++    /* Frame 5: sticky prevents erroneous skip on clear #1, clears sticky when single-clear */
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 5u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 80u, &s, &d);
++    CHECK(s == 0 && d == 0u && st.slots[0].multi_clear_sticky == 0u);
++    /* Frame 6: single-clear steady cadence resumes -> skips cleanly */
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 6u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 80u, &s, &d);
++    CHECK(s == 1 && d == 80u);
++
++    /* (k) zdepth reclaim clears slot cleanly */
++    WARMUP_4(&st);
++    rsx_sc_note_zdepth_reclaim_0236(&st, 0u, 0x100000u);
++    CHECK(st.slots[0].valid == 0u);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u);
++
++    /* (l) frame wraparound resets all slots cleanly */
++    WARMUP_4(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 1);
++    /* Jump backwards from frame 4 to frame 2 -> wrap reset */
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 2u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && st.slots[0].renders == 1u);
++    /* Also jump backwards to frame 5 (>= warmup) -> still renders cleanly because slots were reset */
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 6u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && st.slots[0].renders == 1u);
++
++    /* (m) LRU eviction at >16 slots */
++    rsx_sc_init_0236(&st);
++    for (uint32_t i = 0u; i < RSX_SC_MAX_SLOTS; ++i) {
++        const uint32_t f = 10u + i;
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x100000u + i * 0x10000u, 1024u, 1024u, 1u,
++                        0, 1.0f, 1, 1, 50u, &s, &d);
++        CHECK(s == 0);
++    }
++    /* Slot 0 has oldest last_seen_frame (10). Adding slot #17 must evict slot 0. */
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 26u, 1u, 0,
++                    0u, 0x900000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 50u, &s, &d);
++    CHECK(s == 0);
++    CHECK(st.slots[0].valid == 1u);
++    CHECK(st.slots[0].offset == 0x900000u);
++    CHECK(st.slots[1].offset == 0x110000u);
++
++    /* (n) Resize/dfmt change at same (loc, offset) forces render */
++    WARMUP_4(&st);
++    run_shadow_pass(&st, RSX_SC_MODE_SAFE, 4u, 1u, 0,
++                    0u, 0x100000u, 2048u, 2048u, 1u, 0, 1.0f, 1, 1, 100u, &s, &d);
++    CHECK(s == 0 && d == 0u);
++
++    #undef WARMUP_4
++    g_pass_count++;
++    return 0;
++}
++
++/* 6. QueryThreadCycleTime micro-bench across 200,000 draws (verify <= 25 cycles/draw) */
++static int test_cycle_benchmark(void)
++{
++    rsx_sc_state_0236 st;
++    rsx_sc_init_0236(&st);
++
++    /* Warm up 3 cascades through frame 4 so slot 0 renders and slots 1 & 2 skip */
++    for (uint32_t f = 0u; f <= 4u; ++f) {
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x100000u, 2048u, 2048u, 1u, 0, 1.0f, 1, 1, 400u, NULL, NULL);
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x200000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 200u, NULL, NULL);
++        run_shadow_pass(&st, RSX_SC_MODE_SAFE, f, 1u, 0,
++                        0u, 0x300000u, 1024u, 1024u, 1u, 0, 1.0f, 1, 1, 150u, NULL, NULL);
++    }
++
++    const HANDLE thr = GetCurrentThread();
++    const uint32_t DRAWS = 200000u;
++
++    /* Warmup */
++    uint64_t acc = 0u;
++    for (uint32_t i = 0u; i < 10000u; ++i) {
++        acc += (uint64_t)rsx_sc_should_skip_draw_0236(
++            &st, 4u, 0u, 0x200000u, 1024u, 1024u, 1u);
++    }
++    g_bench_sink += acc;
++
++    /* Measured 200,000 draws across active cascades (slot 0 render, slot 1 skip, slot 2 skip) */
++    static const uint32_t offs[3] = { 0x100000u, 0x200000u, 0x300000u };
++    static const uint32_t dims[3] = { 2048u, 1024u, 1024u };
++
++    ULONG64 t0 = 0, t1 = 0;
++    uint64_t skipped = 0u;
++    CHECK(QueryThreadCycleTime(thr, &t0) != 0);
++    for (uint32_t i = 0u; i < DRAWS; ++i) {
++        const uint32_t k = i % 3u;
++        skipped += (uint64_t)rsx_sc_should_skip_draw_0236(
++            &st, 4u, 0u, offs[k], dims[k], dims[k], 1u);
++    }
++    CHECK(QueryThreadCycleTime(thr, &t1) != 0);
++    g_bench_sink += skipped;
++
++    const ULONG64 cycles = t1 - t0;
++    const double cpd = (double)cycles / (double)DRAWS;
++    printf("[bench] %u draws: %llu cycles (%.2f cyc/draw, skipped=%llu)\n",
++           DRAWS, (unsigned long long)cycles, cpd, (unsigned long long)skipped);
++
++    CHECK(skipped > 130000u);
++    CHECK(cpd <= 25.0);
++
++    g_pass_count++;
++    return 0;
++}
++
++int main(void)
++{
++    if (test_predicate() != 0) return 1;
++    if (test_env_parser() != 0) return 1;
++    if (test_warmup_and_single_slot() != 0) return 1;
++    if (test_multi_cascade() != 0) return 1;
++    if (test_fail_closed_invalidations() != 0) return 1;
++    if (test_cycle_benchmark() != 0) return 1;
++
++    printf("ALL TESTS PASSED: %d/6 (failures=%d)\n", g_pass_count, g_fail_count);
++    return g_fail_count == 0 ? 0 : 1;
++}
+diff --git a/tests/test_shadow_highfps_warp_0236.c b/tests/test_shadow_highfps_warp_0236.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_shadow_highfps_warp_0236.c
+@@ -0,0 +1,269 @@
++/* Patch 0236 WARP Debug regression suite (Tracks D2 + D3):
++ *   1. Real D3D12 WARP shadow-map depth clear + snapshot + temporal cache skip:
++ *      - Warmup frames 0..3 always clear & render & snapshot.
++ *      - Steady cached frame skips sink_clear AND sink_end before vplan/pso/tex/vcopy,
++ *        keeping z->snapshot_valid == 1 and avoiding GPU depth-snapshot dispatch.
++ *      - Camera cut (rsx_live_draw_upscale_camera_cut) invalidates immediately on next clear.
++ *      - Zdepth reclaim (ld_reclaim_zdepth_slot231) invalidates shadow slot cleanly.
++ *      - Mode=0 rollback via rsx_live_draw_shadow_cache_hook disables skipping completely.
++ *   2. High-FPS present sync unlock (Track D3):
++ *      - rsx_live_draw_fps_mode_hook >= 2 returns ld_sync_interval() == 0 immediately.
++ *      - Switching hook back to 0 (60 Hz) immediately restores ld_sync_interval() == 1.
++ *      - Explicit numeric LD_SYNC_INTERVAL overrides hook; LD_PRESENT_MAX_FPS accepts 144/240/360.
++ * Pure ASCII, C11 /W4 /WX, real D3D12 WARP + Debug Layer, zero COM leaks. */
++#include "rsx_0151_warp.h"
++
++static void prepare151(void)
++{
++    (void)root151; (void)pipeline151; (void)pixels151;
++    rsx_dispatch_init(&g.rsx, NULL);
++}
++
++u32 cellGcm_fifo_frames_queued220(void) { return 0u; }
++u32 cellGcm_fifo_frames_reached220(void) { return 0u; }
++
++static int g_sc_hook_mode236 = RSX_SC_MODE_SAFE;
++static int sc_hook236(void) { return g_sc_hook_mode236; }
++
++static int g_fps_hook_mode236 = 0;
++static int fps_hook236(void) { return g_fps_hook_mode236; }
++
++static void cleanup_warp236(void)
++{
++    ld_flush(LD_FLUSH_READBACK);
++    ld_rec_sync();
++    for (u32 i = 0; i < g.n_surfaces; ++i) {
++        surface_t* s = &g.surfaces[i];
++        if (s->tex) DROP151(s->tex);
++        if (s->fb_tex) DROP151(s->fb_tex);
++        for (u32 j = 0; j < LD_SWIN_PER; ++j) if (s->swin[j].tex) DROP151(s->swin[j].tex);
++        free(s->guard_head); s->guard_head = NULL;
++        free(s->guard_tail); s->guard_tail = NULL;
++    }
++    for (u32 i = 0; i < g.n_zdepths; ++i) {
++        zdepth_t* z = &g.zdepths[i];
++        if (z->tex) DROP151(z->tex);
++        if (z->snapshot) DROP151(z->snapshot);
++        for (u32 k = 0; k < z->n_win && k < LD_ZETA_VIEW_CAP; ++k) if (z->win[k].tex) DROP151(z->win[k].tex);
++        for (u32 k = 0; k < z->n_sview && k < LD_ZETA_VIEW_CAP; ++k) if (z->sview[k].tex) DROP151(z->sview[k].tex);
++    }
++    if (g.depth_snapshot_pso) DROP151(g.depth_snapshot_pso);
++    if (g.depth_snapshot_rootsig) DROP151(g.depth_snapshot_rootsig);
++    if (g.rtv_heap) DROP151(g.rtv_heap);
++    if (g.dsv_heap) DROP151(g.dsv_heap);
++    if (g.srv_cpu_heap) DROP151(g.srv_cpu_heap);
++    if (g.srv_heap) DROP151(g.srv_heap);
++    if (g.smp_heap) DROP151(g.smp_heap);
++    g.n_surfaces = 0;
++    g.n_zdepths = 0;
++}
++
++static void setup_shadow_regs236(u32 zeta_off, u32 edge)
++{
++    g.rsx.regs[NV4097_SET_SURFACE_COLOR_TARGET >> 2] = 0u; /* depth-only */
++    g.rsx.regs[NV4097_SET_SURFACE_FORMAT >> 2] = (1u << 5) | 8u; /* D16 + A8R8G8B8 */
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_HORIZONTAL >> 2] = (edge << 16) | 0u;
++    g.rsx.regs[NV4097_SET_SURFACE_CLIP_VERTICAL >> 2] = (edge << 16) | 0u;
++    g.rsx.regs[NV4097_SET_CONTEXT_DMA_ZETA >> 2] = 0xFEED0000u; /* local VRAM */
++    g.rsx.regs[NV4097_SET_SURFACE_ZETA_OFFSET >> 2] = zeta_off;
++    g.rsx.regs[NV4097_SET_SURFACE_PITCH_Z >> 2] = edge * 2u;
++    g.rsx.regs[M_SCISSOR_HORIZONTAL >> 2] = (edge << 16) | 0u;
++    g.rsx.regs[M_SCISSOR_VERTICAL >> 2] = (edge << 16) | 0u;
++    g.rsx.regs[M_ZSTENCIL_CLEAR >> 2] = 0xFFFFu;
++    g.rsx.regs[M_DEPTH_TEST_ENABLE >> 2] = 1u;
++    g.rsx.regs[M_DEPTH_WRITE >> 2] = 1u;
++}
++
++static void test_shadow_cache_warp236(void)
++{
++    init151(4, 4);
++    prepare151();
++    g.width = 1920u;
++    g.height = 1080u;
++    g.dsv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, MAX_SURFACES + 2, 0);
++    g.rtv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, LD_SWAP_BUFFERS + MAX_SURFACES, 0);
++    g.srv_cpu_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_CPU_HEAP_SLOTS, 0);
++    g.srv_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, SRV_RING_TABLES * SRV_TABLE_SIZE, 1);
++    g.smp_heap = heap151(D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER, SMP_RING_DESCRIPTORS, 1);
++    g.dsv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_DSV);
++    g.rtv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
++    g.srv_step = g.dev->lpVtbl->GetDescriptorHandleIncrementSize(g.dev, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++    CHECK151(make_depth_snapshot_pipeline() == 0);
++
++    /* Ensure slot 0 surface exists for current_surface() fallback in depth-only clear. */
++    g.surfaces[0].tex = ld_up_tex76(512, 512, DXGI_FORMAT_R8G8B8A8_UNORM,
++        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_STATE_RENDER_TARGET);
++    CHECK151(g.surfaces[0].tex);
++    g.surfaces[0].w = 512; g.surfaces[0].h = 512;
++    g.surfaces[0].fmt = DXGI_FORMAT_R8G8B8A8_UNORM;
++    g.n_surfaces = 1;
++    g.depth = g.surfaces[0].tex; /* non-NULL enables zdepth_get in sink_clear_impl */
++
++    rsx_sc_init_0236(&g_ld_sc_0236);
++    g_ld_sc_topo_gen_0236 = 1u;
++    InterlockedExchange(&g_ld_sc_cut_0236, 0);
++    rsx_live_draw_shadow_cache_hook = sc_hook236;
++    g_sc_hook_mode236 = RSX_SC_MODE_SAFE;
++
++    const u32 shadow_off = 0x048C0000u;
++    const u32 shadow_edge = 512u;
++    setup_shadow_regs236(shadow_off, shadow_edge);
++
++    /* Create shadow zeta up front so we can inspect its D3D12 snapshot directly. */
++    const u32 zslot = zdepth_get(0u, shadow_off, shadow_edge, shadow_edge,
++                                 1.0f, 1.0f, shadow_edge, shadow_edge,
++                                 shadow_edge * 2u, 1u);
++    CHECK151(zslot == 1u);
++    zdepth_t* const z = &g.zdepths[zslot - 1u];
++
++    /* Frames 0..3: warmup frames MUST always clear, render, and snapshot. */
++    for (u32 f = 0u; f < RSX_SC_WARMUP_FRAMES; ++f) {
++        g_ld_frames = f;
++        const u64 clears_skip_before = g_ld_sc_0236.total_clears_skipped;
++        sink_clear(NULL, &g.rsx, RSX_CLEAR_DEPTH);
++        CHECK151(g_ld_sc_0236.total_clears_skipped == clears_skip_before);
++
++        /* Record 3 shadow draws against the active shadow pass. */
++        for (u32 d = 0u; d < 3u; ++d) {
++            CHECK151(ld_sc_draw_check_0236() == 0);
++        }
++        ld_zdepth_note_draw(z, 1, 0);
++        CHECK151(z->had_write == 1);
++        CHECK151(zdepth_snapshot(zslot) == 1);
++        CHECK151(z->snapshot_valid == 1 && z->had_write == 0);
++    }
++    const u32 serial_after_warmup = z->snap_serial;
++    CHECK151(serial_after_warmup == RSX_SC_WARMUP_FRAMES);
++    CHECK151(g_ld_sc_0236.total_clears_skipped == 0u);
++
++    /* Frame 4 (last_render=3, interval=2): first steady cached frame -> clear MUST skip,
++     * draws MUST skip pre-vplan, z->snapshot_valid MUST stay 1, and zdepth_snapshot
++     * MUST NOT dispatch GPU compute! */
++    g_ld_frames = 4u;
++    sink_clear(NULL, &g.rsx, RSX_CLEAR_DEPTH);
++    CHECK151(g_ld_sc_0236.total_clears_skipped == 1u);
++    CHECK151(z->snapshot_valid == 1 && z->had_write == 0);
++    for (u32 d = 0u; d < 3u; ++d) {
++        CHECK151(ld_sc_draw_check_0236() == 1);
++    }
++    CHECK151(g_ld_sc_0236.total_draws_skipped == 3u);
++    /* Also verify sink_end_impl early-exits without executing or drawing when a packet is queued. */
++    dc.n_packets = 1u;
++    dc.packet_error = 0;
++    const u64 seen_before = g_ld_stats.groups_seen;
++    const u64 drawn_before = g_ld_stats.groups_executed;
++    sink_end_impl(NULL, &g.rsx);
++    dc.n_packets = 0u;
++    CHECK151(g_ld_stats.groups_seen == seen_before + 1u);
++    CHECK151(g_ld_stats.groups_executed == drawn_before);
++    CHECK151(g_ld_sc_0236.total_draws_skipped == 4u);
++    /* Main lighting pass reads cached snapshot with ZERO extra GPU compute dispatch. */
++    CHECK151(zdepth_snapshot(zslot) == 1);
++    CHECK151(z->snap_serial == serial_after_warmup);
++
++    /* Frame 5 (5 - 3 == 2 >= interval): cadence refresh -> renders + updates snapshot. */
++    g_ld_frames = 5u;
++    sink_clear(NULL, &g.rsx, RSX_CLEAR_DEPTH);
++    CHECK151(g_ld_sc_0236.total_clears_skipped == 1u);
++    CHECK151(z->snapshot_valid == 0);
++    CHECK151(ld_sc_draw_check_0236() == 0);
++    ld_zdepth_note_draw(z, 1, 0);
++    CHECK151(zdepth_snapshot(zslot) == 1);
++    CHECK151(z->snap_serial == serial_after_warmup + 1u);
++
++    /* Frame 6 (would skip, 6 - 5 == 1 < 2), but camera cut signaled -> MUST invalidate! */
++    g_ld_frames = 6u;
++    rsx_live_draw_upscale_camera_cut();
++    sink_clear(NULL, &g.rsx, RSX_CLEAR_DEPTH);
++    CHECK151(g_ld_sc_0236.total_clears_skipped == 1u);
++    CHECK151(g_ld_sc_0236.total_invalidations >= 1u);
++    CHECK151(ld_sc_draw_check_0236() == 0);
++    ld_zdepth_note_draw(z, 1, 0);
++    CHECK151(zdepth_snapshot(zslot) == 1);
++    CHECK151(z->snap_serial == serial_after_warmup + 2u);
++
++    /* Frame 7 (would skip, 7 - 6 == 1 < 2), rollback mode=0 via hook -> MUST render! */
++    g_sc_hook_mode236 = RSX_SC_MODE_OFF;
++    g_ld_frames = 7u;
++    sink_clear(NULL, &g.rsx, RSX_CLEAR_DEPTH);
++    CHECK151(g_ld_sc_0236.total_clears_skipped == 1u);
++    CHECK151(ld_sc_mode_0236() == RSX_SC_MODE_OFF);
++    ld_zdepth_note_draw(z, 1, 0);
++    CHECK151(zdepth_snapshot(zslot) == 1);
++    CHECK151(z->snap_serial == serial_after_warmup + 3u);
++
++    /* Zdepth reclaim invalidation check: clear slot on reclaim. */
++    g_ld_frames = 20u;
++    g_ld_cur_zslot231 = 0u;
++    ld_reclaim_zdepth_slot231(zslot - 1u);
++    CHECK151(g.zdepths[zslot - 1u].tex == NULL);
++    CHECK151(g_ld_sc_0236.slots[0].valid == 0u);
++
++    rsx_live_draw_shadow_cache_hook = NULL;
++    g.depth = NULL;
++    cleanup_warp236();
++    finish151();
++}
++
++static void test_high_fps_present_sync236(void)
++{
++    const char* mode = getenv("LD_TEST_0236_SUB");
++    if (mode && !strcmp(mode, "explicit2")) {
++        rsx_live_draw_fps_mode_hook = fps_hook236;
++        g_fps_hook_mode236 = 4; /* 144 Hz */
++        CHECK151(ld_sync_interval() == 2u);
++        rsx_live_draw_fps_mode_hook = NULL;
++        return;
++    }
++    if (mode && !strcmp(mode, "maxfps144")) {
++        CHECK151(ld_present_max_fps() == 144u);
++        CHECK151(ld_sync_interval() == 0u);
++        return;
++    }
++    if (mode && !strcmp(mode, "maxfps360")) {
++        CHECK151(ld_present_max_fps() == 360u);
++        CHECK151(ld_sync_interval() == 0u);
++        return;
++    }
++
++    /* Default env: test dynamic toggling of rsx_live_draw_fps_mode_hook. */
++    rsx_live_draw_fps_mode_hook = fps_hook236;
++
++    /* 60 Hz (mode 0) -> sync interval 1 */
++    g_fps_hook_mode236 = 0;
++    CHECK151(ld_sync_interval() == 1u);
++
++    /* 30 Hz (mode 1) -> sync interval 1 */
++    g_fps_hook_mode236 = 1;
++    CHECK151(ld_sync_interval() == 1u);
++
++    /* 90 / 120 / 144 / Uncapped (modes 2..5) -> sync interval 0 immediately! */
++    for (int m = 2; m <= 5; ++m) {
++        g_fps_hook_mode236 = m;
++        CHECK151(ld_sync_interval() == 0u);
++    }
++
++    /* Even with LD_SYNC_INTERVAL=auto, high-FPS mode unlocks sync to 0! */
++    _putenv_s("LD_SYNC_INTERVAL", "auto");
++    g_fps_hook_mode236 = 4; /* 144 Hz */
++    CHECK151(ld_sync_interval() == 0u);
++
++    /* Switching hook back to 0 immediately restores sync=1 cleanly. */
++    _putenv_s("LD_SYNC_INTERVAL", "");
++    g_fps_hook_mode236 = 0;
++    CHECK151(ld_sync_interval() == 1u);
++    rsx_live_draw_fps_mode_hook = NULL;
++}
++
++int main(void)
++{
++    const char* mode = getenv("LD_TEST_0236_SUB");
++    if (mode && *mode) {
++        test_high_fps_present_sync236();
++        return 0;
++    }
++    test_shadow_cache_warp236();
++    test_high_fps_present_sync236();
++    fprintf(stderr, "[test-0236-warp] PASS shadow_cache+high_fps_present debug_errors=0 com_leaks=0\n");
++    return 0;
++}

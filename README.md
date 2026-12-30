@@ -75,8 +75,15 @@ Start a new save when you first use the Career mod. This project never downloads
 
 The launcher checks this repository's releases once a day. A newer release is downloaded in the background and applied the next time the launcher opens. Game files, saves, settings and mods stay as they are.
 
-## Recent Updates (2026-12-23 – 2026-12-29, Patches 0212–0233)
+## Recent Updates (2026-12-23 – 2026-12-30, Patches 0212–0242)
 
+- **Patches `0234`–`0242` — Native 60 FPS Frame Stabilization (Tourline-5 Architecture), `#30` Cubemap Sanitization, `#101` DD Anti-Oscillation, `#102` Pause-Jitter Fix, `#107` DualSense Edge Rumble Balance & `#117` `L3+R3` Hints:**
+  - **Native 60 FPS Frame Stabilization (`0234`–`0242`, inspired by Project Tourline 5 MIT):** replaces costly post-process overhead with pure-native RSX/CPU/SPU optimization — write-watch range tracking (`LD_WTRACK_0234`), draw-delta & opaque sorting (`0235`), shadow cascade caching & AVX2 SmoothMesh fast-path (`0236`), RSX sampler/descriptor pool fixes eliminating light/shadow flicker (`0237`), multi-threaded vertex staging + pipelined present overlap + adaptive command-ring headroom (`0238`), 4-buffer swapchain (`LD_SWAP_BUFFERS=4`), `RSX_DISPLAY_LOCK` (`LD_DISPLAY_LOCK_0242=1`, eliminates 59.94 vs 60.00 Hz micro-stutter), `RSX_SCENE_PACE` (`LD_SCENE_PACE_0242=1`), `RSX_SRV_FAST_DESC` / `RSX_TEX_SNAP_FAST` / `RSX_SHADER_WORKER_PRIO_RACE=lowest`, and **Dynamic Auto-Detail (`GT6_AUTO_DETAIL_0242=1`, F2 → Display toggle)** which proactively steps SmoothMesh LOD, half-rate mirror, and shadow resolution before frame drops and restores full quality when headroom returns.
+  - **Dark/Glitched Car Reflections Fix (`#30`, `LD_CUBE_BORDER_0241=1`):** sanitizes `NaN` / `-Inf` / `+Inf` FP16 texels in bordered swizzled `fmt=0x9A` `8x8` reflection cubemaps (`unit=11`), preserving all finite non-negative texels bit-for-bit (live-confirmed catching `+Inf` texels on `0:067D9200` and `0:06E85980`).
+  - **Direct-Drive Wheel Idle Oscillation Fix (`#101`, `GT6_NATIVE_WHEEL_ANTI_OSC_0241=1`):** smooths guest force before zero-lag viscous damping, widens idle `default_spring` resting deadband, and caps idle spring damping gain inside the delay-stable range (offline 4 ms DD simulation: `5.6x–9.9x` lower oscillation).
+  - **Pause-Menu Jitter Freeze (`#102`, `LD_PAUSE_JITTER_FIX_0239=1`):** freezes Halton camera jitter when the in-race Pause menu holds the camera static (`draws <= 160` + unchanged VP matrix).
+  - **DualSense Edge Rumble Balance (`#107`, `PAD_PS5_EDGE_RUMBLE_0241=1`):** raises curb small-motor default (`0x3000 -> 0x6000`), widens large-motor deadzone (`12 -> 32`) with a quadratic `x^2 * 65%` curve (`PAD_PS5_EDGE_LARGE_SCALE_0241`), and removes the forced residual floor so throttle/braking no longer drowns out curbs.
+  - **Controller Menu Shortcut Hints (`#117`):** adds `L3+R3` toggle hints to the in-game F2 overlay banner, close button, and footer.
 - **Patch `0233` — DLAA Pre-HUD Sharpness, Pipelined Race/Replay Start `preHUD230` Fix & Photo Mode Pre-Readback GPU AA (`#102`):**
   - **DLAA Pre-HUD Compositing (`LD_UPSCALE_PRE_HUD_DLAA_0233=1`, default ON, rollback `=0`):** extends `preHUD230` to `RSX_UPSCALE_DLAA` (`mode=1`, including `1440p` DLAA inside a `4K` window) by evaluating DLAA at `1:1` render size (`a->full`) and compositing sharp untouched 2D HUD/OSD pixels over the bilinearly presented DLAA 3D scene (`PIXEL_DIFFS=0` on WARP Debug; zero HUD blur in DLAA).
   - **Pipelined Race/Replay Start & Rewind Fix (`LD_UPSCALE_PRE_HUD_PIPE_0233=1`, default ON, rollback `=0`):** allows GT6's back-to-back triple-buffered FIFO burst (`display=0` + `display=1` rendered before `flip(0)` increments `g_ld_frames`) to capture every pipelined 3D scene into its own `ld_hud230[id]` slot while still blocking post-tonemap HUD draws on captured display buffers, widens `ld_hud_ready230` to GT6's 3-buffer ring (`<= 2` flips), delivers `on_present` per presented `preHUD230` buffer, and tracks `present_no_up233` so pipelined frames do not trigger false DLSS history cuts (`0` skipped displays, `0` unexpected cuts on WARP Debug).
@@ -303,8 +310,15 @@ If you try these, please report your CPU, GPU and what changed in a new issue, w
 
 런처는 하루에 한 번 이 저장소의 릴리스를 확인합니다. 새 릴리스가 있으면 뒤에서 받아 두었다가 다음에 런처를 열 때 적용합니다. 게임 파일, 세이브, 설정, 모드는 그대로 남습니다.
 
-### 최근 업데이트 (2026-12-23 ~ 2026-12-29, 패치 0212~0233)
+### 최근 업데이트 (2026-12-23 ~ 2026-12-30, 패치 0212~0242)
 
+- **패치 `0234`~`0242` — 순수 네이티브 60 FPS 프레임 안정화(Tourline-5 아키텍처 이식) · `#30` 큐브맵 정화 · `#101` DD 휠 진동 억제 · `#102` 일시정지 지터 고정 · `#107` DualSense Edge 진동 밸런스 · `#117` `L3+R3` 안내:**
+  - **순수 네이티브 60 FPS 안정화 (`0234`~`0242`):** Project Tourline 5(MIT)의 프레임 안정화 방식을 이식해 `LD_SWAP_BUFFERS=4`, `RSX_DISPLAY_LOCK`(59.94↔60 Hz 미세 끊김 제거), `RSX_SCENE_PACE`, `RSX_SRV_FAST_DESC`·`RSX_TEX_SNAP_FAST`·`RSX_SHADER_WORKER_PRIO_RACE=lowest`, 쓰기 감시 추적·드로우 델타·그림자 캐시·AVX2 SmoothMesh·깜빡임 해소·멀티스레드 정점 스테이징·파이프라인 프레젠트 중첩과 **자동 디테일 (`GT6_AUTO_DETAIL_0242=1`, F2 → 화면 토글)**을 통합했습니다. 레이스 중 CPU/GPU 부하 상승 시 프레임 드롭 전에 원거리 SmoothMesh LOD → 백미러 1/2 → 그림자 순으로 선제 완화하고 여유가 생기면 원복합니다.
+  - **차체 암부/반사 오류 수정 (`#30`, `LD_CUBE_BORDER_0241=1`):** `unit=11` `8×8` 경계 스위즐 `fmt=0x9A` 반사 큐브맵의 `NaN`/`±Inf` FP16 텍셀을 정화합니다(실기 로그에서 `+Inf` 텍셀 포착 확인).
+  - **다이렉트 드라이브 휠 정지 진동 억제 (`#101`, `GT6_NATIVE_WHEEL_ANTI_OSC_0241=1`):** 게스트 힘만 선평활화하고 무지연 점성 댐핑과 정지 `default_spring` 데드밴드·게인 상한을 적용했습니다.
+  - **일시정지 화면 지터 고정 (`#102`, `LD_PAUSE_JITTER_FIX_0239=1`):** 일시정지 중 카메라가 정지한 프레임에서 Halton 지터를 고정해 화면 흔들림을 막습니다.
+  - **DualSense Edge 진동 밸런스 (`#107`, `PAD_PS5_EDGE_RUMBLE_0241=1`):** 연석 소형 모터 출력(`0x3000 → 0x6000`)을 높이고 대형 모터 데드밴드(`12 → 32`)·`x^2 * 65%` 곡선 및 잔여 바닥값 제거를 적용했습니다.
+  - **패드 메뉴 단축키 안내 (`#117`):** F2 메뉴 배너·닫기 버튼·하단에 `L3+R3` 단축키 안내를 추가했습니다.
 - **패치 `0233` — DLAA Pre-HUD 선명화 · 레이스/리플레이 시작 파이프라인 `display=1` 스킵 수정 · 포토모드 리드백 전 GPU AA (`#102`):**
   - **DLAA Pre-HUD 합성 (`LD_UPSCALE_PRE_HUD_DLAA_0233=1`, 기본 ON, 롤백 `=0`):** `RSX_UPSCALE_DLAA`(`mode=1`, 4K 창 내 1440p DLAA 포함)에서도 3D 톤맵 직후 1:1 DLAA를 평가하고 2D HUD/OSD를 번짐 없이 후합성합니다.
   - **레이스/리플레이 시작·되감기 `display=1` 스킵 수정 (`LD_UPSCALE_PRE_HUD_PIPE_0233=1`, 기본 ON, 롤백 `=0`):** GT6가 첫 `flip` 이전에 `display=0`과 `display=1`을 연속 렌더링하는 파이프라인 버스트에서도 두 3D 씬을 모두 `ld_hud230[id]`에 캡처하고 가짜 DLSS 이력 초기화(`cut`) 없이 순서대로 표시·통지합니다.

@@ -1,0 +1,1020 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -136,6 +136,11 @@ void rsx_live_draw_perf190_snapshot(rsx_perf190_snapshot_t* out)
+     if (out) *out = (rsx_perf190_snapshot_t){0};
+ }
+ void rsx_live_draw_shutdown(void) {}
++double   rsx_live_draw_get_gpu_ms_0242(void) { return 0.0; }
++uint32_t rsx_live_draw_get_display_hz_0242(void) { return 0u; }
++int      rsx_live_draw_is_fg_active_0242(void) { return 0; }
++void     rsx_live_draw_set_auto_detail_caps_0242(int s, int m, int l) { (void)s; (void)m; (void)l; }
++int      rsx_live_draw_get_auto_smooth_lod_cap_0242(void) { return 0; }
+ 
+ #else /* _WIN32 */
+ 
+@@ -249,7 +254,7 @@ extern volatile unsigned long long g_yz_auto_start_tick;
+  * Engine state (module-static; single live RSX)
+  * -----------------------------------------------------------------------*/
+ 
+-#define LD_SWAP_BUFFERS  3
++#define LD_SWAP_BUFFERS  4
+ #define MAX_SURFACES     512  /* GT6 courtesy-car selection + Toscana exceeds 64 distinct RT layouts.
+                               * Reserve descriptor/metadata slots here; GPU textures remain lazy. */
+ /* 8192 since [GT6 0134] (it was 4096; before that 1,024, which a Gran Turismo 6 race filled and evicted as many again
+@@ -728,12 +733,12 @@ static ld_state g;
+ 
+ /* Present rotates through allocated contexts. All other flushes still
+  * drain the queue. Context zero owns the original rings and allocator. */
+-#define LD_FRAME_CTX_MAX 3u
++#define LD_FRAME_CTX_MAX 4u
+ static u32 g_ld_frame_ctx_n = 1, g_ld_frame_target = 2;
+ static u32 ld_frame_count(u32 local_mb)
+ {
+     const char* e = getenv("LD_FRAME_CTX");
+-    if (e && (*e == '2' || *e == '3') && !e[1]) return (u32)(*e - '0');
++    if (e && (*e == '2' || *e == '3' || *e == '4') && !e[1]) return (u32)(*e - '0');
+     return local_mb >= 8192u ? 3u : 2u;
+ }
+ typedef struct {
+@@ -743,6 +748,7 @@ typedef struct {
+     u32* ib_mapped;
+     ID3D12DescriptorHeap *srv_heap, *smp_heap;
+     u64 fence;                                   /* this context's last submit */
++    LONGLONG submit_qpc_0242;                    /* QPC when this context's frame was submitted */
+     ID3D12Resource* retired[MAX_RETIRED_TEXTURES];
+     u32 n_retired;
+     ID3D12PipelineState** retired_psos;
+@@ -968,6 +974,7 @@ _Static_assert(sizeof(ldr_draw_packet) <= 224, "expanded draw record size");
+ #include "rsx_ring_room_0238.h"
+ #include "rsx_prep_fast_0239.h"
+ #include "rsx_vtx_keep_0240.h"
++#include "rsx_pace_0242.h"
+ static rsx_vt_pool_0238 g_ld_vt_0238;
+ static rsx_po_state_0238 g_ld_po_0238;
+ static rsx_vplm_0238 g_ld_vplm_0238;
+@@ -978,6 +985,12 @@ static rsx_pf_state_0240 g_ld_pf_0240;
+ static rsx_vk_state_0240 g_ld_vk_0240;
+ static rsx_srv_pool_0240 g_ld_srv_pool_0240;
+ static rsx_vp_cb_cache_0240 g_ld_vp_cb_0240;
++/* [GT6 0242] Pure-native 60 FPS GPU telemetry & auto-detail caps */
++static volatile double g_ld_gpu_ms_last_0242 = 0.0;
++static volatile LONG g_ld_ad_shadow_cap_0242 = 0;
++static volatile LONG g_ld_ad_mirror_cap_0242 = 0;
++static volatile LONG g_ld_ad_lod_cap_0242 = 0;
++static int g_ld_worker_prio_last_race_0242 = -1;
+ static u64 g_vs_ib_wt_ep_0240;
+ static rsx_vsd_memo_0239 g_ld_vsd_memo_0239;
+ static rsx_mirror_bucket_0239 g_ld_mirror_bkt_0239;
+@@ -3772,7 +3785,8 @@ static int ld_srv_fast_on_0237(void)
+ }
+ static void srv_write_fmt(u32 slot, ID3D12Resource* tex, DXGI_FORMAT fmt)
+ {
+-    if (!ld_srv_fast_on_0237() || fmt == DXGI_FORMAT_UNKNOWN) {
++    const int fast_fmt = rsx_srv_fast_desc_can_skip_0242(&g_ld_pf_0240, fmt != DXGI_FORMAT_UNKNOWN, 0, (UINT)-1);
++    if (!fast_fmt && (!ld_srv_fast_on_0237() || fmt == DXGI_FORMAT_UNKNOWN)) {
+         D3D12_RESOURCE_DESC rd;
+         tex->lpVtbl->GetDesc(tex, &rd);
+         fmt = rd.Format;
+@@ -3896,7 +3910,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
+         if (table == UINT32_MAX && g_ld_pf_0240.srv_table_pool_on) {
+             u32 pool_table_0240 = UINT32_MAX;
+             if (rsx_srv_pool_lookup_0240(&g_ld_pf_0240, &g_ld_srv_pool_0240,
+-                                         slots, 0xFFFFu, g_ld_tex_cache_gen,
++                                         slots, 0xFFFFu, g_ld_srv_pool_0240.heap_gen,
+                                          g.srv_ring_used, &pool_table_0240)) {
+                 table = pool_table_0240;
+             }
+@@ -3988,7 +4002,7 @@ static D3D12_GPU_DESCRIPTOR_HANDLE srv_table(const u32 slots[SRV_TABLE_SIZE])
+     }
+     if (memo_on && slots[3] != SRV_VERTEX_PULL && g_ld_pf_0240.srv_table_pool_on) {
+         rsx_srv_pool_store_0240(&g_ld_pf_0240, &g_ld_srv_pool_0240,
+-                                slots, 0xFFFFu, g_ld_tex_cache_gen, table);
++                                slots, 0xFFFFu, g_ld_srv_pool_0240.heap_gen, table);
+     }
+     if (srv_cache_0222 && srv_key_0222 != 0ull) {
+         const u32 cache_idx = ld_mat_srv_store_slot_0222(&g_ld_mat_0222, srv_key_0222, table);
+@@ -4727,6 +4741,11 @@ static void ld_flush(ld_flush_reason reason)
+          * context and wait only for that context's last frame. */
+         ld_frame_ctx* done = &g_fctx[g_fctx_cur];
+         done->fence = v;
++        {
++            LARGE_INTEGER sqpc_0242;
++            QueryPerformanceCounter(&sqpc_0242);
++            done->submit_qpc_0242 = sqpc_0242.QuadPart;
++        }
+         memcpy(done->retired + done->n_retired, g.retired_textures,
+                (size_t)g.n_retired_textures * sizeof(g.retired_textures[0]));
+         done->n_retired += g.n_retired_textures;
+@@ -4768,6 +4787,14 @@ static void ld_flush(ld_flush_reason reason)
+             g_ld_fence_wait_us += (unsigned long long)((ld_slow_qpc() - fw0) * 1000000 / pwf.QuadPart);
+             g_ld_fence_waits++;
+         }
++        if (next->submit_qpc_0242 > 0) {
++            LARGE_INTEGER cqpc_0242;
++            QueryPerformanceCounter(&cqpc_0242);
++            const LONGLONG fq_0242 = g_ld_qpc_frequency > 0 ? g_ld_qpc_frequency : 10000000LL;
++            const double sample_ms_0242 = (double)(cqpc_0242.QuadPart - next->submit_qpc_0242) * 1000.0 / (double)fq_0242;
++            g_ld_gpu_ms_last_0242 = rsx_gpu_ms_ema_0242(g_ld_gpu_ms_last_0242, sample_ms_0242);
++            next->submit_qpc_0242 = 0;
++        }
+         ld_drain_info_queue("flush");
+         for (u32 i = 0; i < next->n_retired; i++)
+             ld_tex_final_release(next->retired[i]);
+@@ -9255,11 +9282,14 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
+ 
+     /* Lazy mirror: a texture about to be read from guest memory that a render target has not been copied into yet
+      * gets that copy first (ld_mirror_sync_range). Two compares when nothing of the kind is near the texture. */
++    int tex_overlaps_mirror_0242 = 0;
+     if (g_ld_mirror_pending && t->location < 2u && t->offset < g_ld_mirror_hi[t->location]) {
+         const u32 sp = texture_source_span(t);
+         const u64 end = (u64)t->offset + sp;
+-        if (sp && end > g_ld_mirror_lo[t->location])
++        if (sp && end > g_ld_mirror_lo[t->location]) {
++            tex_overlaps_mirror_0242 = 1;
+             ld_mirror_sync_range(t->location, t->offset, end > UINT32_MAX ? UINT32_MAX : (u32)end);
++        }
+     }
+     /* A 3D texture is another object than a 2D one with the same first slice. */
+     const u32 volume = (t->dimension == 3 && !t->cubemap) ? (t->depth ? t->depth : 1u) : 0u;
+@@ -9272,12 +9302,18 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
+         const u32 cur_ww_gen_239 = atomic_load_explicit(&g_ww_gen, memory_order_relaxed);
+         const int same_frame_hdr_239 = (entry->last_hash_frame == g_ld_frames && entry->last_fifo == fifo);
+         const int snap_clean_239 = same_frame_hdr_239 &&
+-            rsx_tex_snap_can_skip_0240(&g_ld_pf_0239, &g_ld_pf_0240,
+-                                       cur_2d_gen, entry->last_2d_gen,
+-                                       cur_ww_gen_239, entry->ww_gen,
+-                                       g_ld_tex_cache_gen,
+-                                       t->cubemap ? 1 : 0,
+-                                       g_ld_mirror_pending);
++            (g_ld_pf_0240.tex_snap_fast_0242
++                ? rsx_tex_snap_can_skip_0242(&g_ld_pf_0239, &g_ld_pf_0240,
++                                             cur_2d_gen, entry->last_2d_gen,
++                                             cur_ww_gen_239, entry->ww_gen,
++                                             t->cubemap ? 1 : 0,
++                                             tex_overlaps_mirror_0242)
++                : rsx_tex_snap_can_skip_0240(&g_ld_pf_0239, &g_ld_pf_0240,
++                                             cur_2d_gen, entry->last_2d_gen,
++                                             cur_ww_gen_239, entry->ww_gen,
++                                             g_ld_tex_cache_gen,
++                                             t->cubemap ? 1 : 0,
++                                             g_ld_mirror_pending));
+         int same_frame_2d = 0;
+         if (!snap_clean_239 && refresh_enabled && entry->tex && entry->last_hash_frame == g_ld_frames &&
+             entry->last_2d_gen != cur_2d_gen) {
+@@ -9340,6 +9376,24 @@ static u32 texture_srv_slot(const rsx_dsp_texture* t)
+                 entry->last_use_serial = ++g_ld_texture_use_serial;
+                 return SRV_TEXTURE_BASE + i;
+             }
++            if (g_ld_pf_0239.tex_hash_throttle_on && ww_clean &&
++                !same_frame_2d && !cube_dirty && !tiny198 && entry->content_hash != 0ull) {
++                LARGE_INTEGER pqpc_0242;
++                QueryPerformanceCounter(&pqpc_0242);
++                const u32 pspan_0242 = watch_span ? watch_span : texture_source_span(t);
++                if (rsx_tex_hash_can_skip_periodic_0242(&g_ld_pf_0239, &g_ld_pf_0240,
++                                                        entry->last_hash_qpc_0239,
++                                                        (u64)pqpc_0242.QuadPart, pspan_0242,
++                                                        1, 1, 0)) {
++                    entry->last_hash_frame = g_ld_frames;
++                    entry->last_fifo = fifo;
++                    entry->last_2d_gen = cur_2d_gen;
++                    if (ww_now) entry->ww_gen = ww_now;
++                    entry->ww_skips = ld_tex_ww_max_skips();
++                    entry->last_use_serial = ++g_ld_texture_use_serial;
++                    return SRV_TEXTURE_BASE + i;
++                }
++            }
+             entry->ww_skips = 0;
+             const int hash_dirty_239 = same_frame_2d || cube_dirty || tiny198 ||
+                 (ww_enabled && !direct_hash && !ww_clean && entry->ww_gen != 0u);
+@@ -26523,7 +26577,8 @@ static int ld_mh_on(void)
+         if (!e || !*e) e = getenv("GT6_MIRROR_HALF");
+         env = e && e[0] == '1';
+     }
+-    const int on = ps3_ab_on(PS3_AB_MIRROR_HALF, env);
++    const int cap_mh_0242 = (int)InterlockedCompareExchange(&g_ld_ad_mirror_cap_0242, 0, 0);
++    const int on = ps3_ab_on(PS3_AB_MIRROR_HALF, env || (cap_mh_0242 > 0));
+     if (g_mh.was_on && !on)                  /* switched off: nothing is followed from here on - the kept pictures are
+                                               * not the last drawn ones any more, the targets are written unseen */
+         for (u32 i = 0; i < LD_MH_N; i++) {
+@@ -27849,6 +27904,10 @@ static int ld_shadow_mode76(const rsx_dsp_surface* s)
+         }
+     }
+     int m = forced>=0 ? forced : rsx_live_draw_shadow_scale_hook ? rsx_live_draw_shadow_scale_hook() : 0;
++    {
++        const int cap_s_0242 = (int)InterlockedCompareExchange(&g_ld_ad_shadow_cap_0242, 0, 0);
++        if (cap_s_0242 > 0) m = rsx_auto_detail_clamp_shadow_0242(m, cap_s_0242);
++    }
+     return m>=1 && m<=3 && ld_zps_on() && honor_zeta_track() ? m : 0;
+ }
+ static void ld_shadow_rect76(D3D12_RECT* r, int shift, LONG edge)
+@@ -30966,9 +31025,61 @@ static UINT ld_present_max_fps(void)
+     }
+     return (UINT)value;
+ }
++static UINT ld_sync_interval(void);
+ static void ld_present_pace(void)
+ {
+     const UINT fps = ld_present_max_fps();
++#ifdef RSX_PACE_0242_H
++    if (g_ld_qpc_frequency > 0) {
++        static int dl_env_0242 = -1;
++        static int sp_env_0242 = -1;
++        if (dl_env_0242 < 0) dl_env_0242 = rsx_pf_read_env_bool_0239("LD_DISPLAY_LOCK_0242", 1);
++        if (sp_env_0242 < 0) sp_env_0242 = rsx_pf_read_env_bool_0239("LD_SCENE_PACE_0242", 1);
++        static rsx_display_lock_0242 s_dl_0242;
++        static rsx_scene_pace_state_0242 s_sp_0242;
++        static LARGE_INTEGER s_last_sp_0242;
++        const UINT sync_iv_0242 = ld_sync_interval();
++        const int unlocked_0242 = (rsx_live_draw_fps_mode_hook && rsx_live_draw_fps_mode_hook() >= 2);
++        double wait_ms_0242 = 0.0;
++        if (dl_env_0242 && g.swap && !fps) {
++            DXGI_FRAME_STATISTICS fs_0242;
++            memset(&fs_0242, 0, sizeof(fs_0242));
++            if (SUCCEEDED(g.swap->lpVtbl->GetFrameStatistics(g.swap, &fs_0242))) {
++                rsx_display_lock_observe_stats_0242(&s_dl_0242, 1, ld_fg_0239.display_hz,
++                                                    fs_0242.SyncRefreshCount,
++                                                    fs_0242.SyncQPCTime.QuadPart,
++                                                    g_ld_qpc_frequency);
++            }
++            if (sync_iv_0242 == 0u && !unlocked_0242) {
++                LARGE_INTEGER now_dl_0242;
++                QueryPerformanceCounter(&now_dl_0242);
++                wait_ms_0242 = rsx_display_lock_wait_ms_0242(&s_dl_0242, 1,
++                                                              now_dl_0242.QuadPart,
++                                                              g_ld_qpc_frequency, 60.0);
++            }
++        }
++        if (wait_ms_0242 <= 0.0 && sp_env_0242 && !fps && sync_iv_0242 == 0u && unlocked_0242) {
++            LARGE_INTEGER now_sp_0242;
++            QueryPerformanceCounter(&now_sp_0242);
++            const double raw_dt_ms = s_last_sp_0242.QuadPart > 0
++                ? (double)(now_sp_0242.QuadPart - s_last_sp_0242.QuadPart) * 1000.0 / (double)g_ld_qpc_frequency
++                : 0.0;
++            s_last_sp_0242 = now_sp_0242;
++            wait_ms_0242 = rsx_scene_pace_step_0242(&s_sp_0242, 1, raw_dt_ms, 0.0);
++        }
++        if (wait_ms_0242 >= 0.25 && wait_ms_0242 <= 25.0) {
++            if (!g_ld_present_timer) {
++                g_ld_present_timer = CreateWaitableTimerExW(NULL, NULL, 0x2, TIMER_ALL_ACCESS);
++                if (!g_ld_present_timer) g_ld_present_timer = CreateWaitableTimerW(NULL, FALSE, NULL);
++            }
++            LARGE_INTEGER due;
++            due.QuadPart = -(LONGLONG)(wait_ms_0242 * 10000.0);
++            if (g_ld_present_timer && due.QuadPart < 0 &&
++                SetWaitableTimer(g_ld_present_timer, &due, 0, NULL, NULL, FALSE))
++                WaitForSingleObject(g_ld_present_timer, INFINITE);
++        }
++    }
++#endif
+     if (!fps || g_ld_qpc_frequency <= 0) return;
+     LARGE_INTEGER now;
+     QueryPerformanceCounter(&now);
+@@ -31254,16 +31365,26 @@ static void ld_fctx_init(D3D12_HEAP_PROPERTIES hp, D3D12_RESOURCE_DESC bd, D3D12
+ static void ld_apply_worker_prio_0239(void)
+ {
+     if (!g_ld_pf_0239.pso_worker_prio_on) return;
++    int target_prio = THREAD_PRIORITY_LOWEST;
++    int in_race = 1;
++    if (g_ld_pf_0240.worker_prio_race_0242) {
++        in_race = (g_ld_last_frame_draws >= 500u) ? 1 : 0;
++        if (in_race == g_ld_worker_prio_last_race_0242) return;
++        target_prio = in_race ? THREAD_PRIORITY_LOWEST : THREAD_PRIORITY_BELOW_NORMAL;
++    } else if (g_ld_worker_prio_last_race_0242 == 1) {
++        return;
++    }
++    g_ld_worker_prio_last_race_0242 = in_race;
+     for (unsigned i = 0; i < g_ld_compile_jobs.threads_count && i < LD_SCJ_MAX_THREADS; ++i) {
+         if (g_ld_compile_jobs.threads[i])
+-            SetThreadPriority(g_ld_compile_jobs.threads[i], THREAD_PRIORITY_LOWEST);
++            SetThreadPriority(g_ld_compile_jobs.threads[i], target_prio);
+     }
+     for (unsigned i = 0; i < g_ld_pw.thread_count; ++i) {
+         if (g_ld_pw.threads[i])
+-            SetThreadPriority(g_ld_pw.threads[i], THREAD_PRIORITY_LOWEST);
++            SetThreadPriority(g_ld_pw.threads[i], target_prio);
+     }
+     if (g_ld_mc_thread)
+-        SetThreadPriority(g_ld_mc_thread, THREAD_PRIORITY_LOWEST);
++        SetThreadPriority(g_ld_mc_thread, target_prio);
+ }
+ 
+ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+@@ -33214,7 +33335,7 @@ void rsx_live_draw_present(u32 buffer_id)
+       g_ld_sr.n = 0; g_ld_sr.skipped_at = g_ld_ap.skipped_draws; }
+     if (g_flag_capture || g_ld_frames == 1 || g_ld_frames == 299) ld_flag_end(g_ld_frames);
+     __atomic_add_fetch(&g_ld_frames, 1u, __ATOMIC_RELAXED);
+-    if (g_ld_frames == 2u) ld_apply_worker_prio_0239();
++    if (g_ld_frames >= 2u) ld_apply_worker_prio_0239();
+     if (__builtin_expect(ld_perf190_on(), 0)) LD_PERF190_INC(present_count);
+     ld_pso_disk_frame();   /* [GT6 0269, Phase 6A-2] disk-cache tick + library save check, once a frame */
+     ld_ap_pump();
+@@ -34473,4 +34594,29 @@ void rsx_live_draw_perf190_snapshot(rsx_perf190_snapshot_t* out)
+     out->pso_value_hits = __atomic_load_n(&g_ld_value_hits, __ATOMIC_RELAXED);
+ }
+ 
++/* [GT6 0242] Tourline-5 RSX telemetry & auto-detail caps */
++double rsx_live_draw_get_gpu_ms_0242(void)
++{
++    return g_ld_gpu_ms_last_0242;
++}
++uint32_t rsx_live_draw_get_display_hz_0242(void)
++{
++    return ld_fg_0239.display_hz;
++}
++int rsx_live_draw_is_fg_active_0242(void)
++{
++    return (ld_fg_0239.plugin && ld_fg_0239.enabled_env && !ld_fg_0239.failure &&
++            ld_up76.fg && ld_up76.fg() > 0) ? 1 : 0;
++}
++void rsx_live_draw_set_auto_detail_caps_0242(int shadow_scale, int mirror_half, int smooth_lod_cap)
++{
++    InterlockedExchange(&g_ld_ad_shadow_cap_0242, (LONG)(shadow_scale > 0 ? shadow_scale : 0));
++    InterlockedExchange(&g_ld_ad_mirror_cap_0242, (LONG)(mirror_half > 0 ? 1 : 0));
++    InterlockedExchange(&g_ld_ad_lod_cap_0242, (LONG)(smooth_lod_cap > 0 ? smooth_lod_cap : 0));
++}
++int rsx_live_draw_get_auto_smooth_lod_cap_0242(void)
++{
++    return (int)InterlockedCompareExchange(&g_ld_ad_lod_cap_0242, 0, 0);
++}
++
+ #endif /* _WIN32 */
+diff --git a/libs/video/rsx_live_draw.h b/libs/video/rsx_live_draw.h
+--- a/libs/video/rsx_live_draw.h
++++ b/libs/video/rsx_live_draw.h
+@@ -269,6 +269,13 @@ int  rsx_live_draw_debug_dump_surface(u32 location, u32 offset,
+ /* Release all D3D12 resources. */
+ void rsx_live_draw_shutdown(void);
+ 
++/* [GT6 0242] Tourline-5 RSX telemetry & auto-detail caps */
++double   rsx_live_draw_get_gpu_ms_0242(void);
++uint32_t rsx_live_draw_get_display_hz_0242(void);
++int      rsx_live_draw_is_fg_active_0242(void);
++void     rsx_live_draw_set_auto_detail_caps_0242(int shadow_scale, int mirror_half, int smooth_lod_cap);
++int      rsx_live_draw_get_auto_smooth_lod_cap_0242(void);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/video/rsx_pace_0242.h b/libs/video/rsx_pace_0242.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_pace_0242.h
+@@ -0,0 +1,257 @@
++/* rsx_pace_0242.h - Pure-C11 Display-Clock Lock & Unlocked Scene Pacer
++ * for GT6 Patch 0242 (Zero FSR, Pure-Native 60 FPS Stabilization).
++ *
++ * Direct port of Project Tourline 5 (mathewdouglas/Project-Tourline-5,
++ * MIT License, v0.8.9-v0.8.11):
++ *   - RSX_DISPLAY_LOCK: DXGI GetFrameStatistics monitor-clock phase sync
++ *     to eliminate 59.94 vs 60.00 Hz micro-stutter (LD_DISPLAY_LOCK_0242=1).
++ *   - RSX_SCENE_PACE:   EMA-smoothed unlocked-FPS pacing with ease=0.96
++ *     (LD_SCENE_PACE_0242=1).
++ *
++ * Zero D3D/Win32 dependencies: compiles cleanly as standalone C11 (/W4 /WX)
++ * and inside C++20 translation units.
++ */
++#ifndef RSX_PACE_0242_H
++#define RSX_PACE_0242_H
++
++#include <math.h>
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++static inline double rsx_pace_clamp_d_0242(double v, double lo, double hi)
++{
++    if (v < lo) return lo;
++    if (v > hi) return hi;
++    return v;
++}
++
++/* ---- RSX_DISPLAY_LOCK: DXGI GetFrameStatistics monitor-clock sync ---- */
++typedef struct rsx_display_lock_0242 {
++    int      inited;
++    int      locked;
++    uint32_t hz;
++    uint32_t last_refresh_count;
++    int64_t  last_sync_qpc;
++    double   ema_refresh_ms;
++    double   last_wait_ms;
++    uint64_t samples;
++    uint64_t snaps;
++    uint64_t glitches;
++    uint64_t resets;
++} rsx_display_lock_0242;
++
++static inline void rsx_display_lock_init_0242(rsx_display_lock_0242* s)
++{
++    if (!s) return;
++    s->inited = 1;
++    s->locked = 0;
++    s->hz = 0u;
++    s->last_refresh_count = 0u;
++    s->last_sync_qpc = 0;
++    s->ema_refresh_ms = 0.0;
++    s->last_wait_ms = 0.0;
++    s->samples = 0u;
++    s->snaps = 0u;
++    s->glitches = 0u;
++    s->resets = 0u;
++}
++
++static inline void rsx_display_lock_reset_0242(rsx_display_lock_0242* s)
++{
++    if (!s) return;
++    s->locked = 0;
++    s->last_refresh_count = 0u;
++    s->last_sync_qpc = 0;
++    s->ema_refresh_ms = 0.0;
++    s->last_wait_ms = 0.0;
++    s->resets++;
++}
++
++/* Observe one DXGI_FRAME_STATISTICS reading (SyncRefreshCount, SyncQPCTime).
++ * Returns 1 when display clock phase is locked, 0 otherwise. */
++static inline int rsx_display_lock_observe_stats_0242(
++    rsx_display_lock_0242* s,
++    int enabled,
++    uint32_t hz,
++    uint32_t sync_refresh_count,
++    int64_t sync_qpc,
++    int64_t qpc_freq)
++{
++    if (!s) return 0;
++    if (!s->inited) rsx_display_lock_init_0242(s);
++    if (!enabled || qpc_freq <= 0 || sync_qpc <= 0) {
++        s->locked = 0;
++        return 0;
++    }
++    if (hz != 0u && s->hz != 0u && hz != s->hz) {
++        rsx_display_lock_reset_0242(s);
++    }
++    if (hz != 0u) s->hz = hz;
++
++    if (s->last_sync_qpc <= 0 || sync_qpc < s->last_sync_qpc) {
++        if (s->last_sync_qpc > 0) rsx_display_lock_reset_0242(s);
++        s->last_sync_qpc = sync_qpc;
++        s->last_refresh_count = sync_refresh_count;
++        if (hz >= 24u && hz <= 500u && s->ema_refresh_ms <= 0.0) {
++            s->ema_refresh_ms = 1000.0 / (double)hz;
++        }
++        return s->locked;
++    }
++
++    const int64_t dq = sync_qpc - s->last_sync_qpc;
++    const double dt_ms = 1000.0 * (double)dq / (double)qpc_freq;
++    if (dt_ms > 250.0) {
++        /* Stall, alt-tab, or idle gap: resync phase cleanly without glitching. */
++        rsx_display_lock_reset_0242(s);
++        s->last_sync_qpc = sync_qpc;
++        s->last_refresh_count = sync_refresh_count;
++        return 0;
++    }
++
++    if (sync_refresh_count > s->last_refresh_count) {
++        const uint32_t dr = sync_refresh_count - s->last_refresh_count;
++        if (dr > 1u && s->locked) {
++            s->glitches++;
++        }
++        const double inst_ms = dt_ms / (double)dr;
++        if (inst_ms >= 2.0 && inst_ms <= 50.0) {
++            if (s->ema_refresh_ms <= 0.0) {
++                s->ema_refresh_ms = inst_ms;
++            } else {
++                s->ema_refresh_ms = s->ema_refresh_ms * 0.95 + inst_ms * 0.05;
++            }
++            s->locked = 1;
++            s->samples++;
++        }
++        s->last_sync_qpc = sync_qpc;
++        s->last_refresh_count = sync_refresh_count;
++    }
++    return s->locked;
++}
++
++/* Compute phase-aligned sleep duration (ms) so the upcoming Present lands cleanly
++ * before the next target vblank multiple (eliminates 59.94 vs 60.00 Hz drift beat).
++ * Margin defaults to 0.35 ms early so the flip latches on the intended refresh. */
++static inline double rsx_display_lock_wait_ms_0242(
++    rsx_display_lock_0242* s,
++    int enabled,
++    int64_t now_qpc,
++    int64_t qpc_freq,
++    double target_fps)
++{
++    if (!s) return 0.0;
++    if (!s->inited) rsx_display_lock_init_0242(s);
++    if (!enabled || !s->locked || qpc_freq <= 0 || now_qpc <= 0 ||
++        s->last_sync_qpc <= 0 || !(s->ema_refresh_ms > 0.0) || !(target_fps > 0.0)) {
++        s->last_wait_ms = 0.0;
++        return 0.0;
++    }
++
++    const double period_ms = s->ema_refresh_ms;
++    const double nominal_ms = 1000.0 / rsx_pace_clamp_d_0242(target_fps, 15.0, 240.0);
++    double k_raw = floor(nominal_ms / period_ms + 0.5);
++    if (k_raw < 1.0) k_raw = 1.0;
++    const double beat_ms = k_raw * period_ms;
++
++    const double elapsed_ms = 1000.0 * (double)(now_qpc - s->last_sync_qpc) / (double)qpc_freq;
++    if (elapsed_ms < 0.0 || elapsed_ms > 250.0) {
++        s->last_wait_ms = 0.0;
++        return 0.0;
++    }
++
++    /* Project forward to the next integer beat boundary after last_sync_qpc. */
++    const double margin_ms = (period_ms > 6.0) ? 0.35 : 0.15;
++    const double n_beats = floor(elapsed_ms / beat_ms) + 1.0;
++    const double target_ms = n_beats * beat_ms - margin_ms;
++    double wait_ms = target_ms - elapsed_ms;
++    if (wait_ms <= 0.05) {
++        s->last_wait_ms = 0.0;
++        return 0.0;
++    }
++    wait_ms = rsx_pace_clamp_d_0242(wait_ms, 0.0, 25.0);
++    s->last_wait_ms = wait_ms;
++    s->snaps++;
++    return wait_ms;
++}
++
++/* ---- RSX_SCENE_PACE: unlocked-FPS high-res pacing (ease=0.96) ---- */
++typedef struct rsx_scene_pace_state_0242 {
++    int      inited;
++    double   ema_dt_ms;
++    double   last_wait_ms;
++    uint64_t wait_count;
++} rsx_scene_pace_state_0242;
++
++static inline void rsx_scene_pace_init_0242(rsx_scene_pace_state_0242* s)
++{
++    if (!s) return;
++    s->inited = 1;
++    s->ema_dt_ms = 0.0;
++    s->last_wait_ms = 0.0;
++    s->wait_count = 0u;
++}
++
++/* Returns sleep interval in ms (>= 0.0, clamped to <= 16.0 ms).
++ * Smooths sudden early-frame bursts toward the 0.96-eased EMA without capping
++ * average throughput below actual hardware capability. */
++static inline double rsx_scene_pace_step_0242(
++    rsx_scene_pace_state_0242* s,
++    int enabled,
++    double raw_dt_ms,
++    double min_frame_ms)
++{
++    if (!s) return 0.0;
++    if (!s->inited) rsx_scene_pace_init_0242(s);
++    if (!enabled || !(raw_dt_ms > 0.0)) {
++        s->last_wait_ms = 0.0;
++        return 0.0;
++    }
++
++    const double clamped = rsx_pace_clamp_d_0242(raw_dt_ms, 0.5, 100.0);
++    if (s->ema_dt_ms <= 0.0) {
++        s->ema_dt_ms = clamped;
++    } else {
++        /* Tourline-5 ease = 0.96 */
++        s->ema_dt_ms = s->ema_dt_ms * 0.96 + clamped * 0.04;
++    }
++
++    double wait_ms = 0.0;
++    if (min_frame_ms > 0.0 && raw_dt_ms < min_frame_ms) {
++        wait_ms = min_frame_ms - raw_dt_ms;
++    } else if (raw_dt_ms < s->ema_dt_ms * 0.85 && s->ema_dt_ms <= 25.0) {
++        wait_ms = (s->ema_dt_ms - raw_dt_ms) * 0.5;
++        if (wait_ms > 4.0) wait_ms = 4.0;
++    }
++    wait_ms = rsx_pace_clamp_d_0242(wait_ms, 0.0, 16.0);
++    s->last_wait_ms = wait_ms;
++    if (wait_ms > 0.0) s->wait_count++;
++    return wait_ms;
++}
++
++/* ---- SmoothMesh auto-detail LOD floor helper (matches gt6_frame_timing.h) ----
++ * auto_cap == 0: player's own setting (returns 0.0f = no floor).
++ * auto_cap == 2: distant car cap (min_y = 15.0f global / 6.0f scene).
++ * auto_cap == 1: aggressive cap  (min_y = 25.0f global / 10.0f scene, matches coarse). */
++static inline float rsx_sm_auto_lod_min_y_0242(int kind, int auto_cap)
++{
++    if (auto_cap == 2) return (kind == 0) ? 15.0f : 6.0f;
++    if (auto_cap == 1) return (kind == 0) ? 25.0f : 10.0f;
++    return 0.0f;
++}
++
++static inline float rsx_sm_apply_auto_lod_0242(float cur_y, int kind, int auto_cap)
++{
++    const float floor_y = rsx_sm_auto_lod_min_y_0242(kind, auto_cap);
++    if (floor_y <= 0.0f) return cur_y;
++    if (!(cur_y >= floor_y)) return floor_y; /* handles NaN/Inf/too-fine */
++    return cur_y;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* RSX_PACE_0242_H */
+diff --git a/libs/video/rsx_prep_fast_0239.h b/libs/video/rsx_prep_fast_0239.h
+--- a/libs/video/rsx_prep_fast_0239.h
++++ b/libs/video/rsx_prep_fast_0239.h
+@@ -505,6 +505,13 @@ typedef struct rsx_pf_state_0240 {
+     uint64_t fpcb_partial_calls;
+     uint64_t fpcb_zero_diff_skips;
+     uint64_t auto_detail_skips;
++    /* Patch 0242 Tourline-5 stabilizers */
++    int      tex_snap_fast_0242;
++    int      srv_fast_desc_0242;
++    int      worker_prio_race_0242;
++    uint64_t hash_periodic_ticks_0242; /* default 4 Hz (250 ms) for periodic clean rehash */
++    uint64_t hash_periodic_skips_0242;
++    uint64_t srv_fast_desc_skips_0242;
+ } rsx_pf_state_0240;
+ 
+ static inline void rsx_pf_init_0240(rsx_pf_state_0240* st, uint64_t qpc_freq)
+@@ -532,6 +539,13 @@ static inline void rsx_pf_init_0240(rsx_pf_state_0240* st, uint64_t qpc_freq)
+     if (st->hash_interval_ticks_0240 == 0ull) {
+         st->hash_interval_ticks_0240 = 1ull;
+     }
++    st->tex_snap_fast_0242    = rsx_pf_read_env_bool_0239("LD_TEX_SNAP_FAST_0242", 1);
++    st->srv_fast_desc_0242    = rsx_pf_read_env_bool_0239("LD_SRV_FAST_DESC_0242", 1);
++    st->worker_prio_race_0242 = rsx_pf_read_env_bool_0239("LD_SHADER_WORKER_PRIO_RACE_0242", 1);
++    st->hash_periodic_ticks_0242 = qpc_freq / 4ull; /* 250 ms */
++    if (st->hash_periodic_ticks_0242 == 0ull) {
++        st->hash_periodic_ticks_0242 = 1ull;
++    }
+     st->inited = 1;
+ }
+ 
+@@ -1062,6 +1076,139 @@ static inline int rsx_fg_allow_60hz_0240(
+     return 0;
+ }
+ 
++/* ============================================================================
++ * Patch 0242 Tourline-5 RSX stabilizer helpers (pure C11, header-only).
++ *   1) rsx_tex_snap_can_skip_0242: per-unit dirty check (ignores unrelated RT
++ *      mirrors and unrelated texture-cache evictions/creations).
++ *   2) rsx_tex_hash_can_skip_periodic_0242: 250 ms throttle for periodic
++ *      safety rehashes on write-watch-CLEAN textures only (dirty ALWAYS hashes).
++ *   3) rsx_srv_fast_desc_can_skip_0242: skip COM GetDesc() when caller knows
++ *      format/mip metadata (LD_SRV_FAST_DESC_0242=1, rollback =0).
++ *   4) rsx_gpu_ms_ema_0242: clamp [0.2, 200.0] ms & smooth GPU frame time.
++ *   5) rsx_auto_detail_clamp_*_0242: apply caps ONLY more aggressively than
++ *      the player's own setting (0 = no cap).
++ * ============================================================================ */
++
++static inline int rsx_tex_snap_can_skip_0242(
++    rsx_pf_state_0239* st39,
++    rsx_pf_state_0240* st40,
++    uint32_t cur_2d_gen,
++    uint32_t entry_last_2d_gen,
++    uint32_t cur_ww_gen,
++    uint32_t entry_ww_gen,
++    int is_cube,
++    int tex_overlaps_mirror)
++{
++    if (!st39 || !st40 || !st39->tex_snap_fast_on || !st40->tex_snap_fast_0242) {
++        return 0;
++    }
++    if (tex_overlaps_mirror) {
++        return 0;
++    }
++    if (entry_last_2d_gen != cur_2d_gen) {
++        return 0;
++    }
++    if (is_cube && entry_ww_gen != 0u && entry_ww_gen != cur_ww_gen) {
++        return 0;
++    }
++    st39->snap_skips++;
++    st40->snap_skips_0240++;
++    return 1;
++}
++
++static inline int rsx_tex_hash_can_skip_periodic_0242(
++    rsx_pf_state_0239* st39,
++    rsx_pf_state_0240* st40,
++    uint64_t last_hash_qpc,
++    uint64_t now_qpc,
++    uint32_t span,
++    int has_valid_hash,
++    int ww_clean,
++    int dirty)
++{
++    if (!st39 || !st40 || !st39->tex_hash_throttle_on) {
++        return 0;
++    }
++    if (dirty || !ww_clean || !has_valid_hash || last_hash_qpc == 0ull) {
++        if (dirty) {
++            st39->hash_bypass_dirty++;
++        }
++        return 0;
++    }
++    if (span < 512u || now_qpc < last_hash_qpc) {
++        return 0;
++    }
++    if ((now_qpc - last_hash_qpc) < st40->hash_periodic_ticks_0242) {
++        st39->hash_skips++;
++        st40->hash_skips_0240++;
++        st40->hash_periodic_skips_0242++;
++        return 1;
++    }
++    return 0;
++}
++
++static inline int rsx_srv_fast_desc_can_skip_0242(
++    rsx_pf_state_0240* st40,
++    int has_known_fmt,
++    int is_3d,
++    uint32_t mip_levels)
++{
++    (void)is_3d;
++    (void)mip_levels;
++    if (!st40 || !st40->srv_fast_desc_0242 || !has_known_fmt) {
++        return 0;
++    }
++    st40->srv_fast_desc_skips_0242++;
++    return 1;
++}
++
++static inline double rsx_gpu_ms_ema_0242(double prev_ms, double sample_ms)
++{
++    if (!(sample_ms > 0.0)) {
++        return prev_ms;
++    }
++    if (sample_ms < 0.2) sample_ms = 0.2;
++    if (sample_ms > 200.0) sample_ms = 200.0;
++    if (!(prev_ms > 0.0)) {
++        return sample_ms;
++    }
++    return prev_ms * 0.8 + sample_ms * 0.2;
++}
++
++/* GT6 shadow mode: 0 = full, 1 = half, 2 = quarter, 3 = off (larger = more aggressive). */
++static inline int rsx_auto_detail_clamp_shadow_0242(int user_mode, int cap_mode)
++{
++    if (cap_mode <= 0) {
++        return user_mode;
++    }
++    if (cap_mode > 3) {
++        cap_mode = 3;
++    }
++    if (user_mode < 0) {
++        user_mode = 0;
++    }
++    return (cap_mode > user_mode) ? cap_mode : user_mode;
++}
++
++static inline int rsx_auto_detail_clamp_mirror_half_0242(int user_half, int cap_half)
++{
++    if (cap_half > 0) {
++        return 1;
++    }
++    return user_half ? 1 : 0;
++}
++
++static inline int rsx_auto_detail_clamp_lod_0242(int user_lod, int cap_lod)
++{
++    if (cap_lod <= 0) {
++        return user_lod;
++    }
++    if (user_lod <= 0) {
++        return cap_lod;
++    }
++    return (cap_lod < user_lod) ? cap_lod : user_lod;
++}
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/libs/video/rsx_upscale_0176.h b/libs/video/rsx_upscale_0176.h
+--- a/libs/video/rsx_upscale_0176.h
++++ b/libs/video/rsx_upscale_0176.h
+@@ -132,7 +132,8 @@ static void ld_fg_init_env_0239(void)
+ {
+     if (ld_fg_0239.env_inited) return;
+     ld_fg_0239.env_inited = 1;
+-    ld_fg_0239.enabled_env = rsx_pf_read_env_bool_0239("LD_FG_0239", 1);
++    /* Patch 0242 pivot: default OFF (opt-in only via LD_FG_0239=1); pure native 60 FPS is default. */
++    ld_fg_0239.enabled_env = rsx_pf_read_env_bool_0239("LD_FG_0239", 0);
+     ld_fg_0239.always_env = rsx_pf_read_env_bool_0239("LD_FG_ALWAYS", 0);
+     ld_fg_0239.dyn_60hz_env = rsx_pf_read_env_bool_0239("LD_FG_DYNAMIC_60HZ_0240", 1);
+     ld_fg_0239.hudless_env_0241 = rsx_pf_read_env_bool_0239("LD_FG_HUDLESS_0241", 1);
+@@ -1043,6 +1044,7 @@ static int ld_up_skip76(const char* reason)
+     return 0;
+ }
+ static int ld_hud_captured_target233(u32 target);
++static void ld_hud_diag_emit_once_0242(void);
+ static void ld_up_scene76(const rsx_dsp_surface* sf,u32 target,u32 zslot,float xf[8])
+ {
+     if (!ld_up76.plugin || ld_photo230()) return;
+@@ -1327,6 +1329,7 @@ static int ld_up_eval_state213(ID3D12Resource* color,D3D12_RESOURCE_STATES cs,
+     ld_up76.last_time=now;
+     ld_up76.last_frame=g_ld_frames;
+     ld_up76.index++;
++    ld_hud_diag_emit_once_0242();
+     return 1;
+ }
+ static int ld_up_eval76(ID3D12Resource* color,ID3D12Resource* depth,D3D12_RESOURCE_STATES ds,
+@@ -1487,38 +1490,90 @@ static int ld_hud_storage230(ld_hud_image230* a,u32 id,u32 rw,u32 rh,u32 w,u32 h
+     return 1;
+ }
+ 
++static char ld_hud_diag_tone_0242[256];
++static char ld_hud_diag_cap_0242[256];
++static int ld_hud_diag_logged_0242;
++static int ld_hud_diag_tone_hit_0242;
++
++static void ld_hud_diag_emit_once_0242(void)
++{
++    if (ld_hud_diag_logged_0242 || ld_up76.hud_hits230 > 0u || ld_up76.index < 5u) return;
++    ld_hud_diag_logged_0242 = 1;
++    fprintf(stderr,
++            "[upscale-hook] preHUD230-diag frame=%u idx=%llu pre_hud=%d gw=%ux%u rw=%ux%u target=%u zslot=%u "
++            "tone_hit=%d tone_why=[%s] cap_why=[%s]\n",
++            g_ld_frames, (unsigned long long)ld_up76.index, ld_up76.pre_hud230,
++            ld_up76.guest_w, ld_up76.guest_h, ld_up76.render_w, ld_up76.render_h,
++            ld_up76.target, ld_up76.zslot, ld_hud_diag_tone_hit_0242,
++            ld_hud_diag_tone_0242[0] ? ld_hud_diag_tone_0242 : "never_called",
++            ld_hud_diag_cap_0242[0] ? ld_hud_diag_cap_0242 : "none");
++}
++
+ /* Do not key a variable guest FP allocation by address. Require the actual
+  * scene input and downsampled glare pair, a full display, and final sRGB write. */
+ static int ld_hud_tone230(const rsx_dsp_surface* sf,u32 target,u32 prim,u32 count,
+                           u32 textures,D3D12_RECT sc,const rsx_dsp_texture* main_tex,
+                           const rsx_dsp_texture* glare)
+ {
+-    if (!ld_up76.pre_hud230 || !ld_up76.pending || ld_up76.scene_frame!=g_ld_frames ||
+-        ld_up76.target>=g.n_surfaces || target>=g.n_surfaces || target==ld_up76.target ||
++    if (!ld_up76.pre_hud230 || !ld_up76.pending || ld_up76.scene_frame!=g_ld_frames) {
++        if (!ld_hud_diag_logged_0242)
++            snprintf(ld_hud_diag_tone_0242,sizeof(ld_hud_diag_tone_0242),"gate pre=%d pend=%d sf=%u gf=%u",
++                     ld_up76.pre_hud230,ld_up76.pending,ld_up76.scene_frame,g_ld_frames);
++        return -1;
++    }
++    if (ld_up76.target>=g.n_surfaces || target>=g.n_surfaces || target==ld_up76.target ||
+         prim!=8u || count!=6u || (textures&3u)!=3u || sf->color_target!=1 ||
+         sf->clip_x || sf->clip_y || !ld_up76.guest_w || !ld_up76.guest_h ||
+-        sf->clip_w<ld_up76.guest_w || sf->clip_h<ld_up76.guest_h ||
+-        (rsx_dsp_reg(&g.rsx,M_BLEND_ENABLE)&1u) ||
+-        (rsx_dsp_reg(&g.rsx,M_DEPTH_TEST_ENABLE)&1u) ||
+-        (rsx_dsp_reg(&g.rsx,M_DEPTH_WRITE)&1u) ||
+-        (rsx_dsp_reg(&g.rsx,M_COLOR_MASK)&0x01010101u)!=0x01010101u ||
+-        !rsx_fp_srgb_output_enabled(rsx_dsp_reg(&g.rsx,0x1FECu),
+-             rsx_dsp_shader_control(&g.rsx),sf->color_format)) return -1;
++        sf->clip_w<ld_up76.guest_w || sf->clip_h<ld_up76.guest_h) {
++        if (!ld_hud_diag_logged_0242)
++            snprintf(ld_hud_diag_tone_0242,sizeof(ld_hud_diag_tone_0242),
++                     "geom t=%u/%u prim=%u cnt=%u tex=0x%x ct=%u clip=%u,%u,%ux%u gw=%ux%u",
++                     target,ld_up76.target,prim,count,textures,sf->color_target,
++                     sf->clip_x,sf->clip_y,sf->clip_w,sf->clip_h,ld_up76.guest_w,ld_up76.guest_h);
++        return -1;
++    }
++    const u32 bl=rsx_dsp_reg(&g.rsx,M_BLEND_ENABLE)&1u;
++    const u32 dt=rsx_dsp_reg(&g.rsx,M_DEPTH_TEST_ENABLE)&1u;
++    const u32 dw=rsx_dsp_reg(&g.rsx,M_DEPTH_WRITE)&1u;
++    const u32 cm=rsx_dsp_reg(&g.rsx,M_COLOR_MASK)&0x01010101u;
++    const int srgb=rsx_fp_srgb_output_enabled(rsx_dsp_reg(&g.rsx,0x1FECu),
++                        rsx_dsp_shader_control(&g.rsx),sf->color_format);
++    if (bl || dt || dw || cm!=0x01010101u || !srgb) {
++        if (!ld_hud_diag_logged_0242)
++            snprintf(ld_hud_diag_tone_0242,sizeof(ld_hud_diag_tone_0242),
++                     "state bl=%u dt=%u dw=%u cm=0x%x srgb=%d cf=0x%x",bl,dt,dw,cm,srgb,sf->color_format);
++        return -1;
++    }
+     const surface_t* src=&g.surfaces[ld_up76.target];
+     const surface_t* dst=&g.surfaces[target];
++    const int glare_w_ok=(glare->width*3u==ld_up76.guest_w || glare->width*4u==ld_up76.guest_w);
++    const int glare_h_ok=(glare->height*4u==ld_up76.guest_h);
+     if (!src->tex || !dst->tex || dst->guard_dead || dst->fmt!=DXGI_FORMAT_R8G8B8A8_UNORM ||
+         !main_tex->enabled || !glare->enabled || main_tex->cubemap || glare->cubemap ||
+         main_tex->location!=src->location || main_tex->offset!=src->offset ||
+         main_tex->width!=ld_up76.guest_w || main_tex->height!=ld_up76.guest_h ||
+-        glare->width*3u!=ld_up76.guest_w || glare->height*4u!=ld_up76.guest_h ||
+-        sc.left || sc.top || sc.right<(LONG)ld_up76.render_w || sc.bottom<(LONG)ld_up76.render_h)
++        !glare_w_ok || !glare_h_ok ||
++        sc.left || sc.top || sc.right<(LONG)ld_up76.render_w || sc.bottom<(LONG)ld_up76.render_h) {
++        if (!ld_hud_diag_logged_0242)
++            snprintf(ld_hud_diag_tone_0242,sizeof(ld_hud_diag_tone_0242),
++                     "tex fmt=%d dead=%d m=%d:%u:%x(%ux%u) s=%u:%x gl=%d(%ux%u) sc=%ld,%ld-%ld,%ld",
++                     (int)dst->fmt,dst->guard_dead,main_tex->enabled,main_tex->location,main_tex->offset,
++                     main_tex->width,main_tex->height,src->location,src->offset,
++                     glare->enabled,glare->width,glare->height,sc.left,sc.top,sc.right,sc.bottom);
+         return -1;
++    }
+     for (u32 i=0;i<8;++i) {
+         const display_buffer_t* d=&g.display_buffers[i];
+         if (d->valid && d->width==ld_up76.guest_w && d->height==ld_up76.guest_h &&
+-            d->location==dst->location && d->offset==dst->offset && d->pitch && d->pitch==dst->pitch)
++            d->location==dst->location && d->offset==dst->offset && d->pitch && d->pitch==dst->pitch) {
++            ld_hud_diag_tone_hit_0242=1;
+             return (int)i;
++        }
+     }
++    if (!ld_hud_diag_logged_0242)
++        snprintf(ld_hud_diag_tone_0242,sizeof(ld_hud_diag_tone_0242),
++                 "nodisp dst=%u:0x%x pitch=%u gw=%ux%u",dst->location,dst->offset,dst->pitch,
++                 ld_up76.guest_w,ld_up76.guest_h);
+     return -1;
+ }
+ static int ld_hud_capture230(u32 id,u32 target)
+@@ -1529,7 +1584,13 @@ static int ld_hud_capture230(u32 id,u32 target)
+         !ld_up76.pending || ld_up76.scene_frame!=g_ld_frames || !ld_up76.zslot ||
+         ld_up76.zslot>g.n_zdepths || ld_photo230() || !ld_up_active76() ||
+         ld_up76.enabled<min_mode || !g_bb_w || !g_bb_h ||
+-        (fg_on && !ld_fg_0239.hudless_env_0241)) return 0;
++        (fg_on && !ld_fg_0239.hudless_env_0241)) {
++        if (!ld_hud_diag_logged_0242)
++            snprintf(ld_hud_diag_cap_0242,sizeof(ld_hud_diag_cap_0242),
++                     "gate id=%u mode=%d min=%d fg=%d hless=%d bb=%ux%u",
++                     id,ld_up76.enabled,min_mode,fg_on,ld_fg_0239.hudless_env_0241,g_bb_w,g_bb_h);
++        return 0;
++    }
+     ld_hud_image230* a=&ld_hud230[id];
+     a->valid=0;
+     const surface_t* s=&g.surfaces[target];
+@@ -1542,10 +1603,24 @@ static int ld_hud_capture230(u32 id,u32 target)
+     if (!rw || !rh || !s->tex || !d->valid || d->width!=gw || d->height!=gh ||
+         s->location!=d->location || s->offset!=d->offset || !d->pitch || s->pitch!=d->pitch ||
+         s->fmt!=DXGI_FORMAT_R8G8B8A8_UNORM || s->guard_dead || rw>s->w || rh>s->h ||
+-        ld_hx(s,gw)!=rw || ld_hy(s,gh)!=rh || !z->tex || z->offset!=ld_up76.depth_offset ||
+-        z->location!=ld_up76.depth_location || !zdepth_snapshot(ld_up76.zslot) || z->had_write ||
++        ld_hx(s,gw)!=rw || ld_hy(s,gh)!=rh) {
++        if (!ld_hud_diag_logged_0242)
++            snprintf(ld_hud_diag_cap_0242,sizeof(ld_hud_diag_cap_0242),
++                     "surf s=%ux%u pitch=%u/%u scale=%ux%u rw=%ux%u",
++                     s->w,s->h,s->pitch,d->pitch,ld_hx(s,gw),ld_hy(s,gh),rw,rh);
++        return 0;
++    }
++    if (!z->tex || z->offset!=ld_up76.depth_offset || z->location!=ld_up76.depth_location ||
++        !zdepth_snapshot(ld_up76.zslot) || z->had_write ||
+         z->snap_serial==ld_up76.depth_serial || !z->snapshot ||
+-        rw>z->snapshot_w || rh>z->snapshot_h || ld_zhx(z,gw)!=rw || ld_zhy(z,gh)!=rh) return 0;
++        rw>z->snapshot_w || rh>z->snapshot_h || ld_zhx(z,gw)!=rw || ld_zhy(z,gh)!=rh) {
++        if (!ld_hud_diag_logged_0242)
++            snprintf(ld_hud_diag_cap_0242,sizeof(ld_hud_diag_cap_0242),
++                     "depth had_w=%d ser=%u/%u snap=%ux%u zscale=%ux%u",
++                     z->had_write,z->snap_serial,ld_up76.depth_serial,
++                     z->snapshot_w,z->snapshot_h,ld_zhx(z,gw),ld_zhy(z,gh));
++        return 0;
++    }
+     ID3D12Resource* depth=z->snapshot;
+     D3D12_RESOURCE_STATES ds=z->snapshot_state;
+     const D3D12_RESOURCE_STATES ps=D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+diff --git a/libs/video/rsx_vtx_keep_0240.h b/libs/video/rsx_vtx_keep_0240.h
+--- a/libs/video/rsx_vtx_keep_0240.h
++++ b/libs/video/rsx_vtx_keep_0240.h
+@@ -154,7 +154,7 @@ static inline int rsx_vs_direct_count_small_0240(
+ #define RSX_VK_MAX_VB_0240      16384u
+ #define RSX_VK_MAX_IB_0240      8192u
+ #define RSX_VK_MAX_VERTS_0240   1024u
+-#define RSX_VK_MAX_RANGES_0240  8u
++#define RSX_VK_MAX_RANGES_0240  16u
+ 
+ typedef struct rsx_vk_key_0240 {
+     uint64_t vb_sig;
+@@ -228,6 +228,12 @@ typedef struct rsx_vk_state_0240 {
+     uint64_t dirty_inv;
+     uint64_t bytes_saved;
+     uint64_t vs_small_calls;
++    /* Patch 0242 diagnostics */
++    uint64_t wt_hits;
++    uint64_t ep_hits;
++    uint64_t wt_stores;
++    uint64_t ep_stores;
++    uint64_t cold_skips;
+ } rsx_vk_state_0240;
+ 
+ static inline uint32_t rsx_vk_hash_0240(const rsx_vk_key_0240* k)
+@@ -294,7 +300,11 @@ static inline int rsx_vk_lookup_0240(
+     void* wt_ctx,
+     rsx_vk_hit_0240* out_hit)
+ {
+-    if (!st || !st->enabled || !st->pool || !key || !out_hit) {
++    if (!st || !st->enabled || !key || !out_hit) {
++        return 0;
++    }
++    if (!st->pool) {
++        st->cold_skips++;
+         return 0;
+     }
+     const uint32_t set = rsx_vk_hash_0240(key);
+@@ -353,6 +363,7 @@ static inline int rsx_vk_lookup_0240(
+         out_hit->n_tri = e->n_tri;
+         out_hit->indexed = (int)e->indexed;
+         st->hits++;
++        if (e->use_wtrack) st->wt_hits++; else st->ep_hits++;
+         st->bytes_saved += (uint64_t)e->vb_bytes + (uint64_t)e->ib_bytes;
+         return 1;
+     }
+@@ -456,6 +467,7 @@ static inline int rsx_vk_store_0240(
+     }
+     e->valid = 1u;
+     st->stores++;
++    if (use_wtrack) st->wt_stores++; else st->ep_stores++;
+     return 1;
+ }
+ 

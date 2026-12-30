@@ -1,6 +1,17 @@
 /* SPDX-License-Identifier: MIT */
 #include "ffb_pump.h"
+#include <stdlib.h>
 #include <string.h>
+
+/* Issue #101 (0241): Anti-oscillation damping for direct-drive wheels.
+ * Applies viscous extra_damper AFTER EMA smoothing (zero phase lag), expands
+ * damper authority for the 0..100 slider, and limits tiny stationary zero-
+ * crossing reversals. Roll back cleanly with GT6_NATIVE_WHEEL_ANTI_OSC_0241=0. */
+static int gt6_ffb_anti_osc241_on(void)
+{
+    const char *e = getenv("GT6_NATIVE_WHEEL_ANTI_OSC_0241");
+    return !(e && e[0] == '0' && e[1] == '\0');
+}
 
 static void force_zero(Gt6FfbPump *p)
 {
@@ -112,33 +123,90 @@ int gt6_ffb_pump_tick_snapshot(Gt6FfbPump *p, const Gt6Ffb *decoder,
     /* Invalid values must not reach the motor. Full native output is
      * permitted; the legacy diagnostic path retains its separate ceiling. */
     if (!(desired >= -1.f && desired <= 1.f)) desired = 0.f;
-    if (p->extra_damper > 0.f && (velocity == velocity)) {
-        float damp = -(p->extra_damper * 0.50f) * velocity;
-        if (damp > 0.35f) damp = 0.35f;
-        if (damp < -0.35f) damp = -0.35f;
-        desired += damp;
-        if (desired > 1.f) desired = 1.f;
-        if (desired < -1.f) desired = -1.f;
-    }
-    if (p->polarity < 0) desired = -desired;
-    /* Respect the configured per-backend ceiling, independent of the
-     * decoder gain. */
-    if (desired > p->max_force) desired = p->max_force;
-    if (desired < -p->max_force) desired = -p->max_force;
-
-    if (p->smooth_tau_ms > 0.f) {
-        uint64_t dt = p->has_tick ? (now_ms - p->last_tick_ms) : 8u;
-        if (dt > 100u) dt = 100u;
-        if (dt > 0u) {
-            const float alpha = (float)dt / (p->smooth_tau_ms + (float)dt);
-            p->smoothed_force += alpha * (desired - p->smoothed_force);
+    const int anti_osc = gt6_ffb_anti_osc241_on();
+    if (!anti_osc) {
+        if (p->extra_damper > 0.f && (velocity == velocity)) {
+            float damp = -(p->extra_damper * 0.50f) * velocity;
+            if (damp > 0.35f) damp = 0.35f;
+            if (damp < -0.35f) damp = -0.35f;
+            desired += damp;
+            if (desired > 1.f) desired = 1.f;
+            if (desired < -1.f) desired = -1.f;
         }
-        desired = p->smoothed_force;
+        if (p->polarity < 0) desired = -desired;
         if (desired > p->max_force) desired = p->max_force;
         if (desired < -p->max_force) desired = -p->max_force;
-    } else if (desired == 0.f) {
-        force_zero(p);
-        return p->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
+        if (p->smooth_tau_ms > 0.f) {
+            uint64_t dt = p->has_tick ? (now_ms - p->last_tick_ms) : 8u;
+            if (dt > 100u) dt = 100u;
+            if (dt > 0u) {
+                const float alpha = (float)dt / (p->smooth_tau_ms + (float)dt);
+                p->smoothed_force += alpha * (desired - p->smoothed_force);
+            }
+            desired = p->smoothed_force;
+            if (desired > p->max_force) desired = p->max_force;
+            if (desired < -p->max_force) desired = -p->max_force;
+        } else if (desired == 0.f) {
+            force_zero(p);
+            return p->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
+        }
+    } else {
+        /* Smooth the guest force first, then apply bounded viscous damping
+         * (zero EMA phase lag on the damper while keeping gain delay-safe for
+         * direct-drive wheels over 4-15 ms USB/DI latency). */
+        if (p->polarity < 0) desired = -desired;
+        if (desired > p->max_force) desired = p->max_force;
+        if (desired < -p->max_force) desired = -p->max_force;
+        if (p->smooth_tau_ms > 0.f) {
+            uint64_t dt = p->has_tick ? (now_ms - p->last_tick_ms) : 8u;
+            if (dt > 100u) dt = 100u;
+            if (dt > 0u) {
+                const float alpha = (float)dt / (p->smooth_tau_ms + (float)dt);
+                p->smoothed_force += alpha * (desired - p->smoothed_force);
+            }
+            desired = p->smoothed_force;
+        }
+        /* Pre-race / parked idle default spring: when no racing effect slot
+         * is playing, suppress both the sharp center spring and delayed
+         * velocity damping inside the resting band (+-0.025 ~= +-11 deg at
+         * 900 deg lock) and soften idle damper gain so DD wheels stay calm
+         * across the full 0..100% stability-damping slider. */
+        int idle_default_spring = 0;
+        if (p->native_mode && decoder->default_spring_on) {
+            int any_slot = 0;
+            for (unsigned s = 0; s < GT6_FFB_SLOT_COUNT; ++s)
+                if (decoder->slots[s].playing) { any_slot = 1; break; }
+            idle_default_spring = !any_slot;
+        }
+        if (idle_default_spring) {
+            if (position > -0.025f && position < 0.025f &&
+                velocity > -0.10f && velocity < 0.10f) {
+                desired = 0.f;
+                p->smoothed_force = 0.f;
+            }
+            if (p->extra_damper > 0.f && (velocity == velocity)) {
+                /* Cap idle spring damping to the delay-stable zone (<=0.15). */
+                float k = p->extra_damper * 0.50f;
+                if (k > 0.15f) k = 0.15f;
+                float damp = -k * velocity;
+                if (damp > 0.25f) damp = 0.25f;
+                if (damp < -0.25f) damp = -0.25f;
+                if (p->polarity < 0) damp = -damp;
+                desired += damp;
+            }
+        } else if (p->extra_damper > 0.f && (velocity == velocity)) {
+            float damp = -(p->extra_damper * 0.50f) * velocity;
+            if (damp > 0.35f) damp = 0.35f;
+            if (damp < -0.35f) damp = -0.35f;
+            if (p->polarity < 0) damp = -damp;
+            desired += damp;
+        }
+        if (desired > p->max_force) desired = p->max_force;
+        if (desired < -p->max_force) desired = -p->max_force;
+        if (p->smooth_tau_ms <= 0.f && desired == 0.f) {
+            force_zero(p);
+            return p->faulted ? GT6_PUMP_FAULT : GT6_PUMP_IDLE;
+        }
     }
 
     if (!p->native_mode) {

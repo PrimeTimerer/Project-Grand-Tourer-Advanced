@@ -26,6 +26,7 @@
 #include "gt6_mouse.h"
 #include "gt6_upscale_host.h"
 #include "gt6_shds_scanner.h"
+#include "gt6_autodetail_0242.h"
 #include "ps3recomp/libs/input/cellPad.h"
 
 #include <algorithm>
@@ -1025,11 +1026,11 @@ void pageSettings(Settings& s)
                 ImGui::PopID();
             }
         }
-        // [GT6 0281] External NVIDIA DLSS / DLAA / Frame Generation plugin bridge (MIT ABI v1, Project Tourline 5 inspired)
-        rowLabel(T_("업스케일러 (DLSS / DLAA 플러그인)"), T_("ABI v1 브리지 DLL(gt6_upscale_dlss.dll, include/rsx_upscale_plugin.h)이 게임 폴더나 plugins/에 있으면 활성화됩니다. NVIDIA 원본 nvngx_dlss.dll의 이름만 바꾸면 동작하지 않으며, 플러그인이 없으면 안전하게 꺼집니다."));
+        // [GT6 0281 / 0239] External AMD FSR 3.1 / NVIDIA DLSS / DLAA / Frame Generation plugin bridge
+        rowLabel(T_("업스케일러 (FSR 3.1 / DLSS / DLAA)"), T_("ABI v1 브리지 DLL(gt6_upscale_fsr.dll 또는 gt6_upscale_dlss.dll)이 게임 폴더나 plugins/에 있으면 활성화됩니다. FSR 3.1은 AMD/NVIDIA/Intel GPU에서 동작하며, 플러그인이 없으면 안전하게 꺼집니다."));
         {
             const float w = (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * 5) / 6.0f;
-            const char* names[6] = {T_("끄기"), "DLAA", T_("품질"), T_("균형"), T_("성능"), T_("초고성능")};
+            const char* names[6] = {T_("끄기"), "DLAA/AA", T_("품질"), T_("균형"), T_("성능"), T_("초고성능")};
             for (int i = 0; i < 6; i++) {
                 if (i)
                     ImGui::SameLine();
@@ -1041,7 +1042,7 @@ void pageSettings(Settings& s)
                 ImGui::PopID();
             }
         }
-        if (rowToggle(T_("프레임 생성 (DLSS Frame Generation)"), T_("외부 업스케일러 플러그인이 Frame Generation을 지원할 때 켭니다. 지원 플러그인이 없으면 자동으로 비활성화됩니다."),
+        if (rowToggle(T_("프레임 생성 (FSR 3.1 / DLSS FG 2x)"), T_("외부 업스케일러 플러그인이 Frame Generation(2x)을 지원할 때 켭니다. 지원 플러그인이 없으면 자동으로 비활성화됩니다."),
                       &s.upscaleFg))
             U.dirty = true;
         {
@@ -1055,7 +1056,7 @@ void pageSettings(Settings& s)
             else if (rej == 2)
                 note(T_("업스케일러 DLL의 ABI 버전이 호환되지 않습니다 (ABI v1 필요)."), kWarn);
             else
-                note(T_("외부 플러그인 미감지 — ABI v1 브리지 DLL(gt6_upscale_dlss.dll)이 있을 때만 자동 연동됩니다."), kFaint);
+                note(T_("외부 플러그인 미감지 — gt6_upscale_fsr.dll 또는 gt6_upscale_dlss.dll이 있을 때만 자동 연동됩니다."), kFaint);
         }
         // [GT6 0282] Local EMAIN.ELF SHDS background shader warmup feeder (Project Tourline 5 inspired)
         if (rowToggle(T_("디스크 셰이더 사전 준비 (SHDS 워밍업)"), T_("로컬 EMAIN.ELF의 내장 SHDS 셰이더를 시작 시 백그라운드로 미리 스캔해 첫 주행 셰이더 끊김을 줄입니다."),
@@ -1066,6 +1067,22 @@ void pageSettings(Settings& s)
             gt6_shds_get_stats(&sh);
             if (sh.bundles_parsed > 0u)
                 note(sfmt(T_("SHDS 스캔 완료: 번들 %u개 (고유 VP %u개 · 고유 FP %u개 준비됨)"), sh.bundles_parsed, sh.vp_unique, sh.fp_unique).c_str(), kGood);
+        }
+        // [GT6 0242] Dynamic Auto-Detail & GPU Scale 60 FPS Guard (Project Tourline 5 MIT port)
+        if (rowToggle("Auto Detail (60 FPS Guard)",
+                      "Proactively steps SmoothMesh LOD, half-rate mirror, shadow resolution, and GPU upscale mode before FPS drops, then restores full quality automatically.",
+                      &s.autoDetail))
+            U.dirty = true;
+        {
+            Gt6AutoDetailStatus0242 ad{};
+            gt6_autodetail_get_status_0242(&ad);
+            if (ad.enabled && ad.in_race) {
+                note(sfmt("Auto Detail: step %d/%d (%s), GPU drop %d/%d, FPS share %.2f, CPU %.0f%%, GPU %.0f%%",
+                          ad.step, ad.max_step, ad.step_label ? ad.step_label : "",
+                          ad.scale_drop, ad.max_scale_drop,
+                          ad.last_share, ad.last_cpu_load * 100.0, ad.last_gpu_load * 100.0).c_str(),
+                     (ad.step > 0 || ad.scale_drop > 0) ? kWarn : kGood);
+            }
         }
         // [GT6 0101] Brightness (2026-11-24, a player's report: "image is very dim"): applied at the present, live
         if (rowSlider(T_("밝기"), T_("화면이 어둡거나 밝게 보일 때 조절합니다. 1.00이 게임이 그린 그대로이고, 올리면 중간 밝기가 "
@@ -1586,9 +1603,9 @@ void drawMenu(unsigned w, unsigned h)
             chip(pg.chip, kAccent);
         }
         {
-            const char* close = T_("닫기  F2");
-            ImGui::SameLine(headRight - ImGui::CalcTextSize(close).x - ImGui::GetStyle().FramePadding.x * 2);
-            if (button(close, 2))
+            const std::string close = std::string(T_("닫기  F2")) + " / L3+R3";
+            ImGui::SameLine(headRight - ImGui::CalcTextSize(close.c_str()).x - ImGui::GetStyle().FramePadding.x * 2);
+            if (button(close.c_str(), 2))
                 setOpen(false);
         }
         note(pg.sub);
@@ -1635,7 +1652,7 @@ void drawMenu(unsigned w, unsigned h)
             ImGui::SameLine();
             textCol(kFaint, sfmt(T_("· %lld초 전"), age).c_str());
         } else
-            textCol(kFaint, T_("F2 닫기 · Ctrl+클릭: 숫자 입력 · 패드: × 선택 · ○ 닫기 · L1/R1 페이지"));
+            textCol(kFaint, (std::string(T_("F2 닫기 · Ctrl+클릭: 숫자 입력 · 패드: × 선택 · ○ 닫기 · L1/R1 페이지")) + " · L3+R3").c_str());
         ImGui::PopFont();
     }
     ImGui::EndChild();
@@ -1667,8 +1684,8 @@ void drawNotice(unsigned w)
         text = U.toastText;
         c = U.toastWarn ? kWarn : kText;
     } else if (now < g_bootUntil)
-        text = U.st.supported ? (U.st.external ? T_("F2 · 트레이너 메뉴  (외장 트레이너 사용 중)") : U.st.running ? T_("F2 · 트레이너 메뉴  (트레이너 켜짐)") : T_("F2 · 트레이너 메뉴  (트레이너 꺼짐)"))
-                              : T_("F2 · 트레이너 메뉴");
+        text = std::string(U.st.supported ? (U.st.external ? T_("F2 · 트레이너 메뉴  (외장 트레이너 사용 중)") : U.st.running ? T_("F2 · 트레이너 메뉴  (트레이너 켜짐)") : T_("F2 · 트레이너 메뉴  (트레이너 꺼짐)"))
+                                          : T_("F2 · 트레이너 메뉴")) + "  (L3+R3)";
     if (text.empty())
         return;
     ImGui::PushFont(U.reg, kBody);

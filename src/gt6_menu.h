@@ -57,6 +57,7 @@ struct Settings {
     int upscaleMode = 0;           // [GT6 0281] External upscaler plugin (DLSS/DLAA): 0 = Off, 1 = DLAA, 2 = Quality, 3 = Balanced, 4 = Perf, 5 = UltraPerf
     bool upscaleFg = false;        // [GT6 0281] External upscaler Frame Generation (requires DLL with RSX_UPSCALE_CAP_FG)
     bool shdsPrecompile = true;    // [GT6 0282] Background scan & warmup of local EMAIN.ELF SHDS shaders (MIT Project Tourline 5 inspired)
+    bool autoDetail = true;        // [GT6 0242] Dynamic Auto-Detail & GPU Scale 60 FPS guard (MIT Project Tourline 5 port)
     bool camLoose = false;         // [GT6 0113] Looser Chase Camera (public issue #7; the RPCS3 patch by Edo for 1.22): the chase
     double camSpring = 90.0;       // camera's spring damper (the game's 300) and its largest angle (the game's 30) - gt6_trainer.cpp
     double camAngle = 35.0;        // chase_cam, live

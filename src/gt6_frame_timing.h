@@ -38,13 +38,27 @@ extern "C" int gt6_fps_mode_get(void);
 extern "C" int gt6_fps_mode_target_hz(int mode);
 
 namespace {
-/* [GT6 0281] Precision hybrid-sleep + spin host frame pacer for Render-Only Race FPS Unlock (>60 FPS).
+/* [GT6 0281][GT6 0236] Precision high-res waitable-timer + tight spin host frame pacer
+ * for Render-Only Race FPS Unlock (>60 FPS).
  * Inspired by Project Tourline 5 (github.com/mathewdouglas/Project-Tourline-5, MIT License).
- * Keeps 90 / 120 / 144 Hz silky smooth without runaway CPU spin; 0 = uncapped. */
+ * Uses CREATE_WAITABLE_TIMER_HIGH_RESOLUTION (0x2) with a 0.4 ms spin tail so 90 / 120 / 144 Hz
+ * pacing avoids Sleep(1) 1.5-2 ms overshoot and minimizes idle CPU spin; 0 = uncapped. */
 void gt6_frame_pace_high_hz(int target_hz)
 {
     if (target_hz <= 0) return;
+    struct HighResTimerHolder {
+        HANDLE h = nullptr;
+        HighResTimerHolder() {
+            h = CreateWaitableTimerExW(nullptr, nullptr, 0x2u /* CREATE_WAITABLE_TIMER_HIGH_RESOLUTION */,
+                                       TIMER_ALL_ACCESS);
+            if (!h) h = CreateWaitableTimerW(nullptr, FALSE, nullptr);
+        }
+        ~HighResTimerHolder() {
+            if (h) { CloseHandle(h); h = nullptr; }
+        }
+    };
     static thread_local LARGE_INTEGER freq{}, last{};
+    static thread_local HighResTimerHolder timer;
     LARGE_INTEGER now;
     QueryPerformanceCounter(&now);
     if (!freq.QuadPart) {
@@ -52,12 +66,22 @@ void gt6_frame_pace_high_hz(int target_hz)
         last = now;
         return;
     }
-    const LONGLONG period = freq.QuadPart / target_hz;
+    const LONGLONG period = (freq.QuadPart + target_hz / 2) / target_hz;
     const LONGLONG deadline = last.QuadPart + period;
-    const LONGLONG spin_margin = (freq.QuadPart * 1500LL) / 1000000LL; /* 1.5 ms spin tail */
+    const LONGLONG spin_margin = (freq.QuadPart * 400LL) / 1000000LL; /* 0.4 ms spin tail */
     if (now.QuadPart < deadline) {
         while (now.QuadPart + spin_margin < deadline) {
-            Sleep(1);
+            const LONGLONG wait_ticks = (deadline - spin_margin) - now.QuadPart;
+            if (timer.h && wait_ticks > 0) {
+                LARGE_INTEGER due;
+                due.QuadPart = -((wait_ticks * 10000000LL) / freq.QuadPart);
+                if (due.QuadPart < 0 && SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE))
+                    WaitForSingleObject(timer.h, INFINITE);
+                else
+                    Sleep(1);
+            } else {
+                Sleep(1);
+            }
             QueryPerformanceCounter(&now);
         }
         while (now.QuadPart < deadline) {
@@ -279,6 +303,12 @@ static void gt6_lod_0190_on_scene_interval(int game)
     gt6_lod_0190_observe_scene_divisor(full_selected, game == 1 ? 1 : 0);
 }
 
+extern "C" float gt6_sm_auto_lod_min_y_0242_stub(int kind) { (void)kind; return 0.0f; }
+extern "C" float gt6_sm_auto_lod_min_y_0242(int kind);
+#if defined(_MSC_VER)
+#pragma comment(linker, "/alternatename:gt6_sm_auto_lod_min_y_0242=gt6_sm_auto_lod_min_y_0242_stub")
+#endif
+
 extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
 {
     const Gt6SmoothLodEnv& env = gt6_smooth_lod_env();
@@ -299,6 +329,13 @@ extern "C" void gt6_smooth_lod_clamp(uint32_t ea, int kind)
             min_y = (kind == 0) ? 25.0f : 10.0f;
         else if (mode == 2 || (mode == 1 && !in_race))
             max_y = 1.0f;
+        if (in_race) {
+            const float auto_min_y_0242 = gt6_sm_auto_lod_min_y_0242(kind);
+            if (auto_min_y_0242 > min_y) {
+                min_y = auto_min_y_0242;
+                max_y = 0.0f;
+            }
+        }
     }
     if ((max_y <= 0.0f && min_y <= 0.0f) || !peek_ok(ea, 4)) {
         if (kind == 1) gt6_lod_0190_observe_scene_divisor(0, in_race);

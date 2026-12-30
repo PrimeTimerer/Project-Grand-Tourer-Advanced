@@ -22,6 +22,7 @@ SPU_THREAD_LOCAL uint32_t gt6_job200_split;
 #if defined(__AVX2__) && defined(__FMA__) && defined(SPU_MXCSR_RZFZ) && \
     defined(SPU_DIRECT_TAILCALLS) && SPU_DIRECT_TAILCALLS && !defined(SPU_SCALAR_HELPERS)
 #include <immintrin.h>
+#include "gt6_sm_fast_0236.h"
 #ifdef GT6_WAVE2_LINK
 #include "gt6_wave2_0186.h"
 #endif
@@ -192,8 +193,7 @@ static inline int sm_safe(const spu_context* ctx, int quad, uint32_t b, uint32_t
         const uint32_t p = ctx->gpr[6]._u32[i];
         if (p > SPU_LS_SIZE - s || (p + 16 < end && p + s > (b & ~15u))) return 0;
     }
-    for (uint32_t page = (b + 16) >> SPU_CODE_PAGE_SHIFT; page <= (end - 1) >> SPU_CODE_PAGE_SHIFT; ++page)
-        if (ctx->resident_code_pages[page >> 6] & (UINT64_C(1) << (page & 63))) return 0;
+    if (!sm_code_pages_clean_0236(ctx, b + 16u, end - 1u)) return 0;
     return 1;
 }
 
@@ -386,9 +386,7 @@ static int sm_stream_ok(const spu_context* ctx, unsigned pc, uint32_t base, uint
         !spu__x8_rz() || (_mm_getcsr() & 0xffc0u) != SPU_MXCSR_RZFZ ||
         !n || n > SPU_LS_SIZE/16 || s < 16 || s > 4096 || ((s|base)&15) ||
         (uint64_t)base + (uint64_t)(n-1+ahead)*s + 16 > SPU_LS_SIZE) return 0;
-    const unsigned last=(base+(n-1)*s) >> SPU_CODE_PAGE_SHIFT;
-    for (unsigned i=base >> SPU_CODE_PAGE_SHIFT; i<=last; ++i)
-        if (ctx->resident_code_pages[i>>6] & (UINT64_C(1)<<(i&63))) return 0;
+    if (!sm_code_pages_clean_0236(ctx, base, base + (n - 1u) * s)) return 0;
     return 1;
 }
 
@@ -906,12 +904,8 @@ static __attribute__((always_inline)) inline int sm_patch_eval_0be38(
     if (0x16250u >= out_base && 0x16250u < out_base + 0x3C0u) return 0;
 
     const uint32_t p105 = g[105]._u32[0] & 0x3FFF0u;
-    for (uint32_t pg = out_base >> SPU_CODE_PAGE_SHIFT; pg <= (out_base + 0x3BFu) >> SPU_CODE_PAGE_SHIFT; ++pg)
-        if (ctx->resident_code_pages[pg >> 6] & (UINT64_C(1) << (pg & 63))) return 0;
-    {
-        const uint32_t pg = p105 >> SPU_CODE_PAGE_SHIFT;
-        if (ctx->resident_code_pages[pg >> 6] & (UINT64_C(1) << (pg & 63))) return 0;
-    }
+    if (!sm_code_pages_clean_0236(ctx, out_base, out_base + 0x3BFu)) return 0;
+    if (!sm_code_pages_clean_0236(ctx, p105, p105)) return 0;
 
     const uint32_t r39_0 = g[39]._u32[0];
     const uint32_t r29_0 = g[29]._u32[0];
@@ -1708,15 +1702,14 @@ static inline int sm_xform_guard(const spu_context* ctx, const u128* g,
     if (sm_overlap_u32(out_lo, out_write_hi, in_lo, in_hi)) return 0;
     if (sm_overlap_u32(out_lo, out_write_hi, mat_lo, mat_lo + 64u)) return 0;
     if (sm_overlap_u32(out_lo, out_write_hi, 0x16A40u, 0x16A70u)) return 0;
-    for (uint32_t pg = out_lo >> SPU_CODE_PAGE_SHIFT; pg <= (out_write_hi - 1u) >> SPU_CODE_PAGE_SHIFT; ++pg)
-        if (ctx->resident_code_pages[pg >> 6] & (UINT64_C(1) << (pg & 63))) return 0;
+    if (!sm_code_pages_clean_0236(ctx, out_lo, out_write_hi - 1u)) return 0;
 
     static const uint8_t exp_16a40[48] = {
         0x80,0x80,0x80,0x80, 0x00,0x01,0x10,0x11, 0x04,0x05,0x14,0x15, 0x08,0x09,0x18,0x19,
         0x02,0x03,0x12,0x13, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80, 0x80,0x80,0x80,0x80,
         0x00,0x01,0x02,0x03, 0x04,0x05,0x06,0x07, 0x0C,0x0D,0x0E,0x0F, 0x10,0x11,0x12,0x13,
     };
-    if (memcmp(ls + 0x16A40u, exp_16a40, 48) != 0) return 0;
+    if (sm_fast236_on() ? !sm_eq48_avx2_0236(ls + 0x16A40u, exp_16a40) : (memcmp(ls + 0x16A40u, exp_16a40, 48) != 0)) return 0;
 
     const u128 m0_u = sm_load(ls + mat_lo + 0x00u);
     const u128 m1_u = sm_load(ls + mat_lo + 0x10u);
@@ -3044,8 +3037,7 @@ static inline int sm_blend_0c250(spu_context* ctx, int options)
     if (sm_overlap_u32(vtx_lo, vtx_hi, pack_lo & 0x3FFF0u, pack_hi)) return 0;
     if (sm_overlap_u32(vtx_lo, vtx_hi, tbl_lo, tbl_lo + 160u)) return 0;
     if (sm_overlap_u32(vtx_lo, vtx_hi, 0x16260u, 0x162F0u)) return 0;
-    for (uint32_t pg = vtx_lo >> SPU_CODE_PAGE_SHIFT; pg <= (vtx_hi - 1u) >> SPU_CODE_PAGE_SHIFT; ++pg)
-        if (ctx->resident_code_pages[pg >> 6] & (UINT64_C(1) << (pg & 63))) return 0;
+    if (!sm_code_pages_clean_0236(ctx, vtx_lo, vtx_hi - 1u)) return 0;
 
     static const uint8_t exp_16260[144] = {
         0xFF,0xFF,0xFF,0xE5, 0xFF,0xFF,0xFF,0xEA, 0xFF,0xFF,0xFF,0xEF, 0x00,0x00,0x00,0x00,
@@ -3058,7 +3050,7 @@ static inline int sm_blend_0c250(spu_context* ctx, int options)
         0x00,0x01,0x02,0x03, 0x00,0x01,0x02,0x03, 0x10,0x11,0x12,0x13, 0x10,0x11,0x12,0x13,
         0x00,0x00,0x00,0x00, 0x01,0x01,0x01,0x01, 0x02,0x02,0x02,0x02, 0x03,0x03,0x03,0x03,
     };
-    if (memcmp(ls + 0x16260u, exp_16260, 144) != 0) return 0;
+    if (sm_fast236_on() ? !sm_eq144_avx2_0236(ls + 0x16260u, exp_16260) : (memcmp(ls + 0x16260u, exp_16260, 144) != 0)) return 0;
 
     const u128 r39 = spu_fsm(spu_ceqbi(g[8], 0));
     const int use_mul = (r39._u32[0] != 0u);
@@ -3422,9 +3414,14 @@ static inline void sm_11b30_range(const uint8_t* in, uint8_t* out,
         (int)(bit_stride + off2), (int)(bit_stride + off3));
 
     uint32_t i = 0;
-    if (n >= 32u && sm_window195_on())
-        i = sm_window195(in, out, n, bit_base, bit_stride, out_lo, out_stride, off,
-            r25_128, ymask, yscale, ybias, yfmask, _mm256_setzero_si256(), _mm256_setzero_si256());
+    if (sm_window195_on()) {
+        if (sm_fast236_on() && n < 96u && ((n >= 16u && (bit_stride & 3u) == 0u) || n >= 32u))
+            i = sm_window236_plain(in, out, n, bit_base, bit_stride, out_lo, out_stride, off,
+                r25_128, ymask, yscale, ybias, yfmask);
+        else if (n >= 32u)
+            i = sm_window195(in, out, n, bit_base, bit_stride, out_lo, out_stride, off,
+                r25_128, ymask, yscale, ybias, yfmask, _mm256_setzero_si256(), _mm256_setzero_si256());
+    }
 #ifdef GT6_SM_WINDOW_TEST
     sm_window195_count += i;
 #endif
@@ -3623,7 +3620,7 @@ static inline int sm_unpack_11b30(spu_context* ctx, int options)
         0x10,0x11,0x12,0x13, 0x14,0x15,0x16,0x17, 0x18,0x19,0x1A,0x1B, 0x1C,0x1D,0x1E,0x1F,
         0x00,0x00,0x00,0x00, 0x00,0x00,0x00,0x01, 0x00,0x00,0x00,0x02, 0x00,0x00,0x00,0x03,
     };
-    if (memcmp(ls + 0x16500u, exp_16500, 96) != 0) SM_11B30_FAIL(2);
+    if (sm_fast236_on() ? !sm_eq96_avx2_0236(ls + 0x16500u, exp_16500) : (memcmp(ls + 0x16500u, exp_16500, 96) != 0)) SM_11B30_FAIL(2);
 
     const uint32_t n = g[6]._u32[0];
     if (n == 0u) return 1;
@@ -3663,8 +3660,7 @@ static inline int sm_unpack_11b30(spu_context* ctx, int options)
     if (sm_overlap_u32(out_lo, out_hi, in_lo, (uint32_t)in_end64)) SM_11B30_FAIL(7);
     if (sm_overlap_u32(out_lo, out_hi, desc_lo, desc_lo + 48u)) SM_11B30_FAIL(7);
     if (sm_overlap_u32(out_lo, out_hi, 0x16500u, 0x16560u)) SM_11B30_FAIL(7);
-    for (uint32_t pg = out_lo >> SPU_CODE_PAGE_SHIFT; pg <= (out_hi - 1u) >> SPU_CODE_PAGE_SHIFT; ++pg)
-        if (ctx->resident_code_pages[pg >> 6] & (UINT64_C(1) << (pg & 63))) SM_11B30_FAIL(8);
+    if (!sm_code_pages_clean_0236(ctx, out_lo, out_hi - 1u)) SM_11B30_FAIL(8);
 
     const uint32_t fsm_bits = (uint32_t)(ls[desc_lo + 15u] & 15u);
     const u128 scale_u = sm_load(ls + desc_lo + 0x10u);
@@ -3741,3 +3737,32 @@ int gt6_native_smoothmesh_11548(spu_context* ctx) { (void)ctx; return 0; }
 int gt6_native_smoothmesh_11590(spu_context* ctx) { (void)ctx; return 0; }
 int gt6_native_smoothmesh_11698(spu_context* ctx) { (void)ctx; return 0; }
 #endif
+
+/* Patch 0242: Auto-Detail SmoothMesh LOD ceiling bridge (weak fallback = 0 = player setting).
+ * gt6_frame_timing.h:gt6_smooth_lod_clamp() reads this to clamp distant/aggressive car LOD
+ * dynamically without introducing cracks in already-dispatched SPU vertex patches. */
+int gt6_sm_auto_lod_cap_stub_0242(void) { return 0; }
+#if defined(_MSC_VER)
+#pragma comment(linker, "/alternatename:rsx_live_draw_get_auto_smooth_lod_cap_0242=gt6_sm_auto_lod_cap_stub_0242")
+extern int rsx_live_draw_get_auto_smooth_lod_cap_0242(void);
+#elif defined(__GNUC__) || defined(__clang__)
+extern int rsx_live_draw_get_auto_smooth_lod_cap_0242(void) __attribute__((weak, alias("gt6_sm_auto_lod_cap_stub_0242")));
+#else
+extern int rsx_live_draw_get_auto_smooth_lod_cap_0242(void);
+#endif
+
+float gt6_sm_auto_lod_min_y_0242(int kind)
+{
+    const int cap = rsx_live_draw_get_auto_smooth_lod_cap_0242();
+    if (cap == 2) return (kind == 0) ? 15.0f : 6.0f;
+    if (cap == 1) return (kind == 0) ? 25.0f : 10.0f;
+    return 0.0f;
+}
+
+float gt6_sm_apply_auto_lod_0242(float cur_y, int kind)
+{
+    const float floor_y = gt6_sm_auto_lod_min_y_0242(kind);
+    if (floor_y <= 0.0f) return cur_y;
+    if (!(cur_y >= floor_y)) return floor_y;
+    return cur_y;
+}

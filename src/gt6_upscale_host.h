@@ -44,6 +44,12 @@ int  gt6_upscale_host_get_fg(void);
 int  gt6_upscale_host_effective_mode(void);
 int  gt6_upscale_host_effective_fg(void);
 
+/* [GT6 0242] Dynamic Auto-Detail GPU Scale hook (steps mode toward RSX_UPSCALE_PERF with zero hitch). */
+void   gt6_upscale_host_set_auto_scale_drop_0242(int drop);
+int    gt6_upscale_host_get_auto_scale_drop_0242(void);
+int    gt6_upscale_host_max_scale_drops_0242(void);
+double gt6_upscale_host_scale_pixels_0242(int drop);
+
 /* Recommended render resolution for a mode + display size (uses plugin callback if loaded, else standard ratios). */
 void gt6_upscale_host_recommend_size(int mode, uint32_t display_w, uint32_t display_h,
                                      uint32_t* out_w, uint32_t* out_h);

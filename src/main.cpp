@@ -24,6 +24,7 @@
 #include "rsx_live_draw.h"
 #include "gt6_shds_scanner.h"
 #include "gt6_upscale_host.h"
+#include "gt6_autodetail_0242.h"
 #define GT6_PERF_CTX_IMPLEMENTATION
 #include "gt6_perf_ctx.h"
 #include "gt6_wave2_0186.h"
@@ -450,6 +451,7 @@ static void present_guest_frame(void)
     if (s_rsx_live) {
         const unsigned long long p0 = ps3_qpc_us();
         rsx_live_draw_present(cellGcmGetCurrentDisplayBufferId());
+        gt6_autodetail_frame_0242();
         const unsigned long long pd = ps3_qpc_us() - p0;
         g_present_n++; g_present_sum_us += pd; if (pd > g_present_max_us) g_present_max_us = pd;
         static unsigned slow_presents = 0;
@@ -740,6 +742,7 @@ static void gt6_bind_video76(int* shds_bound, int* up_bound)
                                              gt6_shds_done76);
     }
     rsx_live_draw_shadow_scale_hook = gt6_detail_get_shadow_scale;
+    rsx_live_draw_fps_mode_hook = gt6_fps_mode_get;
     const int want_up = (gt6_upscale_host_effective_mode() != 0 &&
                          gt6_upscale_host_plugin() != nullptr) ? 1 : 0;
     rsx_live_draw_set_upscale_host(
@@ -756,6 +759,7 @@ static void gt6_unbind_video76(int* shds_bound, int* up_bound)
     rsx_live_draw_register_shds_provider(nullptr, nullptr, nullptr);
     rsx_live_draw_set_upscale_host(nullptr, nullptr, nullptr, nullptr);
     rsx_live_draw_shadow_scale_hook = nullptr;
+    rsx_live_draw_fps_mode_hook = nullptr;
     gt6_upscale_host_unload();
     if (shds_bound) *shds_bound = 0;
     if (up_bound) *up_bound = 0;
@@ -1700,6 +1704,7 @@ int main(int argc, char** argv)
     snprintf(s_game_dir_for_shds, sizeof s_game_dir_for_shds, "%s", s_game_dir);
     gt6_menu_apply_boot_video_settings();
     gt6_upscale_host_probe();
+    gt6_autodetail_init_0242();
     if (gt6_shds_get_enabled())
         gt6_shds_start_async_scan(s_game_dir_for_shds[0] ? s_game_dir_for_shds : nullptr);
 

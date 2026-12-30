@@ -6,6 +6,7 @@
 #include "gt6_mouse.h"
 #include "gt6_upscale_host.h"
 #include "gt6_shds_scanner.h"
+#include "gt6_autodetail_0242.h"
 #include "gt6_trainer.h"
 #include "ps3recomp/libs/input/cellPad.h"
 
@@ -19,6 +20,9 @@ extern "C" int gt6_lan_mode(void);   /* main.cpp [GT6 0114]: this run is in LAN 
 #endif
 #include <windows.h>
 #include <emmintrin.h>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -136,6 +140,7 @@ Status g_status;
 std::vector<Command> g_cmds;
 uint64_t g_settingsRevision = 0;   // protected together with g_set by g_mx
 std::atomic<bool> g_rulesDirty{true}, g_captured{false}, g_perfPage{false};
+std::atomic<unsigned> g_forceRescanReq0240{0};
 std::atomic<unsigned> g_padPort[4];
 unsigned g_toastSeq = 0;
 std::atomic<unsigned> g_toastSeqA{0};
@@ -522,6 +527,93 @@ struct ScanTotals {
     unsigned scans = 0;
 } g_scan;
 
+static int scanDirectChunkSeh0239(const uint8_t* ptr, size_t scanLen, size_t availLen, uint64_t off,
+                                   const uint32_t* words, int n, int scanFast,
+                                   void (*cb)(void*, int, uint32_t, const uint8_t*, size_t), void* ctx,
+                                   size_t* outDone)
+{
+    size_t pgDone = 0;
+    __try {
+        (void)scanFast;
+        __m128i pat[8];
+        for (int k = 0; k < n; k++)
+            pat[k] = _mm_set1_epi32((int)_byteswap_ulong(words[k]));
+#if defined(__AVX2__)
+        __m256i pat256[8];
+        if (scanFast) {
+            for (int k = 0; k < n; k++)
+                pat256[k] = _mm256_set1_epi32((int)_byteswap_ulong(words[k]));
+        }
+#endif
+        constexpr size_t page = 4096u;
+        for (size_t pg = 0; pg < scanLen; pg += page) {
+            pgDone = pg;
+            const size_t pgEnd = (pg + page < scanLen) ? (pg + page) : scanLen;
+            size_t i = pg;
+#if defined(__AVX2__)
+            if (scanFast) {
+                for (; i + 32 <= pgEnd; i += 32) {
+                    const __m256i v = _mm256_loadu_si256((const __m256i*)(ptr + i));
+                    __m256i m = _mm256_cmpeq_epi32(v, pat256[0]);
+                    for (int k = 1; k < n; k++)
+                        m = _mm256_or_si256(m, _mm256_cmpeq_epi32(v, pat256[k]));
+                    const uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
+                    if (!mask)
+                        continue;
+                    for (int l = 0; l < 8; l++) {
+                        if (mask & (0xFu << (l * 4))) {
+                            const size_t at = i + (size_t)l * 4;
+                            uint32_t raw;
+                            std::memcpy(&raw, ptr + at, 4);
+                            const uint32_t w = _byteswap_ulong(raw);
+                            for (int k = 0; k < n; k++)
+                                if (w == words[k])
+                                    cb(ctx, k, (uint32_t)(off + at), ptr + at, availLen - at);
+                        }
+                    }
+                }
+            }
+#endif
+            for (; i + 16 <= pgEnd; i += 16) {
+                const __m128i v = _mm_loadu_si128((const __m128i*)(ptr + i));
+                __m128i m = _mm_cmpeq_epi32(v, pat[0]);
+                for (int k = 1; k < n; k++)
+                    m = _mm_or_si128(m, _mm_cmpeq_epi32(v, pat[k]));
+                const int mask = _mm_movemask_epi8(m);
+                if (!mask)
+                    continue;
+                for (int l = 0; l < 4; l++) {
+                    if (mask & (0xF << (l * 4))) {
+                        const size_t at = i + (size_t)l * 4;
+                        uint32_t raw;
+                        std::memcpy(&raw, ptr + at, 4);
+                        const uint32_t w = _byteswap_ulong(raw);
+                        for (int k = 0; k < n; k++)
+                            if (w == words[k])
+                                cb(ctx, k, (uint32_t)(off + at), ptr + at, availLen - at);
+                    }
+                }
+            }
+            for (; i + 4 <= pgEnd; i += 4) {
+                uint32_t raw;
+                std::memcpy(&raw, ptr + i, 4);
+                const uint32_t w = _byteswap_ulong(raw);
+                for (int k = 0; k < n; k++)
+                    if (w == words[k])
+                        cb(ctx, k, (uint32_t)(off + i), ptr + i, availLen - i);
+            }
+            pgDone = pgEnd;
+        }
+        if (outDone)
+            *outDone = pgDone;
+        return 1;
+    } __except (GetExceptionCode() == EXCEPTION_ACCESS_VIOLATION ? EXCEPTION_EXECUTE_HANDLER : EXCEPTION_CONTINUE_SEARCH) {
+        if (outDone)
+            *outDone = pgDone;
+        return 0;
+    }
+}
+
 template <class F>
 void scanWords(const uint32_t* words, int n, uint32_t minAddr, F&& onHit)
 {
@@ -529,23 +621,66 @@ void scanWords(const uint32_t* words, int n, uint32_t minAddr, F&& onHit)
     constexpr size_t chunk = 8u << 20, extra = 256;
     if (n <= 0 || n > 8 || !vm_base)
         return;
-    buf.resize(chunk + extra);
     LARGE_INTEGER t0, t1, qf;
     QueryPerformanceCounter(&t0);
-    __m128i pat[8];
-    for (int k = 0; k < n; k++)
-        pat[k] = _mm_set1_epi32((int)_byteswap_ulong(words[k]));
+    static int scanFast = -1;
+    if (scanFast < 0) {
+        const char* e = std::getenv("GT6_MENU_SCAN_FAST_0237");
+        scanFast = !(e && e[0] == '0' && !e[1]);
+    }
+    static int directScan = -1;
+    if (directScan < 0) {
+        const char* e = std::getenv("GT6_MENU_DIRECT_SCAN_0239");
+        // Default OFF under clang-cl /EHsc: hardware AVs inside __try/__except are NOT caught without /EHa!
+        directScan = (e && e[0] == '1' && !e[1]) ? 1 : 0;
+    }
     uint64_t total = 0;
-    const HANDLE self = GetCurrentProcess();
-    for (const Region& r : regions()) {
-        uint64_t lo = std::max<uint64_t>(r.lo, minAddr);
-        lo = (lo + 3) & ~3ull;
-        for (uint64_t off = lo; off < r.hi; off += chunk) {
-            const size_t len = (size_t)std::min<uint64_t>(chunk + extra, r.hi - off);
-            SIZE_T got = 0;
-            if (!ReadProcessMemory(self, vm_base + off, buf.data(), len, &got) || got != len)
+    if (directScan) {
+        constexpr size_t subChunk = 65536u, page = 4096u;
+        auto tramp = [](void* ctx, int k, uint32_t addr, const uint8_t* ptr, size_t avail) {
+            (*static_cast<std::decay_t<F>*>(ctx))(k, addr, ptr, avail);
+        };
+        for (const Region& r : regions()) {
+            uint64_t lo = std::max<uint64_t>(r.lo, minAddr);
+            lo = (lo + 3) & ~3ull;
+            if (lo >= r.hi)
                 continue;
-            const size_t scan = std::min(len, chunk) & ~(size_t)3;
+            for (uint64_t off = lo; off < r.hi; off += subChunk) {
+                const uint64_t subEnd = std::min<uint64_t>(off + subChunk, r.hi);
+                uint64_t cur = off;
+                while (cur < subEnd) {
+                    const size_t rem = (size_t)(r.hi - cur);
+                    const size_t scan = (size_t)(subEnd - cur) & ~(size_t)3;
+                    if (!scan)
+                        break;
+                    const size_t avail = std::min<size_t>((size_t)(subEnd - cur) + extra, rem);
+                    size_t done = 0;
+                    if (scanDirectChunkSeh0239(vm_base + cur, scan, avail, cur, words, n, scanFast, tramp, &onHit, &done)) {
+                        total += scan;
+                        break;
+                    }
+                    total += done;
+                    // Skip only the single faulting 4 KB page (aligned to page boundary) and continue scanning.
+                    const uint64_t faultAt = cur + done;
+                    const uint64_t nextPage = (faultAt + page) & ~(uint64_t)(page - 1u);
+                    cur = (nextPage > faultAt) ? nextPage : (faultAt + page);
+                }
+            }
+        }
+    } else {
+        buf.resize(chunk + extra);
+        __m128i pat[8];
+        for (int k = 0; k < n; k++)
+            pat[k] = _mm_set1_epi32((int)_byteswap_ulong(words[k]));
+#if defined(__AVX2__)
+        __m256i pat256[8];
+        if (scanFast) {
+            for (int k = 0; k < n; k++)
+                pat256[k] = _mm256_set1_epi32((int)_byteswap_ulong(words[k]));
+        }
+#endif
+        const HANDLE self = GetCurrentProcess();
+        auto scanBuf = [&](uint64_t off, size_t scan, size_t len) {
             total += scan;
             const uint8_t* b = buf.data();
             auto lane = [&](size_t at) {
@@ -557,6 +692,22 @@ void scanWords(const uint32_t* words, int n, uint32_t minAddr, F&& onHit)
                         onHit(k, (uint32_t)(off + at), b + at, len - at);
             };
             size_t i = 0;
+#if defined(__AVX2__)
+            if (scanFast) {
+                for (; i + 32 <= scan; i += 32) {
+                    const __m256i v = _mm256_loadu_si256((const __m256i*)(b + i));
+                    __m256i m = _mm256_cmpeq_epi32(v, pat256[0]);
+                    for (int k = 1; k < n; k++)
+                        m = _mm256_or_si256(m, _mm256_cmpeq_epi32(v, pat256[k]));
+                    const uint32_t mask = (uint32_t)_mm256_movemask_epi8(m);
+                    if (!mask)
+                        continue;
+                    for (int l = 0; l < 8; l++)
+                        if (mask & (0xFu << (l * 4)))
+                            lane(i + (size_t)l * 4);
+                }
+            }
+#endif
             for (; i + 16 <= scan; i += 16) {
                 const __m128i v = _mm_loadu_si128((const __m128i*)(b + i));
                 __m128i m = _mm_cmpeq_epi32(v, pat[0]);
@@ -571,6 +722,45 @@ void scanWords(const uint32_t* words, int n, uint32_t minAddr, F&& onHit)
             }
             for (; i + 4 <= scan; i += 4)
                 lane(i);
+        };
+        constexpr size_t subChunk = 65536u, page = 4096u;
+        for (const Region& r : regions()) {
+            uint64_t lo = std::max<uint64_t>(r.lo, minAddr);
+            lo = (lo + 3) & ~3ull;
+            for (uint64_t off = lo; off < r.hi; off += chunk) {
+                const size_t len = (size_t)std::min<uint64_t>(chunk + extra, r.hi - off);
+                SIZE_T got = 0;
+                if (ReadProcessMemory(self, vm_base + off, buf.data(), len, &got) && got == len) {
+                    const size_t scan = std::min(len, chunk) & ~(size_t)3;
+                    scanBuf(off, scan, len);
+                    continue;
+                }
+                // Fallback: 64 KB sub-chunks, then 4 KB pages so a single hole never drops an 8 MB chunk.
+                const uint64_t chunkEnd = std::min<uint64_t>(off + chunk, r.hi);
+                for (uint64_t so = off; so < chunkEnd; so += subChunk) {
+                    const size_t sSpan = (size_t)std::min<uint64_t>(subChunk, chunkEnd - so);
+                    const size_t sLen = (size_t)std::min<uint64_t>(sSpan + extra, r.hi - so);
+                    got = 0;
+                    if (ReadProcessMemory(self, vm_base + so, buf.data(), sLen, &got) && got == sLen) {
+                        scanBuf(so, sSpan & ~(size_t)3, sLen);
+                        continue;
+                    }
+                    const uint64_t subEnd = so + sSpan;
+                    for (uint64_t po = so; po < subEnd; po += page) {
+                        const size_t pSpan = (size_t)std::min<uint64_t>(page, subEnd - po);
+                        const size_t pLen = (size_t)std::min<uint64_t>(pSpan + extra, r.hi - po);
+                        got = 0;
+                        if (ReadProcessMemory(self, vm_base + po, buf.data(), pLen, &got) && got == pLen) {
+                            scanBuf(po, pSpan & ~(size_t)3, pLen);
+                        } else if (pLen > pSpan) {
+                            // Tail page may abut an unreadable hole; still scan the readable 4 KB page itself.
+                            got = 0;
+                            if (ReadProcessMemory(self, vm_base + po, buf.data(), pSpan, &got) && got == pSpan)
+                                scanBuf(po, pSpan & ~(size_t)3, pSpan);
+                        }
+                    }
+                }
+            }
         }
     }
     QueryPerformanceCounter(&t1);
@@ -1005,6 +1195,7 @@ std::string settingsToJson(const Settings& s)
     w.kv("ScreenUpscaleMode", s.upscaleMode);
     w.kv("ScreenUpscaleFg", s.upscaleFg);
     w.kv("ScreenShdsPrecompile", s.shdsPrecompile);
+    w.kv("ScreenAutoDetail", s.autoDetail);
     w.kv("ScreenBright", s.screenBright);
     w.kv("CameraLooseChase", s.camLoose);
     w.kv("CameraChaseSpring", s.camSpring);
@@ -1133,6 +1324,7 @@ void settingsFromJson(const J& j, Settings& s, bool menuKeys)
         s.upscaleMode = std::clamp(s.upscaleMode, 0, 5);
         B("ScreenUpscaleFg", s.upscaleFg);
         B("ScreenShdsPrecompile", s.shdsPrecompile);
+        B("ScreenAutoDetail", s.autoDetail);
         D("ScreenBright", s.screenBright);
         B("CameraLooseChase", s.camLoose);
         D("CameraChaseSpring", s.camSpring);
@@ -1298,6 +1490,7 @@ extern "C" void gt6_menu_apply_boot_video_settings(void)
         gt6_upscale_host_set_mode(readInt("ScreenUpscaleMode", 0, 5, 0));
         gt6_upscale_host_set_fg(readBool("ScreenUpscaleFg", false) ? 1 : 0);
         gt6_shds_set_enabled(readBool("ScreenShdsPrecompile", true) ? 1 : 0);
+        gt6_autodetail_set_enabled_0242(readBool("ScreenAutoDetail", true) ? 1 : 0);
         const std::string name = offlineDriverName(j);
         std::memcpy(bootDriverName, name.c_str(), name.size() + 1);
     } catch (...) {
@@ -2249,6 +2442,7 @@ struct Engine {
             gt6_upscale_host_set_mode(std::clamp(s.upscaleMode, 0, 5));
             gt6_upscale_host_set_fg(s.upscaleFg ? 1 : 0);
             gt6_shds_set_enabled(s.shdsPrecompile ? 1 : 0);
+            gt6_autodetail_set_enabled_0242(s.autoDetail ? 1 : 0);
             {
                 static bool s_booted_s_tier = false;
                 if (!s_booted_s_tier) {
@@ -2353,7 +2547,12 @@ void padSample(unsigned port, unsigned buttons)
     if (port < 4)
         g_padPort[port].store(buttons, std::memory_order_relaxed);
 }
-void menuCaptures(bool on) { g_captured = on; }
+void menuCaptures(bool on)
+{
+    g_captured = on;
+    if (on)
+        g_forceRescanReq0240.fetch_add(1, std::memory_order_relaxed);
+}
 
 void engineStart()
 {

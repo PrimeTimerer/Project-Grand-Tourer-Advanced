@@ -1,0 +1,2840 @@
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -961,6 +961,13 @@ typedef struct {
+ _Static_assert(sizeof(ldr_draw_packet) <= 224, "expanded draw record size");
+ #include "rsx_draw_delta_0235.h"
+ #include "rsx_opaque_sort_0235.h"
++#include "rsx_vertex_threads_0238.h"
++#include "rsx_present_overlap_0238.h"
++#include "rsx_ring_room_0238.h"
++static rsx_vt_pool_0238 g_ld_vt_0238;
++static rsx_po_state_0238 g_ld_po_0238;
++static rsx_vplm_0238 g_ld_vplm_0238;
++static rsx_rr_state_0238 g_ld_rr_0238;
+ _Static_assert(sizeof(ldr_draw_packet) == sizeof(ld_pkt_layout_0235), "0235 fast packet layout match");
+ static u64 g_ld_rec_fast_hits235 = 0;
+ static ld_osort_queue_0235 g_ld_osort_0235;
+@@ -4642,7 +4649,23 @@ static void ld_flush(ld_flush_reason reason)
+         g.ready = 0;
+         return;
+     }
+-    if (reason == LD_FLUSH_PRESENT && g_ld_pipeline) {
++    if (reason == LD_FLUSH_PRESENT && g_ld_pipeline && g_ld_po_0238.enabled) {
++        /* Patch 0238: track ring high-watermarks & adaptive room policy at present. */
++        {
++            const u64 pic_bytes[RSX_RR0238_COUNT] = {
++                (u64)g.vb_used, (u64)g.ib_used, (u64)g.cb_used,
++                (u64)g.ps_cb_used, (u64)g.upload_used
++            };
++            const u64 now_ms = (u64)GetTickCount64();
++            for (u32 rk = 0u; rk < RSX_RR0238_COUNT; ++rk) {
++                if (pic_bytes[rk] > g_ld_po_0238.rings[rk].high_water)
++                    g_ld_po_0238.rings[rk].high_water = pic_bytes[rk];
++                (void)rsx_rr_on_picture_0238(&g_ld_rr_0238.rings[rk], pic_bytes[rk],
++                                             now_ms, g_ld_rr_0238.enabled, 1);
++            }
++            (void)rsx_rr_advance_frame_0238(&g_ld_rr_0238, 0, NULL, NULL);
++            g_ld_po_0238.presents_overlapped++;
++        }
+         /* Pipelined present (see ld_frame_ctx): this frame's retired
+          * resources stay alive until its fence passes; switch to the other
+          * context and wait only for that context's last frame. */
+@@ -17684,7 +17707,36 @@ static int ld_current_vertex_layout(rsx_vertex_layout_plan* layout)
+         ++g_ld_memo_stats[0];
+         return 1;
+     }
++    const u8* vp_uc_0238 = (const u8*)(g.rsx.vp + start * 4u);
++    const u32 vp_max_0238 = (RSX_DSP_VP_INSTR - start) * 16u;
++    u32 vplm_mask_0238 = 0u;
++    int vplm_hit_0238 = 0;
++    if (memo && g_ld_vplm_0238.mode != RSX_VPLM_MODE_OFF) {
++        vplm_hit_0238 = rsx_vplm_lookup_0238(&g_ld_vplm_0238, start, vp_uc_0238,
++                                             vp_max_0238, &vplm_mask_0238);
++        if (vplm_hit_0238 && g_ld_vplm_0238.mode == RSX_VPLM_MODE_ON) {
++            ld_layout_plan_get(vplm_mask_0238, layout);
++            v->start = start; v->generation = g_rsx_vp_upload_gen;
++            v->signature = signature; v->layout = *layout; v->valid = 1;
++            ++g_ld_layout_skips;
++            ++g_ld_memo_stats[0];
++            return 1;
++        }
++    }
+     const ld_vp_memo* vm = ld_vp_facts(start);
++    if (memo && vm) {
++        if (vplm_hit_0238 && g_ld_vplm_0238.mode == RSX_VPLM_MODE_COMPARE) {
++            if (!rsx_vplm_compare_0238(&g_ld_vplm_0238, vplm_mask_0238, vm->input_mask)) {
++                static int vplm_warned = 0;
++                if (vplm_warned++ < 4)
++                    fprintf(stderr, "[rsx-0238] vplm compare diff start=%u memo=0x%04X actual=0x%04X\n",
++                            start, vplm_mask_0238, vm->input_mask);
++            }
++        } else if (!vplm_hit_0238 && g_ld_vplm_0238.mode != RSX_VPLM_MODE_OFF && vm->instrs > 0u) {
++            rsx_vplm_insert_0238(&g_ld_vplm_0238, start, vp_uc_0238,
++                                 vm->instrs * 16u, vm->input_mask);
++        }
++    }
+     ld_layout_plan_get(vm ? vm->input_mask : 0xFFFFu, layout);
+     if (memo && vm) {
+         v->start = start; v->generation = g_rsx_vp_upload_gen;
+@@ -20411,6 +20463,16 @@ static void fetch_batches(void)
+         }
+ }
+ 
++typedef struct ld_vt_ctx_0238 {
++    const rsx_vertex_fetch_plan* plan;
++    const rsx_vertex_ref* refs;
++} ld_vt_ctx_0238;
++static int ld_vt_chunk_0238(void* user, u32 start, u32 count, u8* out)
++{
++    const ld_vt_ctx_0238* c = (const ld_vt_ctx_0238*)user;
++    return rsx_vertex_fetch_many(c->plan, c->refs + start, count, out);
++}
++
+ static void ld_fetch_batches_planned(
+     const rsx_vertex_layout_plan* layout, int packed_payload, int planned)
+ {
+@@ -20514,8 +20576,11 @@ static void ld_fetch_batches_planned(
+             fetch_one_loop = (e && *e == '1') ? 1 : 0;
+         }
+         if (!fetch_one_loop && layout->stride) {
+-            if (!rsx_vertex_fetch_many(&dc.fetch_plan, dc.refs, dc.n_refs,
+-                                       dc.compact_verts)) {
++            ld_vt_ctx_0238 vt_ctx_0238;
++            vt_ctx_0238.plan = &dc.fetch_plan;
++            vt_ctx_0238.refs = dc.refs;
++            if (!rsx_vt_dispatch_0238(&g_ld_vt_0238, dc.n_refs, layout->stride,
++                                      dc.compact_verts, ld_vt_chunk_0238, &vt_ctx_0238)) {
+                 dc.fetch_ok = 0;
+                 return;
+             }
+@@ -30689,6 +30754,20 @@ static void ld_fctx_init(D3D12_HEAP_PROPERTIES hp, D3D12_RESOURCE_DESC bd, D3D12
+         ++g_ld_frame_ctx_n;
+     }
+     g_ld_pipeline = g_ld_frame_ctx_n > 1;
++    {
++        const u64 po_rings[RSX_RR0238_COUNT] = {
++            (u64)g_ld_vb_bytes, (u64)g_ld_ib_bytes, (u64)g_ld_cb_bytes,
++            (u64)g_ld_ps_cb_bytes, (u64)g_ld_upload_bytes
++        };
++        rsx_po_init_0238(&g_ld_po_0238, -1, po_rings, RSX_RR0238_COUNT);
++        rsx_rr_init_0238(&g_ld_rr_0238, -1,
++                         po_rings[0], po_rings[1], po_rings[2], po_rings[3], po_rings[4]);
++        fprintf(stderr,
++                "[rsx-0238] vt_workers=%u (LD_VERTEX_THREADS) present_overlap=%d (LD_PRESENT_OVERLAP) "
++                "vplm=%d (LD_VP_LAYOUT_MEMO) ring_room=%d (LD_RING_ROOM_0238)\n",
++                g_ld_vt_0238.worker_count, g_ld_po_0238.enabled,
++                g_ld_vplm_0238.mode, g_ld_rr_0238.enabled);
++    }
+     fprintf(stderr, "[live-draw] frame contexts=%u requested=%u (LD_FRAME_CTX=2/3, LD_PIPELINE=0 for sync)\n",
+             g_ld_frame_ctx_n, target);
+ }
+@@ -30700,6 +30779,8 @@ int rsx_live_draw_init(void* hwnd, u32 width, u32 height,
+     if (g.ready) return 0;
+     s_ld_hwnd = (HWND)hwnd;
+     rsx_sc_init_0236(&g_ld_sc_0236);
++    rsx_vt_init_0238(&g_ld_vt_0238, -1);
++    rsx_vplm_init_0238(&g_ld_vplm_0238, -1);
+     g_ld_sc_topo_gen_0236 = 1u;
+     InterlockedExchange(&g_ld_sc_cut_0236, 0);
+     ld_present_measure_init();
+@@ -33437,6 +33518,9 @@ void rsx_live_draw_shutdown(void)
+     }
+     free(g_flag_capture); g_flag_capture = NULL;
+     if (!g.ready) {
++        (void)rsx_po_begin_shutdown_0238(&g_ld_po_0238);
++        rsx_vt_shutdown_0238(&g_ld_vt_0238);
++        (void)rsx_rr_advance_frame_0238(&g_ld_rr_0238, 1, NULL, NULL);
+         rsx_sc_reset_0236(&g_ld_sc_0236);
+         ld_mask_release198();
+         ld_surface_upload_close198();
+@@ -33452,6 +33536,9 @@ void rsx_live_draw_shutdown(void)
+         return;
+     }
+     ld_scj_shutdown(&g_ld_compile_jobs);
++    (void)rsx_po_begin_shutdown_0238(&g_ld_po_0238);
++    rsx_vt_shutdown_0238(&g_ld_vt_0238);
++    (void)rsx_rr_advance_frame_0238(&g_ld_rr_0238, 1, NULL, NULL);
+     rsx_spk_close_pack(&g_ld_mc_pack);
+     ld_sp_stop();
+     ld_dxc_stop();
+diff --git a/libs/video/rsx_present_overlap_0238.h b/libs/video/rsx_present_overlap_0238.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_present_overlap_0238.h
+@@ -0,0 +1,534 @@
++/* Patch 0238: Dual-allocator present overlap (LD_PRESENT_OVERLAP),
++ * upload ring high-watermark + wrap guard, deferred split-point retire queue,
++ * and 4-way byte-verified VP layout memo (LD_VP_LAYOUT_MEMO).
++ * Pure C11, ASCII-only, LF-only, header-only, zero heap allocation.
++ * Rollback: LD_PRESENT_OVERLAP=0, LD_VP_LAYOUT_MEMO=0. */
++#ifndef RSX_PRESENT_OVERLAP_0238_H
++#define RSX_PRESENT_OVERLAP_0238_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* =========================================================================
++ * 1. Ring High-Watermark & Wrap-Around Guard
++ * ========================================================================= */
++
++typedef struct rsx_po_ring_0238 {
++    uint64_t size;          /* Total ring capacity in bytes (or slots) */
++    uint64_t used;          /* Current CPU write cursor [0, size] */
++    uint64_t list_lo;       /* Start of current open CPU recording list */
++    uint64_t gpu_lo;        /* Start of in-flight GPU range (valid when wrapped) */
++    uint64_t gpu_hi;        /* Exclusive end of in-flight GPU range */
++    uint64_t high_water;    /* Max observed `used` since init */
++    uint8_t wrapped;        /* 1 when CPU writes [0, gpu_lo) behind GPU [gpu_lo, gpu_hi) */
++    uint8_t pad_[7];
++    uint64_t wraps;
++    uint64_t overflow_waits;
++} rsx_po_ring_0238;
++
++static inline void rsx_po_ring_init_0238(rsx_po_ring_0238* r, uint64_t size)
++{
++    if (!r) {
++        return;
++    }
++    memset(r, 0, sizeof(*r));
++    r->size = size;
++}
++
++static inline void rsx_po_ring_reset_full_0238(rsx_po_ring_0238* r)
++{
++    if (!r) {
++        return;
++    }
++    r->used = 0u;
++    r->list_lo = 0u;
++    r->gpu_lo = 0u;
++    r->gpu_hi = 0u;
++    r->wrapped = 0u;
++}
++
++static inline uint64_t rsx_po_align_up_0238(uint64_t v, uint64_t align)
++{
++    if (align <= 1u) {
++        return v;
++    }
++    return (v + (align - 1u)) & ~(align - 1u);
++}
++
++/* Reserve `bytes` with power-of-two `align`.
++ * Returns 1 and writes `*out_offset` when safe without stalling GPU.
++ * Returns 0 when caller must issue a full GPU fence wait and call
++ * rsx_po_ring_reset_full_0238() before retrying. */
++static inline int rsx_po_ring_reserve_0238(
++    rsx_po_ring_0238* r,
++    uint64_t bytes,
++    uint64_t align,
++    uint64_t* out_offset)
++{
++    if (!r || !out_offset || bytes > r->size) {
++        return 0;
++    }
++    const uint64_t off = rsx_po_align_up_0238(r->used, align);
++    if (off > r->size || bytes > r->size - off) {
++        r->overflow_waits++;
++        return 0;
++    }
++    const uint64_t end = off + bytes;
++    if (r->wrapped && end > r->gpu_lo) {
++        /* Would overwrite bytes still read by the in-flight GPU frame. */
++        r->overflow_waits++;
++        return 0;
++    }
++    *out_offset = off;
++    r->used = end;
++    if (end > r->high_water) {
++        r->high_water = end;
++    }
++    return 1;
++}
++
++/* Check whether this ring has enough free room to overlap the next frame
++ * without forcing a full GPU wait at present. */
++static inline int rsx_po_ring_can_overlap_0238(const rsx_po_ring_0238* r)
++{
++    if (!r || r->size == 0u) {
++        return 0;
++    }
++    const uint64_t half = r->size / 2u;
++    if (r->used <= half) {
++        return 1;
++    }
++    /* Past half: overlap is still safe if we can wrap to 0 while the GPU
++     * finishes reading [list_lo, used), leaving at least half the ring free. */
++    if (r->list_lo >= half) {
++        return 1;
++    }
++    return 0;
++}
++
++/* Update ring state right after a present flush has submitted and waited for
++ * `wait_for`. When `overlapped == 0`, the wait drained the entire GPU queue. */
++static inline void rsx_po_ring_after_flush_0238(rsx_po_ring_0238* r, int overlapped)
++{
++    if (!r) {
++        return;
++    }
++    if (!overlapped) {
++        rsx_po_ring_reset_full_0238(r);
++        return;
++    }
++    const uint64_t half = r->size / 2u;
++    if (r->used <= half) {
++        /* Continue forward linearly; previous GPU slice is already complete. */
++        r->gpu_lo = r->list_lo;
++        r->gpu_hi = r->used;
++        r->list_lo = r->used;
++        r->wrapped = 0u;
++    } else if (r->list_lo >= half) {
++        /* Wrap CPU writes to [0, list_lo) while GPU reads [list_lo, used). */
++        r->gpu_lo = r->list_lo;
++        r->gpu_hi = r->used;
++        r->used = 0u;
++        r->list_lo = 0u;
++        r->wrapped = 1u;
++        r->wraps++;
++    } else {
++        /* Defensive fallback if caller bypassed can_overlap check. */
++        rsx_po_ring_reset_full_0238(r);
++    }
++}
++
++/* =========================================================================
++ * 2. Deferred Split-Point Resource Retire Tracker
++ * ========================================================================= */
++
++#define RSX_PO_MAX_RETIRED 2048u
++
++typedef struct rsx_po_retire_item_0238 {
++    void* obj;
++    uint64_t retire_fence;
++} rsx_po_retire_item_0238;
++
++typedef struct rsx_po_retire_queue_0238 {
++    rsx_po_retire_item_0238 items[RSX_PO_MAX_RETIRED];
++    uint32_t count;
++    uint64_t total_pushed;
++    uint64_t total_freed;
++} rsx_po_retire_queue_0238;
++
++typedef void (*rsx_po_release_fn_0238)(void* obj, void* user);
++
++static inline void rsx_po_retire_init_0238(rsx_po_retire_queue_0238* q)
++{
++    if (q) {
++        memset(q, 0, sizeof(*q));
++    }
++}
++
++static inline int rsx_po_retire_push_0238(
++    rsx_po_retire_queue_0238* q,
++    void* obj,
++    uint64_t active_fence)
++{
++    if (!q || !obj || q->count >= RSX_PO_MAX_RETIRED) {
++        return 0;
++    }
++    q->items[q->count].obj = obj;
++    q->items[q->count].retire_fence = active_fence;
++    q->count++;
++    q->total_pushed++;
++    return 1;
++}
++
++/* Release all objects whose retire_fence <= completed_fence. */
++static inline uint32_t rsx_po_retire_drain_0238(
++    rsx_po_retire_queue_0238* q,
++    uint64_t completed_fence,
++    rsx_po_release_fn_0238 release_fn,
++    void* user)
++{
++    if (!q) {
++        return 0u;
++    }
++    uint32_t keep = 0u;
++    uint32_t freed = 0u;
++    for (uint32_t i = 0u; i < q->count; ++i) {
++        if (q->items[i].retire_fence <= completed_fence) {
++            if (release_fn && q->items[i].obj) {
++                release_fn(q->items[i].obj, user);
++            }
++            freed++;
++            q->total_freed++;
++        } else {
++            q->items[keep++] = q->items[i];
++        }
++    }
++    q->count = keep;
++    return freed;
++}
++
++/* =========================================================================
++ * 3. Dual-Allocator Present Overlap State Machine (LD_PRESENT_OVERLAP)
++ * ========================================================================= */
++
++#define RSX_PO_MAX_RINGS 6u
++
++typedef struct rsx_po_state_0238 {
++    int enabled;                 /* 1 = overlap allowed, 0 = rollback sync */
++    uint32_t active_slot;        /* 0 or 1: allocator owned by current CPU recording */
++    uint64_t slot_fence[2];      /* Fence value last submitted on slot 0 / slot 1 */
++    uint64_t next_fence;         /* Monotonic fence counter (last submitted = next_fence) */
++    uint8_t overlapped;          /* 1 if last flush overlapped GPU */
++    uint8_t shutdown_started;
++    uint8_t pad_[6];
++    uint32_t n_rings;
++    rsx_po_ring_0238 rings[RSX_PO_MAX_RINGS];
++    rsx_po_retire_queue_0238 retired;
++    uint64_t presents_overlapped;
++    uint64_t presents_full_wait;
++    uint64_t ring_block_waits;
++} rsx_po_state_0238;
++
++static inline int rsx_po_parse_env_0238(const char* env_val)
++{
++    if (!env_val || env_val[0] == '\0') {
++        return 1;
++    }
++    return (env_val[0] == '0' && env_val[1] == '\0') ? 0 : 1;
++}
++
++static inline int rsx_po_read_env_0238(void)
++{
++#if defined(_WIN32)
++    char buf[16];
++    size_t len = 0;
++    if (getenv_s(&len, buf, sizeof(buf), "LD_PRESENT_OVERLAP") == 0 && len > 0u) {
++        return rsx_po_parse_env_0238(buf);
++    }
++    return 1;
++#else
++    return rsx_po_parse_env_0238(getenv("LD_PRESENT_OVERLAP"));
++#endif
++}
++
++static inline void rsx_po_init_0238(
++    rsx_po_state_0238* st,
++    int explicit_enabled,
++    const uint64_t* ring_sizes,
++    uint32_t n_rings)
++{
++    if (!st) {
++        return;
++    }
++    memset(st, 0, sizeof(*st));
++    st->enabled = (explicit_enabled >= 0) ? (explicit_enabled != 0) : rsx_po_read_env_0238();
++    st->n_rings = n_rings > RSX_PO_MAX_RINGS ? RSX_PO_MAX_RINGS : n_rings;
++    for (uint32_t i = 0u; i < st->n_rings; ++i) {
++        rsx_po_ring_init_0238(&st->rings[i], ring_sizes ? ring_sizes[i] : 0u);
++    }
++    rsx_po_retire_init_0238(&st->retired);
++}
++
++static inline uint32_t rsx_po_active_slot_0238(const rsx_po_state_0238* st)
++{
++    return st ? st->active_slot : 0u;
++}
++
++/* Fence tag for resources retired while recording into the active slot.
++ * Because the current command list has not yet signaled, it uses next_fence + 1. */
++static inline uint64_t rsx_po_current_retire_fence_0238(const rsx_po_state_0238* st)
++{
++    return st ? (st->next_fence + 1u) : 1u;
++}
++
++static inline int rsx_po_retire_0238(rsx_po_state_0238* st, void* obj)
++{
++    if (!st) {
++        return 0;
++    }
++    return rsx_po_retire_push_0238(&st->retired, obj, rsx_po_current_retire_fence_0238(st));
++}
++
++static inline int rsx_po_can_overlap_0238(const rsx_po_state_0238* st, int has_readback)
++{
++    if (!st || !st->enabled || st->shutdown_started || has_readback) {
++        return 0;
++    }
++    for (uint32_t i = 0u; i < st->n_rings; ++i) {
++        if (!rsx_po_ring_can_overlap_0238(&st->rings[i])) {
++            return 0;
++        }
++    }
++    return 1;
++}
++
++typedef struct rsx_po_flush_plan_0238 {
++    uint64_t submitted_fence;    /* Signal queue with this value after ExecuteCommandLists */
++    uint64_t wait_fence;         /* Wait until GetCompletedValue >= wait_fence */
++    uint32_t next_slot;          /* Allocator slot to reset and record next frame into */
++    int overlapped;              /* 1 = overlapped present, 0 = full GPU drain */
++} rsx_po_flush_plan_0238;
++
++/* Plan a submit/flush. Caller MUST execute command list, Signal(submitted_fence),
++ * wait until GPU reaches wait_fence, then call rsx_po_commit_flush_0238(). */
++static inline rsx_po_flush_plan_0238 rsx_po_plan_flush_0238(
++    rsx_po_state_0238* st,
++    int is_present,
++    int has_readback)
++{
++    rsx_po_flush_plan_0238 p;
++    memset(&p, 0, sizeof(p));
++    if (!st) {
++        return p;
++    }
++    const uint64_t v = st->next_fence + 1u;
++    const int can_ovl = is_present && rsx_po_can_overlap_0238(st, has_readback);
++    p.submitted_fence = v;
++    p.overlapped = can_ovl;
++    if (can_ovl) {
++        const uint32_t other = st->active_slot ^ 1u;
++        p.wait_fence = st->slot_fence[other];
++        p.next_slot = other;
++    } else {
++        p.wait_fence = v;
++        p.next_slot = st->active_slot ^ 1u;
++    }
++    return p;
++}
++
++/* Commit the flush AFTER the GPU has completed >= plan->wait_fence. */
++static inline uint32_t rsx_po_commit_flush_0238(
++    rsx_po_state_0238* st,
++    const rsx_po_flush_plan_0238* plan,
++    uint64_t completed_fence,
++    rsx_po_release_fn_0238 release_fn,
++    void* release_user)
++{
++    if (!st || !plan) {
++        return 0u;
++    }
++    st->next_fence = plan->submitted_fence;
++    st->slot_fence[st->active_slot] = plan->submitted_fence;
++    st->active_slot = plan->next_slot;
++    st->overlapped = (uint8_t)(plan->overlapped != 0);
++    if (plan->overlapped) {
++        st->presents_overlapped++;
++    } else {
++        st->presents_full_wait++;
++    }
++    for (uint32_t i = 0u; i < st->n_rings; ++i) {
++        rsx_po_ring_after_flush_0238(&st->rings[i], plan->overlapped);
++    }
++    return rsx_po_retire_drain_0238(&st->retired, completed_fence, release_fn, release_user);
++}
++
++static inline uint64_t rsx_po_begin_shutdown_0238(rsx_po_state_0238* st)
++{
++    if (!st) {
++        return 0u;
++    }
++    st->shutdown_started = 1u;
++    uint64_t max_f = st->next_fence;
++    if (st->slot_fence[0] > max_f) {
++        max_f = st->slot_fence[0];
++    }
++    if (st->slot_fence[1] > max_f) {
++        max_f = st->slot_fence[1];
++    }
++    return max_f;
++}
++
++/* =========================================================================
++ * 4. 4-Way Byte-Verified VP Layout Memo (LD_VP_LAYOUT_MEMO)
++ * ========================================================================= */
++
++#define RSX_VPLM_WAYS       4u
++#define RSX_VPLM_MAX_INSTR  544u
++#define RSX_VPLM_MAX_BYTES  (RSX_VPLM_MAX_INSTR * 16u)
++
++enum {
++    RSX_VPLM_MODE_OFF     = 0,
++    RSX_VPLM_MODE_ON      = 1,
++    RSX_VPLM_MODE_COMPARE = 2
++};
++
++typedef struct rsx_vplm_entry_0238 {
++    uint32_t start;
++    uint32_t bytes;
++    uint32_t input_mask;
++    uint8_t used;
++    uint8_t pad_[3];
++    uint8_t copy[RSX_VPLM_MAX_BYTES];
++} rsx_vplm_entry_0238;
++
++typedef struct rsx_vplm_0238 {
++    int mode;
++    uint32_t next_way;
++    rsx_vplm_entry_0238 ways[RSX_VPLM_WAYS];
++    uint64_t lookups;
++    uint64_t hits;
++    uint64_t misses;
++    uint64_t compare_diffs;
++} rsx_vplm_0238;
++
++static inline int rsx_vplm_parse_env_0238(const char* env_val)
++{
++    if (!env_val || env_val[0] == '\0') {
++        return RSX_VPLM_MODE_ON;
++    }
++    if (env_val[0] == '0' && env_val[1] == '\0') {
++        return RSX_VPLM_MODE_OFF;
++    }
++    if (env_val[0] == '2' && env_val[1] == '\0') {
++        return RSX_VPLM_MODE_COMPARE;
++    }
++    return RSX_VPLM_MODE_ON;
++}
++
++static inline void rsx_vplm_init_0238(rsx_vplm_0238* m, int explicit_mode)
++{
++    if (!m) {
++        return;
++    }
++    memset(m, 0, sizeof(*m));
++    if (explicit_mode >= RSX_VPLM_MODE_OFF && explicit_mode <= RSX_VPLM_MODE_COMPARE) {
++        m->mode = explicit_mode;
++    } else {
++#if defined(_WIN32)
++        char buf[16];
++        size_t len = 0;
++        if (getenv_s(&len, buf, sizeof(buf), "LD_VP_LAYOUT_MEMO") == 0 && len > 0u) {
++            m->mode = rsx_vplm_parse_env_0238(buf);
++        } else {
++            m->mode = RSX_VPLM_MODE_ON;
++        }
++#else
++        m->mode = rsx_vplm_parse_env_0238(getenv("LD_VP_LAYOUT_MEMO"));
++#endif
++    }
++}
++
++/* Returns 1 on byte-exact memo hit, 0 on miss (or when disabled).
++ * Caller must pass `max_bytes` = remaining VP memory from `start` to end. */
++static inline int rsx_vplm_lookup_0238(
++    rsx_vplm_0238* m,
++    uint32_t start,
++    const uint8_t* vp_uc,
++    uint32_t max_bytes,
++    uint32_t* out_mask)
++{
++    if (!m || !vp_uc || !out_mask || m->mode == RSX_VPLM_MODE_OFF) {
++        return 0;
++    }
++    m->lookups++;
++    for (uint32_t w = 0u; w < RSX_VPLM_WAYS; ++w) {
++        const rsx_vplm_entry_0238* e = &m->ways[w];
++        if (!e->used || e->start != start || e->bytes == 0u || e->bytes > max_bytes) {
++            continue;
++        }
++        if (memcmp(e->copy, vp_uc, e->bytes) == 0) {
++            m->hits++;
++            *out_mask = e->input_mask;
++            return 1;
++        }
++    }
++    m->misses++;
++    return 0;
++}
++
++static inline void rsx_vplm_insert_0238(
++    rsx_vplm_0238* m,
++    uint32_t start,
++    const uint8_t* vp_uc,
++    uint32_t bytes,
++    uint32_t input_mask)
++{
++    if (!m || !vp_uc || m->mode == RSX_VPLM_MODE_OFF ||
++        bytes == 0u || bytes > RSX_VPLM_MAX_BYTES) {
++        return;
++    }
++    /* Replace an existing slot for the same start if found; else round-robin. */
++    uint32_t dst = RSX_VPLM_WAYS;
++    for (uint32_t w = 0u; w < RSX_VPLM_WAYS; ++w) {
++        if (m->ways[w].used && m->ways[w].start == start) {
++            dst = w;
++            break;
++        }
++    }
++    if (dst == RSX_VPLM_WAYS) {
++        dst = m->next_way % RSX_VPLM_WAYS;
++        m->next_way = (dst + 1u) % RSX_VPLM_WAYS;
++    }
++    rsx_vplm_entry_0238* e = &m->ways[dst];
++    e->start = start;
++    e->bytes = bytes;
++    e->input_mask = input_mask;
++    memcpy(e->copy, vp_uc, bytes);
++    e->used = 1u;
++}
++
++static inline int rsx_vplm_compare_0238(
++    rsx_vplm_0238* m,
++    uint32_t memo_mask,
++    uint32_t computed_mask)
++{
++    if (!m) {
++        return 0;
++    }
++    if (memo_mask != computed_mask) {
++        m->compare_diffs++;
++        return 0;
++    }
++    return 1;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* RSX_PRESENT_OVERLAP_0238_H */
+diff --git a/libs/video/rsx_ring_room_0238.h b/libs/video/rsx_ring_room_0238.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_ring_room_0238.h
+@@ -0,0 +1,285 @@
++/* Patch 0238 Phase 1b: Adaptive GPU upload/transient ring sizing policy
++ * (adapted from GT5-recomp rsx_ring_room.h / rsx_rooms_d3d12.inc).
++ * Pure C11, ASCII-only, LF-only, header-only, zero heap allocations.
++ * Rollback: LD_RING_ROOM_0238=0 keeps every ring pinned at its static limit. */
++#ifndef RSX_RING_ROOM_0238_H
++#define RSX_RING_ROOM_0238_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_RR0238_PICTURES     5u
++#define RSX_RR0238_SHRINK_MS    60000ull
++#define RSX_RR0238_RETIRE_AGE   8u
++#define RSX_RR0238_MAX_OLD      16u
++
++enum rsx_rr_kind_0238 {
++    RSX_RR0238_VB     = 0,
++    RSX_RR0238_IB     = 1,
++    RSX_RR0238_CB     = 2,
++    RSX_RR0238_PS_CB  = 3,
++    RSX_RR0238_UPLOAD = 4,
++    RSX_RR0238_COUNT  = 5
++};
++
++typedef struct rsx_rr_room_0238 {
++    uint64_t size;        /* Current allocated ring bytes */
++    uint64_t least;       /* Minimum ring bytes (multiple of step) */
++    uint64_t limit;       /* Maximum static cap matching ld_vram_init */
++    uint64_t step;        /* Allocation granularity (power of two / > 0) */
++    uint64_t top;         /* Max single-frame bytes since window start */
++    uint64_t peak_ever;   /* Lifetime peak single-frame bytes */
++    uint64_t since_ms;    /* Timestamp (ms) of shrink window start */
++    uint64_t grows;
++    uint64_t shrinks;
++    uint8_t window_started;
++    uint8_t pad_[7];
++} rsx_rr_room_0238;
++
++typedef struct rsx_rr_old_slot_0238 {
++    void* obj;
++    uint64_t retire_frame;
++    uint8_t active;
++    uint8_t pad_[7];
++} rsx_rr_old_slot_0238;
++
++typedef struct rsx_rr_state_0238 {
++    int enabled;          /* 1 = adaptive sizing, 0 = static limit rollback */
++    uint64_t frame_index;
++    rsx_rr_room_0238 rings[RSX_RR0238_COUNT];
++    rsx_rr_old_slot_0238 old_bufs[RSX_RR0238_MAX_OLD];
++    uint32_t old_count;
++} rsx_rr_state_0238;
++
++typedef void (*rsx_rr_release_fn_0238)(void* obj, void* user);
++
++static inline int rsx_rr_parse_env_0238(const char* env_val)
++{
++    if (!env_val || env_val[0] == '\0') {
++        return 1;
++    }
++    return (env_val[0] == '0' && env_val[1] == '\0') ? 0 : 1;
++}
++
++static inline int rsx_rr_read_env_0238(void)
++{
++#if defined(_WIN32)
++    char buf[16];
++    size_t len = 0;
++    if (getenv_s(&len, buf, sizeof(buf), "LD_RING_ROOM_0238") == 0 && len > 0u) {
++        return rsx_rr_parse_env_0238(buf);
++    }
++    return 1;
++#else
++    return rsx_rr_parse_env_0238(getenv("LD_RING_ROOM_0238"));
++#endif
++}
++
++static inline uint64_t rsx_rr_align_up_0238(uint64_t value, uint64_t step)
++{
++    if (step <= 1u) {
++        return value;
++    }
++    const uint64_t rem = value % step;
++    if (rem == 0u) {
++        return value;
++    }
++    const uint64_t add = step - rem;
++    if (value > UINT64_MAX - add) {
++        return UINT64_MAX;
++    }
++    return value + add;
++}
++
++static inline uint64_t rsx_rr_for_picture_0238(const rsx_rr_room_0238* r, uint64_t picture_bytes)
++{
++    if (!r || r->limit == 0u) {
++        return 0u;
++    }
++    uint64_t scaled = 0u;
++    if (picture_bytes > UINT64_MAX / RSX_RR0238_PICTURES) {
++        scaled = r->limit;
++    } else {
++        scaled = rsx_rr_align_up_0238(picture_bytes * RSX_RR0238_PICTURES, r->step);
++    }
++    if (scaled < r->least) {
++        scaled = r->least;
++    }
++    if (scaled > r->limit) {
++        scaled = r->limit;
++    }
++    return scaled;
++}
++
++static inline void rsx_rr_room_init_0238(
++    rsx_rr_room_0238* r,
++    uint64_t least,
++    uint64_t limit,
++    uint64_t step,
++    int adaptive_enabled)
++{
++    if (!r) {
++        return;
++    }
++    memset(r, 0, sizeof(*r));
++    r->step = step > 0u ? step : 1u;
++    r->limit = limit;
++    r->least = least <= limit ? least : limit;
++    r->size = adaptive_enabled ? r->least : r->limit;
++}
++
++static inline void rsx_rr_init_0238(
++    rsx_rr_state_0238* st,
++    int explicit_enabled,
++    uint64_t vb_limit,
++    uint64_t ib_limit,
++    uint64_t cb_limit,
++    uint64_t ps_cb_limit,
++    uint64_t upload_limit)
++{
++    if (!st) {
++        return;
++    }
++    memset(st, 0, sizeof(*st));
++    st->enabled = (explicit_enabled >= 0) ? (explicit_enabled != 0) : rsx_rr_read_env_0238();
++    const uint64_t mb = 1024ull * 1024ull;
++    rsx_rr_room_init_0238(&st->rings[RSX_RR0238_VB],     32u * mb, vb_limit,     16u * mb, st->enabled);
++    rsx_rr_room_init_0238(&st->rings[RSX_RR0238_IB],      8u * mb, ib_limit,      4u * mb, st->enabled);
++    rsx_rr_room_init_0238(&st->rings[RSX_RR0238_CB],     16u * mb, cb_limit,      8u * mb, st->enabled);
++    rsx_rr_room_init_0238(&st->rings[RSX_RR0238_PS_CB],  16u * mb, ps_cb_limit,   8u * mb, st->enabled);
++    rsx_rr_room_init_0238(&st->rings[RSX_RR0238_UPLOAD], 16u * mb, upload_limit,  8u * mb, st->enabled);
++}
++
++/* Evaluate one frame's byte consumption for a single ring.
++ * Returns target new byte size if a resize is recommended, or 0 to keep current size.
++ * When `busy != 0` (active race), shrinking is suppressed and the idle window resets. */
++static inline uint64_t rsx_rr_on_picture_0238(
++    rsx_rr_room_0238* r,
++    uint64_t used_bytes,
++    uint64_t now_ms,
++    int adaptive_enabled,
++    int busy)
++{
++    if (!r) {
++        return 0u;
++    }
++    if (used_bytes > r->peak_ever) {
++        r->peak_ever = used_bytes;
++    }
++    if (!adaptive_enabled) {
++        return 0u;
++    }
++    if (!r->window_started || busy != 0) {
++        r->since_ms = now_ms;
++        r->window_started = 1u;
++        r->top = 0u;
++    }
++    if (used_bytes > r->top) {
++        r->top = used_bytes;
++    }
++
++    const uint64_t need = rsx_rr_for_picture_0238(r, used_bytes);
++    if (need > r->size) {
++        const uint64_t half_grow_raw = r->size <= UINT64_MAX - (r->size / 2u)
++            ? r->size + (r->size / 2u)
++            : r->limit;
++        uint64_t half_grow = rsx_rr_align_up_0238(half_grow_raw, r->step);
++        if (half_grow > r->limit) {
++            half_grow = r->limit;
++        }
++        uint64_t next = half_grow > need ? half_grow : need;
++        if (next > r->limit) {
++            next = r->limit;
++        }
++        r->since_ms = now_ms;
++        r->window_started = 1u;
++        r->top = used_bytes;
++        if (next > r->size) {
++            r->size = next;
++            r->grows++;
++            return next;
++        }
++        return 0u;
++    }
++
++    if (now_ms < r->since_ms || (now_ms - r->since_ms) < RSX_RR0238_SHRINK_MS) {
++        return 0u;
++    }
++    const uint64_t padded_top = r->top <= UINT64_MAX - (r->top / 2u)
++        ? r->top + (r->top / 2u)
++        : r->limit;
++    const uint64_t shrunk = rsx_rr_for_picture_0238(r, padded_top);
++    r->since_ms = now_ms;
++    r->window_started = 1u;
++    r->top = 0u;
++    if (shrunk < r->size && shrunk <= r->size / 2u) {
++        r->size = shrunk;
++        r->shrinks++;
++        return shrunk;
++    }
++    return 0u;
++}
++
++static inline int rsx_rr_retire_old_0238(rsx_rr_state_0238* st, void* obj)
++{
++    if (!st || !obj) {
++        return 0;
++    }
++    for (uint32_t i = 0u; i < RSX_RR0238_MAX_OLD; ++i) {
++        if (!st->old_bufs[i].active) {
++            st->old_bufs[i].obj = obj;
++            st->old_bufs[i].retire_frame = st->frame_index;
++            st->old_bufs[i].active = 1u;
++            st->old_count++;
++            return 1;
++        }
++    }
++    return 0;
++}
++
++static inline uint32_t rsx_rr_advance_frame_0238(
++    rsx_rr_state_0238* st,
++    int force_drain_all,
++    rsx_rr_release_fn_0238 release_fn,
++    void* user)
++{
++    if (!st) {
++        return 0u;
++    }
++    st->frame_index++;
++    uint32_t freed = 0u;
++    for (uint32_t i = 0u; i < RSX_RR0238_MAX_OLD; ++i) {
++        rsx_rr_old_slot_0238* slot = &st->old_bufs[i];
++        if (!slot->active) {
++            continue;
++        }
++        const uint64_t age = st->frame_index >= slot->retire_frame
++            ? (st->frame_index - slot->retire_frame)
++            : 0u;
++        if (force_drain_all || age > RSX_RR0238_RETIRE_AGE) {
++            void* obj = slot->obj;
++            slot->obj = NULL;
++            slot->retire_frame = 0u;
++            slot->active = 0u;
++            if (st->old_count > 0u) {
++                st->old_count--;
++            }
++            if (release_fn && obj) {
++                release_fn(obj, user);
++            }
++            freed++;
++        }
++    }
++    return freed;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* RSX_RING_ROOM_0238_H */
+diff --git a/libs/video/rsx_vertex_threads_0238.h b/libs/video/rsx_vertex_threads_0238.h
+new file mode 100644
+--- /dev/null
++++ b/libs/video/rsx_vertex_threads_0238.h
+@@ -0,0 +1,373 @@
++/* Patch 0238: Multi-threaded vertex conversion worker pool (LD_VERTEX_THREADS).
++ * Pure C11, ASCII-only, LF-only, header-only, zero heap allocation per draw.
++ * Rollback: LD_VERTEX_THREADS=0 runs strictly single-threaded on the caller. */
++#ifndef RSX_VERTEX_THREADS_0238_H
++#define RSX_VERTEX_THREADS_0238_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#if defined(_WIN32)
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#if defined(_M_X64) || defined(_M_IX86)
++#include <immintrin.h>
++#endif
++#endif
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define RSX_VT0238_MIN_VERTS    4096u
++#define RSX_VT0238_CHUNK_VERTS  2048u
++#define RSX_VT0238_MAX_WORKERS  16u
++
++/* Return non-zero on success, 0 on fatal ATTR0 fetch error. */
++typedef int (*rsx_vt_chunk_fn_0238)(
++    void* ctx,
++    uint32_t start_index,
++    uint32_t count,
++    uint8_t* out_bytes);
++
++typedef struct rsx_vt_job_0238 {
++    rsx_vt_chunk_fn_0238 fn;
++    void* ctx;
++    uint8_t* out;
++    uint32_t stride;
++    uint32_t count;
++    uint32_t chunk_verts;
++    uint32_t nchunks;
++    uint32_t mxcsr;
++    int has_mxcsr;
++} rsx_vt_job_0238;
++
++typedef struct rsx_vt_stats_0238 {
++    uint64_t calls_total;
++    uint64_t calls_parallel;
++    uint64_t calls_serial;
++    uint64_t verts_parallel;
++    uint64_t verts_serial;
++    uint64_t chunks_total;
++} rsx_vt_stats_0238;
++
++typedef struct rsx_vt_pool_0238 {
++    rsx_vt_job_0238 job;
++    rsx_vt_stats_0238 stats;
++    uint32_t worker_count;
++    uint32_t initialized;
++#if defined(_WIN32)
++    volatile LONG64 ctr;       /* (gen << 32) | next_chunk_index */
++    volatile LONG done;
++    volatile LONG fail;
++    volatile LONG shutdown;
++    HANDLE sem;
++    HANDLE threads[RSX_VT0238_MAX_WORKERS];
++#endif
++} rsx_vt_pool_0238;
++
++static inline uint32_t rsx_vt_clamp_workers_0238(int requested)
++{
++    if (requested <= 0) {
++        return 0u;
++    }
++    if ((uint32_t)requested > RSX_VT0238_MAX_WORKERS) {
++        return RSX_VT0238_MAX_WORKERS;
++    }
++    return (uint32_t)requested;
++}
++
++static inline uint32_t rsx_vt_auto_workers_from_cores_0238(uint32_t cores)
++{
++    /* min(4, max(2, cores / 4)) */
++    uint32_t w = cores / 4u;
++    if (w < 2u) {
++        w = 2u;
++    }
++    if (w > 4u) {
++        w = 4u;
++    }
++    return w;
++}
++
++static inline uint32_t rsx_vt_detect_cores_0238(void)
++{
++#if defined(_WIN32)
++    DWORD_PTR proc_mask = 0;
++    DWORD_PTR sys_mask = 0;
++    if (GetProcessAffinityMask(GetCurrentProcess(), &proc_mask, &sys_mask) && proc_mask != 0) {
++        uint32_t lp = 0u;
++        while (proc_mask != 0) {
++            proc_mask &= (proc_mask - 1u);
++            lp++;
++        }
++        if (lp > 0u) {
++            return lp;
++        }
++    }
++    SYSTEM_INFO si;
++    GetSystemInfo(&si);
++    return si.dwNumberOfProcessors > 0u ? (uint32_t)si.dwNumberOfProcessors : 4u;
++#else
++    return 4u;
++#endif
++}
++
++static inline uint32_t rsx_vt_parse_env_0238(const char* env_val, uint32_t cores)
++{
++    if (!env_val || env_val[0] == '\0') {
++        return rsx_vt_auto_workers_from_cores_0238(cores);
++    }
++    char* end = NULL;
++    long v = strtol(env_val, &end, 10);
++    if (end == env_val || *end != '\0') {
++        return rsx_vt_auto_workers_from_cores_0238(cores);
++    }
++    return rsx_vt_clamp_workers_0238((int)v);
++}
++
++static inline uint32_t rsx_vt_read_env_workers_0238(void)
++{
++    const uint32_t cores = rsx_vt_detect_cores_0238();
++#if defined(_WIN32)
++    char buf[32];
++    size_t len = 0;
++    if (getenv_s(&len, buf, sizeof(buf), "LD_VERTEX_THREADS") == 0 && len > 0u) {
++        return rsx_vt_parse_env_0238(buf, cores);
++    }
++    return rsx_vt_auto_workers_from_cores_0238(cores);
++#else
++    return rsx_vt_parse_env_0238(getenv("LD_VERTEX_THREADS"), cores);
++#endif
++}
++
++#if defined(_WIN32)
++static inline void rsx_vt_run_chunks_0238(rsx_vt_pool_0238* pool)
++{
++    for (;;) {
++        const LONG64 token = InterlockedIncrement64(&pool->ctr) - 1;
++        const uint32_t chunk_idx = (uint32_t)(token & 0xFFFFFFFFll);
++        if (chunk_idx >= pool->job.nchunks || (chunk_idx & 0x80000000u) != 0u) {
++            return;
++        }
++        const uint32_t i0 = chunk_idx * pool->job.chunk_verts;
++        const uint32_t rem = pool->job.count - i0;
++        const uint32_t n = rem < pool->job.chunk_verts ? rem : pool->job.chunk_verts;
++        uint8_t* dst = pool->job.out + (size_t)i0 * (size_t)pool->job.stride;
++        if (!pool->job.fn(pool->job.ctx, i0, n, dst)) {
++            InterlockedExchange(&pool->fail, 1);
++        }
++        InterlockedIncrement(&pool->done);
++    }
++}
++
++static inline void rsx_vt_set_thread_name_0238(void)
++{
++    typedef HRESULT (WINAPI *set_desc_fn)(HANDLE, PCWSTR);
++    HMODULE k32 = GetModuleHandleA("kernel32.dll");
++    if (!k32) {
++        return;
++    }
++    FARPROC proc = GetProcAddress(k32, "SetThreadDescription");
++    if (!proc) {
++        return;
++    }
++    set_desc_fn fn = NULL;
++    memcpy(&fn, &proc, sizeof(fn));
++    (void)fn(GetCurrentThread(), L"rsx-vt-0238");
++}
++
++static inline DWORD WINAPI rsx_vt_worker_proc_0238(LPVOID param)
++{
++    rsx_vt_pool_0238* pool = (rsx_vt_pool_0238*)param;
++    rsx_vt_set_thread_name_0238();
++    for (;;) {
++        const DWORD wr = WaitForSingleObject(pool->sem, INFINITE);
++        if (wr != WAIT_OBJECT_0) {
++            return 0;
++        }
++        if (InterlockedCompareExchange(&pool->shutdown, 0, 0) != 0) {
++            return 0;
++        }
++#if defined(_M_X64) || defined(_M_IX86)
++        unsigned int prev_csr = 0u;
++        const int restore_csr = pool->job.has_mxcsr;
++        if (restore_csr) {
++            prev_csr = _mm_getcsr();
++            _mm_setcsr(pool->job.mxcsr);
++        }
++#endif
++        rsx_vt_run_chunks_0238(pool);
++#if defined(_M_X64) || defined(_M_IX86)
++        if (restore_csr) {
++            _mm_setcsr(prev_csr);
++        }
++#endif
++    }
++}
++#endif /* _WIN32 */
++
++static inline int rsx_vt_init_0238(rsx_vt_pool_0238* pool, int explicit_workers)
++{
++    if (!pool) {
++        return 0;
++    }
++    memset(pool, 0, sizeof(*pool));
++    const uint32_t want = (explicit_workers >= 0)
++        ? rsx_vt_clamp_workers_0238(explicit_workers)
++        : rsx_vt_read_env_workers_0238();
++    pool->initialized = 1u;
++    if (want == 0u) {
++        pool->worker_count = 0u;
++        return 1;
++    }
++#if defined(_WIN32)
++    pool->ctr = (LONG64)0x80000000ull;
++    pool->sem = CreateSemaphoreA(NULL, 0, 1 << 20, NULL);
++    if (!pool->sem) {
++        pool->worker_count = 0u;
++        return 1;
++    }
++    uint32_t started = 0u;
++    for (uint32_t i = 0u; i < want; ++i) {
++        HANDLE t = CreateThread(NULL, 256u * 1024u, rsx_vt_worker_proc_0238, pool, 0, NULL);
++        if (t) {
++            pool->threads[started++] = t;
++        }
++    }
++    pool->worker_count = started;
++    if (started == 0u) {
++        CloseHandle(pool->sem);
++        pool->sem = NULL;
++    }
++    return 1;
++#else
++    pool->worker_count = 0u;
++    return 1;
++#endif
++}
++
++static inline void rsx_vt_shutdown_0238(rsx_vt_pool_0238* pool)
++{
++    if (!pool || !pool->initialized) {
++        return;
++    }
++#if defined(_WIN32)
++    if (pool->worker_count > 0u && pool->sem) {
++        InterlockedExchange(&pool->shutdown, 1);
++        const LONG64 gen = (pool->ctr >> 32) + 1;
++        InterlockedExchange64(&pool->ctr, (gen << 32) | 0x80000000ll);
++        ReleaseSemaphore(pool->sem, (LONG)pool->worker_count, NULL);
++        WaitForMultipleObjects((DWORD)pool->worker_count, pool->threads, TRUE, INFINITE);
++        for (uint32_t i = 0u; i < pool->worker_count; ++i) {
++            if (pool->threads[i]) {
++                CloseHandle(pool->threads[i]);
++                pool->threads[i] = NULL;
++            }
++        }
++    }
++    if (pool->sem) {
++        CloseHandle(pool->sem);
++        pool->sem = NULL;
++    }
++#endif
++    pool->worker_count = 0u;
++    pool->initialized = 0u;
++}
++
++static inline int rsx_vt_dispatch_0238(
++    rsx_vt_pool_0238* pool,
++    uint32_t count,
++    uint32_t stride,
++    uint8_t* out,
++    rsx_vt_chunk_fn_0238 fn,
++    void* ctx)
++{
++    if (!fn) {
++        return 0;
++    }
++    if (count == 0u) {
++        if (pool) {
++            pool->stats.calls_total++;
++            pool->stats.calls_serial++;
++        }
++        return 1;
++    }
++    if (stride == 0u || !out) {
++        return 0;
++    }
++    if (pool) {
++        pool->stats.calls_total++;
++    }
++#if defined(_WIN32)
++    if (!pool || !pool->initialized || pool->worker_count == 0u ||
++        pool->sem == NULL || count < RSX_VT0238_MIN_VERTS) {
++        if (pool) {
++            pool->stats.calls_serial++;
++            pool->stats.verts_serial += count;
++        }
++        return fn(ctx, 0u, count, out);
++    }
++
++    const uint32_t chunk_verts = RSX_VT0238_CHUNK_VERTS;
++    const uint32_t nchunks = (count + chunk_verts - 1u) / chunk_verts;
++    if (nchunks <= 1u) {
++        pool->stats.calls_serial++;
++        pool->stats.verts_serial += count;
++        return fn(ctx, 0u, count, out);
++    }
++
++    pool->job.fn = fn;
++    pool->job.ctx = ctx;
++    pool->job.out = out;
++    pool->job.stride = stride;
++    pool->job.count = count;
++    pool->job.chunk_verts = chunk_verts;
++    pool->job.nchunks = nchunks;
++#if defined(_M_X64) || defined(_M_IX86)
++    pool->job.mxcsr = _mm_getcsr();
++    pool->job.has_mxcsr = 1;
++#else
++    pool->job.mxcsr = 0u;
++    pool->job.has_mxcsr = 0;
++#endif
++
++    InterlockedExchange(&pool->done, 0);
++    InterlockedExchange(&pool->fail, 0);
++    const LONG64 gen = (pool->ctr >> 32) + 1;
++    InterlockedExchange64(&pool->ctr, gen << 32);
++
++    const uint32_t need_workers = nchunks - 1u;
++    const LONG wake = (LONG)(need_workers < pool->worker_count ? need_workers : pool->worker_count);
++    if (wake > 0) {
++        ReleaseSemaphore(pool->sem, wake, NULL);
++    }
++
++    rsx_vt_run_chunks_0238(pool);
++    while ((uint32_t)InterlockedCompareExchange(&pool->done, 0, 0) < nchunks) {
++        YieldProcessor();
++    }
++    /* Park counter past the end so any late-waking worker skips immediately. */
++    InterlockedExchange64(&pool->ctr, (gen << 32) | 0x80000000ll);
++
++    pool->stats.calls_parallel++;
++    pool->stats.verts_parallel += count;
++    pool->stats.chunks_total += nchunks;
++    return InterlockedCompareExchange(&pool->fail, 0, 0) == 0;
++#else
++    if (pool) {
++        pool->stats.calls_serial++;
++        pool->stats.verts_serial += count;
++    }
++    return fn(ctx, 0u, count, out);
++#endif
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif /* RSX_VERTEX_THREADS_0238_H */
+diff --git a/runtime/ppu/ppu_loader.cpp b/runtime/ppu/ppu_loader.cpp
+--- a/runtime/ppu/ppu_loader.cpp
++++ b/runtime/ppu/ppu_loader.cpp
+@@ -1441,33 +1441,43 @@ static volatile LONG g_resv_locks[PPU_RESV_LOCKS];
+ extern "C" int g_resv_store_active = -1;   /* -1 uninit, 0 off, 1 on */
+ /* Registration is rare. Drain readers before a context can be reset
+  * or reused by the thread table. Keep the scan bound at the high slot. */
++#include "ppu_resv_lockfree_0238.h"
+ static SRWLOCK g_resv_registry = SRWLOCK_INIT;
+-struct ResvReadScope {
+-    ResvReadScope() { AcquireSRWLockShared(&g_resv_registry); }
+-    ~ResvReadScope() { ReleaseSRWLockShared(&g_resv_registry); }
++struct ResvReadScope : ResvReadScope0238 {
++    ResvReadScope() : ResvReadScope0238(&g_resv_registry) {}
+ };
+ extern "C" void ppu_resv_register(ppu_context* c)
+ {
+     if (!c) return;
++    static LONG s_lf_banner_0238 = 0;
++    if (_InterlockedCompareExchange(&s_lf_banner_0238, 1, 0) == 0) {
++        fprintf(stderr, "[ppu-resv-0238] lockfree=%d stripes=%d (PPU_RESV_LOCKFREE_0238)\n",
++                ppu_resv_lf_enabled_0238(), PPU_RESV_RSLOTS_0238);
++    }
+     AcquireSRWLockExclusive(&g_resv_registry);
+     if (g_resv_store_active < 0) g_resv_store_active = getenv("PPU_RESV_STORE") ? 1 : 0;
+-    long free_slot = g_resv_ctx_n;
+-    for (long i = 0; i < g_resv_ctx_n; ++i) {
++    long n = g_resv_ctx_n;
++    long free_slot = n;
++    for (long i = 0; i < n; ++i) {
+         if (g_resv_ctxs[i] == c) { free_slot = i; break; }
+         if (!g_resv_ctxs[i]) free_slot = i;
+     }
+     if (free_slot < PPU_RESV_MAX) {
+-        g_resv_ctxs[free_slot] = c;
+-        if (free_slot == g_resv_ctx_n) ++g_resv_ctx_n;
++        _InterlockedExchangePointer((PVOID*)&g_resv_ctxs[free_slot], c);
++        if (free_slot == n) __atomic_store_n(&g_resv_ctx_n, n + 1, __ATOMIC_RELEASE);
+     }
+     ReleaseSRWLockExclusive(&g_resv_registry);
+ }
+ extern "C" void ppu_resv_unregister(ppu_context* c)
+ {
+     AcquireSRWLockExclusive(&g_resv_registry);
+-    for (long i = 0; i < g_resv_ctx_n; ++i)
+-        if (g_resv_ctxs[i] == c) g_resv_ctxs[i] = nullptr;
+-    while (g_resv_ctx_n && !g_resv_ctxs[g_resv_ctx_n-1]) --g_resv_ctx_n;
++    long n = g_resv_ctx_n;
++    for (long i = 0; i < n; ++i) {
++        if (g_resv_ctxs[i] == c) _InterlockedExchangePointer((PVOID*)&g_resv_ctxs[i], nullptr);
++    }
++    while (n && !g_resv_ctxs[n - 1]) --n;
++    __atomic_store_n(&g_resv_ctx_n, n, __ATOMIC_RELEASE);
++    ppu_resv_quiesce_0238();
+     ReleaseSRWLockExclusive(&g_resv_registry);
+ }
+ /* Where every guest thread is, as a GUEST address.
+diff --git a/runtime/ppu/ppu_resv_lockfree_0238.h b/runtime/ppu/ppu_resv_lockfree_0238.h
+new file mode 100644
+--- /dev/null
++++ b/runtime/ppu/ppu_resv_lockfree_0238.h
+@@ -0,0 +1,112 @@
++/* [GT6 0238] runtime/ppu/ppu_resv_lockfree_0238.h
++ *
++ * Lock-free striped reader-quiescence replacement for SRWLOCK g_resv_registry
++ * in ps3recomp/runtime/ppu/ppu_loader.cpp (ppu_resv_break, ppu_resv_break_line,
++ * ppu_resv_break_store, resv_check_reg, ppu_report_guest_lrs).
++ *
++ * Why: Fresh 0236 PGO measured ppu_stwcx32 at #1 (1.396B hits) and
++ * ppu_resv_break_line at #9 (454.8M hits). Every call acquired/released the
++ * single global SRWLOCK g_resv_registry in shared mode, bouncing one cacheline
++ * across all PPU + SPU cores on ~1.85B hits.
++ *
++ * Safety proof (UAF-free, zero Dekker hazard):
++ *   - Readers (ResvReadScope0238) increment a thread-local-hashed cacheline-
++ *     padded stripe depth counter with _InterlockedIncrement (SEQ_CST) BEFORE
++ *     reading g_resv_ctx_n / g_resv_ctxs[i], and decrement with
++ *     __atomic_fetch_sub(..., __ATOMIC_RELEASE) on scope exit.
++ *   - Writers (ppu_resv_register / ppu_resv_unregister) hold the exclusive
++ *     SRWLOCK g_resv_registry, clear g_resv_ctxs[i] with
++ *     _InterlockedExchangePointer (SEQ_CST), and spin in resv_quiesce_0238()
++ *     checking every stripe with __atomic_load_n(..., __ATOMIC_SEQ_CST) == 0.
++ *   - By SC ordering between (enter++ -> load ctxs[i]) and (store null -> load
++ *     depth), unregister cannot return while any reader can access `c`.
++ *   - All readers still scan every active context slot; zero active-count
++ *     bypass means zero Dekker / missed-break race against ppu_lwarx.
++ *   - Rollback: env var PPU_RESV_LOCKFREE_0238=0 restores AcquireSRWLockShared.
++ *     Latched once on first use (immutable for process lifetime).
++ */
++#pragma once
++
++#include <windows.h>
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#ifndef PPU_RESV_RSLOTS_0238
++#define PPU_RESV_RSLOTS_0238 64
++#endif
++
++struct alignas(64) PpuResvRSlot0238 {
++    volatile LONG depth;
++};
++
++static PpuResvRSlot0238 g_resv_rslots_0238[PPU_RESV_RSLOTS_0238];
++static LONG g_resv_lf_mode_0238 = -1; /* -1 uninit, 0 SRWLOCK fallback, 1 lock-free */
++
++static inline int ppu_resv_lf_enabled_0238(void)
++{
++    LONG v = __atomic_load_n(&g_resv_lf_mode_0238, __ATOMIC_ACQUIRE);
++    if (__builtin_expect(v < 0, 0)) {
++        char buf[8] = {0};
++        DWORD n = GetEnvironmentVariableA("PPU_RESV_LOCKFREE_0238", buf, (DWORD)sizeof(buf));
++        LONG nv = (n == 1 && buf[0] == '0') ? 0 : 1;
++        LONG prev = _InterlockedCompareExchange(&g_resv_lf_mode_0238, nv, -1);
++        v = (prev < 0) ? nv : prev;
++    }
++    return (int)v;
++}
++
++static inline uint32_t ppu_resv_rslot_idx_0238(void)
++{
++    static volatile LONG s_next_stripe = 0;
++    thread_local uint32_t s_idx = 0xFFFFFFFFu;
++    if (__builtin_expect(s_idx == 0xFFFFFFFFu, 0)) {
++        s_idx = ((uint32_t)_InterlockedIncrement(&s_next_stripe) - 1u) &
++                (PPU_RESV_RSLOTS_0238 - 1u);
++    }
++    return s_idx;
++}
++
++/* Must be called by ppu_resv_unregister AFTER nulling g_resv_ctxs[i] with
++ * SEQ_CST (_InterlockedExchangePointer) and while holding g_resv_registry
++ * exclusively. */
++static inline void ppu_resv_quiesce_0238(void)
++{
++    if (!ppu_resv_lf_enabled_0238())
++        return;
++    for (int i = 0; i < PPU_RESV_RSLOTS_0238; ++i) {
++        while (__atomic_load_n(&g_resv_rslots_0238[i].depth, __ATOMIC_SEQ_CST) > 0) {
++            YieldProcessor();
++        }
++    }
++}
++
++/* Drop-in replacement for ResvReadScope (takes pointer to g_resv_registry). */
++struct ResvReadScope0238 {
++    SRWLOCK* lk;
++    PpuResvRSlot0238* slot;
++
++    explicit ResvReadScope0238(SRWLOCK* registry_lock)
++        : lk(nullptr), slot(nullptr)
++    {
++        if (__builtin_expect(ppu_resv_lf_enabled_0238() != 0, 1)) {
++            slot = &g_resv_rslots_0238[ppu_resv_rslot_idx_0238()];
++            _InterlockedIncrement(&slot->depth);
++        } else {
++            lk = registry_lock;
++            AcquireSRWLockShared(lk);
++        }
++    }
++
++    ~ResvReadScope0238()
++    {
++        if (__builtin_expect(slot != nullptr, 1)) {
++            __atomic_fetch_sub(&slot->depth, 1, __ATOMIC_RELEASE);
++        } else if (lk != nullptr) {
++            ReleaseSRWLockShared(lk);
++        }
++    }
++
++    ResvReadScope0238(const ResvReadScope0238&) = delete;
++    ResvReadScope0238& operator=(const ResvReadScope0238&) = delete;
++};
+diff --git a/tests/test_ppu_resv_0238.cpp b/tests/test_ppu_resv_0238.cpp
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ppu_resv_0238.cpp
+@@ -0,0 +1,295 @@
++/* [GT6 0238] tests/test_ppu_resv_0238.cpp
++ *
++ * Multi-threaded correctness + churn stress test and micro-benchmark for
++ * ppu_resv_lockfree_0238.h (SRWLOCK g_resv_registry vs striped lock-free).
++ *
++ * Build (clang-cl /O2 /W4 /WX):
++ *   clang-cl /nologo /O2 /W4 /WX -std:c++20 /EHsc test_ppu_resv_0238.cpp
++ */
++#include <windows.h>
++#include <atomic>
++#include <cstdint>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <thread>
++#include <vector>
++
++#include "ppu_resv_lockfree_0238.h"
++
++struct FakeCtx {
++    alignas(64) uint64_t reserve_addr;
++    uint32_t alive_magic;
++    uint32_t thread_id;
++};
++
++static constexpr uint64_t PPU_RESV_INVALID = 0x100000000ull;
++static constexpr long PPU_RESV_MAX = 128;
++static constexpr uint32_t ALIVE_MAGIC = 0xA11CE238u;
++static constexpr uint32_t DEAD_MAGIC  = 0xDEAD0238u;
++
++static FakeCtx* g_ctxs[PPU_RESV_MAX];
++static volatile LONG g_ctx_n = 0;
++static SRWLOCK g_registry = SRWLOCK_INIT;
++
++static constexpr uint32_t PPU_RESV_LOCKS = 1024;
++static volatile LONG g_locks[PPU_RESV_LOCKS];
++
++static inline volatile LONG* resv_slot(uint64_t ea)
++{
++    return &g_locks[((uint32_t)ea >> 4) & (PPU_RESV_LOCKS - 1)];
++}
++static inline void resv_lock(volatile LONG* L)
++{
++    while (_InterlockedExchange(L, 1)) {
++        while (*L) YieldProcessor();
++    }
++}
++static inline void resv_unlock(volatile LONG* L)
++{
++    __atomic_store_n(L, 0, __ATOMIC_RELEASE);
++}
++
++static void reg_ctx(FakeCtx* c)
++{
++    if (!c) return;
++    AcquireSRWLockExclusive(&g_registry);
++    long free_slot = g_ctx_n;
++    for (long i = 0; i < g_ctx_n; ++i) {
++        if (g_ctxs[i] == c) { free_slot = i; break; }
++        if (!g_ctxs[i]) free_slot = i;
++    }
++    if (free_slot < PPU_RESV_MAX) {
++        _InterlockedExchangePointer((PVOID*)&g_ctxs[free_slot], c);
++        if (free_slot == g_ctx_n) {
++            __atomic_store_n(&g_ctx_n, free_slot + 1, __ATOMIC_RELEASE);
++        }
++    }
++    ReleaseSRWLockExclusive(&g_registry);
++}
++
++static void unreg_ctx(FakeCtx* c)
++{
++    AcquireSRWLockExclusive(&g_registry);
++    for (long i = 0; i < g_ctx_n; ++i) {
++        if (g_ctxs[i] == c) {
++            _InterlockedExchangePointer((PVOID*)&g_ctxs[i], nullptr);
++        }
++    }
++    long n = g_ctx_n;
++    while (n > 0 && !g_ctxs[n - 1]) --n;
++    __atomic_store_n(&g_ctx_n, n, __ATOMIC_RELEASE);
++    ppu_resv_quiesce_0238();
++    ReleaseSRWLockExclusive(&g_registry);
++}
++
++static void break_line_common(uint32_t ea, FakeCtx* self, std::atomic<uint64_t>* uaf_hits)
++{
++    const uint32_t line = ea & ~127u;
++    ResvReadScope0238 scope(&g_registry);
++    long n = __atomic_load_n(&g_ctx_n, __ATOMIC_ACQUIRE);
++    if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    for (long i = 0; i < n; ++i) {
++        FakeCtx* c = __atomic_load_n(&g_ctxs[i], __ATOMIC_ACQUIRE);
++        if (!c || c == self) continue;
++        if (__atomic_load_n(&c->alive_magic, __ATOMIC_ACQUIRE) != ALIVE_MAGIC) {
++            uaf_hits->fetch_add(1, std::memory_order_relaxed);
++            continue;
++        }
++        uint64_t ra = __atomic_load_n(&c->reserve_addr, __ATOMIC_ACQUIRE);
++        if (ra != 0 && ra < PPU_RESV_INVALID && ((uint32_t)ra & ~127u) == line) {
++            __atomic_store_n(&c->reserve_addr, PPU_RESV_INVALID, __ATOMIC_RELEASE);
++        }
++    }
++}
++
++static void break_all_locked(uint64_t ea, std::atomic<uint64_t>* uaf_hits)
++{
++    const uint32_t line = (uint32_t)ea & ~127u;
++    ResvReadScope0238 scope(&g_registry);
++    long n = __atomic_load_n(&g_ctx_n, __ATOMIC_ACQUIRE);
++    if (n > PPU_RESV_MAX) n = PPU_RESV_MAX;
++    for (long i = 0; i < n; ++i) {
++        FakeCtx* c = __atomic_load_n(&g_ctxs[i], __ATOMIC_ACQUIRE);
++        if (!c) continue;
++        if (__atomic_load_n(&c->alive_magic, __ATOMIC_ACQUIRE) != ALIVE_MAGIC) {
++            uaf_hits->fetch_add(1, std::memory_order_relaxed);
++            continue;
++        }
++        uint64_t ra = __atomic_load_n(&c->reserve_addr, __ATOMIC_ACQUIRE);
++        if (ra != 0 && ra < PPU_RESV_INVALID && ((uint32_t)ra & ~127u) == line) {
++            __atomic_store_n(&c->reserve_addr, PPU_RESV_INVALID, __ATOMIC_RELEASE);
++        }
++    }
++}
++
++static int run_stress(void)
++{
++    std::atomic<uint64_t> uaf_hits{0};
++    std::atomic<uint64_t> missed_breaks{0};
++    std::atomic<uint64_t> stale_commits{0};
++    std::atomic<uint64_t> total_ops{0};
++
++    /* 1. Exact single-threaded break semantics */
++    FakeCtx c0{}, c1{}, c2{};
++    c0.alive_magic = c1.alive_magic = c2.alive_magic = ALIVE_MAGIC;
++    reg_ctx(&c0); reg_ctx(&c1); reg_ctx(&c2);
++    c0.reserve_addr = 0x20000u;
++    c1.reserve_addr = 0x2007Cu; /* same 128B line */
++    c2.reserve_addr = 0x20080u; /* next 128B line */
++    break_line_common(0x20004u, &c0, &uaf_hits);
++    if (c0.reserve_addr != 0x20000u) missed_breaks++;
++    if (c1.reserve_addr != PPU_RESV_INVALID) missed_breaks++;
++    if (c2.reserve_addr != 0x20080u) missed_breaks++;
++    unreg_ctx(&c0); unreg_ctx(&c1); unreg_ctx(&c2);
++
++    /* 2. 8-thread stress: 4 lwarx/stwcx atomic counter workers, 2 SPU break_line
++     *    stormers, 2 register/unregister UAF churners. */
++    alignas(64) uint32_t shared_word = 0;
++    static constexpr uint32_t kItersPerCas = 50000;
++    static constexpr uint32_t kTotalExpected = 4 * kItersPerCas;
++    std::atomic<int> stop_bg{0};
++    std::atomic<int> start{0};
++
++    std::vector<std::thread> threads;
++    FakeCtx cas_ctxs[4]{};
++    for (int t = 0; t < 4; ++t) {
++        cas_ctxs[t].alive_magic = ALIVE_MAGIC;
++        cas_ctxs[t].thread_id = (uint32_t)t;
++        reg_ctx(&cas_ctxs[t]);
++    }
++
++    for (int t = 0; t < 4; ++t) {
++        threads.emplace_back([&, t]() {
++            FakeCtx* self = &cas_ctxs[t];
++            while (!start.load(std::memory_order_acquire)) YieldProcessor();
++            uint32_t done = 0;
++            uint64_t ops = 0;
++            while (done < kItersPerCas) {
++                uint32_t cur = __atomic_load_n(&shared_word, __ATOMIC_ACQUIRE);
++                __atomic_store_n(&self->reserve_addr, 0x30000ull, __ATOMIC_RELEASE);
++                volatile LONG* L = resv_slot(0x30000ull);
++                resv_lock(L);
++                int ok = 0;
++                if (__atomic_load_n(&self->reserve_addr, __ATOMIC_ACQUIRE) == 0x30000ull) {
++                    uint32_t exp = cur;
++                    if (__atomic_compare_exchange_n(&shared_word, &exp, cur + 1u, 0,
++                                                    __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) {
++                        break_all_locked(0x30000ull, &uaf_hits);
++                        ok = 1;
++                    }
++                }
++                resv_unlock(L);
++                ops++;
++                if (ok) done++;
++            }
++            total_ops.fetch_add(ops, std::memory_order_relaxed);
++        });
++    }
++
++    for (int t = 0; t < 2; ++t) {
++        threads.emplace_back([&]() {
++            uint64_t ops = 0;
++            while (!start.load(std::memory_order_acquire)) YieldProcessor();
++            while (!stop_bg.load(std::memory_order_relaxed)) {
++                break_line_common(0x30000u + (uint32_t)((ops & 3u) * 128u), nullptr, &uaf_hits);
++                ops++;
++            }
++            total_ops.fetch_add(ops, std::memory_order_relaxed);
++        });
++    }
++
++    for (int t = 0; t < 2; ++t) {
++        threads.emplace_back([&, t]() {
++            uint64_t ops = 0;
++            while (!start.load(std::memory_order_acquire)) YieldProcessor();
++            while (!stop_bg.load(std::memory_order_relaxed)) {
++                FakeCtx* tmp = new FakeCtx{};
++                tmp->alive_magic = ALIVE_MAGIC;
++                tmp->thread_id = (uint32_t)(100 + t);
++                tmp->reserve_addr = 0x40000u;
++                reg_ctx(tmp);
++                break_line_common(0x40000u, nullptr, &uaf_hits);
++                unreg_ctx(tmp);
++                __atomic_store_n(&tmp->alive_magic, DEAD_MAGIC, __ATOMIC_RELEASE);
++                delete tmp;
++                ops++;
++            }
++            total_ops.fetch_add(ops, std::memory_order_relaxed);
++        });
++    }
++
++    start.store(1, std::memory_order_release);
++    for (int t = 0; t < 4; ++t) threads[t].join();
++    stop_bg.store(1, std::memory_order_relaxed);
++    for (size_t t = 4; t < threads.size(); ++t) threads[t].join();
++    for (int t = 0; t < 4; ++t) unreg_ctx(&cas_ctxs[t]);
++
++    if (shared_word != kTotalExpected) {
++        stale_commits.fetch_add(1);
++        std::fprintf(stderr, "COUNTER MISMATCH: got=%u expected=%u\n", shared_word, kTotalExpected);
++    }
++
++    std::printf("STRESS mode=%d ops=%llu counter=%u/%u UAF=%llu MISSED_BREAKS=%llu STALE=%llu\n",
++                ppu_resv_lf_enabled_0238(),
++                (unsigned long long)total_ops.load(),
++                shared_word, kTotalExpected,
++                (unsigned long long)uaf_hits.load(),
++                (unsigned long long)missed_breaks.load(),
++                (unsigned long long)stale_commits.load());
++    return (uaf_hits.load() == 0 && missed_breaks.load() == 0 && stale_commits.load() == 0) ? 0 : 1;
++}
++
++static void run_bench(int n_threads, uint64_t iters_per_thread)
++{
++    std::vector<FakeCtx> ctxs(32);
++    for (auto& c : ctxs) {
++        c.alive_magic = ALIVE_MAGIC;
++        c.reserve_addr = PPU_RESV_INVALID;
++        reg_ctx(&c);
++    }
++    std::atomic<uint64_t> uaf{0};
++    std::atomic<int> go{0};
++    std::atomic<uint64_t> tot_cyc{0};
++    LARGE_INTEGER freq{}, t0{}, t1{};
++    QueryPerformanceFrequency(&freq);
++    std::vector<std::thread> th;
++    for (int t = 0; t < n_threads; ++t) {
++        th.emplace_back([&, t]() {
++            while (!go.load(std::memory_order_acquire)) YieldProcessor();
++            ULONG64 c0 = 0, c1 = 0;
++            QueryThreadCycleTime(GetCurrentThread(), &c0);
++            const uint32_t ea = 0x50000u + (uint32_t)(t * 256);
++            for (uint64_t i = 0; i < iters_per_thread; ++i) {
++                break_line_common(ea, &ctxs[t], &uaf);
++            }
++            QueryThreadCycleTime(GetCurrentThread(), &c1);
++            tot_cyc.fetch_add(c1 - c0, std::memory_order_relaxed);
++        });
++    }
++    QueryPerformanceCounter(&t0);
++    go.store(1, std::memory_order_release);
++    for (auto& x : th) x.join();
++    QueryPerformanceCounter(&t1);
++    for (auto& c : ctxs) unreg_ctx(&c);
++
++    const double wall_ms = 1000.0 * (double)(t1.QuadPart - t0.QuadPart) / (double)freq.QuadPart;
++    const double total_calls = (double)n_threads * (double)iters_per_thread;
++    const double cyc_per_call = (double)tot_cyc.load() / total_calls;
++    const double ns_per_call = (wall_ms * 1e6) / (double)iters_per_thread;
++    std::printf("BENCH mode=%d threads=%d total_calls=%.0f wall=%.2fms cyc/call=%.1f wall_ns/op=%.1f UAF=%llu\n",
++                ppu_resv_lf_enabled_0238(), n_threads, total_calls, wall_ms,
++                cyc_per_call, ns_per_call, (unsigned long long)uaf.load());
++}
++
++int main(int argc, char** argv)
++{
++    int bench_only = (argc > 1 && std::strcmp(argv[1], "--bench") == 0);
++    if (bench_only) {
++        run_bench(8, 250000);
++        return 0;
++    }
++    int rc = run_stress();
++    if (rc == 0) run_bench(8, 250000);
++    return rc;
++}
+diff --git a/tests/test_present_overlap_warp_0238.c b/tests/test_present_overlap_warp_0238.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_present_overlap_warp_0238.c
+@@ -0,0 +1,475 @@
++/* Standalone D3D12 WARP Debug Layer test for rsx_present_overlap_0238.h
++ * (dual-allocator frame overlap, ring watermark/wrap/overflow guard,
++ * deferred retire/reclaim, rollback =0, and rsx_vplm_0238 VP layout memo).
++ * Pure C11, ASCII-only, LF-only, /W4 /WX clean. */
++#define COBJMACROS
++#ifndef WIN32_LEAN_AND_MEAN
++#define WIN32_LEAN_AND_MEAN
++#endif
++#include <windows.h>
++#include <initguid.h>
++#include <d3d12.h>
++#include <dxgi1_4.h>
++
++#include "rsx_present_overlap_0238.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++static uint32_t g_debug_errors = 0u;
++static uint32_t g_debug_warnings = 0u;
++static uint32_t g_com_nonzero_final = 0u;
++
++static void check_final_release(IUnknown* obj, const char* name)
++{
++    if (!obj) {
++        return;
++    }
++    const ULONG refs = IUnknown_Release(obj);
++    if (refs != 0u) {
++        fprintf(stderr, "LEAK: %s final refcount=%lu\n", name, (unsigned long)refs);
++        g_com_nonzero_final++;
++    }
++}
++
++static void drain_info_queue(ID3D12InfoQueue* iq)
++{
++    if (!iq) {
++        return;
++    }
++    const UINT64 n = ID3D12InfoQueue_GetNumStoredMessagesAllowedByRetrievalFilter(iq);
++    for (UINT64 i = 0u; i < n; ++i) {
++        SIZE_T len = 0u;
++        if (FAILED(ID3D12InfoQueue_GetMessage(iq, i, NULL, &len)) || len == 0u) {
++            continue;
++        }
++        D3D12_MESSAGE* msg = (D3D12_MESSAGE*)malloc(len);
++        if (!msg) {
++            continue;
++        }
++        if (SUCCEEDED(ID3D12InfoQueue_GetMessage(iq, i, msg, &len))) {
++            if (msg->Severity == D3D12_MESSAGE_SEVERITY_ERROR ||
++                msg->Severity == D3D12_MESSAGE_SEVERITY_CORRUPTION) {
++                g_debug_errors++;
++                fprintf(stderr, "[d3d12-error] %s\n", msg->pDescription ? msg->pDescription : "(null)");
++            } else if (msg->Severity == D3D12_MESSAGE_SEVERITY_WARNING) {
++                g_debug_warnings++;
++                fprintf(stderr, "[d3d12-warn] %s\n", msg->pDescription ? msg->pDescription : "(null)");
++            }
++        }
++        free(msg);
++    }
++    ID3D12InfoQueue_ClearStoredMessages(iq);
++}
++
++typedef struct retire_tracker {
++    uint32_t released_count;
++    uint32_t nonzero_refs;
++} retire_tracker;
++
++static void release_d3d_resource(void* obj, void* user)
++{
++    retire_tracker* tr = (retire_tracker*)user;
++    IUnknown* unk = (IUnknown*)obj;
++    const ULONG refs = IUnknown_Release(unk);
++    tr->released_count++;
++    if (refs != 0u) {
++        tr->nonzero_refs++;
++    }
++}
++
++static int test_ring_and_vplm_units(void)
++{
++    /* Ring watermark + wrap + collision guard */
++    rsx_po_ring_0238 r;
++    rsx_po_ring_init_0238(&r, 1024u);
++    uint64_t off = 0u;
++    if (!rsx_po_ring_reserve_0238(&r, 256u, 256u, &off) || off != 0u) return 0;
++    if (!rsx_po_ring_can_overlap_0238(&r)) return 0;
++    rsx_po_ring_after_flush_0238(&r, 1); /* gpu [0,256), list_lo=256 */
++
++    if (!rsx_po_ring_reserve_0238(&r, 300u, 256u, &off) || off != 256u) return 0;
++    /* used=556 > 512, list_lo=256 < 512 -> cannot overlap */
++    if (rsx_po_ring_can_overlap_0238(&r)) return 0;
++    rsx_po_ring_after_flush_0238(&r, 0); /* full drain resets */
++    if (r.used != 0u || r.wrapped != 0u) return 0;
++
++    /* Test safe wrap when list_lo >= half */
++    if (!rsx_po_ring_reserve_0238(&r, 512u, 256u, &off) || off != 0u) return 0;
++    rsx_po_ring_after_flush_0238(&r, 1); /* used=512, list_lo=512 */
++    if (!rsx_po_ring_reserve_0238(&r, 256u, 256u, &off) || off != 512u) return 0;
++    if (!rsx_po_ring_can_overlap_0238(&r)) return 0;
++    rsx_po_ring_after_flush_0238(&r, 1); /* wraps: gpu [512,768), used=0, wrapped=1 */
++    if (!r.wrapped || r.used != 0u || r.gpu_lo != 512u || r.wraps != 1u) return 0;
++    /* Can allocate [0, 512), must refuse colliding into [512, 768) */
++    if (!rsx_po_ring_reserve_0238(&r, 256u, 256u, &off) || off != 0u) return 0;
++    if (rsx_po_ring_reserve_0238(&r, 300u, 256u, &off)) return 0;
++    if (r.overflow_waits != 1u) return 0;
++    if (r.high_water != 768u) return 0;
++
++    /* Rollback LD_PRESENT_OVERLAP=0 must always wait for submitted_fence */
++    rsx_po_state_0238 sync_st;
++    const uint64_t rsz[1] = { 4096u };
++    rsx_po_init_0238(&sync_st, 0, rsz, 1u);
++    rsx_po_flush_plan_0238 sp = rsx_po_plan_flush_0238(&sync_st, 1, 0);
++    if (sp.overlapped != 0 || sp.wait_fence != sp.submitted_fence) return 0;
++    (void)rsx_po_commit_flush_0238(&sync_st, &sp, sp.submitted_fence, NULL, NULL);
++
++    /* VP layout memo tests */
++    rsx_vplm_0238 m;
++    rsx_vplm_init_0238(&m, RSX_VPLM_MODE_ON);
++    uint8_t progA[64], progB[64], progC[64], progD[64], progE[64];
++    memset(progA, 0x11, sizeof(progA));
++    memset(progB, 0x22, sizeof(progB));
++    memset(progC, 0x33, sizeof(progC));
++    memset(progD, 0x44, sizeof(progD));
++    memset(progE, 0x55, sizeof(progE));
++    uint32_t mask = 0u;
++    if (rsx_vplm_lookup_0238(&m, 0u, progA, 64u, &mask)) return 0;
++    rsx_vplm_insert_0238(&m, 0u, progA, 32u, 0x000Bu);
++    if (!rsx_vplm_lookup_0238(&m, 0u, progA, 64u, &mask) || mask != 0x000Bu) return 0;
++    /* In-place byte mutation must miss */
++    progA[15] ^= 0x80u;
++    if (rsx_vplm_lookup_0238(&m, 0u, progA, 64u, &mask)) return 0;
++    /* max_bytes too small must miss */
++    progA[15] ^= 0x80u;
++    if (rsx_vplm_lookup_0238(&m, 0u, progA, 16u, &mask)) return 0;
++    /* 4-way eviction test */
++    rsx_vplm_insert_0238(&m, 1u, progB, 32u, 0x0003u);
++    rsx_vplm_insert_0238(&m, 2u, progC, 32u, 0x0007u);
++    rsx_vplm_insert_0238(&m, 3u, progD, 32u, 0x000Fu);
++    rsx_vplm_insert_0238(&m, 4u, progE, 32u, 0x001Fu);
++    if (rsx_vplm_lookup_0238(&m, 0u, progA, 64u, &mask)) return 0;
++    if (!rsx_vplm_lookup_0238(&m, 4u, progE, 64u, &mask) || mask != 0x001Fu) return 0;
++    /* Rollback OFF */
++    rsx_vplm_init_0238(&m, RSX_VPLM_MODE_OFF);
++    rsx_vplm_insert_0238(&m, 0u, progA, 32u, 0x0001u);
++    if (rsx_vplm_lookup_0238(&m, 0u, progA, 64u, &mask)) return 0;
++    /* Compare mode diff counter */
++    rsx_vplm_init_0238(&m, RSX_VPLM_MODE_COMPARE);
++    if (!rsx_vplm_compare_0238(&m, 0x05u, 0x05u) || m.compare_diffs != 0u) return 0;
++    if (rsx_vplm_compare_0238(&m, 0x05u, 0x07u) || m.compare_diffs != 1u) return 0;
++    return 1;
++}
++
++static HRESULT create_buf(
++    ID3D12Device* dev,
++    D3D12_HEAP_TYPE heap_type,
++    D3D12_RESOURCE_STATES state,
++    UINT64 bytes,
++    ID3D12Resource** out)
++{
++    D3D12_HEAP_PROPERTIES hp;
++    memset(&hp, 0, sizeof(hp));
++    hp.Type = heap_type;
++    D3D12_RESOURCE_DESC rd;
++    memset(&rd, 0, sizeof(rd));
++    rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
++    rd.Width = bytes;
++    rd.Height = 1u;
++    rd.DepthOrArraySize = 1u;
++    rd.MipLevels = 1u;
++    rd.Format = DXGI_FORMAT_UNKNOWN;
++    rd.SampleDesc.Count = 1u;
++    rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
++    return ID3D12Device_CreateCommittedResource(
++        dev, &hp, D3D12_HEAP_FLAG_NONE, &rd, state, NULL, &IID_ID3D12Resource, (void**)out);
++}
++
++static int run_warp_overlap_test(int overlap_enabled, uint32_t* out_checksum, uint32_t out_pixels[64])
++{
++    ID3D12Debug* debug = NULL;
++    if (FAILED(D3D12GetDebugInterface(&IID_ID3D12Debug, (void**)&debug)) || !debug) {
++        fprintf(stderr, "FAIL: D3D12GetDebugInterface unavailable\n");
++        return 0;
++    }
++    ID3D12Debug_EnableDebugLayer(debug);
++
++    IDXGIFactory4* factory = NULL;
++    if (FAILED(CreateDXGIFactory1(&IID_IDXGIFactory4, (void**)&factory))) {
++        fprintf(stderr, "FAIL: CreateDXGIFactory1\n");
++        ID3D12Debug_Release(debug);
++        return 0;
++    }
++
++    IDXGIAdapter* warp = NULL;
++    if (FAILED(IDXGIFactory4_EnumWarpAdapter(factory, &IID_IDXGIAdapter, (void**)&warp))) {
++        fprintf(stderr, "FAIL: EnumWarpAdapter\n");
++        IDXGIFactory4_Release(factory);
++        ID3D12Debug_Release(debug);
++        return 0;
++    }
++
++    ID3D12Device* dev = NULL;
++    if (FAILED(D3D12CreateDevice((IUnknown*)warp, D3D_FEATURE_LEVEL_11_0, &IID_ID3D12Device, (void**)&dev))) {
++        fprintf(stderr, "FAIL: D3D12CreateDevice(WARP)\n");
++        IDXGIAdapter_Release(warp);
++        IDXGIFactory4_Release(factory);
++        ID3D12Debug_Release(debug);
++        return 0;
++    }
++
++    ID3D12InfoQueue* iq = NULL;
++    (void)ID3D12Device_QueryInterface(dev, &IID_ID3D12InfoQueue, (void**)&iq);
++
++    D3D12_COMMAND_QUEUE_DESC qd;
++    memset(&qd, 0, sizeof(qd));
++    qd.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
++    ID3D12CommandQueue* queue = NULL;
++    if (FAILED(ID3D12Device_CreateCommandQueue(dev, &qd, &IID_ID3D12CommandQueue, (void**)&queue))) {
++        fprintf(stderr, "FAIL: CreateCommandQueue\n");
++        return 0;
++    }
++
++    ID3D12CommandAllocator* alloc[2] = { NULL, NULL };
++    for (uint32_t i = 0u; i < 2u; ++i) {
++        if (FAILED(ID3D12Device_CreateCommandAllocator(
++                dev, D3D12_COMMAND_LIST_TYPE_DIRECT, &IID_ID3D12CommandAllocator, (void**)&alloc[i]))) {
++            fprintf(stderr, "FAIL: CreateCommandAllocator[%u]\n", i);
++            return 0;
++        }
++    }
++
++    ID3D12GraphicsCommandList* list = NULL;
++    if (FAILED(ID3D12Device_CreateCommandList(
++            dev, 0u, D3D12_COMMAND_LIST_TYPE_DIRECT, alloc[0], NULL, &IID_ID3D12GraphicsCommandList, (void**)&list))) {
++        fprintf(stderr, "FAIL: CreateCommandList\n");
++        return 0;
++    }
++
++    ID3D12Fence* fence = NULL;
++    if (FAILED(ID3D12Device_CreateFence(dev, 0u, D3D12_FENCE_FLAG_NONE, &IID_ID3D12Fence, (void**)&fence))) {
++        fprintf(stderr, "FAIL: CreateFence\n");
++        return 0;
++    }
++    HANDLE fence_ev = CreateEventW(NULL, FALSE, FALSE, NULL);
++    if (!fence_ev) {
++        fprintf(stderr, "FAIL: CreateEventW\n");
++        return 0;
++    }
++
++    const UINT64 ring_bytes = 4096u;
++    const UINT64 frame_chunk = 512u; /* Forces wrap + mid-stream guard check across 16 frames */
++    ID3D12Resource* upload_ring = NULL;
++    ID3D12Resource* gpu_dst = NULL;
++    ID3D12Resource* readback = NULL;
++    if (FAILED(create_buf(dev, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, ring_bytes, &upload_ring)) ||
++        FAILED(create_buf(dev, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, 256u, &gpu_dst)) ||
++        FAILED(create_buf(dev, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST, 256u, &readback))) {
++        fprintf(stderr, "FAIL: create_buf\n");
++        return 0;
++    }
++
++    uint8_t* upload_map = NULL;
++    D3D12_RANGE empty_range = { 0u, 0u };
++    if (FAILED(ID3D12Resource_Map(upload_ring, 0u, &empty_range, (void**)&upload_map))) {
++        fprintf(stderr, "FAIL: Map upload_ring\n");
++        return 0;
++    }
++
++    const uint64_t rsz[1] = { ring_bytes };
++    rsx_po_state_0238 po;
++    rsx_po_init_0238(&po, overlap_enabled, rsz, 1u);
++    retire_tracker tr;
++    memset(&tr, 0, sizeof(tr));
++
++    const uint32_t n_frames = 16u;
++    uint32_t checksum = 0u;
++    uint32_t expected_retired = 0u;
++
++    for (uint32_t f = 0u; f < n_frames; ++f) {
++        uint64_t off = 0u;
++        /* Deliberately request an oversized burst on frame 9 to exercise overflow full-wait fallback. */
++        const uint64_t req = (f == 9u) ? 2048u : frame_chunk;
++        if (!rsx_po_ring_reserve_0238(&po.rings[0], req, 256u, &off)) {
++            rsx_po_flush_plan_0238 fp = rsx_po_plan_flush_0238(&po, 0, 0);
++            (void)ID3D12GraphicsCommandList_Close(list);
++            ID3D12CommandList* cls[1] = { (ID3D12CommandList*)list };
++            ID3D12CommandQueue_ExecuteCommandLists(queue, 1u, cls);
++            (void)ID3D12CommandQueue_Signal(queue, fence, fp.submitted_fence);
++            if (ID3D12Fence_GetCompletedValue(fence) < fp.wait_fence) {
++                (void)ID3D12Fence_SetEventOnCompletion(fence, fp.wait_fence, fence_ev);
++                WaitForSingleObject(fence_ev, INFINITE);
++            }
++            (void)rsx_po_commit_flush_0238(&po, &fp, ID3D12Fence_GetCompletedValue(fence), release_d3d_resource, &tr);
++            (void)ID3D12CommandAllocator_Reset(alloc[rsx_po_active_slot_0238(&po)]);
++            (void)ID3D12GraphicsCommandList_Reset(list, alloc[rsx_po_active_slot_0238(&po)], NULL);
++            if (!rsx_po_ring_reserve_0238(&po.rings[0], req, 256u, &off)) {
++                fprintf(stderr, "FAIL: ring reserve after full drain\n");
++                return 0;
++            }
++        }
++
++        uint32_t* dst_u32 = (uint32_t*)(upload_map + off);
++        for (uint32_t p = 0u; p < 64u; ++p) {
++            const uint32_t px = 0xFF000000u | ((f * 13u + p * 3u) & 0xFFu) |
++                                (((f * 7u + p * 5u) & 0xFFu) << 8) |
++                                (((f * 19u + p) & 0xFFu) << 16);
++            dst_u32[p] = px;
++        }
++        ID3D12GraphicsCommandList_CopyBufferRegion(list, gpu_dst, 0u, upload_ring, off, 256u);
++
++        /* Retire a real ID3D12Resource every even frame to verify deferred lifetime. */
++        if ((f & 1u) == 0u) {
++            ID3D12Resource* temp = NULL;
++            if (SUCCEEDED(create_buf(dev, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_GENERIC_READ, 256u, &temp))) {
++                ID3D12Resource* tmp_dst = NULL;
++                if (SUCCEEDED(create_buf(dev, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON, 256u, &tmp_dst))) {
++                    ID3D12GraphicsCommandList_CopyBufferRegion(list, tmp_dst, 0u, temp, 0u, 256u);
++                    (void)rsx_po_retire_0238(&po, temp);
++                    (void)rsx_po_retire_0238(&po, tmp_dst);
++                    expected_retired += 2u;
++                } else {
++                    IUnknown_Release((IUnknown*)temp);
++                }
++            }
++        }
++
++        if (f + 1u == n_frames) {
++            D3D12_RESOURCE_BARRIER b;
++            memset(&b, 0, sizeof(b));
++            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
++            b.Transition.pResource = gpu_dst;
++            b.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
++            b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
++            b.Transition.StateAfter = D3D12_RESOURCE_STATE_COPY_SOURCE;
++            ID3D12GraphicsCommandList_ResourceBarrier(list, 1u, &b);
++            ID3D12GraphicsCommandList_CopyBufferRegion(list, readback, 0u, gpu_dst, 0u, 256u);
++        }
++
++        const int has_rb = (f + 1u == n_frames) ? 1 : 0;
++        rsx_po_flush_plan_0238 fp = rsx_po_plan_flush_0238(&po, 1, has_rb);
++        if (FAILED(ID3D12GraphicsCommandList_Close(list))) {
++            fprintf(stderr, "FAIL: Close frame %u\n", f);
++            return 0;
++        }
++        ID3D12CommandList* cls[1] = { (ID3D12CommandList*)list };
++        ID3D12CommandQueue_ExecuteCommandLists(queue, 1u, cls);
++        if (FAILED(ID3D12CommandQueue_Signal(queue, fence, fp.submitted_fence))) {
++            fprintf(stderr, "FAIL: Signal frame %u\n", f);
++            return 0;
++        }
++        if (ID3D12Fence_GetCompletedValue(fence) < fp.wait_fence) {
++            if (FAILED(ID3D12Fence_SetEventOnCompletion(fence, fp.wait_fence, fence_ev))) {
++                fprintf(stderr, "FAIL: SetEventOnCompletion frame %u\n", f);
++                return 0;
++            }
++            WaitForSingleObject(fence_ev, INFINITE);
++        }
++        (void)rsx_po_commit_flush_0238(&po, &fp, ID3D12Fence_GetCompletedValue(fence), release_d3d_resource, &tr);
++        drain_info_queue(iq);
++
++        const uint32_t next_slot = rsx_po_active_slot_0238(&po);
++        if (FAILED(ID3D12CommandAllocator_Reset(alloc[next_slot])) ||
++            FAILED(ID3D12GraphicsCommandList_Reset(list, alloc[next_slot], NULL))) {
++            fprintf(stderr, "FAIL: Reset frame %u slot %u\n", f, next_slot);
++            return 0;
++        }
++    }
++
++    /* Clean shutdown drain */
++    const uint64_t final_fence = rsx_po_begin_shutdown_0238(&po);
++    if (ID3D12Fence_GetCompletedValue(fence) < final_fence) {
++        (void)ID3D12Fence_SetEventOnCompletion(fence, final_fence, fence_ev);
++        WaitForSingleObject(fence_ev, INFINITE);
++    }
++    (void)rsx_po_retire_drain_0238(&po.retired, ID3D12Fence_GetCompletedValue(fence), release_d3d_resource, &tr);
++
++    if (tr.released_count != expected_retired || tr.nonzero_refs != 0u || po.retired.count != 0u) {
++        fprintf(stderr, "FAIL: retire mismatch released=%u expected=%u nonzero=%u left=%u\n",
++                tr.released_count, expected_retired, tr.nonzero_refs, po.retired.count);
++        return 0;
++    }
++
++    if (overlap_enabled && po.presents_overlapped == 0u) {
++        fprintf(stderr, "FAIL: overlap mode never overlapped\n");
++        return 0;
++    }
++    if (!overlap_enabled && po.presents_overlapped != 0u) {
++        fprintf(stderr, "FAIL: rollback mode overlapped\n");
++        return 0;
++    }
++
++    D3D12_RANGE rb_range = { 0u, 256u };
++    uint32_t* rb_map = NULL;
++    if (SUCCEEDED(ID3D12Resource_Map(readback, 0u, &rb_range, (void**)&rb_map)) && rb_map) {
++        for (uint32_t p = 0u; p < 64u; ++p) {
++            out_pixels[p] = rb_map[p];
++            checksum = checksum * 16777619u ^ rb_map[p];
++        }
++        D3D12_RANGE none = { 0u, 0u };
++        ID3D12Resource_Unmap(readback, 0u, &none);
++    }
++    *out_checksum = checksum;
++
++    ID3D12Resource_Unmap(upload_ring, 0u, &empty_range);
++    (void)ID3D12GraphicsCommandList_Close(list);
++    drain_info_queue(iq);
++
++    CloseHandle(fence_ev);
++    check_final_release((IUnknown*)readback, "readback");
++    check_final_release((IUnknown*)gpu_dst, "gpu_dst");
++    check_final_release((IUnknown*)upload_ring, "upload_ring");
++    check_final_release((IUnknown*)fence, "fence");
++    check_final_release((IUnknown*)list, "list");
++    check_final_release((IUnknown*)alloc[0], "alloc0");
++    check_final_release((IUnknown*)alloc[1], "alloc1");
++    check_final_release((IUnknown*)queue, "queue");
++    if (iq) {
++        (void)ID3D12InfoQueue_Release(iq);
++    }
++    check_final_release((IUnknown*)dev, "device");
++    (void)IDXGIAdapter_Release(warp);
++    (void)IDXGIFactory4_Release(factory);
++    (void)ID3D12Debug_Release(debug);
++
++    printf("  WARP mode=%s presents_ovl=%llu presents_full=%llu wraps=%llu ovf_waits=%llu "
++           "retired_freed=%u checksum=0x%08X\n",
++           overlap_enabled ? "OVERLAP" : "SYNC",
++           (unsigned long long)po.presents_overlapped,
++           (unsigned long long)po.presents_full_wait,
++           (unsigned long long)po.rings[0].wraps,
++           (unsigned long long)po.rings[0].overflow_waits,
++           tr.released_count,
++           checksum);
++    return 1;
++}
++
++int main(void)
++{
++    if (!test_ring_and_vplm_units()) {
++        fprintf(stderr, "FAIL: ring/vplm unit tests\n");
++        return 1;
++    }
++
++    uint32_t c_sync = 0u, c_ovl = 0u;
++    uint32_t px_sync[64], px_ovl[64];
++    memset(px_sync, 0, sizeof(px_sync));
++    memset(px_ovl, 0, sizeof(px_ovl));
++
++    if (!run_warp_overlap_test(0, &c_sync, px_sync)) {
++        return 1;
++    }
++    if (!run_warp_overlap_test(1, &c_ovl, px_ovl)) {
++        return 1;
++    }
++
++    uint32_t pixel_diffs = 0u;
++    for (uint32_t i = 0u; i < 64u; ++i) {
++        if (px_sync[i] != px_ovl[i]) {
++            pixel_diffs++;
++        }
++    }
++
++    if (pixel_diffs != 0u || g_debug_errors != 0u || g_debug_warnings != 0u || g_com_nonzero_final != 0u) {
++        fprintf(stderr, "FAIL: PIXEL_DIFFS=%u DEBUG_ERRORS=%u WARNINGS=%u COM_FINAL_REFS=%u\n",
++                pixel_diffs, g_debug_errors, g_debug_warnings, g_com_nonzero_final);
++        return 1;
++    }
++
++    printf("PASS test_present_overlap_warp_0238: UNIT_PASS=1 PIXEL_DIFFS=%u "
++           "DEBUG_ERRORS=%u WARNINGS=%u COM_FINAL_REFS=%u\n",
++           pixel_diffs, g_debug_errors, g_debug_warnings, g_com_nonzero_final);
++    return 0;
++}
+diff --git a/tests/test_ring_room_0238.c b/tests/test_ring_room_0238.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_ring_room_0238.c
+@@ -0,0 +1,89 @@
++/* Standalone unit test for rsx_ring_room_0238.h.
++ * Pure C11, ASCII-only, LF-only, /W4 /WX clean. */
++#include "rsx_ring_room_0238.h"
++
++#include <stdio.h>
++
++typedef struct fake_release_ctx {
++    uint32_t freed;
++    uintptr_t last_tag;
++} fake_release_ctx;
++
++static void fake_release_cb(void* obj, void* user)
++{
++    fake_release_ctx* ctx = (fake_release_ctx*)user;
++    ctx->freed++;
++    ctx->last_tag = (uintptr_t)obj;
++}
++
++int main(void)
++{
++    const uint64_t mb = 1024ull * 1024ull;
++
++    /* 1. Env parsing */
++    if (rsx_rr_parse_env_0238(NULL) != 1) return 1;
++    if (rsx_rr_parse_env_0238("") != 1) return 2;
++    if (rsx_rr_parse_env_0238("1") != 1) return 3;
++    if (rsx_rr_parse_env_0238("0") != 0) return 4;
++
++    /* 2. Rollback mode (LD_RING_ROOM_0238=0) pins every ring at limit */
++    rsx_rr_state_0238 off_st;
++    rsx_rr_init_0238(&off_st, 0, 256u * mb, 64u * mb, 69u * mb, 69u * mb, 64u * mb);
++    if (off_st.rings[RSX_RR0238_VB].size != 256u * mb) return 5;
++    if (off_st.rings[RSX_RR0238_IB].size != 64u * mb) return 6;
++    if (off_st.rings[RSX_RR0238_UPLOAD].size != 64u * mb) return 7;
++    if (rsx_rr_on_picture_0238(&off_st.rings[RSX_RR0238_VB], 1u * mb, 100000u, off_st.enabled, 0) != 0u) return 8;
++    if (off_st.rings[RSX_RR0238_VB].size != 256u * mb) return 9;
++
++    /* 3. Adaptive growth & clamping */
++    rsx_rr_state_0238 st;
++    rsx_rr_init_0238(&st, 1, 256u * mb, 64u * mb, 64u * mb, 64u * mb, 64u * mb);
++    rsx_rr_room_0238* vb = &st.rings[RSX_RR0238_VB];
++    if (vb->size != 32u * mb) return 10;
++
++    /* Small menu frame stays at least */
++    if (rsx_rr_on_picture_0238(vb, 4u * mb, 1000u, st.enabled, 0) != 0u) return 11;
++    if (vb->size != 32u * mb) return 12;
++
++    /* Moderate spike: 5 * 8 MB = 40 MB -> step 16 MB => 48 MB == 1.5x of 32 MB */
++    uint64_t g1 = rsx_rr_on_picture_0238(vb, 8u * mb, 2000u, st.enabled, 1);
++    if (g1 != 48u * mb || vb->size != 48u * mb || vb->grows != 1u) return 13;
++
++    /* Huge spike: 5 * 60 MB = 300 MB -> clamped to 256 MB limit */
++    uint64_t g2 = rsx_rr_on_picture_0238(vb, 60u * mb, 3000u, st.enabled, 1);
++    if (g2 != 256u * mb || vb->size != 256u * mb || vb->grows != 2u) return 14;
++
++    /* 4. Shrink suppression during active race and before 60s idle */
++    if (rsx_rr_on_picture_0238(vb, 2u * mb, 100000u, st.enabled, 1) != 0u) return 15;
++    if (rsx_rr_on_picture_0238(vb, 2u * mb, 100000u + 59999u, st.enabled, 0) != 0u) return 16;
++
++    /* After 60s idle with low top (2 MB -> padded 3 MB * 5 = 15 MB -> least 32 MB <= 128 MB) */
++    uint64_t s1 = rsx_rr_on_picture_0238(vb, 2u * mb, 100000u + 60000u, st.enabled, 0);
++    if (s1 != 32u * mb || vb->size != 32u * mb || vb->shrinks != 1u) return 17;
++    if (vb->peak_ever != 60u * mb) return 18;
++
++    /* 5. Deferred old-buffer retire age (> RSX_RR0238_RETIRE_AGE = 8 frames) */
++    fake_release_ctx fctx;
++    fctx.freed = 0u;
++    fctx.last_tag = 0u;
++    if (!rsx_rr_retire_old_0238(&st, (void*)(uintptr_t)0x101u)) return 19;
++    for (uint32_t i = 0u; i < RSX_RR0238_RETIRE_AGE; ++i) {
++        if (rsx_rr_advance_frame_0238(&st, 0, fake_release_cb, &fctx) != 0u) return 20;
++    }
++    if (fctx.freed != 0u || st.old_count != 1u) return 21;
++    if (rsx_rr_advance_frame_0238(&st, 0, fake_release_cb, &fctx) != 1u) return 22;
++    if (fctx.freed != 1u || fctx.last_tag != 0x101u || st.old_count != 0u) return 23;
++
++    /* Force drain on shutdown releases regardless of age */
++    if (!rsx_rr_retire_old_0238(&st, (void*)(uintptr_t)0x202u)) return 24;
++    if (!rsx_rr_retire_old_0238(&st, (void*)(uintptr_t)0x303u)) return 25;
++    if (rsx_rr_advance_frame_0238(&st, 1, fake_release_cb, &fctx) != 2u) return 26;
++    if (fctx.freed != 3u || st.old_count != 0u) return 27;
++
++    printf("PASS test_ring_room_0238: CHECKS=27 GROWS=%llu SHRINKS=%llu PEAK_MB=%llu FREED=%u\n",
++           (unsigned long long)vb->grows,
++           (unsigned long long)vb->shrinks,
++           (unsigned long long)(vb->peak_ever / mb),
++           fctx.freed);
++    return 0;
++}
+diff --git a/tests/test_vertex_threads_0238.c b/tests/test_vertex_threads_0238.c
+new file mode 100644
+--- /dev/null
++++ b/tests/test_vertex_threads_0238.c
+@@ -0,0 +1,420 @@
++/* Standalone differential fuzz + QueryThreadCycleTime test for
++ * rsx_vertex_threads_0238.h. Pure C11, ASCII-only, LF-only, /W4 /WX clean. */
++#include "rsx_vertex_threads_0238.h"
++
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++/* Mirror RSX NV4097 vertex attribute types from rsx_dispatch.h */
++enum {
++    VTX_NONE    = 0,
++    VTX_SNORM16 = 1,
++    VTX_FLOAT   = 2,
++    VTX_HALF    = 3,
++    VTX_UNORM8  = 4,
++    VTX_SINT16  = 5,
++    VTX_CMP32   = 6,
++    VTX_UINT8   = 7
++};
++
++#define MAX_TEST_ATTRS 8u
++
++typedef struct test_attr_desc {
++    uint32_t type;
++    uint32_t size;       /* 1..4; 0 = disabled (uses default_val) */
++    uint32_t stride;
++    uint32_t freq;       /* 0 = plain, >0 = divider/modulo */
++    uint32_t modulo;     /* 0 = divide, 1 = modulo */
++    const uint8_t* data;
++    uint32_t count;      /* elements in data */
++    float default_val[4];
++} test_attr_desc;
++
++typedef struct test_fetch_ctx {
++    uint32_t n_attrs;
++    test_attr_desc attr[MAX_TEST_ATTRS];
++    const uint32_t* indices; /* NULL = sequential run */
++    uint32_t base_index;
++    int force_fail_at;       /* -1 = none, else vertex index where ATTR0 fails */
++} test_fetch_ctx;
++
++static float decode_be_f32(const uint8_t* p)
++{
++    const uint32_t w = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++                       ((uint32_t)p[2] << 8) | (uint32_t)p[3];
++    float f;
++    memcpy(&f, &w, sizeof(f));
++    return f;
++}
++
++static float decode_be_f16(const uint8_t* p)
++{
++    const uint16_t h = (uint16_t)(((uint32_t)p[0] << 8) | (uint32_t)p[1]);
++    const uint32_t sign = (uint32_t)(h >> 15) << 31;
++    const uint32_t exp = (h >> 10) & 0x1Fu;
++    const uint32_t man = h & 0x3FFu;
++    uint32_t out;
++    if (exp == 0u) {
++        out = sign;
++    } else if (exp == 31u) {
++        out = sign | 0x7F800000u | (man << 13);
++    } else {
++        out = sign | ((exp + 112u) << 23) | (man << 13);
++    }
++    float f;
++    memcpy(&f, &out, sizeof(f));
++    return f;
++}
++
++/* Exact match to ps3recomp/libs/video/rsx_vertex_compact.c */
++static int decode_element(uint32_t type, uint32_t size, const uint8_t* src, float out[4])
++{
++    out[0] = out[1] = out[2] = 0.0f;
++    out[3] = 1.0f;
++    for (uint32_t c = 0u; c < size && c < 4u; ++c) {
++        switch (type) {
++        case VTX_FLOAT:
++            out[c] = decode_be_f32(src + c * 4u);
++            break;
++        case VTX_HALF:
++            out[c] = decode_be_f16(src + c * 2u);
++            break;
++        case VTX_UNORM8:
++            out[c] = (float)src[c] / 255.0f;
++            break;
++        case VTX_UINT8:
++            out[c] = (float)src[c];
++            break;
++        case VTX_SNORM16: {
++            const int16_t v = (int16_t)(((uint32_t)src[c * 2u] << 8) | (uint32_t)src[c * 2u + 1u]);
++            out[c] = ((float)v + 0.5f) / 32767.5f;
++            break;
++        }
++        case VTX_SINT16: {
++            const int16_t v = (int16_t)(((uint32_t)src[c * 2u] << 8) | (uint32_t)src[c * 2u + 1u]);
++            out[c] = (float)v;
++            break;
++        }
++        case VTX_CMP32: {
++            const uint32_t word = ((uint32_t)src[0] << 24) | ((uint32_t)src[1] << 16) |
++                                  ((uint32_t)src[2] << 8) | (uint32_t)src[3];
++            int32_t x = (int32_t)(word & 0x7FFu);
++            int32_t y = (int32_t)((word >> 11) & 0x7FFu);
++            int32_t z = (int32_t)((word >> 22) & 0x3FFu);
++            if (x & 0x400) x -= 0x800;
++            if (y & 0x400) y -= 0x800;
++            if (z & 0x200) z -= 0x400;
++            out[0] = (float)(x * 32) / 32767.0f;
++            out[1] = (float)(y * 32) / 32767.0f;
++            out[2] = (float)(z * 64) / 32767.0f;
++            out[3] = 1.0f;
++            return 1;
++        }
++        default:
++            return 0;
++        }
++    }
++    return 1;
++}
++
++static uint32_t elem_index(uint32_t vid, uint32_t base, uint32_t freq, uint32_t modulo)
++{
++    if (freq == 0u || (freq == 1u && !modulo)) {
++        return (vid + base) & 0x000FFFFFu;
++    }
++    return modulo ? (vid % freq) : (vid / freq);
++}
++
++static int fetch_chunk_cb(void* user, uint32_t start, uint32_t count, uint8_t* out)
++{
++    const test_fetch_ctx* ctx = (const test_fetch_ctx*)user;
++    const uint32_t stride = ctx->n_attrs * 16u;
++    for (uint32_t i = 0u; i < count; ++i) {
++        const uint32_t gi = start + i;
++        if (ctx->force_fail_at >= 0 && gi == (uint32_t)ctx->force_fail_at) {
++            return 0;
++        }
++        const uint32_t vid = ctx->indices ? ctx->indices[gi] : gi;
++        uint8_t* vdst = out + (size_t)i * (size_t)stride;
++        for (uint32_t a = 0u; a < ctx->n_attrs; ++a) {
++            const test_attr_desc* ad = &ctx->attr[a];
++            float val[4];
++            if (ad->type == VTX_NONE || ad->size == 0u || !ad->data) {
++                memcpy(val, ad->default_val, 16u);
++            } else {
++                const uint32_t ei = elem_index(vid, ctx->base_index, ad->freq, ad->modulo);
++                if (ei >= ad->count) {
++                    if (a == 0u) {
++                        return 0;
++                    }
++                    memcpy(val, ad->default_val, 16u);
++                } else {
++                    const uint8_t* src = ad->data + (size_t)ei * (size_t)ad->stride;
++                    if (!decode_element(ad->type, ad->size, src, val)) {
++                        if (a == 0u) {
++                            return 0;
++                        }
++                        memcpy(val, ad->default_val, 16u);
++                    }
++                }
++            }
++            memcpy(vdst + a * 16u, val, 16u);
++        }
++    }
++    return 1;
++}
++
++static uint32_t xorshift32(uint32_t* state)
++{
++    uint32_t x = *state;
++    x ^= x << 13;
++    x ^= x >> 17;
++    x ^= x << 5;
++    *state = x;
++    return x;
++}
++
++static int test_env_helpers(void)
++{
++    if (rsx_vt_auto_workers_from_cores_0238(2u) != 2u) return 0;
++    if (rsx_vt_auto_workers_from_cores_0238(4u) != 2u) return 0;
++    if (rsx_vt_auto_workers_from_cores_0238(8u) != 2u) return 0;
++    if (rsx_vt_auto_workers_from_cores_0238(12u) != 3u) return 0;
++    if (rsx_vt_auto_workers_from_cores_0238(16u) != 4u) return 0;
++    if (rsx_vt_auto_workers_from_cores_0238(64u) != 4u) return 0;
++    if (rsx_vt_parse_env_0238("0", 16u) != 0u) return 0;
++    if (rsx_vt_parse_env_0238("3", 16u) != 3u) return 0;
++    if (rsx_vt_parse_env_0238("99", 16u) != 16u) return 0;
++    if (rsx_vt_parse_env_0238("", 16u) != 4u) return 0;
++    if (rsx_vt_parse_env_0238(NULL, 12u) != 3u) return 0;
++    if (rsx_vt_parse_env_0238("bad", 12u) != 3u) return 0;
++    return 1;
++}
++
++static void fill_attr_buffer(uint8_t* buf, uint32_t count, uint32_t stride, uint32_t* rng)
++{
++    const size_t total = (size_t)count * (size_t)stride;
++    for (size_t i = 0u; i < total; ++i) {
++        buf[i] = (uint8_t)(xorshift32(rng) & 0xFFu);
++    }
++    /* Avoid NaN bit patterns in float/half fuzz payloads only? No, keep raw bit
++     * patterns too to prove bit-exact equality including NaN/Inf/-0.0! */
++}
++
++int main(void)
++{
++    if (!test_env_helpers()) {
++        fprintf(stderr, "FAIL: env helper checks\n");
++        return 1;
++    }
++
++    const uint32_t max_verts = 65536u;
++    const uint32_t stride_src[MAX_TEST_ATTRS] = { 16u, 8u, 8u, 4u, 8u, 4u, 4u, 16u };
++    const uint32_t types[MAX_TEST_ATTRS] = {
++        VTX_FLOAT, VTX_HALF, VTX_SNORM16, VTX_UNORM8,
++        VTX_SINT16, VTX_CMP32, VTX_UINT8, VTX_NONE
++    };
++    const uint32_t sizes[MAX_TEST_ATTRS] = { 3u, 4u, 4u, 4u, 2u, 1u, 4u, 0u };
++    const uint32_t freqs[MAX_TEST_ATTRS] = { 0u, 0u, 0u, 0u, 16u, 32u, 1u, 0u };
++    const uint32_t mods[MAX_TEST_ATTRS]  = { 0u, 0u, 0u, 0u, 0u, 1u, 1u, 0u };
++
++    uint8_t* src_buf[MAX_TEST_ATTRS];
++    memset(src_buf, 0, sizeof(src_buf));
++    uint32_t rng = 0x0238C0DEu;
++    for (uint32_t a = 0u; a < MAX_TEST_ATTRS; ++a) {
++        const size_t bytes = (size_t)max_verts * (size_t)stride_src[a];
++        src_buf[a] = (uint8_t*)malloc(bytes);
++        if (!src_buf[a]) {
++            fprintf(stderr, "FAIL: OOM src_buf\n");
++            return 1;
++        }
++        fill_attr_buffer(src_buf[a], max_verts, stride_src[a], &rng);
++    }
++
++    uint32_t* indices = (uint32_t*)malloc((size_t)max_verts * sizeof(uint32_t));
++    const uint32_t out_stride = MAX_TEST_ATTRS * 16u;
++    const size_t out_bytes = (size_t)max_verts * (size_t)out_stride;
++    uint8_t* out_ref = (uint8_t*)malloc(out_bytes);
++    uint8_t* out_mt  = (uint8_t*)malloc(out_bytes);
++    if (!indices || !out_ref || !out_mt) {
++        fprintf(stderr, "FAIL: OOM work buffers\n");
++        return 1;
++    }
++    for (uint32_t i = 0u; i < max_verts; ++i) {
++        indices[i] = xorshift32(&rng) % (max_verts - 16u);
++    }
++
++    test_fetch_ctx ctx;
++    memset(&ctx, 0, sizeof(ctx));
++    ctx.n_attrs = MAX_TEST_ATTRS;
++    ctx.force_fail_at = -1;
++    for (uint32_t a = 0u; a < MAX_TEST_ATTRS; ++a) {
++        ctx.attr[a].type = types[a];
++        ctx.attr[a].size = sizes[a];
++        ctx.attr[a].stride = stride_src[a];
++        ctx.attr[a].freq = freqs[a];
++        ctx.attr[a].modulo = mods[a];
++        ctx.attr[a].data = (types[a] == VTX_NONE) ? NULL : src_buf[a];
++        ctx.attr[a].count = max_verts;
++        ctx.attr[a].default_val[0] = (float)(a + 1u) * 0.25f;
++        ctx.attr[a].default_val[1] = 0.5f;
++        ctx.attr[a].default_val[2] = -0.75f;
++        ctx.attr[a].default_val[3] = 1.0f;
++    }
++
++    const uint32_t counts[] = { 0u, 1u, 64u, 4095u, 4096u, 8192u, 65536u };
++    const size_t n_counts = sizeof(counts) / sizeof(counts[0]);
++    const int worker_modes[] = { 0, 2, 4, -1 }; /* 0=rollback, 2, 4, -1=auto */
++    const size_t n_modes = sizeof(worker_modes) / sizeof(worker_modes[0]);
++
++    uint64_t bit_diffs = 0u;
++    uint32_t tests_run = 0u;
++
++    for (size_t m = 0u; m < n_modes; ++m) {
++        rsx_vt_pool_0238 pool;
++        if (!rsx_vt_init_0238(&pool, worker_modes[m])) {
++            fprintf(stderr, "FAIL: pool init mode %d\n", worker_modes[m]);
++            return 1;
++        }
++        for (int indexed = 0; indexed < 2; ++indexed) {
++            ctx.indices = indexed ? indices : NULL;
++            ctx.base_index = indexed ? 13u : 0u;
++            for (size_t ci = 0u; ci < n_counts; ++ci) {
++                const uint32_t cnt = counts[ci];
++                const size_t bytes = (size_t)cnt * (size_t)out_stride;
++                if (bytes > 0u) {
++                    memset(out_ref, 0xAA, bytes);
++                    memset(out_mt, 0x55, bytes);
++                }
++                const int ok_ref = fetch_chunk_cb(&ctx, 0u, cnt, out_ref);
++                const int ok_mt = rsx_vt_dispatch_0238(&pool, cnt, out_stride, out_mt, fetch_chunk_cb, &ctx);
++                if (ok_ref != 1 || ok_mt != 1) {
++                    fprintf(stderr, "FAIL: unexpected failure mode=%d idx=%d count=%u ref=%d mt=%d\n",
++                            worker_modes[m], indexed, cnt, ok_ref, ok_mt);
++                    rsx_vt_shutdown_0238(&pool);
++                    return 1;
++                }
++                if (bytes > 0u && memcmp(out_ref, out_mt, bytes) != 0) {
++                    bit_diffs++;
++                    size_t first = 0u;
++                    while (first < bytes && out_ref[first] == out_mt[first]) first++;
++                    const uint32_t vtx = (uint32_t)(first / out_stride);
++                    const uint32_t attr = (uint32_t)((first % out_stride) / 16u);
++                    const uint32_t lane = (uint32_t)((first % 16u) / 4u);
++                    uint32_t wr = 0u, wm = 0u;
++                    memcpy(&wr, out_ref + vtx * out_stride + attr * 16u + lane * 4u, 4u);
++                    memcpy(&wm, out_mt + vtx * out_stride + attr * 16u + lane * 4u, 4u);
++                    fprintf(stderr, "FAIL: BIT_DIFF mode=%d idx=%d count=%u vtx=%u attr=%u lane=%u ref=0x%08X mt=0x%08X\n",
++                            worker_modes[m], indexed, cnt, vtx, attr, lane, wr, wm);
++                }
++                tests_run++;
++            }
++        }
++        /* Verify fatal ATTR0 error propagation across worker threads */
++        ctx.indices = NULL;
++        ctx.base_index = 0u;
++        ctx.force_fail_at = 6000;
++        const int fail_rc = rsx_vt_dispatch_0238(&pool, 8192u, out_stride, out_mt, fetch_chunk_cb, &ctx);
++        ctx.force_fail_at = -1;
++        if (fail_rc != 0) {
++            fprintf(stderr, "FAIL: expected failure propagation for mode=%d\n", worker_modes[m]);
++            rsx_vt_shutdown_0238(&pool);
++            return 1;
++        }
++        tests_run++;
++
++        if (worker_modes[m] == 0 && pool.stats.calls_parallel != 0u) {
++            fprintf(stderr, "FAIL: rollback mode=0 ran parallel\n");
++            rsx_vt_shutdown_0238(&pool);
++            return 1;
++        }
++        if (worker_modes[m] != 0 && pool.worker_count > 0u && pool.stats.calls_parallel == 0u) {
++            fprintf(stderr, "FAIL: worker mode=%d never ran parallel\n", worker_modes[m]);
++            rsx_vt_shutdown_0238(&pool);
++            return 1;
++        }
++        rsx_vt_shutdown_0238(&pool);
++    }
++
++    if (bit_diffs != 0u) {
++        fprintf(stderr, "FAIL: BIT_DIFFS=%llu\n", (unsigned long long)bit_diffs);
++        return 1;
++    }
++
++    /* Single compact micro-benchmark: QueryThreadCycleTime + QPC wall-clock (<= 30s) */
++    ctx.indices = indices;
++    ctx.base_index = 0u;
++    const uint32_t bench_iters = 40u;
++    const uint32_t bench_verts = 65536u;
++    LARGE_INTEGER freq, t0, t1, t2;
++    QueryPerformanceFrequency(&freq);
++
++    /* Warmup */
++    (void)fetch_chunk_cb(&ctx, 0u, bench_verts, out_ref);
++
++    ULONG64 c0 = 0u, c1 = 0u, c2 = 0u;
++    QueryThreadCycleTime(GetCurrentThread(), &c0);
++    QueryPerformanceCounter(&t0);
++    for (uint32_t it = 0u; it < bench_iters; ++it) {
++        (void)fetch_chunk_cb(&ctx, 0u, bench_verts, out_ref);
++    }
++    QueryPerformanceCounter(&t1);
++    QueryThreadCycleTime(GetCurrentThread(), &c1);
++
++    rsx_vt_pool_0238 bpool;
++    (void)rsx_vt_init_0238(&bpool, -1);
++    (void)rsx_vt_dispatch_0238(&bpool, bench_verts, out_stride, out_mt, fetch_chunk_cb, &ctx);
++
++    QueryThreadCycleTime(GetCurrentThread(), &c1);
++    QueryPerformanceCounter(&t1);
++    for (uint32_t it = 0u; it < bench_iters; ++it) {
++        (void)rsx_vt_dispatch_0238(&bpool, bench_verts, out_stride, out_mt, fetch_chunk_cb, &ctx);
++    }
++    QueryPerformanceCounter(&t2);
++    QueryThreadCycleTime(GetCurrentThread(), &c2);
++
++    const uint32_t auto_workers = bpool.worker_count;
++    rsx_vt_shutdown_0238(&bpool);
++
++    /* Re-run serial timing cleanly right next to parallel timing */
++    ULONG64 s0 = 0u, s1 = 0u;
++    LARGE_INTEGER st0, st1;
++    QueryThreadCycleTime(GetCurrentThread(), &s0);
++    QueryPerformanceCounter(&st0);
++    for (uint32_t it = 0u; it < bench_iters; ++it) {
++        (void)fetch_chunk_cb(&ctx, 0u, bench_verts, out_ref);
++    }
++    QueryPerformanceCounter(&st1);
++    QueryThreadCycleTime(GetCurrentThread(), &s1);
++
++    const double serial_ms = (double)(st1.QuadPart - st0.QuadPart) * 1000.0 / (double)freq.QuadPart;
++    const double mt_ms = (double)(t2.QuadPart - t1.QuadPart) * 1000.0 / (double)freq.QuadPart;
++    const double wall_speedup = (mt_ms > 0.0) ? (serial_ms / mt_ms) : 0.0;
++    const ULONG64 serial_cycles = s1 - s0;
++    const ULONG64 mt_main_cycles = c2 - c1;
++    const double main_cycle_ratio = (mt_main_cycles > 0u) ? ((double)serial_cycles / (double)mt_main_cycles) : 0.0;
++
++    printf("PASS test_vertex_threads_0238: TESTS=%u BIT_DIFFS=%llu AUTO_WORKERS=%u "
++           "BENCH_VERTS=%u ITERS=%u SERIAL_MS=%.2f MT_MS=%.2f WALL_SPEEDUP=%.2fx "
++           "SERIAL_CYCLES=%llu MT_MAIN_CYCLES=%llu MAIN_CYCLE_SPEEDUP=%.2fx\n",
++           tests_run,
++           (unsigned long long)bit_diffs,
++           auto_workers,
++           bench_verts,
++           bench_iters,
++           serial_ms,
++           mt_ms,
++           wall_speedup,
++           (unsigned long long)serial_cycles,
++           (unsigned long long)mt_main_cycles,
++           main_cycle_ratio);
++
++    for (uint32_t a = 0u; a < MAX_TEST_ATTRS; ++a) {
++        free(src_buf[a]);
++    }
++    free(indices);
++    free(out_ref);
++    free(out_mt);
++    return 0;
++}

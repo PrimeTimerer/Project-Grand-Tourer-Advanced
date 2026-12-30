@@ -21,19 +21,97 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <vector>
+
+/* ---- Shared FG ABI v1 contract (matches rsx-60fps-0239 / ps3recomp rsx_upscale_abi.h) ---- */
+#ifndef RSX_UPSCALE_FG_ABI_VERSION
+#define RSX_UPSCALE_FG_ABI_VERSION 1u
+#define RSX_UPSCALE_FG_QUERY_EXPORT "rsx_upscale_fg_query_v1"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct rsx_upscale_fg_config_v1 {
+    uint32_t struct_size;
+    uint32_t enable;
+    uint32_t display_w;
+    uint32_t display_h;
+    uint32_t output_dxgi_fmt;
+    uint32_t display_hz;
+    uint32_t flags;
+    uint32_t reserved[2];
+} rsx_upscale_fg_config_v1;
+
+typedef struct rsx_upscale_fg_eval_v1 {
+    uint32_t struct_size;
+    uint32_t flags;
+    void*    color_in;
+    void*    hudless_in;
+    void*    depth_in;
+    void*    motion_in;
+    void*    output_out;
+    uint32_t render_w;
+    uint32_t render_h;
+    uint32_t display_w;
+    uint32_t display_h;
+    float    jitter_x;
+    float    jitter_y;
+    float    mv_scale_x;
+    float    mv_scale_y;
+    float    fov_y_rad;
+    float    near_plane;
+    float    far_plane;
+    float    delta_ms;
+    float    cam_pos[3];
+    float    cam_up[3];
+    float    cam_right[3];
+    float    cam_fwd[3];
+    uint64_t frame_index;
+} rsx_upscale_fg_eval_v1;
+
+typedef struct rsx_upscale_fg_plugin_v1 {
+    uint32_t    abi_version;
+    uint32_t    struct_size;
+    const char* name;
+    uint32_t    flags;
+    int  (*fg_configure)(const rsx_upscale_fg_config_v1* cfg);
+    int  (*fg_evaluate)(void* d3d12_cmd_list, const rsx_upscale_fg_eval_v1* ev);
+    void (*fg_shutdown)(void);
+} rsx_upscale_fg_plugin_v1;
+
+typedef int (*rsx_upscale_fg_query_v1_fn)(rsx_upscale_fg_plugin_v1* out_fg);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* RSX_UPSCALE_FG_ABI_VERSION */
+
+#ifndef RSX_UPSCALE_KEEP
+#define RSX_UPSCALE_KEEP 1
+#endif
+
+extern "C" void gt6_upscale_set_fg_plugin_0239_stub(const rsx_upscale_fg_plugin_v1* /*fg*/) {}
+extern "C" void rsx_upscale_set_fg_plugin_0239(const rsx_upscale_fg_plugin_v1* fg);
+#if defined(_MSC_VER)
+#pragma comment(linker, "/alternatename:rsx_upscale_set_fg_plugin_0239=gt6_upscale_set_fg_plugin_0239_stub")
+#endif
 
 namespace {
 
 std::mutex g_upscale_mtx;
 HMODULE g_dll = nullptr;
 rsx_upscale_plugin_v1 g_plugin{};
+rsx_upscale_fg_plugin_v1 g_fg_plugin{};
 std::atomic<bool> g_probed{false};
 std::atomic<bool> g_loaded{false};
+std::atomic<bool> g_fg_loaded{false};
 std::atomic<int>  g_reject_reason{0};
 std::string g_plugin_name;
 
 std::atomic<int> g_want_mode{0};
 std::atomic<int> g_want_fg{0};
+std::atomic<int> g_auto_scale_drop{0};
 std::atomic<int> g_shadow_scale{0};
 std::atomic<int> g_fps_mode{0};
 
@@ -94,6 +172,29 @@ bool try_load_dll_path(const std::wstring& path) {
     g_reject_reason.store(0, std::memory_order_release);
     g_dll = mod;
     g_plugin = tbl;
+    g_fg_plugin = {};
+    g_fg_loaded.store(false, std::memory_order_release);
+    void* rawFg = reinterpret_cast<void*>(GetProcAddress(mod, RSX_UPSCALE_FG_QUERY_EXPORT));
+    if (rawFg) {
+        auto fgQuery = reinterpret_cast<rsx_upscale_fg_query_v1_fn>(rawFg);
+        rsx_upscale_fg_plugin_v1 fgt{};
+        fgt.abi_version = RSX_UPSCALE_FG_ABI_VERSION;
+        fgt.struct_size = static_cast<uint32_t>(sizeof(fgt));
+        if (fgQuery(&fgt) == 0 &&
+            fgt.abi_version == RSX_UPSCALE_FG_ABI_VERSION &&
+            fgt.struct_size >= sizeof(rsx_upscale_fg_plugin_v1) &&
+            fgt.fg_configure && fgt.fg_evaluate && fgt.fg_shutdown) {
+            g_fg_plugin = fgt;
+            g_fg_loaded.store(true, std::memory_order_release);
+            rsx_upscale_set_fg_plugin_0239(&g_fg_plugin);
+            std::fprintf(stderr, "[gt6-upscale] loaded FG plugin '%s'\n",
+                         fgt.name ? fgt.name : "External FG Plugin");
+        } else {
+            rsx_upscale_set_fg_plugin_0239(nullptr);
+        }
+    } else {
+        rsx_upscale_set_fg_plugin_0239(nullptr);
+    }
     g_plugin_name = tbl.name ? tbl.name : "External Upscaler Plugin";
     g_loaded.store(true, std::memory_order_release);
     std::fprintf(stderr, "[gt6-upscale] loaded plugin '%s' (vendor=%s, caps=0x%X)\n",
@@ -148,14 +249,30 @@ extern "C" int gt6_upscale_host_probe(void) {
             return 1;
         }
     }
-    // 2. Alongside executable, then plugins/ subfolder
+    // 2. Alongside executable, then plugins/ subfolder (respects GT6_UPSCALE_BACKEND=auto|fsr|dlss)
     const std::wstring dir = exe_directory();
-    const wchar_t* const candidates[] = {
-        L"\\gt6_upscale_dlss.dll",
-        L"\\plugins\\gt6_upscale_dlss.dll",
-        L"\\gt6_upscale.dll",
-        L"\\plugins\\gt6_upscale.dll",
-    };
+    const char* backend = std::getenv("GT6_UPSCALE_BACKEND");
+    const bool only_fsr = (backend && _stricmp(backend, "fsr") == 0);
+    const bool only_dlss = (backend && _stricmp(backend, "dlss") == 0);
+    std::vector<const wchar_t*> candidates;
+    if (only_fsr) {
+        candidates = {
+            L"\\gt6_upscale_fsr.dll",
+            L"\\plugins\\gt6_upscale_fsr.dll",
+        };
+    } else if (only_dlss) {
+        candidates = {
+            L"\\gt6_upscale_dlss.dll",
+            L"\\plugins\\gt6_upscale_dlss.dll",
+        };
+    } else {
+        candidates = {
+            L"\\gt6_upscale_dlss.dll",
+            L"\\plugins\\gt6_upscale_dlss.dll",
+            L"\\gt6_upscale.dll",
+            L"\\plugins\\gt6_upscale.dll",
+        };
+    }
     for (const wchar_t* rel : candidates) {
         if (try_load_dll_path(dir + rel)) {
             g_probed.store(true, std::memory_order_release);
@@ -168,6 +285,9 @@ extern "C" int gt6_upscale_host_probe(void) {
 
 extern "C" void gt6_upscale_host_unload(void) {
     std::lock_guard<std::mutex> lk(g_upscale_mtx);
+    rsx_upscale_set_fg_plugin_0239(nullptr);
+    g_fg_loaded.store(false, std::memory_order_release);
+    g_fg_plugin = {};
     g_loaded.store(false, std::memory_order_release);
     g_probed.store(false, std::memory_order_release);
     g_reject_reason.store(0, std::memory_order_release);
@@ -220,8 +340,48 @@ extern "C" int gt6_upscale_host_effective_mode(void) {
     const uint32_t caps = gt6_upscale_host_caps();
     const int mode = g_want_mode.load(std::memory_order_relaxed);
     if (mode == RSX_UPSCALE_OFF || caps == 0u) return RSX_UPSCALE_OFF;
-    if (mode == RSX_UPSCALE_DLAA) return (caps & RSX_UPSCALE_CAP_DLAA) ? mode : RSX_UPSCALE_OFF;
-    return (caps & RSX_UPSCALE_CAP_SR) ? mode : RSX_UPSCALE_OFF;
+    int eff = mode;
+    if (mode >= RSX_UPSCALE_DLAA && mode <= RSX_UPSCALE_PERF) {
+        const int drop = g_auto_scale_drop.load(std::memory_order_relaxed);
+        if (drop > 0) {
+            eff = (std::min)((int)RSX_UPSCALE_PERF, mode + drop);
+        }
+    }
+    if (eff == RSX_UPSCALE_DLAA) return (caps & RSX_UPSCALE_CAP_DLAA) ? eff : RSX_UPSCALE_OFF;
+    return (caps & RSX_UPSCALE_CAP_SR) ? eff : RSX_UPSCALE_OFF;
+}
+
+extern "C" void gt6_upscale_host_set_auto_scale_drop_0242(int drop) {
+    g_auto_scale_drop.store(std::clamp(drop, 0, 3), std::memory_order_relaxed);
+}
+
+extern "C" int gt6_upscale_host_get_auto_scale_drop_0242(void) {
+    return g_auto_scale_drop.load(std::memory_order_relaxed);
+}
+
+extern "C" int gt6_upscale_host_max_scale_drops_0242(void) {
+    const int mode = g_want_mode.load(std::memory_order_relaxed);
+    if (mode >= RSX_UPSCALE_DLAA && mode <= RSX_UPSCALE_PERF) {
+        return (int)RSX_UPSCALE_PERF - mode;
+    }
+    return 0;
+}
+
+extern "C" double gt6_upscale_host_scale_pixels_0242(int drop) {
+    const int mode = g_want_mode.load(std::memory_order_relaxed);
+    int eff = mode;
+    if (mode >= RSX_UPSCALE_DLAA && mode <= RSX_UPSCALE_PERF && drop > 0) {
+        eff = (std::min)((int)RSX_UPSCALE_PERF, mode + drop);
+    }
+    double div = 1.0;
+    switch (eff) {
+    case RSX_UPSCALE_QUALITY:    div = 1.5;   break;
+    case RSX_UPSCALE_BALANCED:   div = 1.724; break;
+    case RSX_UPSCALE_PERF:       div = 2.0;   break;
+    case RSX_UPSCALE_ULTRA_PERF: div = 3.0;   break;
+    default:                     div = 1.0;   break;
+    }
+    return 1.0 / (div * div);
 }
 
 extern "C" int gt6_upscale_host_effective_fg(void) {
