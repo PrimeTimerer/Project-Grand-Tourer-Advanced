@@ -1,0 +1,543 @@
+From d7b4e7020a9cdc74e55a82a7d9b59e56819f18cf Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Mon, 30 Nov 2026 06:25:36 +0100
+Subject: [PATCH 101/101] Preserve small-pool fast paths and test actual lookup
+ and resolve routines
+
+---
+ libs/video/rsx_live_draw.c                    |  61 +--
+ .../tests/generate_live_lookup_fixture.py     |  49 +++
+ libs/video/tests/test_live_lookup_cpu.c       | 360 ++++++++++++++++++
+ 3 files changed, 446 insertions(+), 24 deletions(-)
+ create mode 100644 libs/video/tests/generate_live_lookup_fixture.py
+ create mode 100644 libs/video/tests/test_live_lookup_cpu.c
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 606aeac..75731e0 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5768,25 +5768,33 @@ static int ld_fragment_surface_find(const rsx_dsp_texture* t, u32 target, u32 tb
+ }
+ 
+ /* The allocation key remains address + guest dimensions + format. Only
+- * membership is indexed; check the live fields on every hit. Repeated draws
+- * to one target take the validated last slot without a bucket traversal. */
+-static u32 ld_color_surface_find(u32 location, u32 offset, u32 w, u32 h,
+-                                 DXGI_FORMAT fmt)
+-{
+-    const int indexed = ld_surface_key_index_on() && !g.surface_key_index_failed;
+-    if (indexed && g.last_color_lookup < g.n_surfaces) {
++ * membership is indexed; check the live fields on every hit. Tiny pools
++ * keep the linear walk, and larger pools take a validated last-slot hit
++ * without a bucket traversal. */
++static inline u32 ld_color_surface_find(u32 location, u32 offset, u32 w, u32 h,
++                                        DXGI_FORMAT fmt)
++{
++    if (g.n_surfaces <= 8u || !ld_surface_key_index_on() || g.surface_key_index_failed) {
++        for (u32 i = 0; i < g.n_surfaces; ++i) {
++            const surface_t* s = &g.surfaces[i];
++            if (s->location == location && s->offset == offset &&
++                s->gw == w && s->gh == h && s->fmt == fmt)
++                return i;
++        }
++        return LD_INVALID_SURFACE;
++    }
++    if (g.last_color_lookup < g.n_surfaces) {
+         const surface_t* s = &g.surfaces[g.last_color_lookup];
+         if (s->location == location && s->offset == offset &&
+             s->gw == w && s->gh == h && s->fmt == fmt)
+             return g.last_color_lookup;
+     }
+-    const u32 first = indexed ? rsx_surface_key_first(&g.surface_keys, location, offset) : 0u;
+-    for (u32 i = first; i < g.n_surfaces;
+-         i = indexed ? rsx_surface_key_next(&g.surface_keys, i) : i + 1u) {
++    for (u32 i = rsx_surface_key_first(&g.surface_keys, location, offset);
++         i < g.n_surfaces; i = rsx_surface_key_next(&g.surface_keys, i)) {
+         const surface_t* s = &g.surfaces[i];
+         if (s->location == location && s->offset == offset &&
+             s->gw == w && s->gh == h && s->fmt == fmt) {
+-            if (indexed) g.last_color_lookup = i;
++            g.last_color_lookup = i;
+             return i;
+         }
+     }
+@@ -5795,22 +5803,25 @@ static u32 ld_color_surface_find(u32 location, u32 offset, u32 w, u32 h,
+ 
+ /* Zeta slots are unique by address, unlike color slots. A resize keeps its
+  * membership. The failed-index switch preserves the original linear walk. */
+-static u32 ld_zdepth_find(u32 location, u32 offset)
++static inline u32 ld_zdepth_find(u32 location, u32 offset)
+ {
+-    const int indexed = ld_surface_key_index_on() && !g.zdepth_key_index_failed;
+-    if (indexed && g.last_zdepth_lookup < g.n_zdepths) {
++    if (g.n_zdepths <= 8u || !ld_surface_key_index_on() || g.zdepth_key_index_failed) {
++        for (u32 i = 0; i < g.n_zdepths; ++i) {
++            const zdepth_t* z = &g.zdepths[i];
++            if (z->location == location && z->offset == offset)
++                return i;
++        }
++        return LD_INVALID_SURFACE;
++    }
++    if (g.last_zdepth_lookup < g.n_zdepths) {
+         const zdepth_t* z = &g.zdepths[g.last_zdepth_lookup];
+         if (z->location == location && z->offset == offset)
+             return g.last_zdepth_lookup;
+     }
+-    const u32 first = indexed ? rsx_surface_key_first(&g.zdepth_keys, location, offset) : 0u;
+-    for (u32 i = first; i < g.n_zdepths;
+-         i = indexed ? rsx_surface_key_next(&g.zdepth_keys, i) : i + 1u) {
+-        const zdepth_t* z = &g.zdepths[i];
+-        if (z->location == location && z->offset == offset) {
+-            if (indexed) g.last_zdepth_lookup = i;
+-            return i;
+-        }
++    const u32 i = rsx_surface_key_first(&g.zdepth_keys, location, offset);
++    if (i < g.n_zdepths && g.zdepths[i].location == location && g.zdepths[i].offset == offset) {
++        g.last_zdepth_lookup = i;
++        return i;
+     }
+     return LD_INVALID_SURFACE;
+ }
+@@ -16919,14 +16930,16 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+     const u32 color_mask = rsx_dsp_reg(&g.rsx, M_COLOR_MASK);
+     const u32 color_mask_mrt = n_mrt > 1u ? rsx_dsp_reg(&g.rsx, M_COLOR_MASK_MRT) : 0u;
+     const int visible_scissor = sc.right > sc.left && sc.bottom > sc.top;
++    /* Only the existence of an enabled channel is needed for generation
++     * accounting; avoid constructing a packed D3D12 mask on every draw. */
+     const int writes_colour = sf.color_target != CELL_GCM_SURFACE_TARGET_NONE &&
+-        rsx_color_output_mask(color_mask, color_mask_mrt, 0) && visible_scissor;
++        color_mask != 0u && visible_scissor;
+     if (writes_colour || ld_masked_draw_stamp_all())
+         ld_surface_note_write(target, LD_SURFACE_WRITE_DRAW);
+     else g_ld_masked_draws++;
+     if (writes_colour) ld_surface_mirror_note_draw(target, sc);
+     for (u32 r = 1; r < n_mrt; r++)
+-        if ((visible_scissor && rsx_color_output_mask(color_mask, color_mask_mrt, r)) ||
++        if ((visible_scissor && (color_mask_mrt & (0xFu << (r * 4u)))) ||
+             ld_masked_draw_stamp_all())
+             ld_surface_note_write(mrt[r], LD_SURFACE_WRITE_DRAW);
+     if (current_zslot) {
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+new file mode 100644
+index 0000000..1d97d70
+--- /dev/null
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -0,0 +1,49 @@
++"""Extract exact live lookup/resolve routines for CPU-only regression tests."""
++from pathlib import Path
++import hashlib
++import re
++import sys
++
++source = Path(__file__).resolve().parents[1] / "rsx_live_draw.c"
++dest = Path(sys.argv[1])
++dest.mkdir(parents=True, exist_ok=True)
++text = source.read_text(encoding="utf-8")
++
++
++def extract_type(name):
++    end = text.index("} " + name + ";") + len("} " + name + ";")
++    start = text.rfind("typedef struct {", 0, end)
++    return text[start:end]
++
++
++def extract_function(name):
++    for match in re.finditer(r"^static [^\n]+\b" + name + r"\s*\(", text, re.M):
++        opening = text.index("{", match.end())
++        if opening > text.index(";", match.end()):
++            continue
++        balance = 1
++        end = opening + 1
++        while balance:
++            balance += (text[end] == "{") - (text[end] == "}")
++            end += 1
++        return text[match.start():end]
++    raise ValueError("Missing production function: " + name)
++
++
++defines = []
++for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZS_VIEWS", "LD_INVALID_SURFACE"):
++    match = re.search(r"^#define\s+" + name + r"\s+(\S+)", text, re.M)
++    if not match:
++        raise ValueError(name)
++    defines.append("#define " + name + " " + match.group(1))
++
++(dest / "live_lookup_types.inc").write_text(
++    "\n\n".join(defines + [extract_type("surface_t"), extract_type("zdepth_t")]) + "\n",
++    encoding="utf-8")
++(dest / "live_lookup_functions.inc").write_text(
++    "\n\n".join(extract_function(name) for name in (
++        "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
++        "ld_fragment_surface_find", "zdepth_get", "zdepth_snapshot")) + "\n",
++    encoding="utf-8")
++(dest / "live_lookup_source_sha256.txt").write_text(
++    hashlib.sha256(source.read_bytes()).hexdigest() + "\n")
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+new file mode 100644
+index 0000000..0f8fd92
+--- /dev/null
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -0,0 +1,360 @@
++/*
++ * Actual live renderer lookup and depth functions with real D3D12 types,
++ * a minimal mock resource device and a linear reference. No GPU needed.
++ * Generate the .inc files with generate_live_lookup_fixture.py.
++ * On Linux, include DirectX-Headers's WSL stubs and directx directories.
++ */
++#ifndef _WIN32
++#define COM_NO_WINDOWS_H
++#include <unknwn.h>
++#endif
++#include <d3d12.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include "../rsx_dispatch.h"
++#include "../rsx_surface_key_index.h"
++#include "live_lookup_types.inc"
++
++static struct {
++    surface_t surfaces[MAX_SURFACES];
++    u32 n_surfaces;
++    rsx_surface_key_index surface_keys;
++    int surface_key_index_failed;
++    u32 last_color_lookup;
++    zdepth_t zdepths[MAX_SURFACES];
++    u32 n_zdepths;
++    rsx_surface_key_index zdepth_keys;
++    int zdepth_key_index_failed;
++    u32 last_zdepth_lookup;
++    ID3D12Device* dev;
++    u32 width, height;
++    ID3D12RootSignature* depth_snapshot_rootsig;
++    ID3D12PipelineState* depth_snapshot_pso;
++    ID3D12DescriptorHeap* srv_heap;
++    ID3D12DescriptorHeap* smp_heap;
++} g;
++
++static u32 g_ld_surface_generation, g_ld_frames;
++static int indexed = 1, guard_on = 1;
++static int ld_surface_key_index_on(void) { return indexed; }
++static int ld_surface_guard_on(void) { return guard_on; }
++static int ld_masked_draw_stamp_all(void) { return 0; }
++static int honor_zeta_track(void) { return 1; }
++
++/* The real allocation and resolve code invokes these entry points.
++ * They count calls and can inject deterministic allocation failures. */
++static unsigned create_calls, fail_call, retired, clears, grow_calls;
++static unsigned invalidations, resolves, list_commands;
++static int descriptors_available = 1;
++static ID3D12Resource resources[32];
++
++const IID IID_ID3D12Resource = {0};
++
++static HRESULT STDMETHODCALLTYPE create_resource(ID3D12Device* dev,
++    const D3D12_HEAP_PROPERTIES* hp, D3D12_HEAP_FLAGS flags,
++    const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
++    const D3D12_CLEAR_VALUE* clear, REFIID iid, void** out)
++{
++    (void)dev; (void)hp; (void)flags; (void)desc; (void)state; (void)clear; (void)iid;
++    ++create_calls;
++    if (create_calls == fail_call || create_calls >= 32u) {
++        *out = NULL;
++        return E_FAIL;
++    }
++    *out = &resources[create_calls];
++    return S_OK;
++}
++static ID3D12DeviceVtbl device_vtable = { .CreateCommittedResource = create_resource };
++static ID3D12Device device = { &device_vtable };
++
++#define SRV_DEPTH_SOURCE_BASE 100
++#define SRV_ZDEPTH_BASE 1000
++#define UAV_ZDEPTH_BASE 2000
++static void zdepth_grow_snapshot(u32 i, u32 w, u32 h) { (void)i; (void)w; (void)h; ++grow_calls; }
++static void retire_texture(ID3D12Resource* r) { if (r) ++retired; }
++static D3D12_CPU_DESCRIPTOR_HANDLE dsv_handle(u32 i) { D3D12_CPU_DESCRIPTOR_HANDLE h = { i }; return h; }
++static void LDD_CreateDepthStencilView(ID3D12Resource* r, const D3D12_DEPTH_STENCIL_VIEW_DESC* d,
++                                      D3D12_CPU_DESCRIPTOR_HANDLE h) { (void)r; (void)d; (void)h; }
++static void ld_ls_invalidate(void) { ++invalidations; }
++static void srv_write_depth_source(u32 slot, ID3D12Resource* r) { (void)slot; (void)r; }
++static void srv_write_zdepth(u32 slot, ID3D12Resource* r) { (void)slot; (void)r; }
++static void uav_write_zdepth(u32 slot, ID3D12Resource* r) { (void)slot; (void)r; }
++static void LDL_ClearDepthStencilView(D3D12_CPU_DESCRIPTOR_HANDLE h, D3D12_CLEAR_FLAGS f,
++                                     float depth, UINT8 stencil, UINT count, const D3D12_RECT* rect)
++{ (void)h; (void)f; (void)depth; (void)stencil; (void)count; (void)rect; ++clears; }
++
++static int depth_snapshot_descriptors(u32 i, D3D12_GPU_DESCRIPTOR_HANDLE* a,
++                                      D3D12_GPU_DESCRIPTOR_HANDLE* b)
++{ (void)i; a->ptr = 1; b->ptr = 2; return descriptors_available; }
++static void LDL_ResourceBarrier(UINT n, const D3D12_RESOURCE_BARRIER* b)
++{ (void)n; (void)b; ++list_commands; }
++static void LDL_SetDescriptorHeaps(UINT n, ID3D12DescriptorHeap* const* heaps)
++{ (void)n; (void)heaps; ++list_commands; }
++static void LDL_SetPipelineState(ID3D12PipelineState* p) { (void)p; ++list_commands; }
++static void LDL_SetComputeRootSignature(ID3D12RootSignature* p) { (void)p; ++list_commands; }
++static void LDL_SetComputeRootDescriptorTable(UINT i, D3D12_GPU_DESCRIPTOR_HANDLE h)
++{ (void)i; (void)h; ++list_commands; }
++static void LDL_Dispatch(UINT x, UINT y, UINT z)
++{ (void)x; (void)y; (void)z; ++resolves; ++list_commands; }
++
++#include "live_lookup_functions.inc"
++
++static unsigned checks;
++#define CHECK(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } checks++; } while (0)
++static u32 rng = 0x7FC10F34u;
++static u32 next(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
++
++static u32 linear_color(u32 loc, u32 off, u32 w, u32 h, DXGI_FORMAT fmt)
++{
++    for (u32 i = 0; i < g.n_surfaces; ++i) {
++        const surface_t* s = &g.surfaces[i];
++        if (s->location == loc && s->offset == off && s->gw == w && s->gh == h && s->fmt == fmt)
++            return i;
++    }
++    return LD_INVALID_SURFACE;
++}
++static u32 linear_depth(u32 loc, u32 off)
++{
++    for (u32 i = 0; i < g.n_zdepths; ++i)
++        if (g.zdepths[i].location == loc && g.zdepths[i].offset == off)
++            return i;
++    return LD_INVALID_SURFACE;
++}
++
++static void fill_surfaces(u32 count)
++{
++    memset(&g, 0, sizeof g);
++    for (u32 i = 0; i < count; ++i) {
++        surface_t* s = &g.surfaces[i];
++        /* Same-address color variants, unique full key. */
++        s->location = (i / 4u) & 1u;
++        s->offset = (i / 4u) * 0x10000u;
++        s->gw = 256u << (i & 1u);
++        s->gh = 256;
++        s->fmt = (i & 2u) ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_R8G8B8A8_UNORM;
++        CHECK(rsx_surface_key_set(&g.surface_keys, i, s->location, s->offset));
++        zdepth_t* z = &g.zdepths[i];
++        z->location = i & 1u;
++        z->offset = i * 0x10000u;
++        CHECK(rsx_surface_key_set(&g.zdepth_keys, i, z->location, z->offset));
++    }
++    g.n_surfaces = g.n_zdepths = count;
++}
++
++static void check_lookup(void)
++{
++    fill_surfaces(MAX_SURFACES);
++    for (u32 i = 0; i < 100000; ++i) {
++        const u32 n = next() % MAX_SURFACES;
++        const surface_t* s = &g.surfaces[n];
++        const zdepth_t* z = &g.zdepths[n];
++        const u32 off = s->offset + ((i % 7u) == 0 ? 4u : 0u);
++        const u32 w = s->gw + ((i % 11u) == 0 ? 1u : 0u);
++        const u32 zoff = z->offset + ((i % 13u) == 0 ? 4u : 0u);
++        CHECK(ld_color_surface_find(s->location, off, w, s->gh, s->fmt) ==
++              linear_color(s->location, off, w, s->gh, s->fmt));
++        CHECK(ld_zdepth_find(z->location, zoff) == linear_depth(z->location, zoff));
++    }
++    /* Both memory locations can have the same address. Re-key a slot,
++     * including a previous memo hit, and verify that the live fields win. */
++    surface_t* moved = &g.surfaces[0];
++    CHECK(ld_color_surface_find(moved->location, moved->offset, moved->gw, moved->gh, moved->fmt) == 0);
++    moved->location = 1;
++    CHECK(rsx_surface_key_set(&g.surface_keys, 0, moved->location, moved->offset));
++    CHECK(ld_color_surface_find(0, moved->offset, moved->gw, moved->gh, moved->fmt) == LD_INVALID_SURFACE);
++    CHECK(ld_color_surface_find(1, moved->offset, moved->gw, moved->gh, moved->fmt) == 0);
++    zdepth_t* moved_depth = &g.zdepths[0];
++    CHECK(ld_zdepth_find(0, 0) == 0);
++    moved_depth->location = 1;
++    CHECK(rsx_surface_key_set(&g.zdepth_keys, 0, 1, 0));
++    CHECK(ld_zdepth_find(0, 0) == LD_INVALID_SURFACE && ld_zdepth_find(1, 0) == 0);
++    indexed = 0;
++    CHECK(ld_color_surface_find(1, moved->offset, moved->gw, moved->gh, moved->fmt) == 0);
++    CHECK(ld_zdepth_find(1, 0) == 0);
++    indexed = 1;
++
++    /* A disabled or failed index must fall back even with stale memo slots. */
++    g.surface_key_index_failed = g.zdepth_key_index_failed = 1;
++    rsx_surface_key_reset(&g.surface_keys);
++    rsx_surface_key_reset(&g.zdepth_keys);
++    const u32 last = MAX_SURFACES - 1u;
++    const surface_t* s = &g.surfaces[last];
++    const zdepth_t* z = &g.zdepths[last];
++    CHECK(ld_color_surface_find(s->location, s->offset, s->gw, s->gh, s->fmt) == last);
++    CHECK(ld_zdepth_find(z->location, z->offset) == last);
++    fill_surfaces(1);
++    g.last_color_lookup = g.last_zdepth_lookup = MAX_SURFACES - 1u;
++    CHECK(ld_color_surface_find(0, 0, 256, 256, DXGI_FORMAT_R8G8B8A8_UNORM) == 0);
++    CHECK(ld_zdepth_find(0, 0) == 0);
++    memset(&g, 0, sizeof g);
++    CHECK(ld_zdepth_find(0, 0) == LD_INVALID_SURFACE);
++    CHECK(ld_color_surface_find(0, 0, 256, 256, DXGI_FORMAT_R8G8B8A8_UNORM) == LD_INVALID_SURFACE);
++}
++
++static void check_alias(void)
++{
++    fill_surfaces(8);
++    /* target at another address. Non-exact variants share address 0. */
++    rsx_dsp_texture t = {0};
++    t.location = t.offset = 0;
++    t.width = 128; t.height = 64;
++    g_ld_surface_generation = 20;
++    g.surfaces[0].last_draw_generation = g.surfaces[0].last_write_generation = 10;
++    g.surfaces[1].last_clear_generation = g.surfaces[1].last_write_generation = 19;
++    /* Most recent float target should not outrank a matching texel size. */
++    g.surfaces[2].last_draw_generation = g.surfaces[2].last_write_generation = 20;
++    CHECK(ld_fragment_surface_find(&t, 7, 4, 1, 0) == 1);
++    CHECK(ld_fragment_surface_find(&t, 7, 8, 1, 0) == 2);
++    t.width = g.surfaces[0].gw; t.height = g.surfaces[0].gh;
++    CHECK(ld_fragment_surface_find(&t, 7, 4, 1, 0) == 0); /* exact still wins */
++    t.width = 128; t.height = 64;
++    g.surfaces[1].guard_dead = 1;
++    CHECK(ld_fragment_surface_find(&t, 7, 4, 1, 0) == 0);
++    g.surfaces[1].guard_dead = 0;
++    g.surfaces[1].last_clear_generation = 0;
++    g.surfaces[1].last_create_generation = g.surfaces[1].last_write_generation = 20;
++    CHECK(ld_fragment_surface_find(&t, 7, 4, 1, 0) == 0); /* allocation isn't color */
++    g_ld_surface_generation = 2;
++    g.surfaces[0].last_draw_generation = g.surfaces[0].last_write_generation = UINT32_MAX - 4u;
++    g.surfaces[1].last_copy_generation = g.surfaces[1].last_write_generation = 1;
++    CHECK(ld_fragment_surface_find(&t, 7, 4, 1, 0) == 1); /* wrap */
++    CHECK(ld_fragment_surface_find(&t, 7, 4, 1, 1) == -1);
++    indexed = 0;
++    CHECK(ld_fragment_surface_find(&t, 7, 4, 1, 0) == 1);
++    indexed = 1;
++}
++
++static void check_allocation_and_snapshot(void)
++{
++    memset(&g, 0, sizeof g);
++    g.dev = &device;
++    g.width = g.height = 64;
++    const u32 slot = zdepth_get(0, 0x10000, 64, 64);
++    CHECK(slot == 1 && g.n_zdepths == 1);
++    CHECK(ld_zdepth_find(0, 0x10000) == 0);
++    CHECK(create_calls == 2 && clears == 1);
++    zdepth_t* z = &g.zdepths[0];
++    ID3D12Resource* old_depth = z->tex;
++    ID3D12Resource* old_snapshot = z->snapshot;
++    z->snapshot_valid = 1;
++    fail_call = create_calls + 1;
++    CHECK(zdepth_get(0, 0x10000, 128, 128) == 0);
++    CHECK(z->tex == old_depth && z->snapshot == old_snapshot &&
++          z->w == 64 && z->h == 64 && z->snapshot_valid && !retired);
++    CHECK(ld_zdepth_find(0, 0x10000) == 0 && g.n_zdepths == 1);
++    const unsigned calls = create_calls;
++    CHECK(zdepth_get(0, 0x10000, 64, 64) == 1 && create_calls == calls);
++    fail_call = create_calls + 1;
++    CHECK(zdepth_get(0, 0x20000, 64, 64) == 0);
++    CHECK(g.n_zdepths == 1 && ld_zdepth_find(0, 0x20000) == LD_INVALID_SURFACE);
++    fail_call = 0;
++    CHECK(zdepth_get(0, 0x10000, 128, 128) == 1);
++    CHECK(z->tex != old_depth && z->snapshot != old_snapshot && retired == 2 &&
++          z->w == 128 && z->h == 128 && !z->snapshot_valid);
++    fail_call = create_calls + 2; /* backing succeeds, snapshot fails */
++    CHECK(zdepth_get(1, 0x30000, 64, 64) == 2);
++    CHECK(g.zdepths[1].tex && !g.zdepths[1].snapshot && ld_zdepth_find(1, 0x30000) == 1);
++
++    g.depth_snapshot_rootsig = (ID3D12RootSignature*)&resources[0];
++    g.depth_snapshot_pso = (ID3D12PipelineState*)&resources[0];
++    invalidations = list_commands = resolves = 0;
++    CHECK(!zdepth_snapshot(0) && !invalidations && !list_commands);
++    CHECK(!zdepth_snapshot(2) && !invalidations && !list_commands);
++    CHECK(!zdepth_snapshot(1) && !invalidations && !list_commands);
++    z->snapshot_valid = 1;
++    for (unsigned i = 0; i < 10000; i++)
++        CHECK(zdepth_snapshot(1));
++    CHECK(!invalidations && !list_commands && !resolves);
++    z->had_write = 1;
++    descriptors_available = 0;
++    CHECK(zdepth_snapshot(1) && z->had_write);
++    CHECK(!invalidations && !list_commands);
++    descriptors_available = 1;
++    const u32 serial = z->snap_serial;
++    CHECK(zdepth_snapshot(1));
++    CHECK(invalidations == 1 && resolves == 1 && list_commands > 0);
++    CHECK(z->snapshot_valid && !z->had_write && z->snap_serial == serial + 1u &&
++          z->snapshot_state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
++    const unsigned commands = list_commands;
++    CHECK(zdepth_snapshot(1) && invalidations == 1 && list_commands == commands);
++}
++
++typedef struct { u32 loc, off, w, h; DXGI_FORMAT fmt; } lookup_query;
++#define QUERIES 4096u
++#define REPEATS 96u
++static lookup_query queries[QUERIES];
++
++static double now_s(void)
++{
++#ifdef _WIN32
++    return (double)clock() / CLOCKS_PER_SEC;
++#else
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
++#endif
++}
++
++/* Keep each call visible to the optimizer and use the same query stream. */
++static double measure(int depth, int fast, u64* sum)
++{
++    u64 result = 0;
++    const double start = now_s();
++    for (u32 rep = 0; rep < REPEATS; ++rep) {
++        for (u32 i = 0; i < QUERIES; ++i) {
++            const lookup_query* q = &queries[i];
++            if (depth)
++                result += fast ? ld_zdepth_find(q->loc, q->off) : linear_depth(q->loc, q->off);
++            else
++                result += fast ? ld_color_surface_find(q->loc, q->off, q->w, q->h, q->fmt)
++                               : linear_color(q->loc, q->off, q->w, q->h, q->fmt);
++        }
++    }
++    *sum = result;
++    return (now_s() - start) * 1e9 / (QUERIES * REPEATS);
++}
++
++static void benchmark(void)
++{
++    const u32 counts[] = {1, 8, 64, 256, 512};
++    printf("record sizes color=%zu depth=%zu; ns/lookup, synthetic CPU model\n", sizeof(surface_t), sizeof(zdepth_t));
++    for (u32 c = 0; c < sizeof counts / sizeof counts[0]; ++c) {
++        const u32 count = counts[c];
++        fill_surfaces(count);
++        for (int depth = 0; depth <= 1; ++depth) {
++            for (int mixed = 0; mixed <= 1; ++mixed) {
++                for (u32 i = 0; i < QUERIES; ++i) {
++                    const u32 n = mixed ? next() % count : count - 1u;
++                    const surface_t* s = &g.surfaces[n];
++                    const zdepth_t* z = &g.zdepths[n];
++                    queries[i] = (lookup_query){ depth ? z->location : s->location,
++                        (depth ? z->offset : s->offset) + (mixed && i % 5u == 0 ? 4u : 0u),
++                        s->gw, s->gh, s->fmt };
++                }
++                double linear = 1e30, fast = 1e30;
++                for (unsigned trial = 0; trial < 3; ++trial) {
++                    u64 a, b;
++                    const double ta = measure(depth, 0, &a);
++                    const double tb = measure(depth, 1, &b);
++                    CHECK(a == b);
++                    if (ta < linear) linear = ta;
++                    if (tb < fast) fast = tb;
++                }
++                printf("%s n=%u %s linear=%.2f indexed=%.2f ratio=%.2fx\n",
++                       depth ? "zeta" : "color", count, mixed ? "mixed" : "repeat", linear, fast, linear / fast);
++            }
++        }
++    }
++}
++
++int main(int argc, char** argv)
++{
++    check_lookup();
++    check_alias();
++    check_allocation_and_snapshot();
++    if (argc > 1 && !strcmp(argv[1], "--bench")) benchmark();
++    printf("Live lookup / alias / depth mock: %u checks PASS\n", checks);
++    return 0;
++}
+-- 
+2.56.1
+

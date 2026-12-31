@@ -1,0 +1,267 @@
+From d285f85e7495c4f7c3b2b05a0aa83e224bc06217 Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Mon, 30 Nov 2026 22:32:54 +0100
+Subject: [PATCH 128/128] Avoid redundant texture metadata work and honor
+ effective linear shadow mip count
+
+---
+ libs/video/rsx_live_draw.c                    | 41 ++++-----
+ libs/video/rsx_live_texture_metadata.h        | 21 ++++-
+ .../tests/test_live_draw_depth_textures.c     | 14 +++
+ .../tests/test_live_texture_metadata_cpu.c    | 89 +++++++++++++++++++
+ 4 files changed, 143 insertions(+), 22 deletions(-)
+ create mode 100644 libs/video/tests/test_live_texture_metadata_cpu.c
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index e5f4b552..6ecc462c 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -11039,19 +11039,16 @@ static int ld_texture_metadata_on(void)
+ /* Bounded runtime evidence, not a draw log. Shadow/signed metadata is reported
+  * separately while their bind/decoder contracts are checked. */
+ static void ld_texture_metadata_note(u32 unit, const rsx_dsp_texture* t,
+-                                     u8 gamma, u8 expand, u32 fp_offset)
++                                     u8 gamma, u8 expand, const rsx_fp_shadow_desc* shadow, u32 fp_offset)
+ {
+     static u64 seen[32], gamma_reads, expand_reads, shadow_reads, signed_reads;
+     static u32 count, last_frame;
+-    rsx_fp_shadow_desc shadow;
+-    rsx_fp_shadow_desc_from_texture(&shadow, t->format, t->dimension, t->cubemap,
+-        t->mipmaps, t->filter, t->wrap, t->control0);
+     const u32 signed_components = (t->filter >> 28) & 15u;
+     if (gamma) ++gamma_reads;
+     if (expand) ++expand_reads;
+-    if (shadow.enabled) ++shadow_reads;
++    if (shadow->enabled) ++shadow_reads;
+     if (signed_components) ++signed_reads;
+-    if (!gamma && !expand && !shadow.enabled && !signed_components) return;
++    if (!gamma && !expand && !shadow->enabled && !signed_components) return;
+     if (count < 32u) {
+         u64 key = ((u64)t->wrap << 32) | t->filter;
+         key ^= (u64)t->format * 0x9E3779B97F4A7C15ull ^ (u64)t->remap * 0xC2B2AE3D27D4EB4Full;
+@@ -11060,7 +11057,7 @@ static void ld_texture_metadata_note(u32 unit, const rsx_dsp_texture* t,
+             seen[count++] = key;
+             fprintf(stderr, "[texture-metadata] frame=%u fp=0x%X unit=%u fmt=0x%02X remap=0x%08X address=0x%08X filter=0x%08X gamma=0x%X expand=0x%X shadow=%u:%u signed=0x%X framebuffer_srgb=0x%08X\n",
+                 g_ld_frames, fp_offset, unit, t->format, t->remap, t->wrap, t->filter,
+-                gamma, expand, shadow.enabled, shadow.func, signed_components, rsx_dsp_reg(&g.rsx, 0x1FECu));
++                gamma, expand, shadow->enabled, shadow->func, signed_components, rsx_dsp_reg(&g.rsx, 0x1FECu));
+         }
+     }
+     if (g_ld_frames >= last_frame + 300u) {
+@@ -11171,16 +11168,19 @@ static ID3D12PipelineState* get_pso(
+         rsx_dsp_reg(&g.rsx, 0x1FECu), rsx_dsp_shader_control(&g.rsx),
+         rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu);
+     { static u32 seen[16], count;
+-      const u32 state = (rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu) |
+-          ((rsx_dsp_shader_control(&g.rsx) & 0x40u) << 8) |
+-          ((rsx_dsp_reg(&g.rsx, 0x1FECu) != 0u) << 16);
+-      u32 i = 0; for (; i < count && seen[i] != state; ++i) {}
+-      if (i == count && count < 16) {
+-          seen[count++] = state;
+-          fprintf(stderr, "[framebuffer-srgb] frame=%u fp=0x%X ctrl=0x%X format=0x%X packer=0x%X active=%u\n",
+-              g_ld_frames, fp_off, rsx_dsp_shader_control(&g.rsx),
+-              rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu,
+-              rsx_dsp_reg(&g.rsx, 0x1FECu), srgb_output);
++      if (count < 16) {
++          const u32 state = (rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu) |
++              ((rsx_dsp_shader_control(&g.rsx) & 0x40u) << 8) |
++              ((rsx_dsp_reg(&g.rsx, 0x1FECu) != 0u) << 16);
++          u32 i = 0;
++          while (i < count && seen[i] != state) ++i;
++          if (i == count) {
++              seen[count++] = state;
++              fprintf(stderr, "[framebuffer-srgb] frame=%u fp=0x%X ctrl=0x%X format=0x%X packer=0x%X active=%u\n",
++                  g_ld_frames, fp_off, rsx_dsp_shader_control(&g.rsx),
++                  rsx_dsp_reg(&g.rsx, 0x0208u) & 0x1Fu,
++                  rsx_dsp_reg(&g.rsx, 0x1FECu), srgb_output);
++          }
+       } }
+     u32 cube_mask = 0;
+     /* Only the units the fragment program samples decide how a texture is declared [GT6 0036]. A unit it never
+@@ -11231,9 +11231,10 @@ static ID3D12PipelineState* get_pso(
+           rsx_dsp_texture ut; rsx_dsp_get_texture(&g.rsx, uu, &ut);
+           if (!ut.enabled) continue;
+           if (sampled) {
++              rsx_fp_shadow_desc raw_shadow;
++              rsx_live_shadow_desc_from_texture(&raw_shadow, &ut);
+               if (shadow_metadata) {
+-                  rsx_fp_shadow_desc_from_texture(&shadow[uu], ut.format, ut.dimension,
+-                      ut.cubemap, ut.mipmaps, ut.filter, ut.wrap, ut.control0);
++                  shadow[uu] = raw_shadow;
+                   const u32 fallback = rsx_live_texture_shadow_filter(
+                       &shadow[uu], uu, shadow_program_units);
+                   if (shadow[uu].enabled) shadow_mask |= 1u << uu;
+@@ -11244,7 +11245,7 @@ static ID3D12PipelineState* get_pso(
+                   ld_typed_textures_on() && ut.dimension != 3, &gamma, &expand);
+               if (!(gamma_program_units & (1u << uu))) gamma = 0;
+               if (!(expand_program_units & (1u << uu))) expand = 0;
+-              ld_texture_metadata_note(uu, &ut, gamma, expand, fp_off);
++              ld_texture_metadata_note(uu, &ut, gamma, expand, &raw_shadow, fp_off);
+               if (color_metadata) {
+                   gamma_masks[uu] = gamma; expand_masks[uu] = expand;
+                   if (gamma || expand) color_units |= 1u << uu;
+diff --git a/libs/video/rsx_live_texture_metadata.h b/libs/video/rsx_live_texture_metadata.h
+index 802c5e91..386fd5ea 100644
+--- a/libs/video/rsx_live_texture_metadata.h
++++ b/libs/video/rsx_live_texture_metadata.h
+@@ -4,14 +4,20 @@
+ #ifndef PS3RECOMP_RSX_LIVE_TEXTURE_METADATA_H
+ #define PS3RECOMP_RSX_LIVE_TEXTURE_METADATA_H
+ #include "rsx_texture_layout.h"
++#include "rsx_dispatch.h"
+ #include "rsx_texture_typed.h"
+ #include "rsx_fp_decompiler.h"
+ 
+ static inline void rsx_live_texture_color_masks(u32 format, u32 remap,
+     u32 filter, u32 address, int native_texture, u8* gamma, u8* expand)
+ {
+-    *gamma = rsx_texture_gamma_mask(format, remap, filter, address);
+-    *expand = rsx_texture_expand_mask(format, remap, filter, address);
++    /* Most sampled textures ask for neither transform. Avoid the external
++     * format/remap decoders when their corresponding register bit is zero. */
++    *gamma = (address & 0x00F00000u)
++        ? rsx_texture_gamma_mask(format, remap, filter, address) : 0;
++    *expand = (address & 0x00001000u)
++        ? rsx_texture_expand_mask(format, remap, filter, address) : 0;
++    if (!(*gamma | *expand)) return;
+     /* The native X16/Y16 crossbar uses 16-bit block selectors. Only real
+      * source channels expand; constants from the SRV stay zero/one. */
+     const u32 base = format & 0x9Fu;
+@@ -36,6 +42,17 @@ static inline void rsx_live_texture_color_masks(u32 format, u32 remap,
+     if (!(*expand & 15u)) *expand = 0;
+ }
+ 
++/* The live texture upload has one mip for ordinary pitch-linear textures.
++ * Do not reject comparison merely because a stale mip count remains in
++ * the register. Cubes and actual swizzled mip chains retain old restrictions. */
++static inline void rsx_live_shadow_desc_from_texture(rsx_fp_shadow_desc* out,
++                                                     const rsx_dsp_texture* t)
++{
++    const u32 mips = (t->format & 0x20u) && !t->cubemap ? 1u : t->mipmaps;
++    rsx_fp_shadow_desc_from_texture(out, t->format, t->dimension, t->cubemap,
++                                    mips, t->filter, t->wrap, t->control0);
++}
++
+ /* The generic renderer deliberately rejects unsupported active shadow
+  * layouts. The live renderer is being migrated incrementally: preserve its
+  * prior raw sampling for those units instead of making a formerly visible
+diff --git a/libs/video/tests/test_live_draw_depth_textures.c b/libs/video/tests/test_live_draw_depth_textures.c
+index a576ea60..3ca697df 100644
+--- a/libs/video/tests/test_live_draw_depth_textures.c
++++ b/libs/video/tests/test_live_draw_depth_textures.c
+@@ -51,6 +51,20 @@ int main(void)
+     ldh_draw(FP_COL, X32, 1, 1, ALWAYS);                        /* B */
+     ldh_m(NV4097_SET_COLOR_MASK, 0x01010101u);
+ 
++    /* The first consumer requests only the normalized top-left 4x4.
++     * Direct window resolve must match the corresponding full snapshot. */
++    const u32 small_out=0x0000C000u;
++    ldh_surface(FMT_ARGB_Z24,small_out,16,ZA+0x10000u,16,4,4);
++    ldh_texture0(ZA,0xB0u,4,4,64);
++    ldh_draw(FP_TX,X32,0,0,ALWAYS);
++    uint8_t small_rgb[4*4*3]; u32 sw=0,sh=0,small_good=0;
++    if (ldh_read_rgb(small_out,"depth_small_first.ppm",small_rgb,4,4,&sw,&sh)==0 && sw==4 && sh==4)
++        for (u32 y=0;y<4;++y) for (u32 x=0;x<4;++x) {
++            const float want=0.1f+0.8f*(x+0.5f)/16.0f;
++            small_good += fabsf(small_rgb[(y*4+x)*3]/255.0f-want)<=3.0f/255.0f;
++        }
++    ldh_check("a small normalized first consumer reads the top-left depth",small_good==16);
++
+     ldh_surface(FMT_ARGB_Z24, SURF_E, 64, ZA, 64, 16, 16);
+     ldh_texture0(ZA, 0x90u | 0x20u, 16, 16, 64);                /* DEPTH24_D8, linear */
+     ldh_draw(FP_TX, X32, 1, 0, ALWAYS);                         /* C */
+diff --git a/libs/video/tests/test_live_texture_metadata_cpu.c b/libs/video/tests/test_live_texture_metadata_cpu.c
+new file mode 100644
+index 00000000..704b0d4a
+--- /dev/null
++++ b/libs/video/tests/test_live_texture_metadata_cpu.c
+@@ -0,0 +1,89 @@
++/* Reference the previous live colour metadata path, and the actual
++ * texture upload's single-level pitch-linear shadow rule. */
++#include "../rsx_live_texture_metadata.h"
++#include <stdio.h>
++#include <stdlib.h>
++#include <time.h>
++static unsigned checks;
++#define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#x); return 1; } } while (0)
++
++static void reference(u32 format,u32 remap,u32 filter,u32 address,int native,u8* gamma,u8* expand)
++{
++    *gamma=rsx_texture_gamma_mask(format,remap,filter,address);
++    *expand=rsx_texture_expand_mask(format,remap,filter,address);
++    const u32 base=format&0x9Fu;
++    if (*expand && native && (base==0x94u || base==0x95u)) {
++        rsx_typed_texture typed;
++        if (rsx_typed_texture_format(format,&typed)) {
++            const u32 control=rsx_typed_texture_control(format,remap);
++            const u32 mapping=rsx_typed_texture_mapping(&typed,format,remap);
++            static const u8 rgba_to_argb[4]={1,2,3,0};
++            u8 mask=0;
++            for (u32 lane=0;lane<4;++lane) {
++                const u32 source=(control>>(2u*rgba_to_argb[lane]))&3u;
++                if (((mapping>>(3u*lane))&7u)<4u && !((filter>>(28u+source))&1u))
++                    mask|=(u8)(1u<<lane);
++            }
++            *expand=mask?mask|16u:0;
++        }
++    }
++    *expand&=(u8)~*gamma;
++    if (!(*expand&15u)) *expand=0;
++}
++static u32 rng=0x9A38A17Fu;
++static u32 next(void) { rng^=rng<<13; rng^=rng>>17; rng^=rng<<5; return rng; }
++static volatile u32 sum_sink;
++static volatile u32 bench_address[4096];
++static double bench(int fast)
++{
++    const unsigned iter=3000000;
++    u32 sum=0;
++    const clock_t start=clock();
++    for (u32 i=0;i<iter;++i) {
++        const u32 a=bench_address[i&4095u];
++        u8 g,e;
++        if (fast) rsx_live_texture_color_masks(0x85+(i&3u),0xAAE4u,i<<28,a,1,&g,&e);
++        else reference(0x85+(i&3u),0xAAE4u,i<<28,a,1,&g,&e);
++        sum+=g+e;
++    }
++    sum_sink=sum;
++    return (double)(clock()-start)*1e9/CLOCKS_PER_SEC/iter;
++}
++int main(void)
++{
++    for (u32 i=0;i<1000000;++i) {
++        const u32 format=0x80u|(next()&0x7Fu), remap=next(), filter=next();
++        const u32 address=next()&((i&1u)?0xFFFFFFFFu:0xFF0FEFFFu);
++        u8 g,e,rg,re;
++        reference(format,remap,filter,address,i&1u,&rg,&re);
++        rsx_live_texture_color_masks(format,remap,filter,address,i&1u,&g,&e);
++        CHECK(g==rg && e==re);
++    }
++    rsx_dsp_texture t={0};
++    t.dimension=2; t.format=0xB0; t.mipmaps=8; t.filter=0x02020000;
++    t.wrap=3u<<28; t.control0=0x80000000u;
++    rsx_fp_shadow_desc d;
++    rsx_live_shadow_desc_from_texture(&d,&t);
++    CHECK(d.enabled==1 && d.func==3 && d.linear==1);
++    t.format=0x90; rsx_live_shadow_desc_from_texture(&d,&t);
++    CHECK(d.enabled==2);
++    t.format=0xB0; t.cubemap=1; rsx_live_shadow_desc_from_texture(&d,&t);
++    CHECK(d.enabled==2);
++    t.cubemap=0; t.control0|=4u; rsx_live_shadow_desc_from_texture(&d,&t);
++    CHECK(!d.enabled);
++    printf("Live texture metadata equivalence and linear shadow: %u checks PASS\n",checks);
++    if (getenv("LD_METADATA_BENCH"))
++        for (u32 flags=0;flags<2;++flags) {
++            for (u32 i=0;i<4096;++i) bench_address[i]=flags ? (i&15u)<<20 : 0u;
++            double old=1e9,new_time=1e9;
++            for (u32 r=0;r<3;++r) {
++                const double a=bench(0); const u32 expected=sum_sink;
++                const double b=bench(1);
++                CHECK(expected==sum_sink);
++                if (a<old) old=a;
++                if (b<new_time) new_time=b;
++            }
++            printf("Metadata flags=%u: %.2f -> %.2f ns/request\n",flags,old,new_time);
++        }
++    return 0;
++}

@@ -1,0 +1,244 @@
+From 31df45a2fda281f532b6d92466c90cf8734c3dd9 Mon Sep 17 00:00:00 2001
+From: GT6 local research <local@invalid>
+Date: Mon, 30 Nov 2026 19:45:08 +0100
+Subject: [PATCH 113/113] Avoid full pipeline state decode in after-draw zeta
+ accounting
+
+---
+ libs/video/rsx_live_draw.c                    | 51 ++++++++---
+ .../tests/generate_render_state_fixture.py    |  8 +-
+ libs/video/tests/test_live_mrt_state_cpu.c    | 86 ++++++++++++++++++-
+ 3 files changed, 127 insertions(+), 18 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 8a3324c..1b2bd20 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -2076,6 +2076,15 @@ static int ld_pso_cen_add(u64* set, u64 k)
+     return 0;
+ }
+ 
++static u32 ld_depth_test_enabled(void)
++{
++    /* LD_NO_DEPTH=1: disable the depth test on every draw. A probe for draws
++     * that vanish -- Tornado Outbreak's UI text fails its depth test here. */
++    static int disabled = -1;
++    if (disabled < 0) disabled = getenv("LD_NO_DEPTH") ? 1 : 0;
++    return !disabled && (rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1u);
++}
++
+ static void decode_render_state(render_state_t* rs)
+ {
+     memset(rs, 0, sizeof(*rs));
+@@ -2114,11 +2123,7 @@ static void decode_render_state(render_state_t* rs)
+     rs->sf_rgb = sf & 0xFFFF; rs->sf_a = sf >> 16;
+     rs->df_rgb = df & 0xFFFF; rs->df_a = df >> 16;
+     rs->eq_rgb = eq & 0xFFFF; rs->eq_a = eq >> 16;
+-    rs->depth_test  = rsx_dsp_reg(&g.rsx, M_DEPTH_TEST_ENABLE) & 1;
+-    /* LD_NO_DEPTH=1: disable the depth test on every draw. A probe for draws
+-     * that vanish -- Tornado Outbreak's UI text fails its depth test here (not
+-     * yet understood), and this is how its menus are readable meanwhile. */
+-    { static int nd = -1; if (nd < 0) nd = getenv("LD_NO_DEPTH") ? 1 : 0; if (nd) rs->depth_test = 0; }
++    rs->depth_test = ld_depth_test_enabled();
+     rs->depth_write = rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1;
+     rs->depth_func  = rsx_dsp_reg(&g.rsx, M_DEPTH_FUNC);
+     rs->cull_enable = rsx_dsp_reg(&g.rsx, M_CULL_FACE_ENABLE) & 1;
+@@ -2167,6 +2172,31 @@ static D3D12_STENCIL_OP gcm_stencil_op(u32 op)
+     }
+ }
+ 
++typedef struct {
++    u32 depth_test, depth_write, stencil_enable, stencil_write;
++} ld_depth_effects;
++
++/* The after-draw zeta accounting needs only these four facts, not the
++ * complete PSO state (surface, color, blending, alpha and culling). */
++static ld_depth_effects ld_draw_depth_effects(void)
++{
++    ld_depth_effects effects = {
++        ld_depth_test_enabled(), rsx_dsp_reg(&g.rsx, M_DEPTH_WRITE) & 1u,
++        rsx_dsp_reg(&g.rsx, M_STENCIL_TEST_ENABLE) & 1u, 0u
++    };
++    if (effects.stencil_enable && (rsx_dsp_reg(&g.rsx, M_STENCIL_MASK) & 0xFFu)) {
++        effects.stencil_write =
++            gcm_stencil_op(rsx_dsp_reg(&g.rsx, M_STENCIL_OP_FAIL)) != D3D12_STENCIL_OP_KEEP ||
++            gcm_stencil_op(rsx_dsp_reg(&g.rsx, M_STENCIL_OP_ZFAIL)) != D3D12_STENCIL_OP_KEEP ||
++            gcm_stencil_op(rsx_dsp_reg(&g.rsx, M_STENCIL_OP_ZPASS)) != D3D12_STENCIL_OP_KEEP ||
++            ((rsx_dsp_reg(&g.rsx, M_TWO_SIDED_STENCIL) & 1u) &&
++             (gcm_stencil_op(rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_FAIL)) != D3D12_STENCIL_OP_KEEP ||
++              gcm_stencil_op(rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_ZFAIL)) != D3D12_STENCIL_OP_KEEP ||
++              gcm_stencil_op(rsx_dsp_reg(&g.rsx, M_BACK_STENCIL_OP_ZPASS)) != D3D12_STENCIL_OP_KEEP));
++    }
++    return effects;
++}
++
+ static void apply_render_state(D3D12_GRAPHICS_PIPELINE_STATE_DESC* pd,
+                                const render_state_t* rs)
+ {
+@@ -17181,8 +17211,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             ld_masked_draw_stamp_all())
+             ld_surface_note_write(mrt[r], LD_SURFACE_WRITE_DRAW);
+     if (current_zslot) {
+-        render_state_t depth_state;
+-        decode_render_state(&depth_state);
++        const ld_depth_effects depth_state = ld_draw_depth_effects();
+         zdepth_t* z = &g.zdepths[current_zslot - 1];
+         z->draws++;
+         if (depth_state.depth_test) z->depth_test_draws++;
+@@ -17197,13 +17226,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         if (depth_state.stencil_enable || (depth_state.depth_test && depth_state.depth_write))
+             z->stencil_gen++;   /* the A8R8G8B8 view of this zeta is out of date (zstencil_view) */
+         /* [GT6 0102] what it holds is now in this target's pixels (see zdepth_t) */
+-        const int sw_ops = depth_state.stencil_enable && (depth_state.s_write_mask & 0xFFu) &&
+-            (gcm_stencil_op(depth_state.s_fail) != D3D12_STENCIL_OP_KEEP ||
+-             gcm_stencil_op(depth_state.s_zfail) != D3D12_STENCIL_OP_KEEP ||
+-             gcm_stencil_op(depth_state.s_zpass) != D3D12_STENCIL_OP_KEEP ||
+-             (depth_state.stencil_two_sided && (gcm_stencil_op(depth_state.bs_fail) != D3D12_STENCIL_OP_KEEP ||
+-                                                gcm_stencil_op(depth_state.bs_zfail) != D3D12_STENCIL_OP_KEEP ||
+-                                                gcm_stencil_op(depth_state.bs_zpass) != D3D12_STENCIL_OP_KEEP)));
++        const int sw_ops = depth_state.stencil_write;
+         const float zux = z->ux > 0.0f ? z->ux : 1.0f, zuy = z->uy > 0.0f ? z->uy : 1.0f;
+         if (sw_ops || (depth_state.depth_test && depth_state.depth_write)) {
+             if (zux != tux || zuy != tuy) {
+diff --git a/libs/video/tests/generate_render_state_fixture.py b/libs/video/tests/generate_render_state_fixture.py
+index b72176f..b7d9fea 100644
+--- a/libs/video/tests/generate_render_state_fixture.py
++++ b/libs/video/tests/generate_render_state_fixture.py
+@@ -38,7 +38,11 @@ for name in ("gcm_cmp", "gcm_blend_factor", "gcm_blend_op", "gcm_stencil_op",
+ # Decode the live RSX register image as well, using only its actual register
+ # constants. Kept separate from the GPU fixture so it need not link dispatch.
+ decode = extract_function("decode_render_state")
+-methods = sorted(set(re.findall(r"\bM_[A-Z_]+\b", decode)))
++depth = extract_function("ld_depth_test_enabled")
++effects = extract_function("ld_draw_depth_effects")
++effects_end = text.index("} ld_depth_effects;") + len("} ld_depth_effects;")
++effects_type = text[text.rfind("typedef struct {", 0, effects_end):effects_end]
++methods = sorted(set(re.findall(r"\bM_[A-Z_]+\b", decode + depth + effects)))
+ defines = []
+ for method in methods:
+     match = re.search(r"^#define " + method + r"[ \t]+[^\n]+", text, re.M)
+@@ -46,5 +50,5 @@ for method in methods:
+         raise SystemExit("Missing live method: " + method)
+     defines.append(match.group())
+ (destination / "render_state_decode_fixture.inc").write_text(
+-    "\n".join(defines + [extract_function("ld_rt_count"), decode]) + "\n",
++    "\n".join(defines + [extract_function("ld_rt_count"), depth, decode, effects_type, effects]) + "\n",
+     encoding="utf-8")
+diff --git a/libs/video/tests/test_live_mrt_state_cpu.c b/libs/video/tests/test_live_mrt_state_cpu.c
+index b3ef734..fc9e923 100644
+--- a/libs/video/tests/test_live_mrt_state_cpu.c
++++ b/libs/video/tests/test_live_mrt_state_cpu.c
+@@ -13,6 +13,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ #include "../rsx_commands.h"
+ #include "../rsx_dispatch.h"
+ 
+@@ -26,7 +27,86 @@ static unsigned checks;
+ static u32 rng = 0xD8A391EFu;
+ static u32 next(void) { rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng; }
+ 
+-int main(void)
++/* Reference: the exact old after-draw logic over the complete PSO decode. */
++static ld_depth_effects reference_depth_effects(void)
++{
++    render_state_t rs;
++    decode_render_state(&rs);
++    ld_depth_effects result = {rs.depth_test, rs.depth_write, rs.stencil_enable, 0};
++    result.stencil_write = rs.stencil_enable && (rs.s_write_mask & 0xFFu) &&
++        (gcm_stencil_op(rs.s_fail) != D3D12_STENCIL_OP_KEEP ||
++         gcm_stencil_op(rs.s_zfail) != D3D12_STENCIL_OP_KEEP ||
++         gcm_stencil_op(rs.s_zpass) != D3D12_STENCIL_OP_KEEP ||
++         (rs.stencil_two_sided && (gcm_stencil_op(rs.bs_fail) != D3D12_STENCIL_OP_KEEP ||
++                                   gcm_stencil_op(rs.bs_zfail) != D3D12_STENCIL_OP_KEEP ||
++                                   gcm_stencil_op(rs.bs_zpass) != D3D12_STENCIL_OP_KEEP)));
++    return result;
++}
++
++static int check_depth_effects(void)
++{
++    const unsigned before = checks;
++    const u32 methods[] = {M_STENCIL_OP_FAIL, M_STENCIL_OP_ZFAIL, M_STENCIL_OP_ZPASS,
++                           M_BACK_STENCIL_OP_FAIL, M_BACK_STENCIL_OP_ZFAIL, M_BACK_STENCIL_OP_ZPASS};
++    const u32 ops[] = {0, 0x150Au, 0x1E00u, 0x1E01u, 0x1E02u, 0x1E03u, 0x8507u, 0x8508u, 0xFFFFu};
++    for (u32 i=0; i<100000; ++i) {
++        rsx_dispatch_method(&g.rsx, M_DEPTH_TEST_ENABLE, i&1u);
++        rsx_dispatch_method(&g.rsx, M_DEPTH_WRITE, (i>>1)&1u);
++        rsx_dispatch_method(&g.rsx, M_STENCIL_TEST_ENABLE, (i>>2)&1u);
++        rsx_dispatch_method(&g.rsx, M_TWO_SIDED_STENCIL, (i>>3)&1u);
++        rsx_dispatch_method(&g.rsx, M_STENCIL_MASK, (i&16u) ? next()&0xFFu : 0u);
++        for (u32 j=0; j<6; ++j)
++            rsx_dispatch_method(&g.rsx, methods[j], ops[next()%9u]);
++        const ld_depth_effects reference = reference_depth_effects();
++        const ld_depth_effects actual = ld_draw_depth_effects();
++        CHECK(!memcmp(&reference, &actual, sizeof reference));
++    }
++    printf("Draw zeta accounting equivalence: %u checks PASS\n", checks-before);
++    return 0;
++}
++
++static volatile u32 bench_sum;
++static double measure_depth(int fast)
++{
++    const u32 iterations = 1000000;
++    u32 sum = 0;
++    const clock_t start = clock();
++    for (u32 i=0; i<iterations; ++i) {
++        const ld_depth_effects d=fast ? ld_draw_depth_effects() : reference_depth_effects();
++        sum += d.depth_test + d.depth_write + d.stencil_enable + d.stencil_write;
++    }
++    bench_sum = sum;
++    return (double)(clock()-start)*1e9/CLOCKS_PER_SEC/iterations;
++}
++static int benchmark_depth(void)
++{
++    for (u32 stencil=0; stencil<2; ++stencil) {
++        rsx_dispatch_method(&g.rsx, M_DEPTH_TEST_ENABLE, 1u);
++        rsx_dispatch_method(&g.rsx, M_DEPTH_WRITE, 1u);
++        rsx_dispatch_method(&g.rsx, M_STENCIL_TEST_ENABLE, stencil);
++        rsx_dispatch_method(&g.rsx, M_STENCIL_MASK, 0xFFu);
++        rsx_dispatch_method(&g.rsx, M_TWO_SIDED_STENCIL, 1u);
++        rsx_dispatch_method(&g.rsx, M_STENCIL_OP_FAIL, 0x1E00u);
++        rsx_dispatch_method(&g.rsx, M_STENCIL_OP_ZFAIL, 0x1E00u);
++        rsx_dispatch_method(&g.rsx, M_STENCIL_OP_ZPASS, 0x1E00u);
++        rsx_dispatch_method(&g.rsx, M_BACK_STENCIL_OP_FAIL, 0x1E00u);
++        rsx_dispatch_method(&g.rsx, M_BACK_STENCIL_OP_ZFAIL, 0x1E00u);
++        rsx_dispatch_method(&g.rsx, M_BACK_STENCIL_OP_ZPASS, 0x1E01u);
++        double old=1e9, fast=1e9;
++        for (u32 trial=0; trial<3; ++trial) {
++            const double a=measure_depth(0); const u32 expected=bench_sum;
++            const double b=measure_depth(1);
++            CHECK(expected==bench_sum);
++            if (a<old) old=a;
++            if (b<fast) fast=b;
++        }
++        printf("Synthetic zeta decode stencil=%u full=%.2f ns effects=%.2f ns ratio=%.2fx\n",
++               stencil, old, fast, old/fast);
++    }
++    return 0;
++}
++
++int main(int argc, char** argv)
+ {
+     const u64 seed = 1469598103934665603ull;
+     rsx_dispatch_init(&g.rsx, NULL);
+@@ -36,7 +116,7 @@ int main(void)
+     rsx_dispatch_method(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_NONE);
+     render_state_t decoded;
+     decode_render_state(&decoded);
+-    CHECK(decoded.color_mask == 0u && decoded.depth_test && decoded.depth_write);
++    CHECK(decoded.color_mask == 0u && decoded.depth_test == (getenv("LD_NO_DEPTH") == NULL) && decoded.depth_write);
+     CHECK(rsx_dsp_reg(&g.rsx, NV4097_SET_COLOR_MASK) == 0x01010101u);
+     rsx_dispatch_method(&g.rsx, NV4097_SET_SURFACE_COLOR_TARGET, CELL_GCM_SURFACE_TARGET_1);
+     decode_render_state(&decoded);
+@@ -153,6 +233,8 @@ int main(void)
+         ld_render_state_canonicalize(&again);
+         CHECK(!memcmp(&again, &canonical, sizeof again));
+     }
++    if (check_depth_effects()) return 1;
++    if (argc > 1 && !strcmp(argv[1], "--bench-depth") && benchmark_depth()) return 1;
+     printf("Live D3D12 MRT descriptors and PSO keys: %u checks PASS\n", checks);
+     return 0;
+ }

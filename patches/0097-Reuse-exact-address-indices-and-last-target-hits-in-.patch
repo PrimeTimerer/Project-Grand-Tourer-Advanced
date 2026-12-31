@@ -1,0 +1,294 @@
+From 8b5a96b31a81f5707f38909d845f123a7631b1d9 Mon Sep 17 00:00:00 2001
+From: Codex <codex@local>
+Date: Mon, 30 Nov 2026 06:19:56 +0100
+Subject: [PATCH 097/101] Reuse exact-address indices and last target hits in
+ live RSX lookup
+
+---
+ libs/video/rsx_live_draw.c | 174 ++++++++++++++++++++++---------------
+ 1 file changed, 105 insertions(+), 69 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index b529d1e..3677e92 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -461,6 +461,7 @@ typedef struct {
+     u32                        n_surfaces;
+     rsx_surface_key_index      surface_keys;
+     int                        surface_key_index_failed;
++    u32                        last_color_lookup;
+     display_buffer_t           display_buffers[8];
+ 
+     ID3D12DescriptorHeap*      dsv_heap;
+@@ -469,6 +470,9 @@ typedef struct {
+     int                        depth_cleared;
+     zdepth_t                   zdepths[MAX_SURFACES];
+     u32                        n_zdepths;
++    rsx_surface_key_index      zdepth_keys;
++    int                        zdepth_key_index_failed;
++    u32                        last_zdepth_lookup;
+ 
+     ID3D12DescriptorHeap*      srv_cpu_heap;
+     ID3D12DescriptorHeap*      srv_heap;
+@@ -5693,7 +5697,7 @@ static int ld_surface_key_index_on(void)
+         const char* e = getenv("LD_SURFACE_KEY_INDEX");
+         on = !(e && e[0] == '0' && !e[1]);
+         fprintf(stderr, "[surface-index] %s (LD_SURFACE_KEY_INDEX=0 restores linear candidates)\n",
+-                on ? "exact-address candidates" : "linear candidates");
++                on ? "exact-address candidates and target lookup" : "linear candidates");
+     }
+     return on;
+ }
+@@ -5759,6 +5763,54 @@ static int ld_fragment_surface_find(const rsx_dsp_texture* t, u32 target, u32 tb
+     return sampled;
+ }
+ 
++/* The allocation key remains address + guest dimensions + format. Only
++ * membership is indexed; check the live fields on every hit. Repeated draws
++ * to one target take the validated last slot without a bucket traversal. */
++static u32 ld_color_surface_find(u32 location, u32 offset, u32 w, u32 h,
++                                 DXGI_FORMAT fmt)
++{
++    const int indexed = ld_surface_key_index_on() && !g.surface_key_index_failed;
++    if (indexed && g.last_color_lookup < g.n_surfaces) {
++        const surface_t* s = &g.surfaces[g.last_color_lookup];
++        if (s->location == location && s->offset == offset &&
++            s->gw == w && s->gh == h && s->fmt == fmt)
++            return g.last_color_lookup;
++    }
++    const u32 first = indexed ? rsx_surface_key_first(&g.surface_keys, location, offset) : 0u;
++    for (u32 i = first; i < g.n_surfaces;
++         i = indexed ? rsx_surface_key_next(&g.surface_keys, i) : i + 1u) {
++        const surface_t* s = &g.surfaces[i];
++        if (s->location == location && s->offset == offset &&
++            s->gw == w && s->gh == h && s->fmt == fmt) {
++            if (indexed) g.last_color_lookup = i;
++            return i;
++        }
++    }
++    return LD_INVALID_SURFACE;
++}
++
++/* Zeta slots are unique by address, unlike color slots. A resize keeps its
++ * membership. The failed-index switch preserves the original linear walk. */
++static u32 ld_zdepth_find(u32 location, u32 offset)
++{
++    const int indexed = ld_surface_key_index_on() && !g.zdepth_key_index_failed;
++    if (indexed && g.last_zdepth_lookup < g.n_zdepths) {
++        const zdepth_t* z = &g.zdepths[g.last_zdepth_lookup];
++        if (z->location == location && z->offset == offset)
++            return g.last_zdepth_lookup;
++    }
++    const u32 first = indexed ? rsx_surface_key_first(&g.zdepth_keys, location, offset) : 0u;
++    for (u32 i = first; i < g.n_zdepths;
++         i = indexed ? rsx_surface_key_next(&g.zdepth_keys, i) : i + 1u) {
++        const zdepth_t* z = &g.zdepths[i];
++        if (z->location == location && z->offset == offset) {
++            if (indexed) g.last_zdepth_lookup = i;
++            return i;
++        }
++    }
++    return LD_INVALID_SURFACE;
++}
++
+ static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+                        DXGI_FORMAT want_fmt)
+ {
+@@ -5785,12 +5837,9 @@ static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+      * NOBODY's pixels, and it is the smaller change. If a title ever needs true
+      * aliasing, the fix is one surface plus a copy on redeclare -- not going
+      * back to destroying content. */
++    const u32 existing = ld_color_surface_find(location, offset, want_w, want_h, want_fmt);
++    if (existing != LD_INVALID_SURFACE) return existing;
+     u32 slot = MAX_SURFACES;
+-    for (u32 i = 0; i < g.n_surfaces; i++)
+-        if (g.surfaces[i].location == location && g.surfaces[i].offset == offset &&
+-            g.surfaces[i].gw == want_w && g.surfaces[i].gh == want_h &&   /* [GT6 0102] the guest's size is the key */
+-            g.surfaces[i].fmt == want_fmt)
+-            return i;
+     /* Never destroy a usable render target because a malformed live command
+      * briefly decoded a guest pointer as clip dimensions.  The known-good
+      * orphanage stream never exceeds 1280x1024; D3D12 rejects the observed
+@@ -5887,6 +5936,7 @@ static u32 surface_get(u32 location, u32 offset, u32 want_w, u32 want_h,
+         NULL, rtv_handle(LD_SWAP_BUFFERS + slot));
+     ld_ls_invalidate();   /* same RTV handle, new resource: the draw path must re-bind */
+     srv_write(SRV_SURFACE_BASE + slot, s->tex);
++    g.last_color_lookup = slot;
+     if (slot == g.n_surfaces) {
+         g.n_surfaces++;
+         if (g.n_surfaces >= 64u && !(g.n_surfaces & 63u))
+@@ -7865,20 +7915,16 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+      * backing remains a separate SRV concern. */
+     u32 want_w = rt_w > g.width ? rt_w : g.width;
+     u32 want_h = rt_h > g.height ? rt_h : g.height;
+-    u32 slot = MAX_SURFACES;
+-    for (u32 i = 0; i < g.n_zdepths; i++) {
+-        zdepth_t* z = &g.zdepths[i];
+-        if (z->location == location && z->offset == offset) {
+-            if (z->w >= want_w && z->h >= want_h) {
+-                zdepth_grow_snapshot(i, rt_w, rt_h);
+-                z->last_bind_frame = g_ld_frames;
+-                return 1 + i;
+-            }
+-            slot = i;
+-            break;
++    u32 slot = ld_zdepth_find(location, offset);
++    if (slot != LD_INVALID_SURFACE) {
++        zdepth_t* z = &g.zdepths[slot];
++        if (z->w >= want_w && z->h >= want_h) {
++            zdepth_grow_snapshot(slot, rt_w, rt_h);
++            z->last_bind_frame = g_ld_frames;
++            return 1 + slot;
+         }
+     }
+-    if (slot == MAX_SURFACES) {
++    if (slot == LD_INVALID_SURFACE) {
+         if (g.n_zdepths >= MAX_SURFACES) {
+             fprintf(stderr, "[zetatrack] live cache full; shared fallback\n");
+             return 0;
+@@ -7997,6 +8043,9 @@ static u32 zdepth_get(u32 location, u32 offset, u32 rt_w, u32 rt_h)
+             "clip=%ux%u canvas=%ux%u\n",
+             slot, location, offset, want_w, want_h,
+             rt_w, rt_h, g.width, g.height);
++    if (!rsx_surface_key_set(&g.zdepth_keys, slot, location, offset))
++        g.zdepth_key_index_failed = 1;
++    g.last_zdepth_lookup = slot;
+     if (slot == g.n_zdepths) g.n_zdepths++;
+     z->last_bind_frame = g_ld_frames;
+     return 1 + slot;
+@@ -10654,10 +10703,9 @@ static ID3D12PipelineState* get_pso(
+            * VRAM, instead of a stretched copy of the whole depth buffer. */
+           if ((ut.format & TEX_FMT_BASE_MASK & ~(u32)TEX_FMT_UNNORM) ==
+                   TEX_FMT_DEPTH24_D8) {
+-              for (u32 zi = 0; zi < g.n_zdepths; zi++) {
++              const u32 zi = ld_zdepth_find(ut.location, ut.offset);
++              if (zi != LD_INVALID_SURFACE) {
+                   const zdepth_t* z = &g.zdepths[zi];
+-                  if (z->location != ut.location || z->offset != ut.offset)
+-                      continue;
+                   /* Only when the bind will take the snapshot (it has, or
+                    * will copy, a depth-writing pass); a zeta that was only
+                    * cleared is read from guest memory at texture size. */
+@@ -10667,7 +10715,6 @@ static ID3D12PipelineState* get_pso(
+                       unnorm_dim[uu][0] = z->snapshot_w;
+                       unnorm_dim[uu][1] = z->snapshot_h;
+                   }
+-                  break;
+               }
+           }
+       } }
+@@ -16114,15 +16161,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+          * A depth-format read of an address with a written host zeta is a
+          * depth read: try the zeta first. Before, the colour surface at the
+          * same address was taken (zeros). */
+-        int zeta_pref = 0;
+-        if (ld_tex_reads_depth(t.format))
+-            for (u32 i = 0; i < g.n_zdepths; i++)
+-                if (g.zdepths[i].location == t.location &&
+-                    g.zdepths[i].offset == t.offset &&
+-                    (g.zdepths[i].had_write || g.zdepths[i].snapshot_valid)) {
+-                    zeta_pref = 1;
+-                    break;
+-                }
++        const u32 depth_index = ld_tex_reads_depth(t.format)
++            ? ld_zdepth_find(t.location, t.offset) : LD_INVALID_SURFACE;
++        const int zeta_pref = depth_index != LD_INVALID_SURFACE &&
++            (g.zdepths[depth_index].had_write || g.zdepths[depth_index].snapshot_valid);
+         if (!zeta_pref) {
+           /* Two host surfaces can stand at one guest address: Gran Turismo 6 uses its scratch surface 0x22C0000 as
+            * A8R8G8B8 (mirror, brightness measurement, final glare picture) and as W16Z16Y16X16 float (glare
+@@ -16348,36 +16390,28 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+             /* Mirror the replay-proven depth-RT contract: address and format
+              * must match, and the pass must have executed a depth-writing draw.
+              * Clear-only zetas intentionally fall through to guest VRAM. */
+-            if (ld_tex_reads_depth(t.format))
+-                for (u32 i = 0; i < g.n_zdepths; i++)
+-                    if (g.zdepths[i].location == t.location &&
+-                        g.zdepths[i].offset == t.offset &&
+-                        (current_zslot != 1 + i || self_zeta_read)) {
+-                        if (zdepth_snapshot(1 + i))
+-                            sampled_depth = (int)i;
+-                        else {
+-                            g_ld_zdepth_srv_reject_no_write++;
+-                            if (!g.zdepths[i].reject_logged &&
+-                                rsx_live_draw_a010_probe_active()) {
+-                                g.zdepths[i].reject_logged = 1;
+-                                fprintf(stderr,
+-                                    "[zetatrack] a010 reject #%u %u:0x%X "
+-                                    "draws=%llu dtest=%llu dwrite=%llu "
+-                                    "both=%llu snapshot=%d\n",
+-                                    i, g.zdepths[i].location,
+-                                    g.zdepths[i].offset,
+-                                    (unsigned long long)g.zdepths[i].draws,
+-                                    (unsigned long long)
+-                                        g.zdepths[i].depth_test_draws,
+-                                    (unsigned long long)
+-                                        g.zdepths[i].depth_write_draws,
+-                                    (unsigned long long)
+-                                        g.zdepths[i].depth_both_draws,
+-                                    g.zdepths[i].snapshot_valid);
+-                            }
+-                        }
+-                        break;
++            if (depth_index != LD_INVALID_SURFACE &&
++                (current_zslot != 1u + depth_index || self_zeta_read)) {
++                zdepth_t* z = &g.zdepths[depth_index];
++                if (zdepth_snapshot(1u + depth_index))
++                    sampled_depth = (int)depth_index;
++                else {
++                    g_ld_zdepth_srv_reject_no_write++;
++                    if (!z->reject_logged && rsx_live_draw_a010_probe_active()) {
++                        z->reject_logged = 1;
++                        fprintf(stderr,
++                                "[zetatrack] a010 reject #%u %u:0x%X "
++                                "draws=%llu dtest=%llu dwrite=%llu "
++                                "both=%llu snapshot=%d\n",
++                                depth_index, z->location, z->offset,
++                                (unsigned long long)z->draws,
++                                (unsigned long long)z->depth_test_draws,
++                                (unsigned long long)z->depth_write_draws,
++                                (unsigned long long)z->depth_both_draws,
++                                z->snapshot_valid);
+                     }
++                }
++            }
+             {   /* LD_ZETA_TEX_LOG=1: textures that read a zeta's address (Saka Tsuku cut-scene blur, 2026-11-13) */
+                 static int zt_log = -1;
+                 if (zt_log < 0) { const char* e = getenv("LD_ZETA_TEX_LOG"); zt_log = e && *e == '1'; }
+@@ -16403,14 +16437,13 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+              * Not for a pass that writes no colour -- the stencil fills leave the texture bound, and each of them
+              * would fill the view again. */
+             u32 zs_slot = 0;
+-            if (sampled_depth < 0 && texture_base_fmt == TEX_FMT_A8R8G8B8 && rsx_dsp_reg(&g.rsx, M_COLOR_MASK))
+-                for (u32 i = 0; i < g.n_zdepths; i++)
+-                    if (g.zdepths[i].tex && g.zdepths[i].location == t.location &&
+-                        g.zdepths[i].offset == t.offset) {
+-                        zs_slot = zstencil_view(i, t.remap & 0xFFFFu, ld_zhx(&g.zdepths[i], t.width),
+-                                                ld_zhy(&g.zdepths[i], t.height));   /* [GT6 0102] host pixels */
+-                        break;
+-                    }
++            if (sampled_depth < 0 && texture_base_fmt == TEX_FMT_A8R8G8B8 && rsx_dsp_reg(&g.rsx, M_COLOR_MASK)) {
++                const u32 zi = ld_zdepth_find(t.location, t.offset);
++                if (zi != LD_INVALID_SURFACE && g.zdepths[zi].tex) {
++                    zs_slot = zstencil_view(zi, t.remap & 0xFFFFu, ld_zhx(&g.zdepths[zi], t.width),
++                                            ld_zhy(&g.zdepths[zi], t.height));   /* [GT6 0102] host pixels */
++                }
++            }
+             if (sampled_depth >= 0) {
+                 /* (the snapshot, or its top-left part for a smaller texture read with normalised coordinates) */
+                 ID3D12Resource* const zres = zdepth_window((u32)sampled_depth, &t);
+@@ -16485,7 +16518,10 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+          * player stood in its bind pose). Bind the surface, as fragment
+          * textures do; the barriers below make it shader-readable. */
+         { int vsurf = -1; u32 best_gen = 0;
+-          for (u32 i = 0; i < g.n_surfaces; i++) {
++          const int indexed = ld_surface_key_index_on() && !g.surface_key_index_failed;
++          const u32 first = indexed ? rsx_surface_key_first(&g.surface_keys, vt.location, vt.offset) : 0u;
++          for (u32 i = first; i < g.n_surfaces;
++               i = indexed ? rsx_surface_key_next(&g.surface_keys, i) : i + 1u) {
+               const surface_t* s = &g.surfaces[i];
+               if (s->location != vt.location || s->offset != vt.offset || i == target)
+                   continue;
+-- 
+2.56.1
+

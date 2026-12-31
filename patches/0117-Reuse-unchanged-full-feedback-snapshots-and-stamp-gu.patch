@@ -1,0 +1,310 @@
+From a4acf93e9c1745ea8ba3427872d550eed4f172b3 Mon Sep 17 00:00:00 2001
+From: GT6 local research <local@invalid>
+Date: Mon, 30 Nov 2026 20:07:23 +0100
+Subject: [PATCH 117/117] Reuse unchanged full feedback snapshots and stamp
+ guest uploads
+
+---
+ libs/video/rsx_live_draw.c                    | 40 ++++++++----
+ .../tests/generate_live_lookup_fixture.py     |  6 +-
+ libs/video/tests/test_live_lookup_cpu.c       | 65 +++++++++++++++++--
+ 3 files changed, 94 insertions(+), 17 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 7c728df..55f0b94 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -293,6 +293,7 @@ typedef struct {
+     float ux, uy;             /* [GT6 0102] host pixels per guest pixel (0 or 1 = not upscaled) */
+     DXGI_FORMAT fmt;
+     ID3D12Resource* fb_tex;   /* feedback copy, see surface_feedback_srv */
++    u32 fb_wgen;             /* source content generation of the full snapshot */
+     rsx_present_aa_history aa_history;
+     u32 pitch;                /* guest row pitch of colour target 0 (bytes), 0 = unknown */
+     u32 mx0, my0, mx1, my1;   /* LD_SURFACE_MIRROR: what draws reached since the last copy into guest memory */
+@@ -6450,10 +6451,21 @@ static int surface_window_at(u32 si, const rsx_dsp_texture* t, int dbg, u32 ox,
+  * guest VRAM -- empty, so the pass painted the scene black. Snapshot the
+  * target into a per-surface copy and sample that. Returns the SRV slot, or
+  * SRV_WHITE if the copy cannot be made. */
+-static u32 surface_feedback_srv(u32 slot)
++static int ld_feedback_memo_on(void)
++{
++    static int enabled = -1;
++    if (enabled < 0) { const char* e = getenv("LD_FEEDBACK_MEMO"); enabled = !(e && *e == '0'); }
++    return enabled;
++}
++static u32 surface_feedback_srv(u32 slot, int force)
+ {
+     surface_t* s = &g.surfaces[slot];
+     if (!s->tex) return SRV_WHITE;
++    /* The window path already tracks writes with swin_wgen. A full-size
++     * snapshot has the same lifetime. Never skip a sequential intra-draw
++     * refresh: write accounting for that draw has not yet run. */
++    if (!force && ld_feedback_memo_on() && s->fb_tex && s->fb_wgen == s->swin_wgen)
++        return SRV_FEEDBACK_BASE + slot;
+     D3D12_RESOURCE_BARRIER b[2] = {0};
+     for (int k = 0; k < 2; k++) {
+         b[k].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -6491,6 +6503,7 @@ static u32 surface_feedback_srv(u32 slot)
+     b[1].Transition.StateAfter = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE |
+                                      D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+     LDL_ResourceBarrier(2, b);
++    s->fb_wgen = s->swin_wgen;
+     return SRV_FEEDBACK_BASE + slot;
+ }
+ 
+@@ -6505,7 +6518,7 @@ static u32 ld_fragment_feedback_bind(u32 target, const rsx_dsp_texture* t)
+         ld_feedback_note(target, g_ld_swin_last_k);
+         return (u32)fw;
+     }
+-    const u32 slot = surface_feedback_srv(target);
++    const u32 slot = surface_feedback_srv(target, 0);
+     if (slot != SRV_WHITE) ld_feedback_note(target, LD_SWIN_PER);
+     return slot;
+ }
+@@ -6644,9 +6657,11 @@ static int ld_surface_download(const surface_t* s, u32 sx, u32 sy, u32 w, u32 h,
+ /* Guest memory (A8R8G8B8 big-endian rows) -> the top-left w x h of a GPU surface. The copy is recorded now and
+  * runs at the next flush; three upload buffers take turns, so a caller that uploads more than that between two
+  * flushes has to flush itself. */
+-static int ld_surface_upload(surface_t* s, const u8* srcp, u32 src_pitch, u32 w, u32 h)
++static int ld_surface_upload(u32 slot, const u8* srcp, u32 src_pitch, u32 w, u32 h)
+ {
+-    if (!s || !s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !srcp || w > s->w || h > s->h || !w || !h) return 0;
++    if (slot >= g.n_surfaces) return 0;
++    surface_t* s = &g.surfaces[slot];
++    if (!s->tex || s->fmt != DXGI_FORMAT_R8G8B8A8_UNORM || !srcp || w > s->w || h > s->h || !w || !h) return 0;
+     g_ld_ul_calls++; g_ld_ul_px += (unsigned long long)w * h;
+     const u32 pitch = (w * 4u + 255u) & ~255u;
+     static ID3D12Resource* up[3]; static u8* upm[3]; static UINT64 upcap[3]; static u32 turn;
+@@ -6691,6 +6706,7 @@ static int ld_surface_upload(surface_t* s, const u8* srcp, u32 src_pitch, u32 w,
+     b.Transition.StateBefore = D3D12_RESOURCE_STATE_COPY_DEST;
+     b.Transition.StateAfter = D3D12_RESOURCE_STATE_RENDER_TARGET;
+     LDL_ResourceBarrier(1, &b);
++    ld_surface_note_write(slot, LD_SURFACE_WRITE_COPY);
+     return 1;
+ }
+ static void ld_surface_stretch_top_left(u32 slot, u32 w, u32 h);
+@@ -6732,9 +6748,8 @@ static void ld_surface_take_guest_writes(u32 target)
+                                   (long)InterlockedExchange(&g_ld_guest_bytes[bi], 0), (long)InterlockedExchange(&g_ld_guest_puts[bi], 0));
+         const u32 w = d->width, h = d->height;
+         const u8* srcp = guest_ptr(d->location, d->offset, d->pitch * h);
+-        if (!srcp || !ld_surface_upload(s, srcp, d->pitch, w, h)) return;
++        if (!srcp || !ld_surface_upload(target, srcp, d->pitch, w, h)) return;
+         if (ld_upscaled(s)) ld_surface_stretch_top_left(target, w, h);   /* [GT6 0102] the guest's picture, host size */
+-        ld_surface_note_write(target, LD_SURFACE_WRITE_COPY);
+         { static u32 said = 0;
+           if (PS3_LOG_FIRST(said, 4))
+               fprintf(stderr, "[live-draw] display buffer %u: the picture the title wrote into guest memory "
+@@ -7215,6 +7230,8 @@ static int surface_cube_faces(const rsx_dsp_texture* t, u32 target)
+             if (tgate_open) {                                          /* (tests, see above) */
+                 const float grey[4] = { 60.0f, 60.0f, 60.0f, 1.0f };
+                 LDL_ClearRenderTargetView(rtv_handle(LD_SWAP_BUFFERS + (u32)face[f]), grey, 0, NULL);
++                ld_surface_note_write((u32)face[f], LD_SURFACE_WRITE_CLEAR);
++                ++gen;   /* the cube generation sum was computed before this write */
+             }
+             D3D12_RESOURCE_BARRIER fb = {0};
+             fb.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+@@ -7336,7 +7353,7 @@ static void ld_surface_mirror_step(u32 target)
+                 ld_mirror_sync_range(t->location, t->offset, t->offset + bytes);
+             const u8* srcp = bytes && t->fmt == DXGI_FORMAT_R8G8B8A8_UNORM
+                 ? guest_ptr(t->location, t->offset, bytes) : NULL;
+-            if (srcp && ld_surface_upload(t, srcp, t->pitch, w, t->h)) {
++            if (srcp && ld_surface_upload(target, srcp, t->pitch, w, t->h)) {
+                 ld_flush(LD_FLUSH_READBACK);        /* the upload buffer is free again for the next one */
+                 static u32 said = 0;
+                 if (PS3_LOG_FIRST(said, 12))
+@@ -7807,7 +7824,7 @@ static void ld_present_aa(u32 slot, u32 buffer_id)
+     }
+     ID3D12PipelineState* pso = ld_scaled_blit_pso_mode(s->fmt, 1);
+     if (!pso) return;
+-    const u32 source = surface_feedback_srv(slot);
++    const u32 source = surface_feedback_srv(slot, 0);
+     if (source == SRV_WHITE) return;
+     u32 slots[SRV_TABLE_SIZE];
+     for (u32 i = 0; i < SRV_TABLE_SIZE; i++) slots[i] = SRV_WHITE;
+@@ -7845,7 +7862,7 @@ static void ld_surface_stretch_top_left(u32 slot, u32 w, u32 h)
+     if (!ld_upscaled(s) || !s->tex || !w || !h || w > s->w || h > s->h) return;
+     ID3D12PipelineState* pso = ld_scaled_blit_pso_mode(s->fmt, 0);
+     if (!pso) return;
+-    const u32 source = surface_feedback_srv(slot);
++    const u32 source = surface_feedback_srv(slot, 0);
+     if (source == SRV_WHITE) return;
+     u32 slots[SRV_TABLE_SIZE];
+     for (u32 i = 0; i < SRV_TABLE_SIZE; i++) slots[i] = SRV_WHITE;
+@@ -7869,6 +7886,7 @@ static void ld_surface_stretch_top_left(u32 slot, u32 w, u32 h)
+     LDL_RSSetScissorRects(1, &sc);
+     LDL_IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+     LDL_DrawInstanced(3, 1, 0, 0);
++    ld_surface_note_write(slot, LD_SURFACE_WRITE_COPY);
+     { static u32 told; if (PS3_LOG_FIRST(told, 4))
+         fprintf(stderr, "[upscale] a %ux%u picture from guest memory drawn up to %ux%u in surface %u, frame %u\n",
+                 w, h, hw, hh, slot, g_ld_frames); }
+@@ -16908,7 +16926,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         { const int vsurf = ld_vertex_surface_find(&vt);
+           if (vsurf >= 0) {
+               if (ld_draw_surface_is_target(mrt, n_mrt, (u32)vsurf)) {
+-                  vtex_slots[u] = surface_feedback_srv((u32)vsurf);
++                  vtex_slots[u] = surface_feedback_srv((u32)vsurf, 0);
+                   if (vtex_slots[u] != SRV_WHITE) ld_feedback_note((u32)vsurf, LD_SWIN_PER);
+               } else {
+                   vtex_slots[u] = SRV_SURFACE_BASE + (u32)vsurf;
+@@ -17234,7 +17252,7 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+                     if (g_ld_fb_bound[q].k < LD_SWIN_PER)
+                         surface_window_copy(&g.surfaces[g_ld_fb_bound[q].si], g_ld_fb_bound[q].k);
+                     else
+-                        (void)surface_feedback_srv(g_ld_fb_bound[q].si);
++                        (void)surface_feedback_srv(g_ld_fb_bound[q].si, 1);
+                 }
+             if (indexed) LDL_DrawIndexedInstanced(6, 1, v, 0, 0);
+             else         LDL_DrawInstanced(6, 1, v, 0);
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+index 08a7a52..99d53ff 100644
+--- a/libs/video/tests/generate_live_lookup_fixture.py
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -37,15 +37,17 @@ for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZS_VIEWS", "LD_INVALID_SURFACE",
+         raise ValueError(name)
+     defines.append("#define " + name + " " + match.group(1).split("/*", 1)[0].strip())
+ 
++write_enum = re.search(r"enum \{\s*LD_SURFACE_WRITE_NONE\s*=.*?\};", text, re.S).group()
+ (dest / "live_lookup_types.inc").write_text(
+-    "\n\n".join(defines + [extract_type("surface_t"), extract_type("zdepth_t")]) + "\n",
++    "\n\n".join(defines + [extract_type("surface_t"), extract_type("zdepth_t"), write_enum]) + "\n",
+     encoding="utf-8")
+ (dest / "live_lookup_functions.inc").write_text(
+     "\n\n".join(extract_function(name) for name in (
+         "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
+         "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "zdepth_snapshot",
+         "ld_draw_surface_is_target", "ld_draw_surface_add", "ld_draw_surface_barriers",
+-        "ld_feedback_note", "surface_feedback_srv", "ld_fragment_feedback_bind")) + "\n",
++        "ld_feedback_note", "ld_feedback_memo_on", "surface_feedback_srv", "ld_fragment_feedback_bind",
++        "ld_surface_note_write", "ld_surface_upload")) + "\n",
+     encoding="utf-8")
+ (dest / "live_lookup_source_sha256.txt").write_text(
+     hashlib.sha256(source.read_bytes()).hexdigest() + "\n")
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index 3f75da0..0673763 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -54,6 +54,7 @@ static unsigned create_calls, fail_call, retired, clears, grow_calls;
+ static unsigned invalidations, resolves, list_commands;
+ static int descriptors_available = 1;
+ static ID3D12Resource resources[32];
++static ID3D12ResourceVtbl resource_vtable;
+ 
+ const IID IID_ID3D12Resource = {0};
+ 
+@@ -68,6 +69,7 @@ static HRESULT STDMETHODCALLTYPE create_resource(ID3D12Device* dev,
+         *out = NULL;
+         return E_FAIL;
+     }
++    resources[create_calls].lpVtbl = &resource_vtable;
+     *out = &resources[create_calls];
+     return S_OK;
+ }
+@@ -127,7 +129,15 @@ static D3D12_RESOURCE_DESC* STDMETHODCALLTYPE get_desc(ID3D12Resource* self,
+     out->Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+     return out;
+ }
+-static ID3D12ResourceVtbl resource_vtable = { .GetDesc = get_desc };
++static u8 upload_memory[2048];
++static HRESULT STDMETHODCALLTYPE map_resource(ID3D12Resource* self, UINT subresource,
++                                              const D3D12_RANGE* range, void** out)
++{
++    (void)self; (void)subresource; (void)range;
++    *out=upload_memory;
++    return S_OK;
++}
++static ID3D12ResourceVtbl resource_vtable = { .GetDesc = get_desc, .Map = map_resource };
+ static u32 sampled_slot, feedback_copies, pre_count, g_ld_swin_last_k;
+ static ID3D12Resource *sampled_resource, *copy_src, *copy_dst;
+ static D3D12_RESOURCE_BARRIER pre_copy_barriers[2];
+@@ -146,6 +156,15 @@ static int window_result = -1;
+ static int surface_window(u32 slot, const rsx_dsp_texture* t, int debug)
+ { (void)slot; (void)t; (void)debug; return window_result; }
+ #define LD_DIAG_ENABLED(name) 0
++static unsigned long long g_ld_ul_calls, g_ld_ul_px;
++static void ld_surface_guard_stamp(surface_t* s) { (void)s; }
++static u32 uploaded_regions;
++static void LDL_CopyTextureRegion(const D3D12_TEXTURE_COPY_LOCATION* dst, UINT x, UINT y, UINT z,
++                                  const D3D12_TEXTURE_COPY_LOCATION* src, const D3D12_BOX* box)
++{
++    (void)dst; (void)x; (void)y; (void)z; (void)src; (void)box;
++    ++uploaded_regions;
++}
+ 
+ #include "live_lookup_functions.inc"
+ 
+@@ -503,18 +522,34 @@ static void check_mrt_feedback(void)
+     CHECK(recorded_barriers[1].Transition.pResource == s->fb_tex &&
+           recorded_barriers[1].Transition.StateAfter == read);
+     CHECK(g_ld_fb_bound_n == 1 && g_ld_fb_bound[0].si == slot && g_ld_fb_bound[0].k == LD_SWIN_PER);
++    const int memo=ld_feedback_memo_on();
++    const u32 before_rebind=feedback_copies;
++    for (u32 i=0;i<50;++i)
++        CHECK(ld_fragment_feedback_bind(slot, &t) == SRV_FEEDBACK_BASE+slot);
++    CHECK(create_calls == 1 && feedback_copies == before_rebind + (memo ? 0u : 50u) && g_ld_fb_bound_n == 1);
++    u32 expected=feedback_copies;
++    ld_surface_note_write(slot, LD_SURFACE_WRITE_DRAW); /* actual producer invalidation */
+     CHECK(ld_fragment_feedback_bind(slot, &t) == SRV_FEEDBACK_BASE+slot);
+-    CHECK(create_calls == 1 && feedback_copies == 2 && g_ld_fb_bound_n == 1);
++    CHECK(feedback_copies==++expected && s->fb_wgen==s->swin_wgen);
+     CHECK(pre_count == 2 && pre_copy_barriers[1].Transition.StateBefore == read &&
+           pre_copy_barriers[1].Transition.StateAfter == D3D12_RESOURCE_STATE_COPY_DEST);
++    /* The next sequential quad runs before the write stamp is advanced. */
++    CHECK(surface_feedback_srv(slot,1)==SRV_FEEDBACK_BASE+slot);
++    CHECK(feedback_copies==++expected);
+     window_result = 4000; g_ld_swin_last_k = 2;
+-    CHECK(ld_fragment_feedback_bind(slot, &t) == 4000 && feedback_copies == 2);
++    CHECK(ld_fragment_feedback_bind(slot, &t) == 4000 && feedback_copies==expected);
+     CHECK(g_ld_fb_bound_n == 2 && g_ld_fb_bound[1].si == slot && g_ld_fb_bound[1].k == 2);
+     window_result = -1;
+     g.surfaces[5].tex = &resources[0]; g.surfaces[5].fb_tex = NULL;
+     fail_call = create_calls + 1;
+     CHECK(ld_fragment_feedback_bind(5, &t) == SRV_WHITE);
+-    CHECK(!g.surfaces[5].fb_tex && feedback_copies == 2 && g_ld_fb_bound_n == 2);
++    CHECK(!g.surfaces[5].fb_tex && feedback_copies==expected && g_ld_fb_bound_n == 2);
++    /* Resource replacement invalidates the feedback pointer even with the
++     * same logical generation, so fresh allocation must recopy. */
++    s->fb_tex=NULL; s->tex=&resources[7]; resources[7].lpVtbl=&resource_vtable;
++    CHECK(surface_feedback_srv(slot,0)==SRV_FEEDBACK_BASE+slot);
++    CHECK(copy_src==s->tex && feedback_copies==++expected && pre_count==1);
++    printf("Full feedback: 50 unchanged reads, memo=%d, copies=%u\n",memo,memo?0:50);
+     g_ld_fb_bound_n = 0;
+     for (u32 i=0; i<LD_DRAW_SURFACE_CAP; ++i) {
+         ld_feedback_note(i, LD_SWIN_PER);
+@@ -524,6 +559,27 @@ static void check_mrt_feedback(void)
+     printf("MRT feedback copies: %u checks PASS\n", checks-before);
+ }
+ 
++static void check_surface_upload_stamp(void)
++{
++    const u32 before=checks;
++    memset(&g,0,sizeof g); g.dev=&device; g.n_surfaces=1;
++    surface_t* s=&g.surfaces[0];
++    s->tex=&resources[0]; s->fmt=DXGI_FORMAT_R8G8B8A8_UNORM; s->w=s->h=8;
++    s->swin_wgen=99;
++    const u8 src[8]={4,1,2,3,8,5,6,7};
++    const u8 expected[8]={1,2,3,4,5,6,7,8};
++    CHECK(!ld_surface_upload(1,src,8,2,1) && s->swin_wgen==99);
++    CHECK(!ld_surface_upload(0,src,8,9,1) && s->swin_wgen==99);
++    create_calls=0; fail_call=1;
++    CHECK(!ld_surface_upload(0,src,8,2,1) && s->swin_wgen==99 && uploaded_regions==0);
++    fail_call=0;
++    CHECK(ld_surface_upload(0,src,8,2,1));
++    CHECK(!memcmp(upload_memory,expected,sizeof expected));
++    CHECK(s->swin_wgen==100 && s->last_write_kind==LD_SURFACE_WRITE_COPY && uploaded_regions==1);
++    CHECK(s->last_copy_generation==s->last_write_generation);
++    printf("Surface upload generation: %u checks PASS\n",checks-before);
++}
++
+ int main(int argc, char** argv)
+ {
+     check_lookup();
+@@ -532,6 +588,7 @@ int main(int argc, char** argv)
+     check_allocation_and_snapshot();
+     check_draw_surface_barriers();
+     check_mrt_feedback();
++    check_surface_upload_stamp();
+     if (argc > 1 && !strcmp(argv[1], "--bench")) benchmark();
+     printf("Live lookup / alias / depth mock: %u checks PASS\n", checks);
+     return 0;

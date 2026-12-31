@@ -1,0 +1,601 @@
+From 09e303d1ecfabef3c04a6dbf2175b174ac6f6084 Mon Sep 17 00:00:00 2001
+From: GT6 research <local@example.invalid>
+Date: Mon, 30 Nov 2026 09:59:16 +0100
+Subject: [PATCH 105/105] Bound lazy LRU overhead for sparse misses and
+ exercise production descriptor paths
+
+---
+ libs/video/rsx_live_draw.c                    |  10 +
+ .../tests/generate_live_descriptor_fixture.py |  37 +++
+ libs/video/tests/test_live_descriptor_cpu.c   | 286 ++++++++++++++++++
+ libs/video/tests/test_live_texture_lru_cpu.c  | 108 +++++++
+ tools/test_live_draw_sampler_key.py           |  64 ++--
+ 5 files changed, 469 insertions(+), 36 deletions(-)
+ create mode 100644 libs/video/tests/generate_live_descriptor_fixture.py
+ create mode 100644 libs/video/tests/test_live_descriptor_cpu.c
+ create mode 100644 libs/video/tests/test_live_texture_lru_cpu.c
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 79053ea..b539ca8 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -492,6 +492,7 @@ typedef struct {
+     u16                        tex_lru_heap[MAX_TEXTURES];
+     u64                        tex_lru_stamps[MAX_TEXTURES];
+     u32                        tex_lru_count;
++    u64                        tex_lru_last_victim_use;
+     vtexcache_t                vtex[MAX_VTEX];
+     u32                        n_vtex;
+     ID3D12Resource*            retired_textures[MAX_RETIRED_TEXTURES];
+@@ -5316,6 +5317,15 @@ static u32 ld_tex_lru_victim(void)
+     }
+     if (!enabled || g.n_textures <= 128u)
+         return ld_tex_lru_linear();
++    const u64 use = g_ld_texture_use_serial;
++    const u64 gap = use - g.tex_lru_last_victim_use;
++    g.tex_lru_last_victim_use = use;
++    /* When misses are sparse, avoid rebuilding an index that was not
++     * needed for thousands of binds. The next burst can build it once. */
++    if (gap > g.n_textures / 2u) {
++        g.tex_lru_count = 0;
++        return ld_tex_lru_linear();
++    }
+     if (g.tex_lru_count != g.n_textures)
+         ld_tex_lru_rebuild();
+     /* A long period of hits can stale every snapshot. Bound the repair
+diff --git a/libs/video/tests/generate_live_descriptor_fixture.py b/libs/video/tests/generate_live_descriptor_fixture.py
+new file mode 100644
+index 0000000..8c0b1fe
+--- /dev/null
++++ b/libs/video/tests/generate_live_descriptor_fixture.py
+@@ -0,0 +1,37 @@
++"""Extract real live-renderer texture and descriptor functions for CPU tests."""
++import re
++import sys
++from pathlib import Path
++
++src = (Path(__file__).resolve().parents[1] / "rsx_live_draw.c").read_text()
++dest = Path(sys.argv[1])
++dest.mkdir(parents=True, exist_ok=True)
++
++def extract(name):
++    match = re.search(r"^static [^\n]+\b" + name + r"\([^;]*?\)\s*\{", src, re.M)
++    if not match:
++        raise ValueError(name)
++    depth, end = 1, match.end()
++    while depth:
++        depth += (src[end] == "{") - (src[end] == "}")
++        end += 1
++    return src[match.start():end]
++
++sets = {
++    "live_srv_fixture.inc": ("srv_cpu", "srv_cpu_write", "ld_srv_ring_reset", "srv_table"),
++    "live_sampler_fixture.inc": ("gcm_wrap", "sampler_key", "decode_sampler", "smp_cpu",
++        "sampler_slot", "smp_tab_hash_of", "sampler_table_find", "sampler_table", "sampler_table_needs_flush"),
++    "live_lru_fixture.inc": ("ld_tex_lru_less", "ld_tex_lru_sift", "ld_tex_lru_rebuild",
++        "ld_tex_lru_linear", "ld_tex_lru_victim")
++}
++for filename, names in sets.items():
++    (dest / filename).write_text("\n\n".join(map(extract, names)) + "\n")
++
++end = src.index("} texcache_t;") + len("} texcache_t;")
++start = src.rfind("typedef struct {", 0, end)
++(dest / "live_texcache_type.inc").write_text(src[start:end] + "\n")
++
++# All CPU destination SRV/UAV writes invalidate before recording.
++writes = re.findall(r"LDD_Create(?:ShaderResourceView|UnorderedAccessView)\([^;]*?\);", src)
++assert writes and all("srv_cpu_write(" in call for call in writes), writes
++assert len(re.findall(r"g\.srv_ring_used\s*=\s*0\s*;", src)) == 1
+diff --git a/libs/video/tests/test_live_descriptor_cpu.c b/libs/video/tests/test_live_descriptor_cpu.c
+new file mode 100644
+index 0000000..e209f12
+--- /dev/null
++++ b/libs/video/tests/test_live_descriptor_cpu.c
+@@ -0,0 +1,286 @@
++/* Run real SRV and sampler code using mock D3D12 descriptor heaps. */
++#ifndef _WIN32
++#define COM_NO_WINDOWS_H
++#include <unknwn.h>
++/* Match the MinGW out-parameter ABI of the live renderer. */
++#define _WIN32
++#include <d3d12.h>
++#undef _WIN32
++#else
++#include <d3d12.h>
++#endif
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include "../rsx_dispatch.h"
++#include "../rsx_sampler_key_index.h"
++#include "../rsx_srv_table_memo.h"
++
++#define SRV_TABLE_SIZE RSX_SRV_MEMO_WIDTH
++#define SRV_RING_TABLES 64
++#define SMP_CACHE_SLOTS RSX_SAMPLER_KEY_CAPACITY
++#define SMP_DEFAULT 0u
++#define SMP_TABLE_SIZE 16u
++#define SMP_RING_TABLES 128u
++#define SMP_TRANSIENT_BASE (SMP_CACHE_SLOTS + 1u)
++#define CPU_SRV_SLOTS 128u
++#define CPU_SRV_BASE 1024u
++#define GPU_SRV_CPU_BASE 8192u
++#define GPU_SRV_BASE 65536u
++#define CPU_SMP_BASE 131072u
++#define GPU_SMP_CPU_BASE 262144u
++#define GPU_SMP_BASE 524288u
++
++static struct {
++    ID3D12DescriptorHeap *srv_cpu_heap, *srv_heap, *smp_cpu_heap, *smp_heap;
++    u32 srv_step, srv_ring_used, smp_step, smp_ring_used, n_samplers;
++    rsx_srv_table_memo srv_memo;
++    rsx_sampler_key_value smp_keys[SMP_CACHE_SLOTS];
++    rsx_sampler_key_index smp_key_index;
++    u32 smp_ring_slots[SMP_RING_TABLES][SMP_TABLE_SIZE];
++} g;
++static u8 g_smp_tab_hash[512];
++static u32 g_smp_tab_hashed;
++static u32 srv_cpu_slots[CPU_SRV_SLOTS], srv_gpu_slots[SRV_RING_TABLES * SRV_TABLE_SIZE];
++static D3D12_SAMPLER_DESC smp_cpu_slots[SMP_TRANSIENT_BASE + SMP_TABLE_SIZE];
++static D3D12_SAMPLER_DESC smp_gpu_slots[SMP_RING_TABLES * SMP_TABLE_SIZE];
++static u32 checks, creations, srv_copies, smp_copies;
++static int border_on = 1;
++
++#define CHECK(x) do { ++checks; if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
++static int ld_border_color_on(void) { return border_on; }
++
++static ID3D12DescriptorHeap srv_cpu_heap, srv_gpu_heap, smp_cpu_heap, smp_gpu_heap;
++static D3D12_CPU_DESCRIPTOR_HANDLE* STDMETHODCALLTYPE cpu_start(
++    ID3D12DescriptorHeap* self, D3D12_CPU_DESCRIPTOR_HANDLE* out)
++{
++    if (self == &srv_cpu_heap) out->ptr = CPU_SRV_BASE;
++    else if (self == &srv_gpu_heap) out->ptr = GPU_SRV_CPU_BASE;
++    else if (self == &smp_cpu_heap) out->ptr = CPU_SMP_BASE;
++    else { CHECK(self == &smp_gpu_heap); out->ptr = GPU_SMP_CPU_BASE; }
++    return out;
++}
++static D3D12_GPU_DESCRIPTOR_HANDLE* STDMETHODCALLTYPE gpu_start(
++    ID3D12DescriptorHeap* self, D3D12_GPU_DESCRIPTOR_HANDLE* out)
++{
++    CHECK(self == &srv_gpu_heap || self == &smp_gpu_heap);
++    out->ptr = self == &srv_gpu_heap ? GPU_SRV_BASE : GPU_SMP_BASE;
++    return out;
++}
++static ID3D12DescriptorHeapVtbl heap_vtbl = {
++    .GetCPUDescriptorHandleForHeapStart = cpu_start,
++    .GetGPUDescriptorHandleForHeapStart = gpu_start
++};
++static ID3D12DescriptorHeap srv_cpu_heap = { &heap_vtbl }, srv_gpu_heap = { &heap_vtbl },
++    smp_cpu_heap = { &heap_vtbl }, smp_gpu_heap = { &heap_vtbl };
++
++static void LDD_CreateSampler(const D3D12_SAMPLER_DESC* sd, D3D12_CPU_DESCRIPTOR_HANDLE h)
++{
++    CHECK(h.ptr >= CPU_SMP_BASE && h.ptr < CPU_SMP_BASE + SMP_TRANSIENT_BASE + SMP_TABLE_SIZE);
++    smp_cpu_slots[h.ptr - CPU_SMP_BASE] = *sd;
++    ++creations;
++}
++static void LDD_CopyDescriptors(UINT nd, const D3D12_CPU_DESCRIPTOR_HANDLE* dst,
++    const UINT* sizes, UINT ns, const D3D12_CPU_DESCRIPTOR_HANDLE* src,
++    const UINT* source_sizes, D3D12_DESCRIPTOR_HEAP_TYPE type)
++{
++    CHECK(nd == 1 && ns == 16 && sizes[0] == 16 && !source_sizes);
++    if (type == D3D12_DESCRIPTOR_HEAP_TYPE_SAMPLER) {
++        size_t base = dst->ptr - GPU_SMP_CPU_BASE;
++        CHECK(base + ns <= sizeof smp_gpu_slots / sizeof smp_gpu_slots[0]);
++        for (u32 i = 0; i < ns; ++i) {
++            CHECK(src[i].ptr >= CPU_SMP_BASE && src[i].ptr < CPU_SMP_BASE + SMP_TRANSIENT_BASE + SMP_TABLE_SIZE);
++            smp_gpu_slots[base + i] = smp_cpu_slots[src[i].ptr - CPU_SMP_BASE];
++        }
++        ++smp_copies;
++    } else {
++        CHECK(type == D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
++        size_t base = dst->ptr - GPU_SRV_CPU_BASE;
++        CHECK(base + ns <= sizeof srv_gpu_slots / sizeof srv_gpu_slots[0]);
++        for (u32 i = 0; i < ns; ++i) {
++            CHECK(src[i].ptr >= CPU_SRV_BASE && src[i].ptr < CPU_SRV_BASE + CPU_SRV_SLOTS);
++            srv_gpu_slots[base + i] = srv_cpu_slots[src[i].ptr - CPU_SRV_BASE];
++        }
++        ++srv_copies;
++    }
++}
++
++#include "live_srv_fixture.inc"
++#include "live_sampler_fixture.inc"
++
++static void write_srv(u32 slot, u32 value)
++{
++    CHECK(srv_cpu_write(slot).ptr == CPU_SRV_BASE + slot);
++    srv_cpu_slots[slot] = value;
++}
++static u32 bind_srv(const u32 slots[SRV_TABLE_SIZE])
++{
++    D3D12_GPU_DESCRIPTOR_HANDLE h = srv_table(slots);
++    CHECK(h.ptr >= GPU_SRV_BASE);
++    u32 base = (u32)(h.ptr - GPU_SRV_BASE);
++    CHECK(base + SRV_TABLE_SIZE <= sizeof srv_gpu_slots / sizeof srv_gpu_slots[0]);
++    CHECK(base % SRV_TABLE_SIZE == 0);
++    for (u32 i = 0; i < SRV_TABLE_SIZE; ++i) CHECK(srv_gpu_slots[base+i] == srv_cpu_slots[slots[i]]);
++    return base;
++}
++static void reset_srv(void)
++{
++    ld_srv_ring_reset();
++    memset(srv_gpu_slots, 0, sizeof srv_gpu_slots);
++}
++static u32 rng = 0x3812c123u;
++static u32 random_u32(void)
++{
++    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng;
++}
++static void test_srv(void)
++{
++    const char* e = getenv("LD_SRV_TABLE_MEMO");
++    const int memo = !(e && !strcmp(e,"0"));
++    g.srv_cpu_heap = &srv_cpu_heap; g.srv_heap = &srv_gpu_heap; g.srv_step = 1;
++    u32 a[16], b[16];
++    for (u32 i = 0; i < CPU_SRV_SLOTS; ++i) srv_cpu_slots[i] = 1000u+i;
++    for (u32 i = 0; i < 16; ++i) { a[i] = i; b[i] = i+32; }
++    const u32 aa = bind_srv(a), bb = bind_srv(b);
++    for (u32 i = 0; i < 20; ++i) {
++        const u32 x = bind_srv(a), y = bind_srv(b);
++        if (memo) CHECK(x == aa && y == bb);
++    }
++    CHECK(srv_copies == (memo ? 2u : 42u));
++    write_srv(100, 9876);
++    u32 previous = srv_copies;
++    bind_srv(a); bind_srv(b);
++    CHECK(srv_copies == previous + (memo ? 0u : 2u));
++    write_srv(a[0], 5432);
++    CHECK(bind_srv(a) != aa && srv_gpu_slots[aa] == 1000);
++    const u32 after_b = bind_srv(b);
++    if (memo) CHECK(after_b == bb);
++    reset_srv(); previous = srv_copies;
++    CHECK(bind_srv(a) == 0 && srv_copies == previous+1);
++    reset_srv();
++    u32 candidates[8][16];
++    for (u32 i = 0; i < 8; ++i)
++        for (u32 j = 0; j < 16; ++j) candidates[i][j] = (i*9u+j)%CPU_SRV_SLOTS;
++    for (u32 i = 0; i < 50000; ++i) {
++        if (g.srv_ring_used == SRV_RING_TABLES) reset_srv();
++        if (i%3u == 0) {
++            u32 slot = random_u32()%CPU_SRV_SLOTS;
++            write_srv(slot, random_u32());
++        }
++        bind_srv(candidates[random_u32()%8u]);
++    }
++    reset_srv();
++    for (u32 i = 0; i < SRV_RING_TABLES; ++i) { a[0] = i; bind_srv(a); }
++    CHECK(g.srv_ring_used == SRV_RING_TABLES);
++    if (memo) CHECK(bind_srv(a) == (SRV_RING_TABLES-1u)*SRV_TABLE_SIZE);
++    a[0] = 127;
++    CHECK(srv_table(a).ptr == 0);
++    printf("Live SRV memo (enabled=%d): %u checks PASS, %u copies\n",memo,checks,srv_copies);
++}
++
++static rsx_dsp_texture tex(u32 bias)
++{
++    rsx_dsp_texture t = {0};
++    t.filter = (2u<<24)|(6u<<16)|(bias&0x1FFFu);
++    t.wrap = 0x010104u;
++    t.mipmaps = 9;
++    t.control0 = (64u<<19)|(2048u<<7);
++    t.border_color = 0xFF102030u;
++    return t;
++}
++static u32 bind_smp(const u32 slots[SMP_TABLE_SIZE])
++{
++    D3D12_GPU_DESCRIPTOR_HANDLE h = sampler_table(slots);
++    CHECK(h.ptr >= GPU_SMP_BASE);
++    u32 base = (u32)(h.ptr-GPU_SMP_BASE);
++    CHECK(base+SMP_TABLE_SIZE <= sizeof smp_gpu_slots/sizeof smp_gpu_slots[0]);
++    for (u32 i = 0; i < SMP_TABLE_SIZE; ++i)
++        CHECK(!memcmp(&smp_gpu_slots[base+i], &smp_cpu_slots[slots[i]], sizeof smp_cpu_slots[0]));
++    return base;
++}
++static void test_sampler(void)
++{
++    const u32 before = checks;
++    for (u32 b = 0; b < 8192u; ++b) {
++        rsx_dsp_texture t = tex(b);
++        rsx_sampler_key_value key = sampler_key(&t);
++        D3D12_SAMPLER_DESC d = decode_sampler(key);
++        int v = b < 4096u ? (int)b : (int)b-8192;
++        float expected = (float)v/256.f;
++        if (expected>D3D12_MIP_LOD_BIAS_MAX) expected=D3D12_MIP_LOD_BIAS_MAX;
++        CHECK(d.MipLODBias == expected);
++        CHECK(d.MinLOD == .25f && d.MaxLOD == 8.f);
++        CHECK(d.Filter == D3D12_FILTER_MIN_MAG_MIP_LINEAR && d.MaxAnisotropy == 1);
++        CHECK(d.AddressU == D3D12_TEXTURE_ADDRESS_MODE_BORDER &&
++              d.AddressV == D3D12_TEXTURE_ADDRESS_MODE_WRAP &&
++              d.AddressW == D3D12_TEXTURE_ADDRESS_MODE_WRAP);
++        CHECK(d.BorderColor[0] == 16.f/255.f && d.BorderColor[1] == 32.f/255.f &&
++              d.BorderColor[2] == 48.f/255.f && d.BorderColor[3] == 1.f);
++        if (b) { t.filter--; CHECK(!rsx_sampler_key_equal(key,sampler_key(&t))); }
++    }
++    rsx_dsp_texture t = tex(0x1ffe);
++    t.filter = (2u<<16)|0x1ffe;
++    D3D12_SAMPLER_DESC d = decode_sampler(sampler_key(&t));
++    CHECK(d.MinLOD == 0 && d.MaxLOD == 0 && d.MipLODBias == 0);
++    t.filter |= 4u<<16;
++    t.control0 = (512u<<19)|(256u<<7);
++    d = decode_sampler(sampler_key(&t));
++    CHECK(d.MinLOD == 2.f && d.MaxLOD == 2.f);
++    t.mipmaps = 1;
++    d=decode_sampler(sampler_key(&t));
++    CHECK(d.MinLOD == 0 && d.MaxLOD == 0 && d.MipLODBias == 0);
++    t.mipmaps=9;
++    border_on=0;
++    d=decode_sampler(sampler_key(&t));
++    CHECK(d.BorderColor[0] == 0 && d.BorderColor[3] == 0);
++    border_on=1;
++    t.wrap=0x010101;
++    CHECK(sampler_key(&t).border == 0);
++
++    g.smp_cpu_heap=&smp_cpu_heap; g.smp_heap=&smp_gpu_heap; g.smp_step=1;
++    t=tex(0);
++    CHECK(sampler_slot(&t,0)==1 && sampler_slot(&t,7)==1 && creations==1);
++    t.border_color^=0x1234u;
++    CHECK(sampler_slot(&t,1)==2 && sampler_slot(&t,8)==2 && creations==2);
++    for (u32 i=2;i<SMP_CACHE_SLOTS;++i) {
++        t=tex(i);
++        CHECK(sampler_slot(&t,i%16)==i+1);
++    }
++    for (u32 i=SMP_CACHE_SLOTS-1;i>=2;--i) {
++        t=tex(i);
++        CHECK(sampler_slot(&t,0)==i+1);
++    }
++    CHECK(g.n_samplers==SMP_CACHE_SLOTS && creations==SMP_CACHE_SLOTS);
++    u32 stable[16]={1,2}, overflow[16]={0};
++    const u32 stable_base=bind_smp(stable);
++    CHECK(bind_smp(stable)==stable_base && smp_copies==1);
++    for (u32 i=0;i<16;++i) {
++        t=tex(2048+i);
++        overflow[i]=sampler_slot(&t,i);
++        CHECK(overflow[i]==SMP_TRANSIENT_BASE+i);
++    }
++    const u32 a=bind_smp(overflow);
++    CHECK(smp_gpu_slots[a].MipLODBias==8.f);
++    for (u32 i=0;i<16;++i) {
++        t=tex(3072+i);
++        CHECK(sampler_slot(&t,i)==overflow[i]);
++    }
++    const u32 b=bind_smp(overflow);
++    CHECK(a!=b && smp_gpu_slots[a].MipLODBias==8.f && smp_gpu_slots[b].MipLODBias==12.f);
++    CHECK(bind_smp(stable)==stable_base);
++    while (g.smp_ring_used<SMP_RING_TABLES) bind_smp(overflow);
++    CHECK(sampler_table_needs_flush(overflow) && !sampler_table_needs_flush(stable));
++    CHECK(sampler_table(overflow).ptr==0);
++    g.smp_ring_used=0;
++    memset(smp_gpu_slots,0,sizeof smp_gpu_slots);
++    CHECK(bind_smp(overflow)==0 && bind_smp(stable)==SMP_TABLE_SIZE);
++    CHECK(bind_smp(stable)==SMP_TABLE_SIZE);
++    printf("Live sampler decoder/cache: %u checks PASS, %u creations, %u copies\n",checks-before,creations,smp_copies);
++}
++
++int main(void)
++{
++    test_srv();
++    test_sampler();
++    return 0;
++}
+diff --git a/libs/video/tests/test_live_texture_lru_cpu.c b/libs/video/tests/test_live_texture_lru_cpu.c
+new file mode 100644
+index 0000000..0de350d
+--- /dev/null
++++ b/libs/video/tests/test_live_texture_lru_cpu.c
+@@ -0,0 +1,108 @@
++#ifndef _WIN32
++#define COM_NO_WINDOWS_H
++#include <unknwn.h>
++#endif
++#include <d3d12.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <stdint.h>
++#include <time.h>
++#include "../rsx_dispatch.h"
++#include "../rsx_texture_watch_policy.h"
++#include "live_texcache_type.inc"
++
++#define MAX_TEXTURES 8192u
++static struct {
++    texcache_t textures[MAX_TEXTURES];
++    u32 n_textures, tex_lru_count;
++    u64 tex_lru_last_victim_use;
++    u16 tex_lru_heap[MAX_TEXTURES];
++    u64 tex_lru_stamps[MAX_TEXTURES];
++} g;
++static u64 g_ld_texture_use_serial;
++#include "live_lru_fixture.inc"
++
++static u32 rng = 0x74a16ef3u;
++static u32 random_u32(void)
++{
++    rng ^= rng << 13; rng ^= rng >> 17; rng ^= rng << 5; return rng;
++}
++static u64 checks;
++#define CHECK(expr) do { ++checks; if (!(expr)) { fprintf(stderr, "FAIL %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
++
++static void fill(u32 count)
++{
++    g.n_textures = count;
++    g.tex_lru_count = 0;
++    g.tex_lru_last_victim_use = 0;
++    g_ld_texture_use_serial = 0;
++    for (u32 i = 0; i < count; ++i)
++        g.textures[i].last_use_serial = ++g_ld_texture_use_serial;
++    for (u32 i = 0; i < count * 2u; ++i)
++        g.textures[random_u32() % count].last_use_serial = ++g_ld_texture_use_serial;
++}
++
++static void verify(u32 count)
++{
++    fill(count);
++    for (u32 i = 0; i < 20000; ++i) {
++        for (u32 n = random_u32() % 31u; n > 0; --n)
++            g.textures[random_u32() % count].last_use_serial = ++g_ld_texture_use_serial;
++        const u32 v = ld_tex_lru_victim();
++        CHECK(v == ld_tex_lru_linear());
++        if (i % 13u) g.textures[v].last_use_serial = ++g_ld_texture_use_serial; /* failure leaves old slot */
++        if (i % 2000u == 0)
++            for (u32 j = 0; j < count; ++j)
++                g.textures[j].last_use_serial = ++g_ld_texture_use_serial;
++    }
++    /* Tie-breaking for identical serials. */
++    fill(count);
++    for (u32 i = 0; i < count; ++i) g.textures[i].last_use_serial = 0;
++    CHECK(ld_tex_lru_victim() == 0);
++}
++
++static double now(void)
++{
++    struct timespec ts;
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec + ts.tv_nsec / 1e9;
++}
++
++static double bench(int fast, u32 touches, u64* checksum)
++{
++    const u32 saved_rng = rng;
++    fill(MAX_TEXTURES);
++    u64 sum = 0;
++    const u32 iterations = touches > 4096u ? 512u : 16384u;
++    const double start = now();
++    for (u32 i = 0; i < iterations; ++i) {
++        for (u32 j = 0; j < touches; ++j)
++            g.textures[random_u32() % MAX_TEXTURES].last_use_serial = ++g_ld_texture_use_serial;
++        const u32 v = fast ? ld_tex_lru_victim() : ld_tex_lru_linear();
++        sum += v;
++        g.textures[v].last_use_serial = ++g_ld_texture_use_serial;
++    }
++    double elapsed = now() - start;
++    *checksum = sum;
++    rng = saved_rng;
++    return elapsed * 1e9 / iterations;
++}
++
++int main(int argc, char** argv)
++{
++    verify(64); verify(1024); verify(8192);
++    if (argc > 1) {
++        const u32 touches[] = {0, 4, 32, 128, 4097};
++        for (unsigned i = 0; i < sizeof touches / sizeof touches[0]; ++i) {
++            u64 a, b;
++            const double linear = bench(0, touches[i], &a);
++            const double fast = bench(1, touches[i], &b);
++            CHECK(a == b);
++            printf("8192 slots, %u hits/miss: %.1f -> %.1f ns/iteration (%.2fx)\n",
++                   touches[i], linear, fast, linear / fast);
++        }
++    }
++    printf("Exact LRU regression: %llu checks PASS, record %zu bytes\n",
++           (unsigned long long)checks, sizeof(texcache_t));
++    return 0;
++}
+diff --git a/tools/test_live_draw_sampler_key.py b/tools/test_live_draw_sampler_key.py
+index aae11aa..0619030 100644
+--- a/tools/test_live_draw_sampler_key.py
++++ b/tools/test_live_draw_sampler_key.py
+@@ -1,22 +1,6 @@
+ #!/usr/bin/env python3
+-"""The D3D12 live-draw sampler cache key covers every field decode_sampler reads.
+-
+-libs/video/rsx_live_draw.c keeps one sampler descriptor per sampler_key() value.
+-decode_sampler reads: min/mag filter (filter bits 16-18 and 24-26), the three
+-address modes (wrap bits 0-3, 8-11, 16-19) and max/min LOD (control0 bits 7-18
+-and 19-30). The old key kept wrap bits 0-11 (U and V, never W) and shifted the
+-21-bit LOD field of control0 left by 18, which keeps 14 bits, so two texture
+-states that differed only in the W address mode or in min LOD bits above 20
+-shared one descriptor and the second state was sampled with the first one's
+-wrap mode or LOD range.
+-
+-rsx_live_draw.c is D3D12 code and does not build on this host, so the test cuts
+-sampler_key() out of the source text, compiles it against a stand-in for
+-rsx_dsp_texture and compares keys of state pairs: pairs decode_sampler tells
+-apart must get different keys, pairs that differ only in bits it ignores must
+-keep one key (no needless descriptors).
+-
+-Run: python tools/test_live_draw_sampler_key.py   (needs a C compiler: CC, cc, clang or gcc)
++"""Regression for the live sampler identity, without a graphics SDK.
++Run: python tools/test_live_draw_sampler_key.py
+ """
+ import os
+ import re
+@@ -27,32 +11,40 @@ import tempfile
+ 
+ ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..")
+ 
+-BASE = (0x00020000, 0x010101, 0x00000000)          # (filter, wrap, control0)
+-SPLIT = [                                          # decode_sampler distinguishes these
+-    ("min LOD bit 25 (control0)",       BASE, (0x00020000, 0x010101, 0x02000000)),
+-    ("min LOD bit 30 (control0)",       BASE, (0x00020000, 0x010101, 0x40000000)),
+-    ("W address mode (wrap bits 16-19)", BASE, (0x00020000, 0x030101, 0x00000000)),
+-    ("max LOD bit 18 (control0)",       BASE, (0x00020000, 0x010101, 0x00040000)),
+-    ("min filter",                      BASE, (0x00030000, 0x010101, 0x00000000)),
+-    ("mag filter",                      BASE, (0x01020000, 0x010101, 0x00000000)),
++BASE = (0x00060000, 0x010101, 0x00040000, 0)
++NO_MIP = (0x00020000, 0x010101, 0, 0)
++SPLIT = [
++    ("min LOD bit 25", BASE, (0x00060000, 0x010101, 0x02040000, 0)),
++    ("min LOD bit 30", BASE, (0x00060000, 0x010101, 0x40040000, 0)),
++    ("W address", BASE, (0x00060000, 0x030101, 0x00040000, 0)),
++    ("max LOD", BASE, (0x00060000, 0x010101, 0, 0)),
++    ("min filter", BASE, (0x00030000, 0x010101, 0x00040000, 0)),
++    ("mag filter", BASE, (0x02060000, 0x010101, 0x00040000, 0)),
++    ("positive bias", BASE, (0x00060080, 0x010101, 0x00040000, 0)),
++    ("negative bias", BASE, (0x00061fff, 0x010101, 0x00040000, 0)),
++    ("border color", (0x00060000, 0x010104, 0, 0), (0x00060000, 0x010104, 0, 0x01020304)),
+ ]
+-SAME = [                                           # decode_sampler cannot
+-    ("wrap bits 4-7 (unused)",          BASE, (0x00020000, 0x0101F1, 0x00000000)),
+-    ("control0 bits 0-6 (unused)",      BASE, (0x00020000, 0x010101, 0x0000007F)),
+-    ("filter bits 0-12 (unused)",       BASE, (0x00020010, 0x010101, 0x00000000)),
++SAME = [
++    ("unused wrap", BASE, (0x00060000, 0x0101f1, 0x00040000, 0)),
++    ("unused control0", BASE, (0x00060000, 0x010101, 0x0004007f, 0)),
++    ("unused border", BASE, (0x00060000, 0x010101, 0x00040000, 0xffffffff)),
++    ("no mip", NO_MIP, (0x00021fff, 0x010101, 0x7fffff80, 0)),
++    ("clamped max", (0x00060000, 0x010101, 0x00100000, 0), (0x00060000, 0x010101, 0x00100080, 0)),
+ ]
+ 
+ HARNESS = r'''
+ #include <stdio.h>
+ #include <stdint.h>
++#include "rsx_sampler_key_index.h"
++static int ld_border_color_on(void) { return 1; }
+ typedef uint32_t u32; typedef uint64_t u64;
+-typedef struct { u32 filter, wrap, control0, border_color; } rsx_dsp_texture;
++typedef struct { u32 filter, wrap, control0, border_color, mipmaps; } rsx_dsp_texture;
+ %s
+ int main(void) {
+-    static const u32 v[][6] = { %s };
++    static const u32 v[][8] = { %s };
+     for (unsigned i = 0; i < sizeof v / sizeof v[0]; i++) {
+-        rsx_dsp_texture a = { v[i][0], v[i][1], v[i][2], 0 }, b = { v[i][3], v[i][4], v[i][5], 0 };
+-        printf("%%d\n", (u64)sampler_key(&a) == (u64)sampler_key(&b));
++        rsx_dsp_texture a = { v[i][0], v[i][1], v[i][2], v[i][3], 4 }, b = { v[i][4], v[i][5], v[i][6], v[i][7], 4 };
++        printf("%%d\n", rsx_sampler_key_equal(sampler_key(&a), sampler_key(&b)));
+     }
+     return 0;
+ }
+@@ -62,7 +54,7 @@ int main(void) {
+ def sampler_key_source():
+     # newline="": the file mixes CRLF and LF lines
+     src = open(os.path.join(ROOT, "libs/video/rsx_live_draw.c"), newline="").read().replace("\r\n", "\n")
+-    m = re.search(r"static u(?:32|64) sampler_key\(const rsx_dsp_texture\* t\)\s*\{", src)
++    m = re.search(r"static rsx_sampler_key_value sampler_key\(const rsx_dsp_texture\* t\)\s*\{", src)
+     assert m, "sampler_key not found in libs/video/rsx_live_draw.c"
+     i, depth = m.end(), 1
+     while depth:
+@@ -89,7 +81,7 @@ def merged_flags():
+         exe = os.path.join(td, "t.exe" if os.name == "nt" else "t")
+         with open(c, "w") as f:
+             f.write(HARNESS % (sampler_key_source(), vals))
+-        r = subprocess.run([cc, "-std=c11", "-O0", "-w", "-o", exe, c], capture_output=True, text=True)
++        r = subprocess.run([cc, "-std=c11", "-O0", "-I", os.path.join(ROOT, "libs/video"), "-o", exe, c], capture_output=True, text=True)
+         assert r.returncode == 0, r.stderr
+         out = subprocess.run([exe], capture_output=True, text=True, check=True).stdout.split()
+     return [x == "1" for x in out]
+-- 
+2.56.1
+

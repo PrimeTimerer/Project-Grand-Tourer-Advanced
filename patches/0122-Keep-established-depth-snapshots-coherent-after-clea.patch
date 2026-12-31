@@ -1,0 +1,158 @@
+From 714c6fec695a5318e0af361313a10efc5b642b2e Mon Sep 17 00:00:00 2001
+From: GT6 local <local@localhost>
+Date: Mon, 30 Nov 2026 22:15:41 +0100
+Subject: [PATCH 122/128] Keep established depth snapshots coherent after
+ clears and read-only tests
+
+---
+ libs/video/rsx_live_draw.c                    | 39 ++++++++++++-------
+ .../tests/generate_live_lookup_fixture.py     |  2 +-
+ .../tests/test_live_draw_depth_textures.c     | 23 +++++++++++
+ libs/video/tests/test_live_lookup_cpu.c       | 21 ++++++++++
+ 4 files changed, 69 insertions(+), 16 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index e3a84728..ee1bf98e 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -8418,6 +8418,25 @@ int rsx_live_draw_is_gpu_depth(u32 loc, u32 abs)
+     return 0;
+ }
+ 
++/* Only a real depth-writing draw establishes a tracked zeta (some guest
++ * addresses are also ordinary textures). A subsequent explicit depth clear
++ * writes that same established resource: the published snapshot is now dirty.
++ * Never-promoted clear-only zetas retain the existing guest-memory fallback. */
++static void ld_zdepth_note_clear(zdepth_t* z, int depth)
++{
++    z->stencil_gen++;
++    if (depth) {
++        z->had_write = z->had_write || z->snapshot_valid;
++        z->snapshot_valid = 0;
++    }
++}
++
++static void ld_zdepth_note_draw(zdepth_t* z, int depth_write, int stencil_write)
++{
++    if (depth_write) z->had_write = 1;
++    if (depth_write || stencil_write) z->stencil_gen++;
++}
++
+ /* Preserve the last completed depth-writing pass before the guest clears or
+  * reuses its live zeta.  The replay renderer gets these bytes from its
+  * captured cross-frame memory image; live rendering must explicitly retain
+@@ -17334,14 +17353,12 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+         /* A write-enable bit alone does not prove that this draw produced a
+          * usable depth map.  With depth testing disabled RSX does not execute
+          * the depth pass represented by this tracked zeta. */
+-        if (depth_state.depth_test && depth_state.depth_write)
+-            z->had_write = 1;
+-        if (depth_state.stencil_enable || (depth_state.depth_test && depth_state.depth_write))
+-            z->stencil_gen++;   /* the A8R8G8B8 view of this zeta is out of date (zstencil_view) */
++        const int depth_writes = visible_scissor && depth_state.depth_test && depth_state.depth_write;
++        const int sw_ops = visible_scissor && depth_state.stencil_write;
++        ld_zdepth_note_draw(z, depth_writes, sw_ops);
+         /* [GT6 0102] what it holds is now in this target's pixels (see zdepth_t) */
+-        const int sw_ops = depth_state.stencil_write;
+         const float zux = z->ux > 0.0f ? z->ux : 1.0f, zuy = z->uy > 0.0f ? z->uy : 1.0f;
+-        if (sw_ops || (depth_state.depth_test && depth_state.depth_write)) {
++        if (sw_ops || depth_writes) {
+             if (zux != tux || zuy != tuy) {
+                 static u32 said;
+                 if (PS3_LOG_FIRST(said, 12))
+@@ -17775,15 +17792,7 @@ static void sink_clear(void* user, const rsx_dispatch* r, u32 mask)
+         }
+         if (z) {
+             z->cleared = 1;
+-            z->stencil_gen++;
+-            if (plan.fast & D3D12_CLEAR_FLAG_DEPTH) {
+-                if (!partial) z->had_write = 0;
+-                /* Each guest zeta owns a distinct live resource.  A clear
+-                 * invalidates its older published image; do not resolve it
+-                 * speculatively.  The first later texture consumer resolves
+-                 * the newly written pass exactly once. */
+-                z->snapshot_valid = 0;
+-            }
++            ld_zdepth_note_clear(z, (plan.fast & D3D12_CLEAR_FLAG_DEPTH) != 0);
+         } else {
+             if (plan.fast & D3D12_CLEAR_FLAG_DEPTH)
+                 g.depth_cleared = 1;
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+index 99d53ff8..5cdee19a 100644
+--- a/libs/video/tests/generate_live_lookup_fixture.py
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -44,7 +44,7 @@ write_enum = re.search(r"enum \{\s*LD_SURFACE_WRITE_NONE\s*=.*?\};", text, re.S)
+ (dest / "live_lookup_functions.inc").write_text(
+     "\n\n".join(extract_function(name) for name in (
+         "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
+-        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "zdepth_snapshot",
++        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "ld_zdepth_note_clear", "ld_zdepth_note_draw", "zdepth_snapshot",
+         "ld_draw_surface_is_target", "ld_draw_surface_add", "ld_draw_surface_barriers",
+         "ld_feedback_note", "ld_feedback_memo_on", "surface_feedback_srv", "ld_fragment_feedback_bind",
+         "ld_surface_note_write", "ld_surface_upload")) + "\n",
+diff --git a/libs/video/tests/test_live_draw_depth_textures.c b/libs/video/tests/test_live_draw_depth_textures.c
+index f499a2bb..a576ea60 100644
+--- a/libs/video/tests/test_live_draw_depth_textures.c
++++ b/libs/video/tests/test_live_draw_depth_textures.c
+@@ -74,6 +74,29 @@ int main(void)
+         snprintf(name, sizeof name, "E holds ZA's depth (%d of 256 texels)", good);
+         ldh_check(name, good == 256);
+     }
++    /* C published the snapshot. Clear its right half without another
++     * depth-writing draw, then sample the newly written depth. */
++    ldh_m(NV4097_SET_SCISSOR_HORIZONTAL,(8u<<16)|8u);
++    ldh_m(NV4097_SET_ZSTENCIL_CLEAR_VALUE,0x40000000u);
++    ldh_m(NV4097_CLEAR_SURFACE,1u);
++    ldh_m(NV4097_SET_SCISSOR_HORIZONTAL,16u<<16);
++    ldh_draw(FP_TX,X32,0,0,ALWAYS);
++    u32 updated=0;
++    if (ldh_read_rgb(SURF_E,"depth_partial_after_snapshot.ppm",rgb,16,16,&w,&h)==0)
++        for (u32 y=0;y<16;++y) for (u32 x=0;x<16;++x) {
++            const float expected=x<8 ? 0.1f+0.8f*(x+0.5f)/16.0f : 0.25f;
++            updated += fabsf(rgb[(y*16+x)*3]/255.0f-expected)<=3.0f/255.0f;
++        }
++    ldh_check("partial clear updates an established depth snapshot",updated==256);
++    ldh_m(NV4097_SET_ZSTENCIL_CLEAR_VALUE,0xC0000000u);
++    ldh_m(NV4097_CLEAR_SURFACE,1u);
++    ldh_draw(FP_TX,X32,0,0,ALWAYS);
++    updated=0;
++    if (ldh_read_rgb(SURF_E,"depth_full_after_snapshot.ppm",rgb,16,16,&w,&h)==0)
++        for (u32 i=0;i<256;++i)
++            updated+=fabsf(rgb[i*3]/255.0f-0.75f)<=3.0f/255.0f;
++    ldh_check("full clear updates an established depth snapshot",updated==256);
++
+     /* Two RAM depths sharing the same high byte must compare differently.
+      * A legacy 8-bit expansion makes both comparisons identical. */
+     const u32 ram_depth=0x00300000u, out=0x00008000u;
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index 06737636..38b231f8 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -388,6 +388,27 @@ static void check_allocation_and_snapshot(void)
+           z->snapshot_state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+     const unsigned commands = list_commands;
+     CHECK(zdepth_snapshot(1) && invalidations == 1 && list_commands == commands);
++    /* A cleared but previously published depth is dirty, not an ordinary
++     * guest-memory texture. A new clear-only zeta remains unpromoted. */
++    const unsigned before=checks;
++    ld_zdepth_note_clear(z,1);
++    CHECK(z->had_write && !z->snapshot_valid);
++    CHECK(zdepth_snapshot(1) && resolves==2);
++    const u32 generation=z->stencil_gen;
++    for (u32 j=0;j<1000;++j) ld_zdepth_note_draw(z,0,0);
++    CHECK(z->stencil_gen==generation && z->snapshot_valid && !z->had_write);
++    ld_zdepth_note_draw(z,0,1);
++    CHECK(z->stencil_gen==generation+1u && z->snapshot_valid && !z->had_write);
++    ld_zdepth_note_clear(z,0);
++    CHECK(z->stencil_gen==generation+2u && z->snapshot_valid && !z->had_write);
++    ld_zdepth_note_draw(z,1,0);
++    CHECK(z->stencil_gen==generation+3u && z->had_write);
++    ld_zdepth_note_clear(z,1);
++    CHECK(z->had_write && !z->snapshot_valid);
++    zdepth_t empty={0};
++    ld_zdepth_note_clear(&empty,1);
++    CHECK(!empty.had_write && !empty.snapshot_valid && empty.stencil_gen==1);
++    printf("Live zeta clear and read-only generation: %u checks PASS\n",checks-before);
+ }
+ 
+ typedef struct { u32 loc, off, w, h; DXGI_FORMAT fmt; } lookup_query;

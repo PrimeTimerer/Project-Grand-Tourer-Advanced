@@ -1,0 +1,145 @@
+From 6d7cae61c6cf6357b1152f99a597b23b1b6434b7 Mon Sep 17 00:00:00 2001
+From: GT6 local research <local@invalid>
+Date: Mon, 30 Nov 2026 20:03:03 +0100
+Subject: [PATCH 115/117] Select current written surface for vertex texture
+ aliases
+
+---
+ libs/video/rsx_live_draw.c                    | 40 +++++++++++------
+ .../tests/generate_live_lookup_fixture.py     |  2 +-
+ libs/video/tests/test_live_lookup_cpu.c       | 43 +++++++++++++++++++
+ 3 files changed, 70 insertions(+), 15 deletions(-)
+
+diff --git a/libs/video/rsx_live_draw.c b/libs/video/rsx_live_draw.c
+index 629cc20..d66280e 100644
+--- a/libs/video/rsx_live_draw.c
++++ b/libs/video/rsx_live_draw.c
+@@ -5982,6 +5982,30 @@ static int ld_fragment_surface_find(const rsx_dsp_texture* t, u32 target, u32 tb
+     return sampled;
+ }
+ 
++/* Vertex texture aliases share the live colour surface store. As for
++ * fragment textures, creation alone is not a colour write, and a clear,
++ * blit or upload can be newer than the last rasterized draw. */
++static int ld_vertex_surface_find(const rsx_dsp_vertex_texture* t)
++{
++    const int indexed = ld_surface_key_index_on() && !g.surface_key_index_failed;
++    const u32 first = indexed ? rsx_surface_key_first(&g.surface_keys, t->location, t->offset) : 0u;
++    int sampled = -1;
++    u32 best_age = UINT32_MAX;
++    for (u32 i = first; i < g.n_surfaces;
++         i = indexed ? rsx_surface_key_next(&g.surface_keys, i) : i + 1u) {
++        const surface_t* s = &g.surfaces[i];
++        if (!s->tex || s->location != t->location || s->offset != t->offset || s->mirror_stale ||
++            (s->guard_dead && ld_surface_guard_on()) || !ld_surface_has_colour(s))
++            continue;
++        const u32 age = g_ld_surface_generation - s->last_write_generation;
++        if (sampled < 0 || age < best_age) {
++            sampled = (int)i;
++            best_age = age;
++        }
++    }
++    return sampled;
++}
++
+ /* The allocation key remains address + guest dimensions + format. Only
+  * membership is indexed; check the live fields on every hit. Tiny pools
+  * keep the linear walk, and larger pools take a validated last-slot hit
+@@ -16856,21 +16880,9 @@ static void sink_end_impl(void* user, const rsx_dispatch* r)
+          * copy below stayed the first upload -- vtex refresh=0 -- and every
+          * player stood in its bind pose). Bind the surface, as fragment
+          * textures do; the barriers below make it shader-readable. */
+-        { int vsurf = -1; u32 best_gen = 0;
+-          const int indexed = ld_surface_key_index_on() && !g.surface_key_index_failed;
+-          const u32 first = indexed ? rsx_surface_key_first(&g.surface_keys, vt.location, vt.offset) : 0u;
+-          for (u32 i = first; i < g.n_surfaces;
+-               i = indexed ? rsx_surface_key_next(&g.surface_keys, i) : i + 1u) {
+-              const surface_t* s = &g.surfaces[i];
+-              if (s->location != vt.location || s->offset != vt.offset || i == target)
+-                  continue;
+-              if (vsurf < 0 || s->last_draw_generation > best_gen) {
+-                  vsurf = (int)i;
+-                  best_gen = s->last_draw_generation;
+-              }
+-          }
++        { const int vsurf = ld_vertex_surface_find(&vt);
+           if (vsurf >= 0) {
+-              if (n_mrt > 1u && ld_draw_surface_is_target(mrt, n_mrt, (u32)vsurf)) {
++              if (ld_draw_surface_is_target(mrt, n_mrt, (u32)vsurf)) {
+                   vtex_slots[u] = surface_feedback_srv((u32)vsurf);
+                   if (vtex_slots[u] != SRV_WHITE) ld_feedback_note((u32)vsurf, LD_SWIN_PER);
+               } else {
+diff --git a/libs/video/tests/generate_live_lookup_fixture.py b/libs/video/tests/generate_live_lookup_fixture.py
+index 5e0ee59..08a7a52 100644
+--- a/libs/video/tests/generate_live_lookup_fixture.py
++++ b/libs/video/tests/generate_live_lookup_fixture.py
+@@ -43,7 +43,7 @@ for name in ("MAX_SURFACES", "LD_SWIN_PER", "LD_ZS_VIEWS", "LD_INVALID_SURFACE",
+ (dest / "live_lookup_functions.inc").write_text(
+     "\n\n".join(extract_function(name) for name in (
+         "ld_color_surface_find", "ld_zdepth_find", "ld_surface_has_colour",
+-        "ld_fragment_surface_find", "zdepth_get", "zdepth_snapshot",
++        "ld_fragment_surface_find", "ld_vertex_surface_find", "zdepth_get", "zdepth_snapshot",
+         "ld_draw_surface_is_target", "ld_draw_surface_add", "ld_draw_surface_barriers",
+         "ld_feedback_note", "surface_feedback_srv", "ld_fragment_feedback_bind")) + "\n",
+     encoding="utf-8")
+diff --git a/libs/video/tests/test_live_lookup_cpu.c b/libs/video/tests/test_live_lookup_cpu.c
+index f4af0db..3f75da0 100644
+--- a/libs/video/tests/test_live_lookup_cpu.c
++++ b/libs/video/tests/test_live_lookup_cpu.c
+@@ -274,6 +274,48 @@ static void check_alias(void)
+     indexed = 1;
+ }
+ 
++static void check_vertex_alias(void)
++{
++    const u32 before=checks;
++    memset(&g,0,sizeof g);
++    g.n_surfaces=5;
++    rsx_dsp_vertex_texture t={0};
++    t.location=0; t.offset=0x10000;
++    for (u32 i=0;i<5;++i) {
++        surface_t* s=&g.surfaces[i];
++        s->location=0; s->offset=t.offset; s->tex=&resources[i];
++        CHECK(rsx_surface_key_set(&g.surface_keys,i,s->location,s->offset));
++    }
++    g_ld_surface_generation=100;
++    g.surfaces[0].last_draw_generation=g.surfaces[0].last_write_generation=90;
++    g.surfaces[1].last_clear_generation=g.surfaces[1].last_write_generation=96;
++    g.surfaces[2].last_create_generation=g.surfaces[2].last_write_generation=100;
++    g.surfaces[3].last_copy_generation=g.surfaces[3].last_write_generation=99;
++    g.surfaces[4].last_other_generation=g.surfaces[4].last_write_generation=98;
++    for (int linear=0;linear<2;++linear) {
++        indexed=!linear;
++        CHECK(ld_vertex_surface_find(&t)==3);
++        g.surfaces[3].mirror_stale=1;
++        CHECK(ld_vertex_surface_find(&t)==4);
++        g.surfaces[4].guard_dead=1;
++        CHECK(ld_vertex_surface_find(&t)==1);
++        g.surfaces[1].tex=NULL;
++        CHECK(ld_vertex_surface_find(&t)==0);
++        g.surfaces[0].guard_dead=1;
++        CHECK(ld_vertex_surface_find(&t)==-1);
++        g.surfaces[0].guard_dead=0; g.surfaces[1].tex=&resources[1];
++        g.surfaces[3].mirror_stale=0; g.surfaces[4].guard_dead=0;
++    }
++    indexed=1;
++    /* Age arithmetic must also work across generation wrap. */
++    g_ld_surface_generation=2;
++    g.surfaces[0].last_draw_generation=g.surfaces[0].last_write_generation=UINT32_MAX-1u;
++    g.surfaces[1].last_clear_generation=g.surfaces[1].last_write_generation=1;
++    CHECK(ld_vertex_surface_find(&t)==1);
++    t.location=1; CHECK(ld_vertex_surface_find(&t)==-1);
++    printf("Vertex surface alias: %u checks PASS\n",checks-before);
++}
++
+ static void check_allocation_and_snapshot(void)
+ {
+     memset(&g, 0, sizeof g);
+@@ -486,6 +528,7 @@ int main(int argc, char** argv)
+ {
+     check_lookup();
+     check_alias();
++    check_vertex_alias();
+     check_allocation_and_snapshot();
+     check_draw_surface_barriers();
+     check_mrt_feedback();
