@@ -217,6 +217,15 @@ namespace GT6Launcher
                 "FormatKeyProbeSummary must report klic status, rc, hex exit, and elapsed seconds");
             Check(SetupAgent.FormatKeyProbeSummary(false, SetupAgent.Exited, -1, 1.2).IndexOf(sample, StringComparison.OrdinalIgnoreCase) < 0,
                 "FormatKeyProbeSummary must never contain key bytes");
+            Check(SetupAgent.FormatAgentExit(new[] { "key", "a", "b", "c", "d" }, SetupAgent.Exited) == "exit: mode=key rc=7",
+                "FormatAgentExit must log known mode and return code");
+            Check(SetupAgent.FormatAgentExit(new[] { "C:\\secret\\" + sample }, SetupAgent.Failed) == "exit: mode=unknown rc=4",
+                "FormatAgentExit must sanitize unknown modes");
+            Check(SetupAgent.FormatKeyLoopSummary("--no-gui", "exited", 1024, 5.42) == "key: loop mode=--no-gui reason=exited logBytes=1024 elapsed_s=5.4",
+                "FormatKeyLoopSummary must format loop telemetry without paths or keys");
+            Check(SetupAgent.FormatWindowRecord("RPCS3 Fatal", new[] { "OK", new string('x', 350) }).StartsWith("[RPCS3 Fatal] | OK | ", StringComparison.Ordinal) &&
+                  SetupAgent.FormatWindowRecord("RPCS3 Fatal", new[] { sample }) == "",
+                "FormatWindowRecord must format safe window text and filter secrets");
             SetupAgent.KeyRecord[] recs = SetupAgent.BuildKeyRecords(sample);
             Check(recs.Length == (sample.Length + 1) * 2 && recs[0].eventType == 1 && recs[0].keyDown == 1 && recs[1].keyDown == 0 &&
                   recs[recs.Length - 2].character == '\r' && recs[recs.Length - 2].virtualKey == 0x0D,

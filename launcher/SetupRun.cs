@@ -349,6 +349,25 @@ namespace GT6Launcher
             return "entry: mode=" + mode + " argc=" + count.ToString(CultureInfo.InvariantCulture);
         }
 
+        internal static string FormatAgentExit(string[] args, int rc)
+        {
+            string mode = "missing";
+            if (args != null && args.Length > 0 && !string.IsNullOrEmpty(args[0]))
+            {
+                string raw = args[0];
+                mode = (raw == "fw" || raw == "pkg" || raw == "dec" || raw == "key") ? raw : "unknown";
+            }
+            return "exit: mode=" + mode + " rc=" + rc.ToString(CultureInfo.InvariantCulture);
+        }
+
+        internal static string FormatKeyLoopSummary(string modeLabel, string reason, long logBytes, double seconds)
+        {
+            return "key: loop mode=" + modeLabel +
+                   " reason=" + reason +
+                   " logBytes=" + Math.Max(0L, logBytes).ToString(CultureInfo.InvariantCulture) +
+                   " elapsed_s=" + seconds.ToString("0.0", CultureInfo.InvariantCulture);
+        }
+
         internal static string FormatKeyProbeSummary(bool hasKey, int rc, int exitCode, double seconds)
         {
             return "key: probe klic=" + (hasKey ? "found" : "missing") +
@@ -359,20 +378,26 @@ namespace GT6Launcher
 
         public static int Run(Launcher launcher, string[] args)
         {
+            int rc = BadCall;
             try
             {
                 Directory.CreateDirectory(launcher.LauncherLogsDir);
                 logFile = Path.Combine(launcher.LauncherLogsDir, "setup.log");
                 Note(FormatAgentEntry(args));
                 if (args.Length >= 3 && args[0] == "fw")
-                    return Firmware(args[1], args[2]);
-                if (args.Length >= 3 && args[0] == "pkg")
-                    return Package(args[1], args[2]);
-                if (args.Length >= 3 && args[0] == "dec")
-                    return Decrypt(args[1], args[2], null) ? Ok : Failed;
-                if (args.Length >= 5 && args[0] == "key")
-                    return Key(args[1], args[2], args[3], args[4]);
-                return BadCall;
+                    rc = Firmware(args[1], args[2]);
+                else if (args.Length >= 3 && args[0] == "pkg")
+                    rc = Package(args[1], args[2]);
+                else if (args.Length >= 3 && args[0] == "dec")
+                {
+                    bool ok = Decrypt(args[1], args[2], null);
+                    Note("dec: completed ok=" + ok);
+                    rc = ok ? Ok : Failed;
+                }
+                else if (args.Length >= 5 && args[0] == "key")
+                    rc = Key(args[1], args[2], args[3], args[4]);
+                Note(FormatAgentExit(args, rc));
+                return rc;
             }
             catch (Exception error)
             {
@@ -1180,6 +1205,9 @@ namespace GT6Launcher
                 var result = new FileInfo(made);
                 reason = result.Exists ? "empty output" : "missing output";
                 success = result.Exists && result.Length > 0;
+                if (success)
+                    Note("decrypt: succeeded headless=" + headless + " elapsed_s=" + watch.Elapsed.TotalSeconds.ToString("0.000", CultureInfo.InvariantCulture) +
+                         " bytes=" + result.Length.ToString(CultureInfo.InvariantCulture));
                 return success;
             }
             catch (Exception ex)
@@ -1226,33 +1254,90 @@ namespace GT6Launcher
             }
         }
 
+        delegate bool EnumWindowProc(IntPtr hwnd, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        static extern bool EnumWindows(EnumWindowProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll")]
+        static extern bool EnumChildWindows(IntPtr hWndParent, EnumWindowProc lpEnumFunc, IntPtr lParam);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetWindowTextLengthW(IntPtr hwnd);
+        [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+        static extern int GetWindowTextW(IntPtr hwnd, StringBuilder lpString, int nMaxCount);
+
+        static string ReadHwndText(IntPtr hwnd)
+        {
+            int len = GetWindowTextLengthW(hwnd);
+            if (len <= 0)
+                return "";
+            if (len > 512)
+                len = 512;
+            var sb = new StringBuilder(len + 1);
+            int got = GetWindowTextW(hwnd, sb, sb.Capacity);
+            return got > 0 ? sb.ToString(0, Math.Min(got, sb.Length)).Trim() : "";
+        }
+
+        internal static string FormatWindowRecord(string title, IEnumerable<string> parts)
+        {
+            if (string.IsNullOrEmpty(title))
+                return "";
+            var text = new StringBuilder();
+            text.Append("[").Append(title).Append("]");
+            int count = 0;
+            if (parts != null)
+            {
+                foreach (string name in parts)
+                {
+                    if (!string.IsNullOrEmpty(name) && count++ < 12)
+                        text.Append(" | ").Append(name.Length > 300 ? name.Substring(0, 300) : name);
+                }
+            }
+            return Private(text.ToString().Trim());
+        }
+
         // [GT6 0142] The titles and texts of the windows on this (hidden) desktop: RPCS3's, and those of the second
         // rpcs3.exe it starts to show a fatal error. (Nothing else opens a window here.)
+        // Use pure Win32 EnumWindows/EnumChildWindows rather than UIAutomationClient so Wine never crashes or exits
+        // inside uiautomationcore.dll when probing desktop windows after an early tool exit (#104).
         static string Windows()
         {
             var text = new StringBuilder();
             try
             {
-                int self = Process.GetCurrentProcess().Id;
-                foreach (AutomationElement window in AutomationElement.RootElement.FindAll(TreeScope.Children, Condition.TrueCondition))
+                uint self = (uint)Process.GetCurrentProcess().Id;
+                EnumWindows(delegate(IntPtr hwnd, IntPtr lParam)
                 {
-                    if (window.Current.ProcessId == self || string.IsNullOrEmpty(window.Current.Name))
-                        continue;
-                    text.Append("[").Append(window.Current.Name).Append("]");
-                    int count = 0;
-                    foreach (AutomationElement part in window.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.Text)))
+                    uint owner;
+                    GetWindowThreadProcessId(hwnd, out owner);
+                    if (owner == self)
+                        return true;
+                    string title = ReadHwndText(hwnd);
+                    if (string.IsNullOrEmpty(title))
+                        return true;
+                    var parts = new List<string>();
+                    EnumChildWindows(hwnd, delegate(IntPtr child, IntPtr childParam)
                     {
-                        string name = part.Current.Name;
-                        if (!string.IsNullOrEmpty(name) && count++ < 12)
-                            text.Append(" | ").Append(name.Length > 300 ? name.Substring(0, 300) : name);
+                        if (parts.Count >= 12)
+                            return false;
+                        string part = ReadHwndText(child);
+                        if (!string.IsNullOrEmpty(part))
+                            parts.Add(part);
+                        return true;
+                    }, IntPtr.Zero);
+                    string record = FormatWindowRecord(title, parts);
+                    if (!string.IsNullOrEmpty(record))
+                    {
+                        if (text.Length > 0)
+                            text.Append("  ");
+                        text.Append(record);
                     }
-                    text.Append("  ");
-                }
+                    return true;
+                }, IntPtr.Zero);
             }
             catch (Exception)
             {
             }
-            return Private(text.ToString().Trim());
+            return text.ToString().Trim();
         }
 
         // The last lines of RPCS3's log for setup.log: its own messages only (they begin with a middle dot; the settings
@@ -1320,7 +1405,7 @@ namespace GT6Launcher
         // When RPCS3 refuses to boot the loader it says so in its log and then shows a "fatal error" box (rpcs3.cpp,
         // --no-gui: report_fatal_error) - on this desktop nobody sees or answers it, which was the four minutes'
         // wait; the wait ends at that line now (code 10).
-        static int KeyAttempt(string tool, string args, out string key, out bool ended, out bool refused, out int exitCode, out double seconds, out string windows, out string tail)
+        static int KeyAttempt(string tool, string args, string modeLabel, out string key, out bool ended, out bool refused, out int exitCode, out double seconds, out string windows, out string tail)
         {
             key = null;
             ended = false;
@@ -1330,11 +1415,12 @@ namespace GT6Launcher
             windows = "";
             tail = "";
             Process process = null;
+            long size = -1;
             try
             {
                 process = Start(tool, args);
+                Note("key: rpcs3 started mode=" + modeLabel);
                 var watch = Stopwatch.StartNew();
-                long size = -1;
                 double grew = 0;
                 while (!process.HasExited && key == null)
                 {
@@ -1366,9 +1452,14 @@ namespace GT6Launcher
                 {
                     Thread.Sleep(300);
                     string log = Log(tool);
+                    if (log.Length > size)
+                        size = log.Length;
                     Match match = Regex.Match(log, "KLIC=0x([0-9A-Fa-f]{32})");   // (it ended right after the line)
                     if (match.Success)
+                    {
                         key = match.Groups[1].Value;
+                        Note(FormatKeyLoopSummary(modeLabel, "klic", size, seconds));
+                    }
                     else
                     {
                         ended = process.HasExited;
@@ -1384,9 +1475,15 @@ namespace GT6Launcher
                         }
                         // (RPCS3 shows a fatal error from a second rpcs3.exe and ends itself: the line decides)
                         refused = refused || log.IndexOf("with cli argument failed", StringComparison.Ordinal) >= 0;
+                        string loopReason = refused ? "refused" : ended ? "exited" : "timeout";
+                        Note(FormatKeyLoopSummary(modeLabel, loopReason, size, seconds));
                         windows = Windows();
                         tail = Tail(log);
                     }
+                }
+                else
+                {
+                    Note(FormatKeyLoopSummary(modeLabel, "klic", size, seconds));
                 }
             }
             finally
@@ -1420,13 +1517,13 @@ namespace GT6Launcher
             int exitCode;
             double seconds;
             Note("key: starting --no-gui");
-            int rc = KeyAttempt(tool, "--no-gui \"" + loader + "\"", out key, out ended, out refused, out exitCode, out seconds, out windows, out tail);
+            int rc = KeyAttempt(tool, "--no-gui \"" + loader + "\"", "--no-gui", out key, out ended, out refused, out exitCode, out seconds, out windows, out tail);
             Note(FormatKeyProbeSummary(key != null, rc, exitCode, seconds));
             if (key == null && ShouldRetryKeyHeadless(rc))
             {
                 Note("key: --no-gui did not yield a key (rc=" + rc + ", exit=0x" + unchecked((uint)exitCode).ToString("X8") +
                      ", elapsed_s=" + seconds.ToString("0.0", CultureInfo.InvariantCulture) + "); retrying --headless");
-                rc = KeyAttempt(tool, "--headless \"" + loader + "\"", out key, out ended, out refused, out exitCode, out seconds, out windows, out tail);
+                rc = KeyAttempt(tool, "--headless \"" + loader + "\"", "--headless", out key, out ended, out refused, out exitCode, out seconds, out windows, out tail);
                 Note(FormatKeyProbeSummary(key != null, rc, exitCode, seconds));
             }
             if (key == null)
@@ -2619,7 +2716,8 @@ namespace GT6Launcher
                            : code == SetupAgent.ExitedCpu ? L.T(" 설치 도구(RPCS3)가 이 PC의 CPU에서 실행되지 않았습니다 (필요한 명령이 없습니다).")
                            : code == SetupAgent.NoBoot ? L.T(" 설치 도구(RPCS3)가 게임 로더의 부팅을 거부했습니다. RPCS3가 댄 이유를 setup.log에 적었습니다.")
                            : code == SetupAgent.Exited ? L.T(" 설치 도구(RPCS3)가 게임 로더를 실행하다가 스스로 종료했습니다. 종료 코드와 그 로그의 끝을 setup.log에 적었습니다.")
-                           : code == SetupAgent.Timeout ? L.T(" 설치 도구(RPCS3)가 게임 로더를 제시간에 실행하지 못했습니다. 그때 떠 있던 창과 그 로그의 끝을 setup.log에 적었습니다.") : "";
+                           : code == SetupAgent.Timeout ? L.T(" 설치 도구(RPCS3)가 게임 로더를 제시간에 실행하지 못했습니다. 그때 떠 있던 창과 그 로그의 끝을 setup.log에 적었습니다.")
+                           : code == SetupAgent.Ok ? L.T(" 설치 도우미가 실행 파일을 만들지 못한 채 코드 0으로 종료되었습니다. Wine 호환 환경이나 외부 보안 프로그램 간섭일 수 있습니다.") : "";
                 throw new SetupFailed(L.T("게임 실행 파일을 준비하지 못했습니다 (") + executableFailure + L.T("). logs\\launcher\\setup.log를 봐 주세요.") + why);
             }
             Directory.CreateDirectory(launcher.GameDir);
